@@ -1840,8 +1840,11 @@ async fn start_inner(
         .route("/api/ops", get(ops_state))
         .route("/api/monitors", post(add_monitor))
         .route("/api/monitors/{name}", delete(delete_monitor))
-        .route("/api/playbooks", get(list_playbooks))
-        .route("/api/playbooks/{name}", post(render_playbook))
+        .route("/api/playbooks", get(list_playbooks).post(save_playbook))
+        .route(
+            "/api/playbooks/{name}",
+            post(render_playbook).delete(delete_playbook),
+        )
         .route("/api/kb/import/workiq", post(import_workiq))
         .route(
             "/api/kb/{topic}",
@@ -1856,6 +1859,7 @@ async fn start_inner(
             "/api/plans/draft",
             get(plan_draft_options).post(draft_plan_route),
         )
+        .route("/api/plans/improve", post(improve_plan))
         .route("/api/github", get(github_state))
         .route("/api/github/copilot-review", put(github_copilot_review))
         .route("/api/github/login", post(github_sign_in))
@@ -5601,6 +5605,67 @@ async fn draft_plan(
     Ok(drafted)
 }
 
+/// Changes the profile's own model suggests to a plan (see [`crate::plan_improve`]), having
+/// read its last run's results and timings if it ran: the run asked for, or else the newest
+/// saved run of this very plan. Its progress goes out as `plan-draft` events. It changes
+/// nothing: the owner accepts or rejects each suggestion on the page.
+async fn improve_plan(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<crate::plan_improve::Improved>, ApiError> {
+    use crate::{plan_draft, plan_improve};
+    let ask: plan_improve::Ask =
+        serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    let profile = s.profile_now();
+    let provider = plan_draft::provider_for(&profile, ask.provider).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    let model = crate::factory::draft::DraftModel::pick(
+        &profile.models(),
+        provider,
+        ask.model.as_deref(),
+        ask.effort.as_deref(),
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let runs_dir = profile.runs_dir();
+    let (asked, plan) = (ask.run.clone(), ask.plan.clone());
+    let run = tokio::task::spawn_blocking(move || match asked {
+        Some(id) => crate::runs::RunRecord::load(&runs_dir, &id).map(Some),
+        None => Ok(plan_improve::last_run(&runs_dir, &plan)),
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.agent.settle_peers().await;
+    let squads = s.squads.lock().unwrap().clone();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let available = plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+    let (executor, own) = factory::executor_for(&s, provider).await?;
+    let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
+    let improved = plan_improve::improve(
+        executor.as_ref(),
+        model,
+        &ask.plan,
+        run.as_ref(),
+        &available,
+        &progress,
+    )
+    .await;
+    if let Some(own) = own {
+        own.stop().await;
+    }
+    let improved = improved.map_err(|e| internal(format!("{e:#}")))?;
+    s.system(
+        "info",
+        plan_improve::activity(&improved, &factory::owner(&s)),
+    );
+    Ok(Json(improved))
+}
+
 /// GitHub: the profile's account, the GitHub CLI accounts it could use, and the
 /// linked repositories with the branches agents' tasks made.
 async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -6455,7 +6520,7 @@ async fn skill_text(
     Ok(Json(json!({ "name": name, "text": text })))
 }
 
-async fn list_playbooks() -> Result<Json<Value>, ApiError> {
+async fn list_playbooks(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let texts: HashMap<&str, &str> = crate::playbooks::templates()
         .into_iter()
         .map(|(name, _, text)| (name, text))
@@ -6476,7 +6541,96 @@ async fn list_playbooks() -> Result<Json<Value>, ApiError> {
             "text": texts.get(name).copied().unwrap_or_default(),
         }));
     }
+    let path = s.info.profile.playbooks_path();
+    let saved = tokio::task::spawn_blocking(move || crate::playbooks::saved(&path))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    for playbook in saved {
+        let (name, text) = (&playbook.name, &playbook.text);
+        let vars: Vec<Value> = crate::playbooks::variables_in(name, text)
+            .into_iter()
+            .map(|(v, d)| json!({ "name": v, "default": d }))
+            .collect();
+        // A playbook saved before a change to the plan format may no longer read: it is
+        // still listed, to be replaced or removed.
+        let outline = crate::playbooks::outline_of(name, text, &Default::default()).ok();
+        list.push(json!({
+            "name": playbook.name,
+            "description": playbook.description,
+            "vars": vars,
+            "outline": outline,
+            "text": playbook.text,
+            "saved": true,
+        }));
+    }
     Ok(Json(json!({ "playbooks": list })))
+}
+
+#[derive(Deserialize)]
+struct SavePlaybookBody {
+    name: String,
+    description: String,
+    text: String,
+    /// Replace the playbook already saved under the name.
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Saves a plan as one of the profile's playbooks, offered with the built-in ones; a name
+/// already saved is a conflict (409) unless `replace`.
+async fn save_playbook(
+    State(s): State<AppState>,
+    Json(body): Json<SavePlaybookBody>,
+) -> Result<Json<Value>, ApiError> {
+    let path = s.info.profile.playbooks_path();
+    let name = body.name.trim().to_owned();
+    let playbook = crate::playbooks::Saved {
+        name: name.clone(),
+        description: body.description,
+        text: body.text,
+    };
+    let replace = body.replace;
+    let saving = move || crate::playbooks::save(&path, playbook, replace);
+    let replaced = tokio::task::spawn_blocking(saving)
+        .await
+        .map_err(internal)?
+        .map_err(|e| {
+            let status = if e.is::<crate::playbooks::AlreadySaved>() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": format!("{e:#}") })))
+        })?;
+    let verb = if replaced { "Replaced" } else { "Saved" };
+    s.system("info", format!("{verb} the playbook {name}"));
+    Ok(Json(json!({ "name": name, "replaced": replaced })))
+}
+
+/// Removes a playbook the profile saved; built-in ones stay.
+async fn delete_playbook(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if crate::playbooks::list().iter().any(|(n, _)| *n == name) {
+        let error = format!("'{name}' is a built-in playbook: it can't be removed");
+        return Err(bad_request(error));
+    }
+    let path = s.info.profile.playbooks_path();
+    let gone = name.clone();
+    let removed = tokio::task::spawn_blocking(move || crate::playbooks::remove_saved(&path, &gone))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no saved playbook '{name}'") })),
+        ));
+    }
+    s.system("info", format!("Removed the playbook {name}"));
+    Ok(Json(json!({ "removed": name })))
 }
 
 #[derive(Deserialize)]
@@ -6498,6 +6652,19 @@ async fn render_playbook(
         .into_iter()
         .filter(|(_, v)| !v.trim().is_empty())
         .collect();
+    if !crate::playbooks::list().iter().any(|(n, _)| *n == name) {
+        let path = s.info.profile.playbooks_path();
+        let text = tokio::task::spawn_blocking(move || {
+            let Some(saved) = crate::playbooks::find_saved(&path, &name)? else {
+                anyhow::bail!("there is no playbook '{name}'");
+            };
+            crate::playbooks::render_text(&saved.name, &saved.text, &vars)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+        return Ok(Json(json!({ "text": text, "notes": [], "knowledge": [] })));
+    }
     let kb = s.info.profile.knowledge();
     let done = if crate::playbooks::reads_document(&name, &vars) {
         render_document(&s, &vars, &kb).await

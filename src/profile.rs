@@ -1365,6 +1365,11 @@ impl Profile {
         self.dir.join("squads.json")
     }
 
+    /// Playbooks this profile saved (see [`crate::playbooks::Saved`]).
+    pub fn playbooks_path(&self) -> PathBuf {
+        self.dir.join("playbooks.json")
+    }
+
     /// The owner's stand-in configuration (see [`crate::standin`]).
     pub fn standin_path(&self) -> PathBuf {
         self.dir.join(crate::standin::FILE)

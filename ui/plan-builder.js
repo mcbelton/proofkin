@@ -1021,6 +1021,13 @@ const planBuilder = (() => {
       choices: designerChoices,
       markdown: (textarea) => (typeof mdPreview === "undefined" ? null : mdPreview.attach(textarea, { name: "the step's instructions", shown: "task" }).box),
       goToLine: goToStep,
+      describe: (goal) => api("/api/plans/draft", { method: "POST", body: JSON.stringify({ goal }) }),
+      improve: (plan) => api("/api/plans/improve", { method: "POST", body: JSON.stringify({ plan }) }),
+      savePlaybook: async (playbook) => {
+        const saved = await api("/api/playbooks", { method: "POST", body: JSON.stringify(playbook) });
+        loadPlaybooks().catch(() => {});
+        return saved;
+      },
     });
     const text = editor().value;
     designer.draw(graphText === text ? planDesigner.problemsOn(text, graphCheck) : []);

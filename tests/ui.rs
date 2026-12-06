@@ -8790,6 +8790,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "brief",
             "agent-factory",
             "release",
+            "develop-sdlc",
         ]
     );
     let discover = &books["playbooks"][1]["outline"];
@@ -13974,7 +13975,7 @@ impl Executor for Planner {
 
 async fn plan_draft_ui(
     home: &std::path::Path,
-    planner: Arc<Planner>,
+    planner: Arc<dyn Executor>,
 ) -> (Profile, Agent, u16, String) {
     let dir = home.join("owner");
     std::fs::create_dir_all(&dir).unwrap();
@@ -14274,6 +14275,320 @@ async fn an_untracked_draft_is_preserved_and_describe_shows_the_notice() {
     assert!(app.body.contains("drafted.untracked"));
     assert!(app.body.contains(proofkin::plan_draft::UNTRACKED_NOTICE));
     assert!(app.body.contains("toast(result + tracking,"));
+    agent.shutdown().await;
+}
+
+/// Calls the web UI's API at `port` with `token`: `method` on `path`, with `body` (none if
+/// null).
+async fn designer_call(port: u16, token: &str, method: &str, path: &str, body: Value) -> Response {
+    let host = format!("127.0.0.1:{port}");
+    let body = (!body.is_null()).then(|| body.to_string());
+    request(port, method, path, &host, Some(token), body.as_deref()).await
+}
+
+/// Describe a workflow (README, "Designing a workflow"): in the graph view, what the owner
+/// says goes to the profile's model as Draft with a model sends it (POST /api/plans/draft,
+/// here a fake model that answers again once the check finds a problem), and the plan it
+/// drafts replaces the one on the graph, drawn as its graph to review, edit and run, its
+/// first step focused; Undo brings the old plan back, and a failed draft keeps what was
+/// typed and says why.
+#[tokio::test]
+async fn describing_a_workflow_gives_a_plan_shown_as_its_graph() {
+    let home = tempfile::tempdir().unwrap();
+    let planner = Arc::new(Planner::default());
+    let (_, agent, port, token) = plan_draft_ui(home.path(), planner.clone()).await;
+    let goal = "Fix the login bug, then let me sign it off";
+    let drafted = designer_call(
+        port,
+        &token,
+        "POST",
+        "/api/plans/draft",
+        json!({ "goal": goal, "model": "planner-1" }),
+    )
+    .await;
+    assert_eq!(drafted.status, 200, "{}", drafted.body);
+    let drafted = drafted.json();
+    assert_eq!(drafted["tries"], 2);
+    assert!(planner.prompts.lock().unwrap()[0].contains(goal));
+    plan_designer_cases("describe", &json!({ "drafted": drafted }).to_string());
+
+    // The graph view's form sends the owner's words to that same request.
+    let host = format!("127.0.0.1:{port}");
+    let builder = request(port, "GET", "/plan-builder.js", &host, None, None).await;
+    assert!(
+        builder
+            .body
+            .contains(r#"describe: (goal) => api("/api/plans/draft""#),
+        "{}",
+        builder.body
+    );
+    agent.shutdown().await;
+}
+
+/// The owner's model, as Improve this workflow asks it for changes: it keeps each prompt,
+/// and first suggests changing a step the plan doesn't have, then a change, an addition and
+/// a removal that fit.
+#[derive(Default)]
+struct Improver {
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+const IMPROVED_PLAN: &str = "claim: C-1 It works\n\
+    build @alice:app verify=test claims=C-1 Build it\n\
+    docs after build @alice:app Write the docs\n\
+    notes after build @alice:app Write the release notes\n";
+
+#[async_trait]
+impl Executor for Improver {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn list_models(&self, _: Provider) -> anyhow::Result<Vec<Offered>> {
+        Ok(Vec::new())
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        assert_eq!(ctx.access, Access::ReadOnly, "improving only reads");
+        let mut prompts = self.prompts.lock().unwrap();
+        prompts.push(task.prompt.clone());
+        let answer = if prompts.len() == 1 {
+            json!({ "suggestions": [
+                { "kind": "change", "step": "ghost", "line": "ghost @alice:app Boo", "why": "?" },
+            ] })
+        } else {
+            json!({ "suggestions": [
+                {
+                    "kind": "change",
+                    "step": "docs",
+                    "line": "docs @alice:app Write the docs",
+                    "why": "It doesn't need the build: it can run beside it",
+                },
+                {
+                    "kind": "add",
+                    "step": "ok",
+                    "line": "ok after build,docs approve @me Ship it?",
+                    "why": "A sign-off before it ships",
+                },
+                { "kind": "remove", "step": "notes", "why": "The docs step writes them" },
+            ] })
+        };
+        Ok(Ran::new(
+            format!("Here is what I suggest.\n\n```json\n{answer:#}\n```\n"),
+            task.model.clone(),
+        )
+        .with_effort(task.effort.clone()))
+    }
+}
+
+/// Improve this workflow (README, "Designing a workflow"): the profile's model (a fake one)
+/// reads the plan and suggests changes (POST /api/plans/improve); a suggestion that doesn't
+/// fit the plan (a step it hasn't) goes back to the model, which answers again. Improving
+/// changes nothing: on the graph view each suggestion shows marked (added, removed,
+/// changed), and the plan changes only by the ones the owner accepts, one by one, each
+/// undoable; rejected ones leave it as it was. A plan that doesn't read is refused.
+#[tokio::test]
+async fn improving_a_workflow_applies_only_the_suggestions_the_owner_accepts() {
+    let home = tempfile::tempdir().unwrap();
+    let improver = Arc::new(Improver::default());
+    let (profile, agent, port, token) = plan_draft_ui(home.path(), improver.clone()).await;
+    let improve = |body: Value| {
+        let token = token.clone();
+        async move { designer_call(port, &token, "POST", "/api/plans/improve", body).await }
+    };
+
+    let improved = improve(json!({ "plan": IMPROVED_PLAN, "model": "planner-1" })).await;
+    assert_eq!(improved.status, 200, "{}", improved.body);
+    let improved = improved.json();
+    assert_eq!(improved["tries"], 2, "{improved}");
+    assert_eq!(improved["provider"], "copilot");
+    assert_eq!(improved["model"], "planner-1");
+    assert_eq!(improved["run"], Value::Null, "the plan never ran");
+    let kinds: Vec<&str> = improved["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["change", "add", "remove"]);
+    {
+        let prompts = improver.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[0].contains("notes after build @alice:app"),
+            "{}",
+            prompts[0]
+        );
+        assert!(prompts[0].contains("run in parallel"), "{}", prompts[0]);
+        assert!(
+            prompts[1].contains("the plan has no step ghost"),
+            "{}",
+            prompts[1]
+        );
+    }
+    let state = designer_call(port, &token, "GET", "/api/state", Value::Null)
+        .await
+        .json();
+    assert_eq!(state["tasks"], json!([]), "improving starts no task");
+    assert!(
+        state["feed"].as_array().unwrap().iter().any(|f| f["text"]
+            == "copilot's model (planner-1) suggested 3 changes to a plan for owner in 2 \
+                tries; nothing changes until they accept one"),
+        "{}",
+        state["feed"]
+    );
+    assert!(
+        !profile.runs_dir().exists()
+            || std::fs::read_dir(profile.runs_dir())
+                .unwrap()
+                .next()
+                .is_none(),
+        "improving starts no run"
+    );
+
+    plan_designer_cases(
+        "improve",
+        &json!({ "text": IMPROVED_PLAN, "improved": improved }).to_string(),
+    );
+
+    let broken = improve(json!({ "plan": "fix after nothing @alice:app Fix" })).await;
+    assert_eq!(broken.status, 400);
+    assert!(
+        broken.body.contains("doesn't read as a plan"),
+        "{}",
+        broken.body
+    );
+    let empty = improve(json!({ "plan": " " })).await;
+    assert_eq!(empty.status, 400);
+    assert_eq!(improver.prompts.lock().unwrap().len(), 2);
+    agent.shutdown().await;
+}
+
+/// Save as a playbook (README, "Designing a workflow"): the graph view's form sends the plan
+/// with its {{variables}}, a name and a description (POST /api/playbooks); the playbook is
+/// kept in the profile and offered with the built-in ones (GET /api/playbooks) with its
+/// variables, filled in like them (POST /api/playbooks/<name>). A name saved already is a
+/// conflict unless replaced; a built-in name, a bad variable or a plan that doesn't read is
+/// refused; a saved playbook can be removed, a built-in one can't.
+#[tokio::test]
+async fn a_plan_saved_as_a_playbook_is_offered_with_its_variables() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        plan_draft_ui(home.path(), Arc::new(Planner::default())).await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let path = path.to_owned();
+        let token = token.clone();
+        async move { designer_call(port, &token, method, &path, body).await }
+    };
+    let text =
+        "// Fix it.\nfix @{{peer}}:app Fix {{change}}\nok after fix approve @me Ship {{change}}?\n";
+    let printed = plan_designer_cases("save", &json!({ "text": text }).to_string());
+    let sent: Value = serde_json::from_str(printed.lines().next().unwrap()).unwrap();
+    assert_eq!(sent["text"], text);
+
+    let saved = call("POST", "/api/playbooks", sent.clone()).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(
+        saved.json(),
+        json!({ "name": "fix-and-ship", "replaced": false })
+    );
+    assert!(profile.playbooks_path().exists());
+    let offered = |books: Value| {
+        books["playbooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "fix-and-ship")
+            .cloned()
+    };
+    let book = offered(call("GET", "/api/playbooks", Value::Null).await.json())
+        .expect("offered with the built-in playbooks");
+    assert_eq!(book["saved"], true);
+    assert_eq!(book["description"], "Fix a bug and ship it");
+    assert_eq!(book["text"], text);
+    assert_eq!(
+        book["vars"],
+        json!([{ "name": "peer", "default": null }, { "name": "change", "default": null }])
+    );
+    assert_eq!(book["outline"]["steps"].as_array().unwrap().len(), 2);
+
+    // Filled in like a built-in one.
+    let vars = json!({ "vars": { "peer": "bob", "change": "login-bug" } });
+    let filled = call("POST", "/api/playbooks/fix-and-ship", vars).await;
+    assert_eq!(filled.status, 200, "{}", filled.body);
+    assert_eq!(
+        filled.json()["text"],
+        "// Fix it.\nfix @bob:app Fix login-bug\nok after fix approve @me Ship login-bug?\n"
+    );
+    let missing = call("POST", "/api/playbooks/fix-and-ship", json!({ "vars": {} })).await;
+    assert_eq!(missing.status, 400);
+    assert!(missing.body.contains("change"), "{}", missing.body);
+
+    // Saved again: a conflict, unless replaced.
+    let again = call("POST", "/api/playbooks", sent.clone()).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.body.contains("already a playbook 'fix-and-ship'"),
+        "{}",
+        again.body
+    );
+    let mut replace = sent.clone();
+    replace["replace"] = json!(true);
+    replace["description"] = json!("Fix a bug, then ship it");
+    let replaced = call("POST", "/api/playbooks", replace).await;
+    assert_eq!(replaced.json()["replaced"], true, "{}", replaced.body);
+    let book = offered(call("GET", "/api/playbooks", Value::Null).await.json()).unwrap();
+    assert_eq!(book["description"], "Fix a bug, then ship it");
+    for (body, says) in [
+        (
+            json!({ "name": "sdlc", "description": "x", "text": text }),
+            "built-in",
+        ),
+        (
+            json!({ "name": "odd", "description": "x", "text": "a @{{a b}}:app A" }),
+            "isn't a variable",
+        ),
+        (
+            json!({ "name": "odd", "description": "x", "text": "a after nothing @b A" }),
+            "doesn't read as a plan",
+        ),
+        (
+            json!({ "name": "odd", "description": " ", "text": text }),
+            "description",
+        ),
+    ] {
+        let refused = call("POST", "/api/playbooks", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains(says), "{says}: {}", refused.body);
+    }
+
+    // Removed; a built-in one stays.
+    let built_in = call("DELETE", "/api/playbooks/sdlc", Value::Null).await;
+    assert_eq!(built_in.status, 400);
+    let removed = call("DELETE", "/api/playbooks/fix-and-ship", Value::Null).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(
+        call("DELETE", "/api/playbooks/fix-and-ship", Value::Null)
+            .await
+            .status,
+        404
+    );
+    assert!(offered(call("GET", "/api/playbooks", Value::Null).await.json()).is_none());
+
+    // The page wires the form, and offers a saved playbook with a way to remove it.
+    let host = format!("127.0.0.1:{port}");
+    let app = request(port, "GET", "/app.js", &host, None, None).await;
+    assert!(
+        app.body
+            .contains(r#"class: "badge neutral pick-saved", text: "Saved""#)
+    );
+    assert!(app.body.contains(r#"confirm: "Remove playbook""#));
+    let builder = request(port, "GET", "/plan-builder.js", &host, None, None).await;
+    assert!(
+        builder
+            .body
+            .contains(r#"api("/api/playbooks", { method: "POST""#)
+    );
     agent.shutdown().await;
 }
 

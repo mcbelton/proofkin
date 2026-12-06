@@ -4,7 +4,9 @@
 // the small fake page of tests/fake-page.cjs, from the keyboard, with undo and redo;
 // `break`: prints an edit that breaks a plan, for tests/ui.rs to check; `marks`: given that
 // text and its check (JSON on stdin), the check's problem shows on its node and in the
-// panel. Each prints "ok: <section>" (`break` prints the text first).
+// panel; `describe`, `improve` and `save`: the workflow forms (Describe a workflow, Improve
+// this workflow, Save as a playbook) with the server's answers on stdin. Each prints
+// "ok: <section>" (`break` and `save` print what they made first).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -375,7 +377,201 @@ async function marksCase() {
   page.box.remove();
 }
 
-const sections = { edits: editCases, roundtrip: roundtripCases, editor: editorCases, break: breakCase, marks: marksCase };
+/// The workflow form `key` of `page`'s designer: its toolbar button, and the form once open.
+function flow(page, key) {
+  const button = page.box.querySelector(`.pd-flows [data-flow="${key}"]`);
+  return { button, form: () => page.box.querySelector(".pd-form form"), section: page.box.querySelector(".pd-form") };
+}
+
+/// Describe a workflow (stdin: {drafted}, as POST /api/plans/draft answered): what the owner
+/// says goes to the model, and its plan replaces this one on the graph, undoably; a failed
+/// draft keeps what was typed and says why.
+async function describeCase() {
+  const { drafted } = JSON.parse(fs.readFileSync(0, "utf8"));
+  const text = "a @w:app One";
+  const asked = [];
+  let fail = null;
+  const page = designer(text, {
+    describe: async (goal) => {
+      asked.push(goal);
+      if (fail) throw new Error(fail);
+      return drafted;
+    },
+  });
+  const { button, form, section } = flow(page, "describe");
+  assert.deepEqual(page.box.querySelector(".pd-flows").querySelectorAll("button").map((b) => b.textContent), ["Describe a workflow…"]);
+  assert.equal(section.hidden, true);
+  button.focus();
+  await fire(button, "click");
+  assert.equal(section.hidden, false);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assert.equal(button.getAttribute("aria-controls"), section.id);
+  const goal = form().querySelector("textarea");
+  assert.equal(document.activeElement, goal, "the description takes the focus");
+  assert.ok(form().querySelector(`label[for="${goal.id}"]`), "it has a label");
+  const go = form().querySelector(".btn.primary");
+  assert.equal(go.textContent, "Draft the workflow");
+
+  // Nothing said: the error, inline, on the field.
+  await fire(form(), "submit");
+  const error = form().querySelector(".form-error");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.equal(error.textContent, "Say what the workflow should do.");
+  assert.equal(goal.getAttribute("aria-invalid"), "true");
+  assert.deepEqual(asked, []);
+
+  // The model fails: its words, what was typed kept, the form open.
+  goal.value = "Fix the login bug, then let me sign it off";
+  fail = "copilot's model is busy";
+  await fire(form(), "submit");
+  assert.equal(error.textContent, fail);
+  assert.equal(goal.value, "Fix the login bug, then let me sign it off");
+  assert.equal(go.disabled, false);
+  assert.equal(go.textContent, "Draft the workflow");
+  assert.equal(page.text, text, "the plan unchanged");
+
+  // Drafted: the plan replaces this one, shown as its graph, the first step focused.
+  fail = null;
+  await fire(form(), "submit");
+  assert.deepEqual(asked, ["Fix the login bug, then let me sign it off", "Fix the login bug, then let me sign it off"]);
+  assert.equal(page.text, drafted.plan);
+  assert.equal(section.hidden, true, "the form closes");
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  const ids = page.box.querySelectorAll(".pd-graph .pg-node").map((g) => g.getAttribute("data-step"));
+  assert.deepEqual(ids, plain(G.fromText(drafted.plan).nodes.map((n) => n.id)));
+  assert.ok(ids.length > 0, "the drafted plan has steps");
+  assert.equal(document.activeElement, page.node(ids[0]));
+  assert.match(page.box.querySelector('[role="status"]').textContent, /Drafted the workflow in 2 tries/);
+  // Undo brings the plan back.
+  await fire(document.activeElement, "keydown", { key: "z", ctrlKey: true });
+  assert.equal(page.text, text);
+
+  // Escape closes the form; its button takes the focus.
+  await fire(button, "click");
+  const esc = await fire(form().querySelector("textarea"), "keydown", { key: "Escape" });
+  assert.ok(esc.defaultPrevented, "not the dialog the editor is in");
+  assert.equal(section.hidden, true);
+  assert.equal(document.activeElement, button);
+  page.box.remove();
+}
+
+/// Improve this workflow (stdin: {text, improved}, as POST /api/plans/improve answered for
+/// that plan): the suggestions show on a graph, marked, and as a list; nothing changes
+/// until one is accepted, and only accepted ones change the plan, each undoable.
+async function improveCase() {
+  const { text, improved } = JSON.parse(fs.readFileSync(0, "utf8"));
+  const [change, add, remove] = ["change", "add", "remove"].map((k) => improved.suggestions.find((s) => s.kind === k));
+  assert.ok(change && add && remove, "a change, an addition and a removal");
+
+  // The pure part: the preview has all of them, marked; one made at a time.
+  const preview = D.previewSuggestions(text, improved.suggestions);
+  assert.deepEqual(plain(preview.marks), { [change.step]: "changed", [add.step]: "added", [remove.step]: "removed" });
+  assert.ok(preview.text.includes(change.line) && preview.text.includes(add.line));
+  assert.ok(T.parsePlan(preview.text).steps.some((s) => s.id === remove.step), "a step to remove stays, marked");
+  assert.equal(ok(D.applySuggestion(text, add)), `${text.replace(/\n$/, "")}\n${add.line}${text.endsWith("\n") ? "\n" : ""}`);
+  assert.ok(!T.parsePlan(ok(D.applySuggestion(text, remove))).steps.some((s) => s.id === remove.step));
+  assert.match(D.applySuggestion(text, { ...change, step: "ghost", line: "ghost @w:app Boo" }).error, /no step|ghost/i);
+  assert.match(D.applySuggestion(text, { ...add, step: change.step, line: change.line }).error, /already a step/);
+
+  const asked = [];
+  const page = designer(text, { improve: async (t) => (asked.push(t), improved) });
+  const { button, form, section } = flow(page, "improve");
+  await fire(button, "click");
+  assert.equal(form().querySelector(".btn.primary").textContent, "Suggest changes");
+  await fire(form(), "submit");
+  assert.deepEqual(asked, [text]);
+  assert.equal(page.text, text, "nothing changes until a suggestion is accepted");
+  assert.equal(page.sets, 0);
+  const items = () => section.querySelectorAll(".pd-suggestion");
+  assert.deepEqual(items().map((li) => li.getAttribute("data-mark")), improved.suggestions.map((s) => ({ add: "added", remove: "removed", change: "changed" })[s.kind]));
+  assert.match(section.textContent, /suggests 3 changes/);
+  // The graph of the plan with all of them: each suggested step marked, in its name too.
+  const marked = section.querySelectorAll(".pd-preview .pg-node[data-mark]");
+  assert.deepEqual(Object.fromEntries(marked.map((g) => [g.getAttribute("data-step"), g.getAttribute("data-mark")])), plain(preview.marks));
+  assert.match(marked.find((g) => g.getAttribute("data-step") === add.step).getAttribute("aria-label"), /suggested: add it/);
+  assert.ok(section.querySelectorAll(".pd-preview .pg-swatch[data-mark]").length === 3, "the legend says what each mark is");
+  const actions = (step) => items().find((li) => li.textContent.includes(` step ${step}`)).querySelectorAll("button");
+
+  // Reject the removal: the plan unchanged, the suggestion gone, focus on the next.
+  const [, rejectRemove] = actions(remove.step);
+  assert.equal(rejectRemove.getAttribute("aria-label"), `Reject: Remove step ${remove.step}`);
+  await fire(rejectRemove, "click");
+  assert.equal(page.text, text);
+  assert.equal(items().length, 2);
+  // Accept the change: only it is made.
+  const [acceptChange] = actions(change.step);
+  assert.equal(acceptChange.getAttribute("aria-label"), `Accept: Change step ${change.step}`);
+  await fire(acceptChange, "click");
+  const changed = ok(D.applySuggestion(text, change));
+  assert.equal(page.text, changed);
+  assert.equal(items().length, 1);
+  assert.equal(document.activeElement, actions(add.step)[0], "focus on the next suggestion's Accept");
+  // Reject the addition: the plan has the change alone.
+  await fire(actions(add.step)[1], "click");
+  assert.equal(page.text, changed);
+  assert.ok(!T.parsePlan(page.text).steps.some((s) => s.id === add.step), "a rejected step isn't added");
+  assert.ok(T.parsePlan(page.text).steps.some((s) => s.id === remove.step), "a rejected removal keeps its step");
+  assert.match(section.textContent, /You accepted or rejected every suggestion/);
+  // The accepted one is undone like any edit.
+  await fire(page.button("undo"), "click");
+  assert.equal(page.text, text);
+  page.box.remove();
+}
+
+/// Save as a playbook (stdin: {text}): the plan's {{variables}} said, the name and
+/// description asked for; a name already saved (409) offers to replace it. Prints what it
+/// saved, for tests/ui.rs to send.
+async function saveCase() {
+  const { text } = JSON.parse(fs.readFileSync(0, "utf8"));
+  const sent = [];
+  const page = designer(text, {
+    savePlaybook: async (playbook) => {
+      sent.push(playbook);
+      if (!playbook.replace) {
+        const err = new Error("there is already a playbook 'fix-and-ship'; replace it, or choose another name");
+        err.status = 409;
+        throw err;
+      }
+      return { name: playbook.name, replaced: true };
+    },
+  });
+  const { button, form, section } = flow(page, "save");
+  await fire(button, "click");
+  assert.match(section.textContent, /Its variables, asked for when you start a plan from it: \{\{peer\}\}, \{\{change\}\}\./);
+  const [name, about] = form().querySelectorAll('input[type="text"]');
+  assert.equal(document.activeElement, name);
+  assert.ok(form().querySelector(`label[for="${name.id}"]`) && form().querySelector(`label[for="${about.id}"]`));
+  const go = form().querySelector(".btn.primary");
+  assert.equal(go.textContent, "Save playbook");
+  await fire(form(), "submit");
+  assert.equal(form().querySelector(".form-error").textContent, "Give the playbook a name.");
+  assert.equal(document.activeElement, name);
+  name.value = "fix-and-ship";
+  about.value = "Fix a bug and ship it";
+  const again = form().querySelector(".pd-check");
+  assert.equal(again.hidden, true);
+  await fire(form(), "submit");
+  // Already saved: the server's words, and a box to replace it, focused.
+  assert.match(form().querySelector(".form-error").textContent, /already a playbook 'fix-and-ship'/);
+  assert.equal(again.hidden, false);
+  const replace = again.querySelector('input[type="checkbox"]');
+  assert.equal(document.activeElement, replace);
+  assert.equal(name.value, "fix-and-ship", "what was typed stays");
+  replace.checked = true;
+  await fire(form(), "submit");
+  assert.equal(section.hidden, true);
+  assert.equal(document.activeElement, button);
+  assert.match(page.box.querySelector('[role="status"]').textContent, /Replaced the playbook fix-and-ship/);
+  assert.equal(page.text, text, "saving changes no plan");
+  assert.deepEqual(plain(D.variablesOf(text)), ["peer", "change"]);
+  console.log(JSON.stringify({ ...sent[0], replace: false }));
+  page.box.remove();
+}
+
+const sections = {
+  edits: editCases, roundtrip: roundtripCases, editor: editorCases, break: breakCase, marks: marksCase,
+  describe: describeCase, improve: improveCase, save: saveCase,
+};
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
 Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {
