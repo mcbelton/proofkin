@@ -1884,6 +1884,58 @@ pull request with repo pr.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Create a GitHub repository with the profile's account, seed its first commit from a
+    /// starter, and link it as a folder with the starter's checks. It says what it will make
+    /// and asks before making anything (--yes answers for you).
+    #[command(after_help = "\
+starters:
+  empty    a README, a .gitignore and the --license you pick (no checks)
+  node     a Node and TypeScript service
+  python   a Python service
+  go       a Go service
+  dotnet   a .NET API
+  static   a static web app
+Each stack starter has the checks test and lint, and a CI workflow that runs them.
+
+examples:
+  proofkin repo create shop --starter node --profile alice
+  proofkin repo create site --public --owner acme --starter static --license mit --profile alice
+  proofkin repo create wishlist --starter python --spec --worker builder --profile alice")]
+    Create {
+        /// The repository's name on GitHub.
+        name: String,
+        /// Only its owner and those they invite see it (the default).
+        #[arg(long, conflicts_with = "public")]
+        private: bool,
+        /// Anyone can see it.
+        #[arg(long)]
+        public: bool,
+        /// The account or organization that owns it (default: the profile's account).
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long, value_enum, default_value_t = proofkin::repo_new::Starter::Empty)]
+        starter: proofkin::repo_new::Starter,
+        /// A license GitHub knows, by its key: mit, apache-2.0, gpl-3.0…
+        #[arg(long)]
+        license: Option<String>,
+        /// Also Proofkin's spec and design starters.
+        #[arg(long)]
+        spec: bool,
+        /// Folder name peers use (default: the repository name).
+        #[arg(long = "as")]
+        folder: Option<String>,
+        #[arg(long, value_enum, default_value_t = Access::WorkspaceWrite)]
+        access: Access,
+        /// Link it on this digital worker of the profile instead, with full access for you
+        /// and pull request steps, for a flow from an idea.
+        #[arg(long, conflicts_with = "access")]
+        worker: Option<String>,
+        /// Don't ask: you confirm the name, the visibility and the owner.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Fetch and fast-forward the clone.
     Sync {
         name: String,
@@ -2316,6 +2368,8 @@ Open <out>/index.html in a browser. For PowerPoint, the decks are Marp Markdown:
 }
 
 #[derive(Subcommand)]
+// Parsed once per run: boxing `New`'s options would only make them harder to read.
+#[allow(clippy::large_enum_variant)]
 enum IdeaCommand {
     /// Start a flow from an idea: its spec and prototype start now, in the folder you pick.
     New {
@@ -2339,10 +2393,28 @@ enum IdeaCommand {
             required_unless_present = "new_repo"
         )]
         folder: Option<String>,
-        /// Or a new private GitHub repository by this name, made with your account and
-        /// linked as a folder of your digital worker --peer.
+        /// Or a new GitHub repository by this name, made with your account and linked as a
+        /// folder of your digital worker --peer. It says what it will make and asks first.
         #[arg(long, value_name = "NAME")]
         new_repo: Option<String>,
+        /// The new repository's starter (see `proofkin repo create --help`).
+        #[arg(long, value_enum, requires = "new_repo")]
+        starter: Option<proofkin::repo_new::Starter>,
+        /// The new repository is public (default: private).
+        #[arg(long, requires = "new_repo")]
+        public: bool,
+        /// The account or organization that owns the new repository (default: yours).
+        #[arg(long, requires = "new_repo")]
+        owner: Option<String>,
+        /// The new repository's license, by GitHub's key (mit, apache-2.0…).
+        #[arg(long, requires = "new_repo")]
+        license: Option<String>,
+        /// The new repository also gets the spec and design starters.
+        #[arg(long, requires = "new_repo")]
+        spec: bool,
+        /// Don't ask: you confirm the new repository's name, visibility and owner.
+        #[arg(long, requires = "new_repo")]
+        yes: bool,
         /// The squad that reviews the implementation (default: qa).
         #[arg(long)]
         reviewers: Option<String>,
@@ -6091,6 +6163,26 @@ async fn run_github(command: GithubCommand) -> Result<()> {
     Ok(())
 }
 
+/// Asks `question` on the terminal: whether the owner answered yes. `yes` answers for them;
+/// without a terminal to ask on, nothing goes ahead.
+fn confirmed(yes: bool, question: &str) -> Result<bool> {
+    use std::io::Write;
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("nothing was created: there is no terminal to ask on; add --yes to confirm");
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 async fn run_repo(command: RepoCommand) -> Result<()> {
     use proofkin::github::{RepoStore, link, task_branches, unlink};
     match command {
@@ -6127,6 +6219,73 @@ async fn run_repo(command: RepoCommand) -> Result<()> {
                     r.branch,
                     r.path.display()
                 );
+            }
+        }
+        RepoCommand::Create {
+            name,
+            private: _,
+            public,
+            owner,
+            starter,
+            license,
+            spec,
+            folder,
+            access,
+            worker,
+            yes,
+            profile,
+        } => {
+            use proofkin::repo_new::{self, NewRepo};
+            let me = Profile::open(&profile.name)?;
+            let new = NewRepo {
+                name,
+                owner,
+                private: !public,
+                starter,
+                license,
+                spec,
+                folder,
+            };
+            let target = match &worker {
+                Some(worker) => proofkin::workers::worker_of(&me, worker)?,
+                None => me.clone(),
+            };
+            let planned = repo_new::plan(&target, &new).await?;
+            println!("{}", planned.summary);
+            println!("  first commit: {}", planned.files.join(", "));
+            for (check, command) in &planned.checks {
+                println!("  check {check}: {command}");
+            }
+            if !confirmed(yes, "Create it?")? {
+                println!("Nothing was created.");
+                return Ok(());
+            }
+            let (made, on) = match &worker {
+                Some(worker) => {
+                    let owner_id = me.identity()?.public();
+                    let (_, made) =
+                        repo_new::create_for_worker(&me, owner_id, worker, &new).await?;
+                    (made, worker.clone())
+                }
+                None => (
+                    repo_new::create(&me, &new, access, None).await?,
+                    format!("profile '{}'", me.name),
+                ),
+            };
+            println!("{}", repo_new::made_text(&made, &on));
+            println!("  clone: {} ({})", made.path.display(), made.branch);
+            match &worker {
+                Some(worker) => println!(
+                    "next: restart {worker} if it runs, then start a flow on it: proofkin idea \
+                     new --peer {worker} --folder {} --problem \"...\" --profile {}",
+                    made.folder, me.name
+                ),
+                None => println!(
+                    "next: open Develop in the web UI on folder {}, or grant it to a peer: \
+                     proofkin peers allow <peer> --profile {} --delegate --access {access} \
+                     --share data,{}",
+                    made.folder, me.name, made.folder
+                ),
             }
         }
         RepoCommand::Sync { name, profile } => {
@@ -6688,26 +6847,64 @@ async fn run_idea_command(command: IdeaCommand) -> Result<()> {
             peer,
             folder,
             new_repo,
+            starter,
+            public,
+            owner,
+            license,
+            spec,
+            yes,
             reviewers,
             test,
             lint,
             profile,
-        } => (
-            profile,
-            Method::POST,
-            "/api/ideas".to_owned(),
-            serde_json::json!({
-                "problem": problem,
-                "users": users,
-                "constraints": constraints,
-                "peer": peer,
-                "folder": folder,
-                "new_repo": new_repo,
-                "reviewers": reviewers,
-                "test": test,
-                "lint": lint,
-            }),
-        ),
+        } => {
+            let starter = starter.unwrap_or_default();
+            if let Some(name) = &new_repo {
+                // Nothing is made before the owner confirms what would be.
+                let me = Profile::open(&profile.name)?;
+                let worker = proofkin::workers::worker_of(&me, &peer)?;
+                let planned = proofkin::repo_new::plan(
+                    &worker,
+                    &proofkin::repo_new::NewRepo {
+                        name: name.clone(),
+                        owner: owner.clone(),
+                        private: !public,
+                        starter,
+                        license: license.clone(),
+                        spec,
+                        folder: Some(name.clone()),
+                    },
+                )
+                .await?;
+                println!("{}", planned.summary);
+                if !confirmed(yes, "Create it and start the flow?")? {
+                    println!("Nothing was created.");
+                    return Ok(());
+                }
+            }
+            (
+                profile,
+                Method::POST,
+                "/api/ideas".to_owned(),
+                serde_json::json!({
+                    "problem": problem,
+                    "users": users,
+                    "constraints": constraints,
+                    "peer": peer,
+                    "folder": folder,
+                    "new_repo": new_repo,
+                    "starter": starter,
+                    "private": !public,
+                    "owner": owner,
+                    "license": license,
+                    "spec": spec,
+                    "confirmed": new_repo.is_some(),
+                    "reviewers": reviewers,
+                    "test": test,
+                    "lint": lint,
+                }),
+            )
+        }
         IdeaCommand::List { profile } => (
             profile,
             Method::GET,

@@ -4175,6 +4175,48 @@ branch. Digital workers use their owner's GitHub account. A plan can also open p
 requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
+#### New repository: starting an app
+
+**New repository** (in **Get started**, on the **GitHub** card in Settings, or
+`proofkin repo create`) makes a GitHub repository with the profile's account, seeds its
+first commit from a starter and links it as a folder with the starter's checks, so you
+can start an app without setting it up on GitHub first. Pick its name, its owner (your
+account or an organization you belong to), private (the default) or public, a starter, a
+license GitHub knows (`mit`, `apache-2.0`…) and whether it also gets Proofkin's
+[spec and design starters](#spec-driven-development):
+
+| Starter | What it has | Its checks (`test`, `lint`) |
+| --- | --- | --- |
+| `empty` | a README, a .gitignore and the license you chose | none |
+| `node` | a Node and TypeScript service | `npm test`, `npm run lint` (after `npm install`) |
+| `python` | a Python service (standard library only) | `python -m unittest`, `python -m compileall` |
+| `go` | a Go service | `go test ./...`, `go vet ./...` |
+| `dotnet` | a .NET API with its tests | `dotnet test`, `dotnet build -warnaserror` |
+| `static` | a static web app | `node --test`, `node --check` |
+
+Each stack starter has a CI workflow (`.github/workflows/ci.yml`) that runs the same checks
+on every push and pull request.
+
+**Nothing is created before you confirm.** The web UI and the command first say what would
+be made: the repository (`owner/name`), its visibility and owner, the starter, the files and
+the checks. A name already taken on GitHub, a name or owner GitHub doesn't accept, and a
+license GitHub doesn't know are refused before anything is made. Once made, the dialog
+links to the repository on GitHub and offers **Develop** (a plan in the new folder) and
+**New from an idea** (a [flow from an idea](#from-an-idea) in it). **Link it on** can link
+it on one of your digital workers instead, with full access for you and pull request steps,
+ready for a flow from an idea.
+
+```powershell
+proofkin repo create shop --starter node --profile alice                  # asks, then makes it
+proofkin repo create shop --public --owner acme --starter static --license mit --spec --profile alice
+proofkin repo create wishlist --starter python --worker builder --yes --profile alice
+```
+
+`--as` names the folder (default: the repository's name), `--access` the access peers get
+(default `workspace-write`), and `--yes` confirms without asking. The web UI's
+`POST /api/new-repo` takes the same fields: without `"confirm": true` it answers what it
+would make (`plan`) and makes nothing.
+
 #### When a task branch is done with
 
 Before listing where each task branch's work is, the card fetches the repository's branch
@@ -4722,9 +4764,13 @@ You write the idea (the problem it solves, its users and its constraints; its fi
 names the flow), then pick the peer that does the work and where the work goes:
 
 - **A folder the peer shares.** The flow's plans run there.
-- **A new repository.** A private GitHub repository is made with your account and linked as
-  a folder of one of your digital workers, taking pull request steps, with full access for
-  you. Restart the worker (or start it); the spec starts once it shares the folder.
+- **A new repository.** A GitHub repository is made with your account, as
+  [New repository](#new-repository-starting-an-app) makes it: pick its starter (its checks
+  and CI come with it), private or public, and its owner, and confirm them before anything
+  is made. It is linked as a folder of one of your digital workers, taking pull request
+  steps, with full access for you. Restart the worker (or start it); the spec starts once it
+  shares the folder. If the starter has no `test` or `lint` check the flow needs (the empty
+  starter has none), you're told to add it before the implementation runs.
 
 Under **Reviewers and checks** you can name the squad that reviews the implementation
 (default `qa`) and the folder's checks it runs (defaults `test` and `lint`). The plans are
@@ -4762,6 +4808,8 @@ started again, and an open approval is asked again as the same request.
 ```powershell
 proofkin idea new --problem "Shoppers can't find their past orders." --users "Web shoppers" `
   --peer alice --folder app --profile boss          # or --new-repo orders for a digital worker
+proofkin idea new --problem "Shoppers can't find their past orders." --peer builder `
+  --new-repo orders --starter node --public --owner acme --profile boss   # asks first; --yes skips
 proofkin idea list --profile boss
 proofkin idea show idea-1 --profile boss
 proofkin idea pause idea-1 --profile boss           # and: proofkin idea resume idea-1
@@ -5406,7 +5454,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|list|sync|branches|pr|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -5949,8 +5997,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Audit log**: peer tasks on agents with `--serve` and the boss's delegated sign-offs,
   updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in
-  place of the empty conversation: share your ticket, add a teammate's, or create a
-  digital worker.
+  place of the empty conversation: share your ticket, add a teammate's, create a
+  digital worker, or start an app with **New repository**.
 - Times show their day when it isn't today ("Yesterday, 9:25 PM", "Nov 18, 9:25 PM").
 - A task's prompt and a team step's text show as Markdown (code spans, bold, italics,
   links to web addresses, lists, paragraphs; markup in the text stays text). A long prompt

@@ -1,0 +1,9 @@
+# Binaries
+/bin/
+*.exe
+*.test
+*.out
+.DS_Store
+Thumbs.db
+.env
+.env.*
