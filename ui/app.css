@@ -90,6 +90,8 @@ body {
 h1, h2 { margin: 0; }
 h2 { font-size: 13px; font-weight: 600; letter-spacing: .02em; }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+/* The icon outline is for lines and shapes only: text in an inline SVG never inherits it (#1168). */
+svg text { stroke: none; }
 .mono { font-family: var(--mono); font-size: 12.5px; }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
@@ -1629,6 +1631,7 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg-canvas { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
 .pg-svg { display: block; width: 100%; height: clamp(240px, 52vh, 640px); cursor: grab; touch-action: none; user-select: none; }
 .pg-svg.pg-panning { cursor: grabbing; }
+.pg-svg text { stroke: none; }
 .editor-body[data-view="graph"] .pg-svg { height: clamp(240px, 56vh, 760px); }
 .pg-edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
 .pg-edge-apply { stroke: var(--accent); stroke-dasharray: 6 4; stroke-width: 2; }

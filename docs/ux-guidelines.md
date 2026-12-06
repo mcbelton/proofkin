@@ -270,6 +270,9 @@ status), not every update.
 - Live regions: the activity feed is `aria-live="polite"`; form errors use
   `role="alert"`; check results use `role="status"`.
 - Icons are `aria-hidden`, with visible text or an `aria-label` on their button.
+- Text in an inline SVG never inherits the icons' outline: the bare `svg` rule's stroke is
+  for icon lines only, and `svg text` (and the plan graph's `.pg-svg text`) has
+  `stroke: none`. An SVG that isn't an icon sets the strokes it wants on its own shapes.
 - Respect `prefers-reduced-motion`; no information is conveyed by motion alone.
 
 ## Security and trust in the UI

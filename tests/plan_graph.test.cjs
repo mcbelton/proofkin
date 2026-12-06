@@ -299,7 +299,51 @@ async function keyCases() {
   box.remove();
 }
 
-const sections = { text: textCases, large: largeCases, live: liveCases, keys: keyCases };
+// #1168: no label in the graph is outlined. Each text element's stroke, worked out from
+// ui/app.css (the most specific rule that matches it or, inherited, its nearest ancestor), is none.
+function labelCases() {
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const strokes = [];
+  for (const [, sels, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const m = body.match(/(?:^|;)\s*stroke\s*:\s*([^;]+)/);
+    if (!m) continue;
+    for (const sel of sels.split(",").map((s) => s.trim())) {
+      // Rules for states (:hover, :focus) and attributes don't touch text in this check.
+      if (/[:[@]/.test(sel)) continue;
+      const spec = (sel.match(/\.[\w-]+/g) ?? []).length * 10 + (sel.match(/(^|\s)[a-z]+/g) ?? []).length;
+      strokes.push({ sel, spec, value: m[1].trim(), order: strokes.length });
+    }
+  }
+  const strokeOf = (el) => {
+    for (let n = el; n instanceof Element; n = n.parentNode) {
+      const hit = strokes.filter((r) => n.matches(r.sel)).sort((a, b) => a.spec - b.spec || a.order - b.order).pop();
+      if (hit) return [hit.value, hit.sel];
+    }
+    return ["none", "(initial)"];
+  };
+  const text = "a @w:app model=gpt-5.1 verify=test one\nb after a @w:app apply=a two\nc after b approve @me three";
+  const box = new Element("div");
+  document.body.append(box);
+  const graph = G.fromText(text);
+  graph.nodes[0].issue = { number: 7, url: "https://github.com/o/r/issues/7" };
+  const problems = [{ step: "b", error: true, message: "line 2: no peer w" }];
+  G.show(box, graph, { label: "Plan", problems, marks: { a: "added", c: "changed" } });
+  const texts = box.querySelectorAll(".pg-svg text");
+  const classes = new Set(texts.map((t) => t.getAttribute("class")).filter(Boolean));
+  for (const c of ["pg-name", "pg-line", "pg-mark"]) assert.ok(classes.has(c), `no ${c} label drawn`);
+  assert.ok(box.querySelector(".pg-link text"), "no issue link drawn");
+  assert.ok(box.querySelector(".pg-badge text"), "no problem badge drawn");
+  assert.ok(box.querySelector(".pg-edge-label text"), "no apply label drawn");
+  for (const t of texts) {
+    const [value, sel] = strokeOf(t);
+    assert.equal(value, "none", `"${t.textContent}" (${t.getAttribute("class") ?? t.parentNode.getAttribute("class")}) is outlined by ${sel}`);
+  }
+  // The boxes keep their outline.
+  assert.notEqual(strokeOf(box.querySelector(".pg-box"))[0], "none");
+  box.remove();
+}
+
+const sections = { text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
 Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {

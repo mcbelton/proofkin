@@ -13358,6 +13358,12 @@ fn the_plan_graph_is_keyboard_navigable_and_has_a_table_view() {
     plan_graph_cases("keys");
 }
 
+/// Every label of the plan graph (names, lines, marks, badges, links) has no outline (#1168).
+#[test]
+fn the_plan_graphs_labels_have_no_outline() {
+    plan_graph_cases("labels");
+}
+
 /// Runs one section of the workflow designer's cases (tests/plan_designer.test.cjs) in node,
 /// which loads ui/plan-text.js, ui/plan-graph.js and ui/plan-designer.js as the page does, on
 /// the small fake page of tests/fake-page.cjs, with `input` on its stdin; returns its output.
@@ -15063,6 +15069,12 @@ fn buttons_never_break_inside_a_word_and_list_actions_do_not_shrink() {
 #[test]
 fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
     action_rows_cases("narrow");
+}
+
+/// The icons' outline never reaches text in an inline SVG; the plan graph's text has none (#1168).
+#[test]
+fn text_in_an_inline_svg_never_inherits_the_icon_outline() {
+    action_rows_cases("svgtext");
 }
 
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
