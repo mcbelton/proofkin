@@ -93,6 +93,12 @@ const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
+const DOCS_JS: &str = include_str!("../ui/docs.js");
+/// The Documents view's reader and Mermaid, served only to the documents sandbox (see
+/// [`crate::docs`]).
+const DOCS_READER_JS: &str = include_str!("../ui/docs-reader.js");
+const DOCS_READER_CSS: &str = include_str!("../ui/docs-reader.css");
+const MERMAID_JS: &str = include_str!("../vendor/mermaid/mermaid.min.js");
 const FEED_LIMIT: usize = 500;
 /// Most tasks kept for the page (and for other agents' lookups), besides running ones:
 /// the oldest finished ones go first, failed ones last, a plan's steps together once the
@@ -1965,6 +1971,7 @@ async fn start_inner(
         )
         .route("/api/pr/retry", post(retry_pull_request))
         .route("/api/previews", post(create_preview))
+        .route("/api/documents", post(open_documents))
         .route("/api/approvals/{id}", post(answer_approval))
         .route("/api/approvals/{id}/changes", get(approval_changes))
         .route("/api/ops", get(ops_state))
@@ -2349,6 +2356,13 @@ async fn start_inner(
             "/tunnel.js",
             get(|| async { asset("text/javascript; charset=utf-8", TUNNEL_JS) }),
         )
+        .route(
+            "/docs.js",
+            get(|| async { asset("text/javascript; charset=utf-8", DOCS_JS) }),
+        )
+        // Outside the token check: the documents sandbox loads them, and they hold no
+        // secrets (see crate::docs).
+        .route("/docs-sandbox/{file}", get(docs_sandbox_file))
         // Outside the token check: the unguessable capability in the path is the
         // authorization, and the content runs in a CSP sandbox (see crate::preview).
         .route("/preview/{cap}", get(preview_root))
@@ -2579,13 +2593,13 @@ async fn preview_file(
 /// A prototype file, in a CSP sandbox: an opaque origin without network access, so
 /// it can't reach this UI's API or token.
 fn serve_preview(s: &Shared, cap: &str, path: &str) -> Response {
-    match s.previews.file(cap, path) {
-        Some((kind, body)) => (
+    match s.previews.serve(cap, path) {
+        Some((kind, body, csp)) => (
             [
                 (header::CONTENT_TYPE, kind),
                 (header::CACHE_CONTROL, "no-store"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::CONTENT_SECURITY_POLICY, crate::preview::PREVIEW_CSP),
+                (header::CONTENT_SECURITY_POLICY, csp),
                 (header::REFERRER_POLICY, "no-referrer"),
             ],
             body,
@@ -2650,6 +2664,131 @@ async fn create_preview(
         )
     })?;
     Ok(Json(json!({ "url": format!("/preview/{cap}/") })))
+}
+
+/// A file of the documents sandbox (the reader, its styles, the Markdown renderer and the
+/// vendored Mermaid), served under the sandbox's policy (see [`crate::docs`]).
+async fn docs_sandbox_file(Path(file): Path<String>) -> Response {
+    let (kind, body) = match file.as_str() {
+        "docs-reader.js" => ("text/javascript; charset=utf-8", DOCS_READER_JS),
+        "docs-reader.css" => ("text/css; charset=utf-8", DOCS_READER_CSS),
+        "markdown.js" => ("text/javascript; charset=utf-8", MARKDOWN_JS),
+        "mermaid.min.js" => ("text/javascript; charset=utf-8", MERMAID_JS),
+        _ => return (StatusCode::NOT_FOUND, "There is no such file.").into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, crate::docs::DOCS_CSP),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct DocumentsBody {
+    /// A saved run: the documents its steps' patches created (one step's with `step`).
+    run: Option<String>,
+    step: Option<String>,
+    /// A folder this agent shares: its documents now.
+    share: Option<String>,
+    /// A linked repository (its folder name), at `branch` (default: the one it tracks) or
+    /// at pull request `pull`'s head.
+    repo: Option<String>,
+    branch: Option<String>,
+    pull: Option<u64>,
+}
+
+/// Opens the Documents view of a run's result, a shared folder or a linked repository
+/// (see [`crate::docs`]): returns its sandbox's address, what it shows and the documents'
+/// paths. Their text goes only to the sandbox.
+async fn open_documents(
+    State(s): State<AppState>,
+    Json(body): Json<DocumentsBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (docs, title, source) = if let Some(run) = &body.run {
+        validate_name(run).map_err(|_| bad_request("invalid run"))?;
+        if let Some(step) = &body.step {
+            validate_name(step).map_err(|_| bad_request("invalid step"))?;
+        }
+        let dir = s.info.profile.runs_dir();
+        let record = RunRecord::load(&dir, run)
+            .map_err(|_| bad_request(format!("there is no run {run}")))?;
+        let steps: Vec<String> = match &body.step {
+            Some(step) => vec![step.clone()],
+            None => record.steps.iter().map(|st| st.step.id.clone()).collect(),
+        };
+        let patches: Vec<String> = steps
+            .iter()
+            .filter_map(|step| {
+                std::fs::read_to_string(dir.join(run).join(format!("{step}.patch"))).ok()
+            })
+            .collect();
+        let source = match &body.step {
+            Some(step) => format!("run {run}, step {step}"),
+            None => format!("run {run}"),
+        };
+        let title = Some(record.title()).filter(|t| !t.is_empty());
+        (
+            crate::docs::from_patches(patches.iter().map(String::as_str)),
+            title.unwrap_or_else(|| format!("Run {run}")),
+            source,
+        )
+    } else if let Some(name) = &body.share {
+        let path = s
+            .agent
+            .shares()
+            .get(name)
+            .map(|share| share.path.clone())
+            .ok_or_else(|| bad_request(format!("this agent shares no folder '{name}'")))?;
+        let docs = tokio::task::spawn_blocking(move || crate::docs::from_dir(&path))
+            .await
+            .map_err(internal)?;
+        (docs, name.clone(), format!("shared folder {name}"))
+    } else if let Some(name) = &body.repo {
+        let (repo, creds) = linked(&s, name)?;
+        let branch = body
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let at = match (body.pull, branch) {
+            (Some(number), _) => crate::docs::At::Pull(number),
+            (None, Some(branch)) => crate::docs::At::Branch(branch.to_owned()),
+            (None, None) => crate::docs::At::Branch(repo.branch.clone()),
+        };
+        let api = crate::tracker::GhApi::new(creds);
+        let (docs, label) = crate::docs::from_github(&api, &repo.slug, &at)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        (docs, repo.slug.clone(), label)
+    } else {
+        return Err(bad_request(
+            "give a run, a shared folder, or a linked repository with a branch or pull request",
+        ));
+    };
+    let paths: Vec<&str> = crate::docs::ordered(&docs)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    if paths.is_empty() {
+        return Err(bad_request(crate::docs::NONE_HERE));
+    }
+    let site = crate::docs::site(&title, &source, &docs);
+    let cap = s
+        .previews
+        .add_with_policy(site, crate::docs::DOCS_CSP)
+        .ok_or_else(|| internal("the documents' page is missing"))?;
+    Ok(Json(json!({
+        "url": format!("/preview/{cap}/"),
+        "title": title,
+        "source": source,
+        "documents": paths,
+    })))
 }
 
 /// The request's `Host`, if it has one.
@@ -4786,6 +4925,31 @@ struct PlanProgress {
     /// What its owner paused of it (#1035): it stays paused across restarts.
     #[serde(default, skip_serializing_if = "crate::plan::Paused::is_empty")]
     paused: crate::plan::Paused,
+    /// Its running steps, each with its peer and what that last said it does (without the
+    /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
+}
+
+/// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see
+/// [`crate::profile::Profile::runs_in_progress_dir`]): each step with its peer and what that
+/// last said it does, as of when its text last changed.
+pub fn running_steps(
+    dir: &std::path::Path,
+    run_id: &str,
+) -> Option<Vec<(String, String, crate::protocol::Progress)>> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
+        .find(|kept| kept.run_id == run_id)
+        .map(|kept| {
+            kept.running
+                .into_iter()
+                .map(|(step, (peer, progress))| (step, peer, progress))
+                .collect()
+        })
 }
 
 impl PlanProgress {
@@ -4801,6 +4965,31 @@ impl PlanProgress {
     fn save(&self, dir: &std::path::Path) {
         if let Err(e) = self.keep(dir) {
             eprintln!("  plan run {} isn't kept for a restart: {e:#}", self.run_id);
+        }
+    }
+
+    /// Keeps what step `step` does while `state` runs, and forgets it once it doesn't; true
+    /// when that changed: its peer, or its progress apart from the model's activity.
+    fn running(&mut self, step: &str, state: &StepState) -> bool {
+        match state {
+            StepState::Running {
+                peer,
+                progress: Some(progress),
+            } => {
+                let now = (
+                    peer.clone(),
+                    crate::protocol::Progress {
+                        activity: None,
+                        ..progress.clone()
+                    },
+                );
+                let changed = self.running.get(step) != Some(&now);
+                if changed {
+                    self.running.insert(step.to_owned(), now);
+                }
+                changed
+            }
+            _ => self.running.remove(step).is_some(),
         }
     }
 
@@ -5002,6 +5191,7 @@ async fn run_plan_here(
             .as_ref()
             .map(|t| t.tracked.clone())
             .or(progress.tracked.clone().filter(|_| restarted)),
+        running: Default::default(),
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
@@ -5124,6 +5314,12 @@ async fn run_plan_here(
             }
             if let Some(t) = &tracking {
                 t.update(step, state);
+            }
+            {
+                let mut kept = progress.lock().unwrap();
+                if kept.running(step, state) && !state.finished() {
+                    kept.save(&dir);
+                }
             }
             if state.finished() {
                 let mut kept = progress.lock().unwrap();
@@ -7352,17 +7548,25 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         })
         .collect();
     // Steps whose patch created something to preview (POST /api/previews opens it).
-    let previews: Vec<Value> = run
+    let patches: Vec<(&str, String)> = run
         .steps
         .iter()
-        .map(|s| s.step.id.as_str())
-        .filter_map(|step| {
+        .filter_map(|s| {
+            let step = s.step.id.as_str();
             let patch =
                 std::fs::read_to_string(dir.join(&run.id).join(format!("{step}.patch"))).ok()?;
-            let label = crate::preview::label(&crate::preview::sources_from_patch(&patch))?;
+            Some((step, patch))
+        })
+        .collect();
+    let previews: Vec<Value> = patches
+        .iter()
+        .filter_map(|(step, patch)| {
+            let label = crate::preview::label(&crate::preview::sources_from_patch(patch))?;
             Some(json!({ "step": step, "label": label }))
         })
         .collect();
+    // How many documents its steps created (POST /api/documents shows them).
+    let documents = crate::docs::from_patches(patches.iter().map(|(_, p)| p.as_str())).len();
     let mut summary = run.summary();
     // Only the list sees the runs that resume this one.
     summary.resumed_by = RunRecord::list(&dir)
@@ -7378,6 +7582,7 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "graph": run.graph(),
         "signatures": checks,
         "previews": previews,
+        "documents": documents,
         "tracked": run.tracked,
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
@@ -8056,6 +8261,50 @@ async fn remove_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running run's checkpoint keeps each running step's peer and what it last said it
+    /// does, written when that changes (not for the model's activity alone) and dropped once
+    /// the step ends, so `proofkin runs show` can say how long its check has run (#1109).
+    #[test]
+    fn a_running_runs_checkpoint_keeps_its_running_steps_for_runs_show() {
+        use crate::protocol::{Activity, Phase, Progress};
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = PlanProgress {
+            run_id: "run-1".into(),
+            plan: 4,
+            ..PlanProgress::default()
+        };
+        let running = |text: &str, idle_secs| StepState::Running {
+            peer: "w1".into(),
+            progress: Some(Progress {
+                since_ms: Some(1_000),
+                activity: Some(Activity {
+                    idle_secs,
+                    ..Activity::default()
+                }),
+                ..Progress::new(Phase::Checking, text)
+            }),
+        };
+        assert!(kept.running("check", &running("running check claims", 1)));
+        assert!(
+            !kept.running("check", &running("running check claims", 9)),
+            "the model's activity alone isn't kept"
+        );
+        kept.save(dir.path());
+        let steps = running_steps(dir.path(), "run-1").unwrap();
+        let [(step, peer, progress)] = &steps[..] else {
+            panic!("one running step: {steps:?}");
+        };
+        assert_eq!((step.as_str(), peer.as_str()), ("check", "w1"));
+        assert_eq!(progress.text, "running check claims");
+        assert_eq!(progress.since_ms, Some(1_000));
+        assert_eq!(progress.activity, None);
+        assert_eq!(running_steps(dir.path(), "run-2"), None, "not going");
+
+        assert!(kept.running("check", &StepState::Waiting));
+        kept.save(dir.path());
+        assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
 
     #[test]
     fn a_web_ui_listening_beyond_loopback_takes_only_loopback_peers_as_this_computer() {

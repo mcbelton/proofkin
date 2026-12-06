@@ -1984,6 +1984,17 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   conflicts, addresses review comments, or fixes CI, and go back to plain progress when it
   finishes. If one of these Copilot runs stops, its next attempt is told what files changed,
   which checks the run reported and how they ended, and what the model last said.
+- **How long, and how long usually**: a plan step's progress line says how long its text
+  has stood (the boss times it from when it got the text, so peers on older versions show
+  it too) and, for a check, how long that check usually takes on the member running it:
+  the median of its last 5 passing runs there in the step's folder, from the boss's run
+  history. For example "running check claims (3 of 3) for 9 min · usually 14 min on w1", or
+  "checking whether claims fails without the change for 5 min · the whole check again,
+  usually 14 min on w1" while the step runs the check again on its starting commit. Past
+  twice the usual time, and at least 10 minutes over it, the line warns: "longer than
+  usual: 31 min, usually 14 min on w1" (in the warning color in the web UI). A check with no
+  history there shows only how long it has run. The CLI's live progress says the same, and
+  so does `proofkin runs show` for a running run's running steps.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -4190,6 +4201,84 @@ request (**Open review pack**), or from the step or saved run in the web UI:
 It is served in the same sandbox as prototypes. Decks and documents are rendered
 without their raw HTML, so a model's or a peer's Markdown can't run script. Shared
 folders with `design/` or `review/` offer **Preview review pack** too.
+
+#### The Documents view
+
+**Documents** (at the top of the web UI) shows a folder's Markdown documents with their
+Mermaid diagrams: `README.md`, then `spec/` (`SPEC.md` first), `design/` (architecture first),
+`review/` and `docs/`. It has a tree of the documents, search (Enter opens the first match,
+Escape clears) and a table of contents per document. The documents come from one of these:
+
+- **A run's result**: the documents its steps' patches created. A saved run's dialog offers
+  **Documents (n)** when it has some.
+- **A folder this agent shares**, read only. Each shared folder has a **Documents** button.
+- **A linked repository** at a branch or a pull request. In **Branch or pull request**, type a
+  branch's name or `#12`; empty means the branch it tracks. They are read through GitHub with
+  the profile's account. Each linked repository has a **Documents** button.
+
+It reads at most 400 documents and 2 MiB, and it doesn't follow symbolic links.
+
+**Diagrams.** Flowchart, sequence, class, ER, state and C4 diagrams are drawn, and so are use
+case diagrams written as flowcharts with actors (see below). Each diagram has:
+
+- a title: its `title:` or `accTitle:`, else its number and kind;
+- **Open large**, with **Zoom in**, **Zoom out** and **Actual size** (keys `+`, `-` and `0`;
+  Escape closes);
+- **Copy SVG** and **Copy Mermaid source**.
+
+Screen readers get its title, its `accDescr:` and its source. A diagram that doesn't parse
+shows Mermaid's error with its source under it.
+
+**Sandboxed.** The documents are drawn in the same kind of sandbox as previews:
+
+- an opaque origin with no network, under its own content security policy
+  (`crate::docs::DOCS_CSP`: scripts only from `/docs-sandbox/`, no connections, frames or
+  forms);
+- the page shows it in a frame with `sandbox="allow-scripts"`, and **Open in a new tab**
+  opens it on its own.
+
+`POST /api/documents` answers the sandbox's address and the documents' paths. The documents'
+text never reaches the page itself: in the sandbox it is inert JSON data that
+[ui/docs-reader.js](ui/docs-reader.js) draws with [ui/markdown.js](ui/markdown.js), so
+markup stays text and links show their address as text. Mermaid, vendored in
+[vendor/mermaid/](vendor/mermaid/) (pinned, with its MIT license and how to update it in
+`VENDORED.md`), runs with `securityLevel: "strict"` and without HTML labels. The reader
+cleans its SVG again: no scripts, event handlers, frames, media or links out. A build without
+Mermaid's file shows each diagram's source and says why.
+
+The view follows the page's theme (light or dark) and docs/ux-guidelines.md:
+
+- every control is a button or a field, used from the keyboard;
+- a skip button goes to the document;
+- the current document is marked for screen readers;
+- the colors meet WCAG AA in both themes;
+- it respects reduced motion.
+
+**Use case diagrams.** Mermaid has no use case diagram type. Write one as a flowchart:
+
+```mermaid
+flowchart LR
+  M[Member]:::actor
+  subgraph app [Web app]
+    uc1([Add an item])
+    uc2([See my items])
+  end
+  M --> uc1
+  M --> uc2
+  classDef actor stroke-width:2px
+```
+
+Each actor is a node of class `actor` (`:::actor`, or `class M,A actor`). Each use case is a
+rounded node, and a link joins an actor to each use case it takes part in. `design:arch`
+accepts it and counts it in its note. It reports an actor that isn't linked to a use case.
+It says how to write one when it meets any of these:
+
+- a `usecaseDiagram` block;
+- another kind of diagram under a **Use case diagram** heading;
+- a flowchart without actors under that heading.
+
+A use case diagram doesn't count as the workflows' activity diagram. The design starter's
+`workflows.md` has one.
 
 #### Rehearse the reviews first
 
@@ -7076,6 +7165,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)
+- [src/docs.rs](src/docs.rs), [ui/docs.js](ui/docs.js), [ui/docs-reader.js](ui/docs-reader.js) and [ui/docs-reader.css](ui/docs-reader.css): [the Documents view](#the-documents-view): a run's, a shared folder's or a linked repository's Markdown documents and Mermaid diagrams, drawn in the sandbox
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
@@ -7101,6 +7191,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit; with `PROOFKIN_LIVE_WORKIQ_WRITES=1`, also a mail to your own address, a message in a Teams chat you name and your Teams status message, each read back and cleaned up (`--writes-only` for just those)
 - [tests/](tests/): multi-agent (iroh on localhost), allowlist, delegation-rights, bridge and credential-isolation tests; [tests/fixtures/echo_mcp.py](tests/fixtures/echo_mcp.py) is a tiny MCP server and [tests/fixtures/plugin/](tests/fixtures/plugin) a Claude Code style plugin (a skill, an MCP server, a hook that must never run), [tests/fixtures/speckit/](tests/fixtures/speckit) and [tests/fixtures/openspec/](tests/fixtures/openspec) a Spec Kit feature and an OpenSpec change for the tests; [tests/connect.rs](tests/connect.rs) drives the MCP and A2A endpoints like other agents do
 - [vendor/iroh/](vendor/iroh/): iroh 1.4.1 without its `cdylib` crate type (Windows GNU link fix)
+- [vendor/mermaid/](vendor/mermaid/): Mermaid for the Documents view, pinned, with its license and how to update it (`VENDORED.md`)
 
 ## License
 

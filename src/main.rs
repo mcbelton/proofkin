@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use proofkin::audit::{AuditLog, AuditRecord, Outcome, PauseEvent};
 use proofkin::auth::{LoginMethod, ProviderTools};
+use proofkin::check_history::{now_ms, progress_line};
 use proofkin::plan::{
     ANY_SQUAD, Choice, Plan, RunCancellation, SquadStore, StepState, run_plan_with,
 };
@@ -6960,10 +6961,19 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
             // A running run's ready pull requests waiting for their turn to merge.
             let places =
                 proofkin::plan::merge_queue::places_for_run(&profile.merge_queue_path(), &id);
+            // A running run's running steps, and how long their checks have run (#1109).
+            let going = proofkin::ui::running_steps(&profile.runs_in_progress_dir(), &id);
             match RunRecord::load(&profile.runs_dir(), &id) {
                 Ok(run) => print!("{}", run.render_markdown()),
-                Err(error) if places.is_empty() => return Err(error),
+                Err(error) if places.is_empty() && going.is_none() => return Err(error),
                 Err(_) => println!("Run {id} is still running."),
+            }
+            if let Some(steps) = going.filter(|steps| !steps.is_empty()) {
+                println!("\nRunning steps:");
+                for (step, peer, progress) in steps {
+                    let line = progress_line(&progress, now_ms());
+                    println!("- step {step} on {peer}: {line}");
+                }
             }
             if !places.is_empty() {
                 println!("\nMerge queue:");
@@ -10041,14 +10051,11 @@ fn print_step(id: &str, state: &StepState) {
             peer,
             progress: Some(progress),
         } => {
+            let line = progress_line(progress, now_ms());
             if let Some(activity) = &progress.activity {
-                println!(
-                    "  step {id}: {peer}: {} · {}",
-                    progress.text,
-                    activity.describe()
-                );
+                println!("  step {id}: {peer}: {line} · {}", activity.describe());
             } else {
-                println!("  step {id}: {peer}: {}", progress.text);
+                println!("  step {id}: {peer}: {line}");
             }
         }
         StepState::Running { peer, .. } => println!("  step {id}: running on {peer}"),
