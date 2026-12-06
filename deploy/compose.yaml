@@ -1,0 +1,107 @@
+# Proofkin on a VPS: the agent and its web UI behind Caddy, which gets and renews the TLS
+# certificate for your domain. See docs/vps.md.
+#
+#   cp .env.example .env            # then set PROOFKIN_DOMAIN
+#   docker compose up -d
+#
+# Only Caddy's 443 and the agent's UDP peer port are published. The web UI's port (7420) is
+# on the internal network `ui`, which Caddy alone shares; the agent never sees requests from
+# anywhere else.
+name: proofkin
+
+services:
+  proofkin:
+    image: ghcr.io/mcbelton/proofkin:${PROOFKIN_VERSION:-latest}
+    command:
+      - --name
+      - ${PROOFKIN_NAME:-boss}
+      - --ui
+      - --ui-port
+      - "7420"
+      - --ui-listen
+      - 0.0.0.0
+      - --no-open
+      - --listen
+      - 0.0.0.0:${PROOFKIN_PEER_PORT:-7777}
+    environment:
+      # The identity key, mounted read-only below; never in the image or this file.
+      PROOFKIN_IDENTITY_FILE: /run/secrets/proofkin_identity
+    secrets:
+      - proofkin_identity
+    volumes:
+      # The profile: settings, allowlist, plans, runs and the other secrets (owner-only files).
+      - proofkin-data:/data
+    ports:
+      # Peers' direct connections (QUIC). Relays work without it, more slowly.
+      - ${PROOFKIN_PEER_PORT:-7777}:${PROOFKIN_PEER_PORT:-7777}/udp
+    networks:
+      - ui
+      - outbound
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/proofkin", "ui", "health", "--port", "7420"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  caddy:
+    image: caddy:2
+    environment:
+      PROOFKIN_DOMAIN: ${PROOFKIN_DOMAIN:?set PROOFKIN_DOMAIN in .env to your domain, such as proofkin.example.com}
+    ports:
+      - 443:443/tcp
+      - 443:443/udp
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - ui
+      - web
+    depends_on:
+      proofkin:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  # Caddy to the web UI, and nothing else: no way out to the internet.
+  ui:
+    internal: true
+  # The agent's way out: relays, peers, GitHub.
+  outbound: {}
+  # Caddy's: browsers, and Let's Encrypt for the certificate.
+  web: {}
+
+volumes:
+  proofkin-data: {}
+  caddy-data: {}
+  caddy-config: {}
+
+secrets:
+  proofkin_identity:
+    # 64 hex digits (openssl rand -hex 32), owned by 65532 (the image's user), mode 600.
+    file: ${PROOFKIN_IDENTITY_KEY:-./proofkin_identity}

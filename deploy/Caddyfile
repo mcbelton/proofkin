@@ -1,0 +1,12 @@
+# Caddy gets and renews the certificate for PROOFKIN_DOMAIN by itself (Let's Encrypt, over
+# port 443) and forwards every request to the agent's web UI. It keeps the Host header and
+# sets X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host, replacing any a browser
+# sent: the web UI then answers only at the hosts the profile allows (proofkin ui hosts add)
+# and asks each tab to sign in with GitHub. See docs/vps.md.
+{$PROOFKIN_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy proofkin:7420 {
+		# The web UI's live updates are Server-Sent Events: pass each one on at once.
+		flush_interval -1
+	}
+}

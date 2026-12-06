@@ -1,5 +1,6 @@
 //! Local web UI (`proofkin --name me --ui`): a single-page app served on
-//! 127.0.0.1 only, guarded by a random access token and a Host check, with live
+//! 127.0.0.1 only (or, in a container, on the address --ui-listen names, behind a reverse
+//! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -506,6 +507,9 @@ struct Shared {
     team_runs: Mutex<TeamRuns>,
     /// Started with --ui-port: the address other agents use stays the same.
     fixed_port: bool,
+    /// Listens on an address besides loopback (--ui-listen, in a container): then only a
+    /// request from a loopback address can be this computer's (see [`from_this_computer`]).
+    listens_wide: bool,
     /// Where imports search Microsoft 365, if not Work IQ's hosted service.
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     /// GitHub CLI sign-ins run for the user: granting a scope, signing in an account.
@@ -1176,6 +1180,29 @@ pub async fn running_link(profile: &Profile) -> Result<Option<String>> {
     Ok(live.then(|| format!("http://{host}/#t={token}")))
 }
 
+/// Checks that the web UI on this computer's `port` answers, as a container's health check
+/// does: `GET /api/sign-in` at `127.0.0.1`, which needs no token and changes nothing, must
+/// say the address takes the agent's link.
+pub async fn check_health(port: u16) -> Result<()> {
+    let host = format!("127.0.0.1:{port}");
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(5))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = client
+        .get(format!("http://{host}/api/sign-in"))
+        .header(header::HOST, host.as_str())
+        .send()
+        .await
+        .map_err(|e| anyhow!("the web UI doesn't answer at {host}: {e}"))?;
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
+    if status != StatusCode::OK || body["github"] != json!(false) {
+        bail!("the web UI at {host} answered {status} instead of how this computer signs in");
+    }
+    Ok(())
+}
+
 /// A stopped run must be resumed by its profile's existing agent, if it has a UI.
 pub async fn retry_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
     let Some(link) = running_link(profile).await? else {
@@ -1257,9 +1284,6 @@ async fn start_inner(
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     mut invites: Option<mpsc::Receiver<crate::invite::Activity>>,
 ) -> Result<UiServer> {
-    if !bind.ip().is_loopback() {
-        bail!("The web UI must listen on a loopback address.");
-    }
     // The profile name is inserted as plain text in the expired-link banner.
     validate_name(&info.profile.name)?;
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
@@ -1308,6 +1332,7 @@ async fn start_inner(
         connect: connect::Connect::default(),
         team_runs: Mutex::new(HashMap::new()),
         fixed_port: bind.port() != 0,
+        listens_wide: !bind.ip().is_loopback(),
         work,
         gh: crate::gh_auth::Flows::new(Arc::new(crate::gh_auth::GhCli::new())),
         resume_start: Mutex::new(()),
@@ -2038,7 +2063,9 @@ async fn start_inner(
     let agent = shared.agent.clone();
     let task = tokio::spawn(async move {
         let served = tokio::select! {
-            result = async { axum::serve(listener, app).await } => result.context("serving the web UI"),
+            result = async {
+                axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
+            } => result.context("serving the web UI"),
             _ = agent.wait_stopped() => Ok(()),
         };
         let removed = match std::fs::remove_file(&link_path) {
@@ -2049,6 +2076,18 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
+    if shared.listens_wide {
+        shared.system(
+            "warn",
+            format!(
+                "The web UI listens on {}:{port}, not only on this computer's 127.0.0.1: keep \
+                 its port reachable by nothing but your reverse proxy. Only requests from the \
+                 computer itself count as this computer's; any other needs an allowed host and \
+                 its sign-in.",
+                bind.ip()
+            ),
+        );
+    }
     let hosts = shared.ui_hosts();
     if !hosts.is_empty() {
         let these = if hosts.len() == 1 {
@@ -2319,10 +2358,31 @@ fn is_local_host(s: &Shared, host: &str) -> bool {
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
 }
 
+/// Whether a request from `peer` may be this computer's: always when the web UI listens on
+/// loopback alone, and otherwise (--ui-listen) only from a loopback address, so that no
+/// other machine or container reaches it as `127.0.0.1` without the sign-in.
+fn from_this_computer(listens_wide: bool, peer: Option<SocketAddr>) -> bool {
+    !listens_wide || peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback())
+}
+
+/// The address a request came from, as the server saw it.
+fn peer_of(req: &Request) -> Option<SocketAddr> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0)
+}
+
+/// Whether `req` came straight to this server's own address from this computer.
+fn is_local_request(s: &Shared, req: &Request) -> bool {
+    !proxy::is_forwarded(req.headers())
+        && is_local_host(s, host_of(req))
+        && from_this_computer(s.listens_wide, peer_of(req))
+}
+
 /// Rejects requests whose Host isn't this loopback server (DNS-rebinding defense), and every
 /// request a proxy forwarded, whatever its Host (see [`proxy`]).
 async fn require_local_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
-    if !proxy::is_forwarded(req.headers()) && is_local_host(&s, host_of(&req)) {
+    if is_local_request(&s, &req) {
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, "forbidden host").into_response()
@@ -2336,7 +2396,7 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
 async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let host = host_of(&req);
     let allowed = match proxy::route(req.headers(), host) {
-        proxy::Route::Direct => is_local_host(&s, host) || s.ui_host_allowed(host),
+        proxy::Route::Direct => is_local_request(&s, &req) || s.ui_host_allowed(host),
         proxy::Route::Proxied => s.ui_host_allowed(host),
         proxy::Route::Rewritten(forwarded) => {
             return proxy::refuse(&s, req.uri().path(), &forwarded);
@@ -7137,6 +7197,32 @@ async fn remove_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_web_ui_listening_beyond_loopback_takes_only_loopback_peers_as_this_computer() {
+        let peer = |addr: &str| Some(addr.parse::<SocketAddr>().unwrap());
+        // On loopback alone, as before: every request that reaches it is this computer's.
+        assert!(from_this_computer(false, peer("127.0.0.1:50000")));
+        assert!(from_this_computer(false, None));
+        // With --ui-listen: the container itself (its health check), never its neighbours.
+        for local in [
+            "127.0.0.1:50000",
+            "127.9.9.9:1",
+            "[::1]:50000",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            assert!(from_this_computer(true, peer(local)), "{local}");
+        }
+        for other in [
+            "172.18.0.3:41000",
+            "10.0.0.7:1",
+            "[fd00::3]:1",
+            "[::ffff:172.18.0.3]:1",
+        ] {
+            assert!(!from_this_computer(true, peer(other)), "{other}");
+        }
+        assert!(!from_this_computer(true, None));
+    }
 
     #[tokio::test]
     async fn the_feed_and_notice_warn_once_on_battery_and_again_after_holding() {

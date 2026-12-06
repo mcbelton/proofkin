@@ -322,12 +322,20 @@ examples:
     /// account (the one Proofkin uses), and those added here.
     #[command(subcommand)]
     GithubUsers(UiGithubUsersCommand),
+    /// Check that the web UI on this computer's PORT answers, as a container's health check
+    /// does: exits 0 when it does, 1 when it doesn't. It sends no token.
+    Health {
+        /// The web UI's port (the agent's --ui-port), such as 7420.
+        #[arg(long)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
 enum UiHostsCommand {
     /// Let the web UI answer requests for HOST too (a running agent within seconds). It
-    /// still listens on 127.0.0.1 only. A tab there signs in with GitHub as an account the
+    /// still listens on 127.0.0.1 only, unless started with --ui-listen (in a container,
+    /// behind a reverse proxy). A tab there signs in with GitHub as an account the
     /// profile allows (proofkin ui github-users), or with the link alone if added with
     /// --no-github-sign-in.
     #[command(after_help = "\
@@ -393,7 +401,7 @@ enum UiGithubUsersCommand {
     },
 }
 
-fn run_ui(command: UiCommand) -> Result<()> {
+async fn run_ui(command: UiCommand) -> Result<()> {
     match command {
         UiCommand::Hosts(command) => run_ui_hosts(command),
         UiCommand::GithubApp {
@@ -402,6 +410,11 @@ fn run_ui(command: UiCommand) -> Result<()> {
             profile,
         } => run_ui_github_app(client_id, clear, &profile.name),
         UiCommand::GithubUsers(command) => run_ui_github_users(command),
+        UiCommand::Health { port } => {
+            proofkin::ui::check_health(port).await?;
+            println!("the web UI answers at 127.0.0.1:{port}");
+            Ok(())
+        }
     }
 }
 
@@ -3058,12 +3071,18 @@ struct RunArgs {
     /// files) or full (also shell commands). Peers' access is set per peer and folder.
     #[arg(long, value_enum, default_value_t = Access::ReadOnly)]
     access: Access,
-    /// Open the web UI (served on 127.0.0.1 only) instead of the terminal prompt.
+    /// Open the web UI (served on 127.0.0.1 unless --ui-listen says otherwise) instead of the
+    /// terminal prompt.
     #[arg(long)]
     ui: bool,
     /// Port for the web UI (default: reuse the profile's port; 0 picks a free port).
     #[arg(long, requires = "ui")]
     ui_port: Option<u16>,
+    /// IP address the web UI listens on (default 127.0.0.1). Another, such as 0.0.0.0, only
+    /// in a container whose port nothing but its reverse proxy reaches: then only requests
+    /// from the container itself count as this computer's.
+    #[arg(long, requires = "ui", value_name = "IP")]
+    ui_listen: Option<std::net::IpAddr>,
     /// Don't open the web UI in the browser automatically.
     #[arg(long, requires = "ui")]
     no_open: bool,
@@ -3268,7 +3287,7 @@ async fn main() -> Result<ExitCode> {
             sign_out,
             host,
         }) => run_open(&profile, print, sign_out, host).await,
-        Some(Command::Ui(command)) => run_ui(command),
+        Some(Command::Ui(command)) => run_ui(command).await,
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
@@ -3390,6 +3409,9 @@ fn release_api_base() -> Result<reqwest::Url> {
 }
 
 async fn run_upgrade(version: Option<Version>) -> Result<()> {
+    if let Some(refusal) = proofkin::upgrade::image_refusal() {
+        bail!("{refusal}");
+    }
     let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
         bail!(
             "this proofkin was built from source, so --upgrade doesn't replace it: update it the way you built it, or install a release with the installer (README, Install)"
@@ -7657,7 +7679,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
     match command {
         PeersCommand::Id { profile } => {
             let profile = Profile::open(&profile.name)?;
-            let new = !profile.exists()?;
+            let new = profile.identity_file().is_none() && !profile.exists()?;
             let key = profile.identity()?;
             if new {
                 eprintln!(
@@ -8153,6 +8175,7 @@ async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
             access: Access::ReadOnly,
             ui: false,
             ui_port: None,
+            ui_listen: None,
             no_open: false,
             bridge,
         })
@@ -8488,7 +8511,11 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             Some(port) => port,
             None => saved_ui_port(&profile.ui_port_path()),
         };
-        let bind = SocketAddr::from(([127, 0, 0, 1], port));
+        let bind = SocketAddr::new(
+            args.ui_listen
+                .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+            port,
+        );
         let server = proofkin::ui::start_with_invites(
             agent.clone(),
             events,

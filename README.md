@@ -66,6 +66,8 @@ anywhere on `PATH`; a `-symbols.zip` beside a Windows archive holds only its
 `proofkin.pdb`, for [stacks from a hung agent](#getting-a-stack-from-a-hung-agent). To
 install a specific version on Windows, download `install.ps1` and run
 `.\install.ps1 -Version v0.1.2` (Linux/macOS: `PROOFKIN_VERSION=v0.1.2 sh install.sh`).
+To host a boss on a server under your own domain, use the container image instead:
+[Host on a VPS](#host-on-a-vps-container-image).
 
 Run `proofkin --upgrade` (or `proofkin --update`) to install the latest release.
 `proofkin --upgrade 0.32.1` installs that version, even if it's older. The command
@@ -336,6 +338,9 @@ Linux and macOS binaries and publishes their archives, each Windows build's
 `proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
 [stacks from a hung agent](#getting-a-stack-from-a-hung-agent); the install scripts and
 `--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all.
+The same tag builds the [container image](#host-on-a-vps-container-image) for amd64 and
+arm64, smoke-tests it and pushes it as `ghcr.io/mcbelton/proofkin:<version>` (and `latest`
+unless it's a pre-release).
 `release publish` waits for that build, checks every asset against `SHA256SUMS`, and sets
 the release's title (`Proofkin v0.52.0`), the accepted notes and **Latest**:
 
@@ -353,7 +358,8 @@ Pushing a version tag yourself starts the same build, without the checks or the 
 git tag v0.1.1; git push origin v0.1.1
 ```
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs fmt, clippy and the tests on every push.
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs fmt, clippy and the tests on every push,
+and builds and smoke-tests the container image.
 
 ## Accounts and profiles
 
@@ -3891,6 +3897,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--bridge <PATH>` | `bridge/index.mjs` in this repo (env `PROOFKIN_BRIDGE`) | Node bridge script |
 | `--ui` | off | Open the [web UI](#web-ui) instead of the terminal prompt |
 | `--ui-port <PORT>` | reuse the profile port | Port for the web UI on 127.0.0.1 (needs `--ui`); `0` picks a free port |
+| `--ui-listen <IP>` | `127.0.0.1` | Address the web UI listens on (needs `--ui`). Another, such as `0.0.0.0`, only in a container behind a reverse proxy ([Host on a VPS](#host-on-a-vps-container-image)): then only requests from the container itself count as this computer's |
 | `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
 | `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its current link |
 | `proofkin open --print --host <HOST> --profile <NAME>` | | Print the web UI's address through a host it also answers at: `https://<HOST>/`, where tabs sign in with GitHub, or the link `https://<HOST>/#t=…` for a host added with `--no-github-sign-in`; refuses a host that isn't allowed |
@@ -3898,6 +3905,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `proofkin ui hosts add\|remove\|list <HOST> [--no-github-sign-in] --profile <NAME>` | none | Exact host names the web UI also answers at, such as a private Dev Tunnel's ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui github-app [<CLIENT_ID>\|--clear] --profile <NAME>` | none | The GitHub OAuth app tabs at those hosts sign in with (device flow, no secret); without an ID it prints the current one |
 | `proofkin ui github-users add\|remove\|list [<LOGIN>] --profile <NAME>` | the profile's own github.com account | GitHub accounts that may sign in there besides the profile's own |
+| `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
@@ -3906,7 +3914,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -4465,7 +4473,9 @@ The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (princi
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of
 done for UI changes).
 
-Security: the UI listens on `127.0.0.1` only. Each run creates a new random link token in
+Security: the UI listens on `127.0.0.1` only (in the [container image](#host-on-a-vps-container-image),
+on the address `--ui-listen` names, where only requests from the container itself count as
+this computer's). Each run creates a new random link token in
 its `#t=` fragment, which is not sent in the URL of the page request. The page removes
 it from the address bar and exchanges it for a session in the tab's session storage.
 API calls without the current link token or a live session get `401`. The link is kept in
@@ -4582,12 +4592,43 @@ Use it safely:
 Each host is one exact name, saved with the profile: no wildcards, IP addresses or ranges,
 and a port only if you give one (then only requests naming that port match). Case doesn't
 matter. A running agent picks up a change within seconds. Every other host is still
-refused. The UI still listens on `127.0.0.1` only, and every tab still needs its own
+refused. The UI still listens on `127.0.0.1` only (unless started with `--ui-listen` in a
+container), and every tab still needs its own
 sign-in. MCP, A2A and the agent card (see below) never answer at these hosts, nor to any
 request a proxy forwarded. While a
 host is allowed, **This agent** › **Web UI** shows it, and the feed says so when the agent
 starts. For `forbidden host` and the other refusals at a remote host, see
 [Reaching the web UI remotely](docs/troubleshooting.md#reaching-the-web-ui-remotely).
+
+### Host on a VPS (container image)
+
+A boss can run on a server under your own domain, such as a Hostinger VPS with Ubuntu, from
+the container image each release publishes: `ghcr.io/mcbelton/proofkin:<version>` (and
+`latest`), for amd64 and arm64. [docs/vps.md](docs/vps.md) walks through it: DNS, the
+firewall (only 443 and the peer port open), the identity key, allowed hosts and the GitHub
+sign-in, backups, upgrades and reaching peers.
+
+- **[deploy/compose.yaml](deploy/compose.yaml)** runs the agent with
+  `--ui --ui-listen 0.0.0.0` behind [Caddy](https://caddyserver.com/), which gets the TLS
+  certificate for your domain by itself and forwards the headers the web UI checks. The web
+  UI's port is never published: it is on an internal network only Caddy shares. Only 443
+  and the agent's UDP peer port are. The profile lives on a volume, `/data`.
+- **The identity key** comes from a file: without a key store, the agent reads its key
+  (64 hex digits, `openssl rand -hex 32`) from the file `PROOFKIN_IDENTITY_FILE` names,
+  mounted read-only. It is never stored in the profile, built into the image or logged; a
+  missing file is an error, never a new identity; on Linux and macOS a file its group or
+  other users may read is refused (`chmod 600`). Digital workers keep identities of their
+  own. Outside a container, the key store stays the default.
+- **The image** is distroless: no shell, running as user 65532. Its health check is
+  `proofkin ui health --port 7420`. `docker stop` stops the agent like Ctrl+C. Other
+  secrets are owner-only files in the profile (`PROOFKIN_SECRET_STORE=file`).
+- **Upgrade** by pulling the next tag; `proofkin --upgrade` in the image says so instead of
+  replacing the binary, and stays for installs.
+- **No coding tools in the image**: no Node, Copilot CLI, git or gh. The hosted boss plans,
+  chats and delegates to its peers, which run the tasks on their own computers.
+
+Building the image yourself: `docker build -t proofkin .`. CI builds it on every pull
+request and runs [scripts/image-smoke.sh](scripts/image-smoke.sh) on it.
 
 ## Connect other agents (MCP and A2A)
 
@@ -5530,6 +5571,9 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   an exact host the owner allowed with `proofkin ui hosts add` (for a private Dev Tunnel);
   everything else gets `403`. MCP, A2A and the agent card answer only at loopback (see
   [Reaching the web UI remotely](docs/troubleshooting.md#reaching-the-web-ui-remotely)).
+  A web UI started with `--ui-listen` beyond loopback (the container image) counts a request
+  as this computer's only when it comes from a loopback address: every other one needs an
+  allowed host and its sign-in.
 - A request with a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`,
   `X-Real-IP`) came through a proxy and is never local, whatever its `Host`. Unless its
   `Host` is the one host it was forwarded for, it gets `403` with how to make the tunnel keep
@@ -6342,10 +6386,13 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/changes.rs](src/llm/changes.rs): workspace snapshots and the "files changed" report on task results
 - [evidence/claims.json](evidence/claims.json), [evidence/claims/](evidence/claims/) (a claims file per change), [scripts/evidence.py](scripts/evidence.py): claims and the evidence harness (see [Evidence-driven development](#evidence-driven-development))
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
+- [Dockerfile](Dockerfile), [deploy/](deploy): the container image, and the compose file with Caddy for TLS that runs it on a VPS ([docs/vps.md](docs/vps.md))
+- [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
 - [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
+- [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

@@ -18,8 +18,128 @@ fn test_home() -> (MutexGuard<'static, ()>, TempDir) {
         std::env::remove_var("P2PAGENTS_HOME");
         std::env::remove_var("PROOFKIN_SECRET_STORE");
         std::env::remove_var("P2PAGENTS_SECRET_STORE");
+        std::env::remove_var("PROOFKIN_IDENTITY_FILE");
+        std::env::remove_var("P2PAGENTS_IDENTITY_FILE");
     }
     (lock, home)
+}
+
+/// Writes `text` to `path` readable by its owner alone, as `chmod 600` leaves it.
+fn write_owner_only(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[test]
+fn a_mounted_identity_file_is_the_agents_identity_and_nothing_is_stored() {
+    let (_env, home) = test_home();
+    // SAFETY: the test holds the environment lock.
+    unsafe { std::env::set_var("PROOFKIN_SECRET_STORE", "file") };
+    let key = SecretKey::generate();
+    let mounted = home.path().join("proofkin_identity");
+    write_owner_only(
+        &mounted,
+        &format!("{}\n", data_encoding::HEXLOWER.encode(&key.to_bytes())),
+    );
+    // SAFETY: the test holds the environment lock.
+    unsafe { std::env::set_var("PROOFKIN_IDENTITY_FILE", &mounted) };
+
+    let boss = Profile::open("boss").unwrap();
+    assert_eq!(boss.identity_file(), Some(mounted.clone()));
+    assert_eq!(boss.identity().unwrap().public(), key.public());
+    assert_eq!(boss.identity().unwrap().public(), key.public(), "stable");
+    assert!(
+        !boss.dir.join("secrets/identity").exists(),
+        "the key stays in the mounted file only"
+    );
+    // The same 64 hex digits in upper case, as some tools print them.
+    write_owner_only(&mounted, &data_encoding::HEXUPPER.encode(&key.to_bytes()));
+    assert_eq!(boss.identity().unwrap().public(), key.public());
+
+    // A digital worker the boss hires keeps an identity of its own.
+    let mut worker = Profile::open("boss-worker").unwrap();
+    worker.config.owner = Some("boss".to_owned());
+    worker.save().unwrap();
+    let worker = worker.reload().unwrap();
+    assert_eq!(worker.identity_file(), None);
+    assert_ne!(worker.identity().unwrap().public(), key.public());
+    assert!(worker.dir.join("secrets/identity").is_file());
+
+    // A missing file is an error, never a new identity in its place.
+    std::fs::remove_file(&mounted).unwrap();
+    let error = format!("{:#}", boss.identity().unwrap_err());
+    assert!(error.contains("PROOFKIN_IDENTITY_FILE"), "{error}");
+    assert!(!boss.dir.join("secrets/identity").exists());
+    std::fs::create_dir(&mounted).unwrap();
+    let error = format!("{:#}", boss.identity().unwrap_err());
+    assert!(error.contains("is not a file"), "{error}");
+    // SAFETY: the test holds the environment lock.
+    unsafe { std::env::remove_var("PROOFKIN_IDENTITY_FILE") };
+}
+
+#[test]
+fn an_identity_file_that_is_not_a_key_is_refused_without_showing_its_text() {
+    let (_env, home) = test_home();
+    let mounted = home.path().join("proofkin_identity");
+    let key = data_encoding::HEXLOWER.encode(&SecretKey::generate().to_bytes());
+    let too_long = format!("{key}00");
+    for text in [&key[..62], too_long.as_str(), "ghp_notakey-but-a-secret"] {
+        write_owner_only(&mounted, text);
+        let error = format!(
+            "{:#}",
+            proofkin::profile::read_identity_file(&mounted).unwrap_err()
+        );
+        assert!(error.contains("doesn't hold an identity key"), "{error}");
+        assert!(
+            !error.contains(text),
+            "the error shows the file's text: {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_identity_file_readable_by_others_is_refused_without_showing_the_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_env, home) = test_home();
+    let mounted = home.path().join("proofkin_identity");
+    let key = SecretKey::generate();
+    let hex = data_encoding::HEXLOWER.encode(&key.to_bytes());
+    write_owner_only(&mounted, &hex);
+    for mode in [0o400, 0o600] {
+        std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(mode)).unwrap();
+        let read = proofkin::profile::read_identity_file(&mounted).unwrap();
+        assert_eq!(read.public(), key.public(), "mode {mode:o}");
+    }
+    for mode in [0o644, 0o640, 0o604, 0o620, 0o660] {
+        std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(mode)).unwrap();
+        let error = format!(
+            "{:#}",
+            proofkin::profile::read_identity_file(&mounted).unwrap_err()
+        );
+        assert!(error.contains("is readable by others"), "{error}");
+        assert!(error.contains(&format!("mode {mode:03o}")), "{error}");
+        assert!(error.contains("chmod 600"), "{error}");
+        assert!(!error.contains(&hex), "the error shows the key: {error}");
+    }
+
+    // An agent's profile refuses it the same way, and makes no identity of its own.
+    // SAFETY: the test holds the environment lock.
+    unsafe {
+        std::env::set_var("PROOFKIN_SECRET_STORE", "file");
+        std::env::set_var("PROOFKIN_IDENTITY_FILE", &mounted);
+    }
+    let boss = Profile::open("boss").unwrap();
+    let error = format!("{:#}", boss.identity().unwrap_err());
+    assert!(error.contains("is readable by others"), "{error}");
+    assert!(!boss.dir.join("secrets/identity").exists());
+    // SAFETY: the test holds the environment lock.
+    unsafe { std::env::remove_var("PROOFKIN_IDENTITY_FILE") };
 }
 
 fn unique_name() -> String {

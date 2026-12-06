@@ -39,3 +39,21 @@ jobs:
       - name: Evidence summary
         if: always()
         run: test -f target/evidence/report.md && cat target/evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+
+  # The container image (Dockerfile, docs/vps.md): built, smoke-tested, never pushed here.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: docker build -t proofkin:ci .
+      - name: Smoke test
+        run: bash scripts/image-smoke.sh proofkin:ci
+      - name: Check the compose file
+        working-directory: deploy
+        run: |
+          cp .env.example .env
+          openssl rand -hex 32 > proofkin_identity
+          docker compose config -q
+          rm .env proofkin_identity
