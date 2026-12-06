@@ -14,6 +14,9 @@
 //   leaving the page brings focus back to the Settings link.
 // main:     the main page keeps the peers, the conversation and the tasks and no configuration
 //   card, and each of its links to a setting opens a section that exists.
+// limits:   This agent › Limits (#1107) shows the owner's limits and ranges, the boss's changes
+//   in effect ("Set by release-boss: tasks at once: 3 (within your range 1 to 4)") with Reset
+//   to my values, saves only what changed, and shows a wrong value inline in the agent's words.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -21,7 +24,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const PARTS = ["sections", "routes", "main"];
+const PARTS = ["sections", "routes", "main", "limits"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -200,6 +203,16 @@ answer("GET /api/tunnel", {
   log: "C:/boss/devtunnel-host.log",
 });
 answer("POST /api/connect", { on: true, worker: false, token: "t0k", mcp: "http://127.0.0.1:7420/mcp", card: "http://127.0.0.1:7420/a2a", port: 7420, fixed_port: true });
+// This agent's limits: the owner's, a boss's change within the owner's range in effect.
+const GIB = 2 ** 30;
+const limitsBounds = { tasks_max: 4, queue_max: 10, cpu_ceiling_max: 90, memory_floor_min: 2 * GIB, disk_floor_min: 10 * GIB };
+const limitsSummary = (tasks, queue) => `memory floor: the larger of 10% and 2 GiB; disk floor: the larger of 10% and 10 GiB; processor ceiling: 90%; tasks on this machine: the agents' own slots; tasks at once: ${tasks}; queue: ${queue}`;
+const limitsInfo = {
+  limits: { tasks: 2 }, ranges: { tasks_max: 4 }, effective: { tasks: 3 }, summary: limitsSummary(3, 10),
+  ranges_summary: "a controlling boss may set tasks at once up to 4, and only lower the rest", bounds: limitsBounds,
+  boss: { name: "release-boss", limits: { tasks: 3 }, described: ["tasks at once: 3 (within your range 1 to 4)"] },
+};
+answer("GET /api/limits", () => limitsInfo);
 
 // ---------- the scripts ----------
 const toasts = [];
@@ -246,17 +259,19 @@ sandbox.deferWhileMenuOpen = () => false;
 run(slice("// ---------- allowlist ----------", "async function removePeer("), "app.js");
 run(slice("let savingPause = false;", "function availabilityNotice("), "app.js");
 run(slice("let taskLimitFolder = null;", "/// Runs a team plan request"), "app.js");
+// The sizes the Limits form shows, as the peers' machine limits dialog shows them.
+run(slice("function limitSize(", "/** The limits form's fields"), "app.js");
 run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-upgrade-peers", "plan-install-releases",
-  "plan-work-off",
+  "plan-work-off", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -282,7 +297,7 @@ function confirmWith(yes) {
 async function loadAll() {
   S.renderMe();
   await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
-    S.loadKeepAwake(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
+    S.loadKeepAwake(), S.loadAgentLimits(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
   S.settingsRefresh();
 }
 
@@ -324,7 +339,8 @@ async function sectionsCases() {
     assert.notEqual(nowValue(setting.id), "Loading…", `${setting.id} shows its value once the page knows it`);
   }
   const expected = {
-    identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", "install-releases": "Off",
+    identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
+    "install-releases": "Off",
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict",
@@ -659,7 +675,114 @@ async function mainCases() {
   assert.ok(!$("header").contains($("#settings")) && $("header").contains($("#settings-open")));
 }
 
-const cases = { sections: sectionsCases, routes: routesCases, main: mainCases };
+// ---------- limits ----------
+async function limitsCases() {
+  S.initSettings(win);
+  await S.loadAgentLimits();
+  S.settingsRefresh();
+  go("#settings/agent");
+  const card = $('[data-setting="limits"]');
+  assert.ok($("#settings-agent").contains(card));
+  const field = (id) => $(`#agent-limits-${id}`);
+  const save = $("#agent-limits-save");
+
+  // The owner's own values and ranges in the fields; the boss's change in effect, with the range
+  // it is within, and Reset to my values.
+  assert.equal(field("tasks").value, "2");
+  assert.equal(field("queue").value, "");
+  assert.equal(field("tasks-max").value, "4");
+  assert.equal(field("queue-max").value, "");
+  assert.equal(words($("#agent-limits-summary")), `In effect: ${limitsSummary(3, 10)}.`);
+  assert.equal(words($("#agent-limits-ranges-summary")), "A controlling boss may set tasks at once up to 4, and only lower the rest.");
+  assert.ok(shown($("#agent-limits-boss")));
+  assert.deepEqual($("#agent-limits-boss-list").querySelectorAll("li").map(words),
+    ["Set by release-boss: tasks at once: 3 (within your range 1 to 4)"]);
+  assert.equal(words($("#agent-limits-reset-boss")), "Reset to my values");
+  assert.equal(nowValue("limits"), "3 at once · queue of 10 · set by release-boss");
+  assert.equal(save.disabled, false);
+  assert.equal(save.textContent, "Save limits");
+
+  // A wrong number is named inline and nothing is sent; what was typed stays.
+  field("tasks").value = "0";
+  assert.deepEqual(await writes(() => fire($("#agent-limits-form"), "submit")), []);
+  assert.equal(words($("#agent-limits-error")), "Tasks at once: enter a whole number, at least 1.");
+  assert.equal($("#agent-limits-error").getAttribute("role"), "alert");
+  assert.equal(field("tasks").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, field("tasks"));
+  assert.equal(field("tasks").value, "0");
+  field("cpu-ceiling-max").value = "101";
+  field("tasks").value = "2";
+  assert.deepEqual(await writes(() => fire($("#agent-limits-form"), "submit")), []);
+  assert.equal(words($("#agent-limits-error")), "Highest processor ceiling: enter a whole number from 1 to 100.");
+
+  // Changing only a range sends the ranges, whole, and not the limits: the boss's change stays.
+  // While it saves, its button is disabled and says so.
+  field("cpu-ceiling-max").value = "";
+  field("queue-max").value = "30";
+  let during;
+  answer("POST /api/limits", (body) => {
+    during = { disabled: save.disabled, text: save.textContent };
+    limitsInfo.ranges = { tasks_max: 4, queue_max: 30 };
+    limitsInfo.ranges_summary = "a controlling boss may set tasks at once up to 4, queue up to 30, and only lower the rest";
+    return limitsInfo;
+  });
+  assert.deepEqual(await writes(() => fire($("#agent-limits-form"), "submit")),
+    [{ method: "POST", path: "/api/limits", body: { tasks_max: 4, queue_max: 30, reset_ranges: true } }]);
+  assert.deepEqual(during, { disabled: true, text: "Saving…" });
+  assert.equal(save.textContent, "Save limits");
+  assert.equal(words($("#agent-limits-error")), "");
+  assert.equal(field("queue-max").value, "30");
+  assert.ok(shown($("#agent-limits-boss")), "a change to the ranges alone keeps the boss's change");
+
+  // The agent's refusal shows inline, in its words, keeping what was typed.
+  field("disk-floor-min").value = "lots";
+  answer("POST /api/limits", () => {
+    throw new Error("lowest disk floor: 'lots' is not a size, such as 4GiB");
+  });
+  await fire($("#agent-limits-form"), "submit");
+  assert.equal(words($("#agent-limits-error")), "lowest disk floor: 'lots' is not a size, such as 4GiB");
+  assert.equal(field("disk-floor-min").value, "lots");
+  assert.equal(save.disabled, false);
+  await fire($("#agent-limits-cancel"), "click");
+  assert.equal(field("disk-floor-min").value, "");
+  assert.equal(words($("#agent-limits-error")), "");
+
+  // The owner's change to a limit goes whole and replaces the boss's.
+  field("tasks").value = "3";
+  field("queue").value = "5";
+  answer("POST /api/limits", (body) => {
+    Object.assign(limitsInfo, { limits: { tasks: 3, queue: 5 }, effective: { tasks: 3, queue: 5 }, summary: limitsSummary(3, 5), boss: null });
+    return limitsInfo;
+  });
+  assert.deepEqual(await writes(() => fire($("#agent-limits-form"), "submit")),
+    [{ method: "POST", path: "/api/limits", body: { limits: { tasks: 3, queue: 5, reset: true } } }]);
+  assert.ok(!shown($("#agent-limits-boss")));
+  S.settingsRefresh();
+  assert.equal(nowValue("limits"), "3 at once · queue of 5");
+  // Nothing changed: nothing is sent.
+  assert.deepEqual(await writes(() => fire($("#agent-limits-form"), "submit")), []);
+
+  // A boss changes them again; Reset to my values undoes its change.
+  Object.assign(limitsInfo, {
+    effective: { tasks: 1, queue: 5 }, summary: limitsSummary(1, 5),
+    boss: { name: "release-boss", limits: { tasks: 1 }, described: ["tasks at once: 1 (within your range 1 to 4)"] },
+  });
+  await S.loadAgentLimits();
+  assert.deepEqual($("#agent-limits-boss-list").querySelectorAll("li").map(words),
+    ["Set by release-boss: tasks at once: 1 (within your range 1 to 4)"]);
+  answer("POST /api/limits/reset-boss", () => {
+    Object.assign(limitsInfo, { effective: { tasks: 3, queue: 5 }, summary: limitsSummary(3, 5), boss: null });
+    return limitsInfo;
+  });
+  $("#agent-limits-reset-boss").focus();
+  assert.deepEqual(await writes(() => fire($("#agent-limits-reset-boss"), "click")),
+    [{ method: "POST", path: "/api/limits/reset-boss", body: undefined }]);
+  assert.ok(!shown($("#agent-limits-boss")));
+  assert.equal(words($("#agent-limits-summary")), `In effect: ${limitsSummary(3, 5)}.`);
+  assert.equal(document.activeElement, save, "focus moves on from the hidden button");
+}
+
+const cases = { sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
   (err) => {

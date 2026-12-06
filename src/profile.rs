@@ -553,6 +553,36 @@ pub struct ProfileConfig {
         skip_serializing_if = "crate::protocol::ResourceLimits::is_empty"
     )]
     pub limits: crate::protocol::ResourceLimits,
+    /// How far a controlling boss may change each limit (`proofkin agent limits
+    /// --tasks-max 4`); those left out let it only lower the load.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::LimitRanges::is_empty"
+    )]
+    pub limit_ranges: crate::protocol::LimitRanges,
+    /// A controlling boss's changes to the limits, in effect over the owner's own until
+    /// the owner changes them or resets them (see [`ProfileConfig::effective_limits`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boss_limits: Option<BossLimits>,
+}
+
+impl ProfileConfig {
+    /// The limits the agent works by: its owner's, with a controlling boss's changes.
+    pub fn effective_limits(&self) -> crate::protocol::ResourceLimits {
+        match &self.boss_limits {
+            Some(boss) => self.limits.with(&boss.limits),
+            None => self.limits,
+        }
+    }
+}
+
+/// The limits a controlling boss set, within the owner's ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BossLimits {
+    /// The boss's name and endpoint ID when it set them.
+    pub name: String,
+    pub id: String,
+    pub limits: crate::protocol::ResourceLimits,
 }
 
 /// A private Dev Tunnel to the web UI (see [`crate::ui::tunnel`]): its ID, the host name it
@@ -793,7 +823,8 @@ impl Profile {
     }
 
     /// Sets the resource limits in `change`, after clearing them all with `reset`, and
-    /// returns the limits the profile has now. Invalid limits change nothing.
+    /// returns the limits the profile has now. Invalid limits change nothing. The owner's
+    /// change replaces a controlling boss's.
     pub fn update_limits(
         &self,
         change: &crate::protocol::ResourceLimits,
@@ -808,8 +839,79 @@ impl Profile {
             profile.config.limits
         };
         profile.config.limits = base.with(change);
+        profile.config.boss_limits = None;
         profile.write_config()?;
         Ok(profile.config.limits)
+    }
+
+    /// Sets how far a controlling boss may change each limit, after clearing the ranges with
+    /// `reset`, and returns the ranges now. Like an owner's limits, it replaces a boss's
+    /// changes.
+    pub fn update_limit_ranges(
+        &self,
+        change: &crate::protocol::LimitRanges,
+        reset: bool,
+    ) -> Result<crate::protocol::LimitRanges> {
+        change.validate()?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let base = if reset {
+            crate::protocol::LimitRanges::default()
+        } else {
+            profile.config.limit_ranges
+        };
+        profile.config.limit_ranges = base.with(change);
+        profile.config.boss_limits = None;
+        profile.write_config()?;
+        Ok(profile.config.limit_ranges)
+    }
+
+    /// Sets a controlling boss's `change` to the limits, after clearing the boss's earlier
+    /// changes with `reset`, and returns the limits the agent works by now. `bounds` gives
+    /// how far a boss may go from the owner's limits and ranges; past them, or invalid, it
+    /// changes nothing and says which range it passed.
+    pub fn update_boss_limits(
+        &self,
+        name: &str,
+        id: &str,
+        change: &crate::protocol::ResourceLimits,
+        reset: bool,
+        bounds: impl FnOnce(
+            &crate::protocol::ResourceLimits,
+            &crate::protocol::LimitRanges,
+        ) -> crate::protocol::Bounds,
+    ) -> Result<crate::protocol::ResourceLimits> {
+        change.validate()?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let config = &mut profile.config;
+        bounds(&config.limits, &config.limit_ranges).check(change)?;
+        let base = match &config.boss_limits {
+            Some(boss) if !reset => boss.limits,
+            _ => crate::protocol::ResourceLimits::default(),
+        };
+        let limits = base.with(change);
+        config.limits.with(&limits).validate()?;
+        config.boss_limits = (!limits.is_empty()).then(|| BossLimits {
+            name: name.to_owned(),
+            id: id.to_owned(),
+            limits,
+        });
+        let effective = config.effective_limits();
+        profile.write_config()?;
+        Ok(effective)
+    }
+
+    /// Clears a controlling boss's changes to the limits, so the owner's own are in effect
+    /// again; whether there were any.
+    pub fn reset_boss_limits(&self) -> Result<bool> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        if profile.config.boss_limits.take().is_none() {
+            return Ok(false);
+        }
+        profile.write_config()?;
+        Ok(true)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
@@ -2085,7 +2187,7 @@ mod tests {
         assert_eq!(p.reload().unwrap().config.limits, both);
         assert_eq!(
             both.summary(),
-            "memory floor: the larger of 10% and 2 GiB; disk floor: 20 GiB; processor ceiling: 85%; tasks on this machine: 3"
+            "memory floor: the larger of 10% and 2 GiB; disk floor: 20 GiB; processor ceiling: 85%; tasks on this machine: 3; tasks at once: 2; queue: 10"
         );
 
         let refused = ResourceLimits {
@@ -2116,6 +2218,76 @@ mod tests {
         );
         let json = std::fs::read_to_string(root.path().join("w/profile.json")).unwrap();
         assert!(!json.contains(r#""limits""#), "{json}");
+    }
+
+    /// Issue #1107: a boss's change to the limits is kept apart from the owner's, merged with
+    /// its earlier ones, refused past the bounds without changing anything, and replaced by
+    /// any change of the owner's: to its limits, its ranges or a reset.
+    #[test]
+    fn a_bosss_limits_stay_within_the_bounds_and_the_owners_change_replaces_them() {
+        use crate::protocol::{Bounds, LimitRanges, ResourceLimits};
+        let root = tempfile::tempdir().unwrap();
+        let p = Profile::open_in(root.path(), "w").unwrap();
+        let bounds =
+            |owner: &ResourceLimits, ranges: &LimitRanges| Bounds::new(owner, ranges, None, None);
+        let ranges = LimitRanges {
+            tasks_max: Some(4),
+            ..LimitRanges::default()
+        };
+        p.update_limit_ranges(&ranges, false).unwrap();
+        let tasks = ResourceLimits {
+            tasks: Some(3),
+            ..ResourceLimits::default()
+        };
+        let boss = |change: &ResourceLimits, reset| {
+            p.update_boss_limits("boss", "id", change, reset, bounds)
+        };
+        assert_eq!(boss(&tasks, false).unwrap(), tasks);
+        let queue = ResourceLimits {
+            queue: Some(4),
+            ..ResourceLimits::default()
+        };
+        let both = ResourceLimits {
+            queue: Some(4),
+            ..tasks
+        };
+        assert_eq!(boss(&queue, false).unwrap(), both);
+
+        let over = ResourceLimits {
+            tasks: Some(6),
+            queue: Some(12),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            boss(&over, false).unwrap_err().to_string(),
+            "tasks: 6 is over this agent's maximum of 4; queue: 12 is over this agent's maximum of 10"
+        );
+        let none = ResourceLimits {
+            tasks: Some(0),
+            ..ResourceLimits::default()
+        };
+        assert!(boss(&none, false).is_err());
+        let config = p.reload().unwrap().config;
+        assert_eq!(config.effective_limits(), both, "refused: unchanged");
+        assert!(config.limits.is_empty());
+        assert_eq!(boss(&queue, true).unwrap(), queue, "a reset starts again");
+
+        // The owner's change replaces the boss's; so do new ranges and a reset.
+        let owner = ResourceLimits {
+            tasks: Some(1),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(p.update_limits(&owner, false).unwrap(), owner);
+        let config = p.reload().unwrap().config;
+        assert_eq!((config.boss_limits, config.limits), (None, owner));
+        boss(&queue, false).unwrap();
+        p.update_limit_ranges(&LimitRanges::default(), true)
+            .unwrap();
+        assert_eq!(p.reload().unwrap().config.effective_limits(), owner);
+        boss(&queue, false).unwrap();
+        assert!(p.reset_boss_limits().unwrap());
+        assert!(!p.reset_boss_limits().unwrap(), "nothing left to reset");
+        assert_eq!(p.reload().unwrap().config.effective_limits(), owner);
     }
 
     #[test]

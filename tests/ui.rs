@@ -14874,6 +14874,52 @@ fn the_main_page_has_no_configuration_cards_and_its_links_open_their_settings() 
     settings_cases("main");
 }
 
+/// This agent › Limits (#1107) shows the owner's limits and ranges and a boss's change in
+/// effect ("Set by release-boss: tasks at once: 3 (within your range 1 to 4)"), with Reset to
+/// my values; it saves only what changed, says "Saving…" while it saves, and shows a wrong
+/// value inline in the agent's words.
+#[test]
+fn the_limits_setting_shows_the_bosss_change_within_the_owners_range_and_resets_it() {
+    settings_cases("limits");
+}
+
+/// Runs one part of the capacity limits' cases (tests/capacity-limits.test.cjs) in node.
+fn capacity_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("capacity-limits.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the capacity limits tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The boss's Machine limits… dialog shows each limit with its owner's value and range,
+/// refuses a value past it naming the range, and keeps today's form for an older peer.
+#[test]
+fn the_machine_limits_dialog_shows_the_owners_ranges_and_accepts_only_values_within_them() {
+    capacity_cases("dialog");
+}
+
+/// A peer's card says "1/3 busy · 2 of 10 queued" and when its queue is full; an older peer's
+/// keeps "2 queued"; a grant's scope decides its availability menu and Machine limits….
+#[test]
+fn a_peer_card_says_how_much_of_its_queue_waits_and_shows_what_its_grant_covers() {
+    capacity_cases("card");
+}
+
+/// The Allowlist dialog's two toggles say what a control grant covers (availability, limits
+/// or both) and send it; an existing grant has both.
+#[test]
+fn the_allowlist_dialog_scopes_a_control_grant_to_availability_or_limits() {
+    capacity_cases("grant");
+}
+
 #[test]
 fn the_allowlist_dialog_only_offers_peer_permissions_in_change_mode() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

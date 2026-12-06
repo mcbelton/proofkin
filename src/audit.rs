@@ -385,6 +385,59 @@ impl MergeHoldRecord {
     }
 }
 
+/// That this agent's limits changed, who changed them and how: its owner, or a controlling
+/// boss within its owner's ranges.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LimitsRecord {
+    pub ts_ms: u64,
+    /// The profile name of its owner, or the boss's name.
+    pub limits_by: String,
+    /// The boss, when one changed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<iroh::EndpointId>,
+    /// The limits set, those left out unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::ResourceLimits::is_empty"
+    )]
+    pub limits: crate::protocol::ResourceLimits,
+    /// The owner's ranges for a controlling boss set.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::LimitRanges::is_empty"
+    )]
+    pub ranges: crate::protocol::LimitRanges,
+    /// Whether it first went back: a boss to its owner's values, an owner to the defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
+}
+
+impl LimitsRecord {
+    /// In words: "boss set this agent's limits: tasks at once 3", "boss reset this agent's
+    /// limits to its owner's values".
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.reset {
+            parts.push(if self.requester.is_some() {
+                "back to its owner's values".to_owned()
+            } else {
+                "back to the defaults".to_owned()
+            });
+        }
+        if !self.limits.is_empty() {
+            parts.push(self.limits.changed().join(", "));
+        }
+        if !self.ranges.is_empty() {
+            parts.push(self.ranges.summary());
+        }
+        format!(
+            "{} set this agent's limits: {}",
+            self.limits_by,
+            parts.join("; ")
+        )
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AuditRecord {
@@ -393,6 +446,7 @@ pub enum AuditRecord {
     Control(ControlRecord),
     StandIn(StandInRecord),
     MergeHold(MergeHoldRecord),
+    Limits(LimitsRecord),
 }
 
 impl AuditLog {
@@ -443,6 +497,14 @@ impl AuditLog {
             status,
             origin,
         });
+    }
+
+    /// Notes who changed this agent's limits and how (see [`LimitsRecord`]).
+    pub fn record_limits(&self, mut record: LimitsRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
     }
 
     /// Notes that the stand-in decided a question, and the kind of decision: nothing else

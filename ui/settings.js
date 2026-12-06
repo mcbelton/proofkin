@@ -42,6 +42,12 @@ const SETTINGS = [
     value: ({ keepAwake }) => keepAwake && (SETTINGS_KEEP_AWAKE[keepAwake.mode] ?? keepAwake.mode),
   },
   {
+    id: "limits", section: "agent", name: "Limits",
+    what: "The peers' tasks this agent runs at once and lets wait, the floors and ceiling under which work waits on this machine, and how far a boss you let control this agent may change them.",
+    words: "tasks slots queue memory disk processor cpu floor ceiling range boss control capacity",
+    value: ({ limits }) => agentLimitsValue(limits),
+  },
+  {
     id: "install-releases", section: "agent", name: "Install new releases",
     what: "Checks GitHub for newer Proofkin releases, then installs one and restarts only when this agent is idle. Off by default.",
     words: "upgrade update version restart",
@@ -273,6 +279,7 @@ function settingsSnapshot() {
     trusted: read(() => state.trusted),
     squads: read(() => state.squads),
     keepAwake: read(() => keepAwake),
+    limits: read(() => agentLimits),
     installReleases: read(() => installReleasesSetting.enabled()),
     upgradePeers: read(() => upgradePeersSetting.enabled()),
     autoResume: read(() => autoResumeEnabled),

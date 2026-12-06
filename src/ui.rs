@@ -595,6 +595,8 @@ struct PeerListing {
     ignored: HashSet<String>,
     upgrade_grants: HashSet<iroh::EndpointId>,
     control_grants: HashSet<iroh::EndpointId>,
+    /// What each control grant covers, for those that don't cover everything.
+    control_scopes: HashMap<iroh::EndpointId, crate::protocol::ControlScope>,
 }
 
 impl PeerListing {
@@ -882,6 +884,12 @@ impl Shared {
                 .filter(|p| p.can_control)
                 .map(|p| p.id)
                 .collect(),
+            control_scopes: saved
+                .peers
+                .iter()
+                .map(|p| (p.id, saved.control_scope(&p.id)))
+                .filter(|(_, scope)| !scope.is_all())
+                .collect(),
         }
     }
 
@@ -927,6 +935,8 @@ impl Shared {
                     "load": p.load,
                     "paused": p.paused,
                     "can_control": p.can_control,
+                    // What its control grant covers: its availability, its limits or both.
+                    "control_scope": p.control_scope,
                     "availability": p.availability,
                     "machine": p.machine,
                     "mine": self.agent.pending_to(p.id),
@@ -955,6 +965,11 @@ impl Shared {
                     "paused": t.paused,
                     "can_upgrade": listing.upgrade_grants.contains(&t.id),
                     "can_control": listing.control_grants.contains(&t.id),
+                    "control_scope": listing
+                        .control_scopes
+                        .get(&t.id)
+                        .copied()
+                        .unwrap_or_default(),
                     "connected": peers.iter().any(|p| p.id == t.id),
                 })
             })
@@ -1849,6 +1864,10 @@ async fn start_inner(
                     pump.system(if warn { "warn" } else { "info" }, text);
                     pump.broadcast_me();
                     pump.broadcast_peers();
+                    // A boss may have changed this agent's limits: This agent › Limits and
+                    // the audit log show it.
+                    pump.send(json!({ "type": "limits" }));
+                    pump.send(json!({ "type": "audit" }));
                     if pump.info.workers.is_some() {
                         pump.send(json!({ "type": "workers" }));
                     }
@@ -2013,6 +2032,8 @@ async fn start_inner(
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
         .route("/api/peers/{id}/limits", post(request_peer_limits))
+        .route("/api/limits", get(get_own_limits).post(change_own_limits))
+        .route("/api/limits/reset-boss", post(reset_boss_limits))
         .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan_route))
         .route(
@@ -4381,7 +4402,33 @@ struct LimitsBody {
     #[serde(default)]
     machine_tasks: Option<u32>,
     #[serde(default)]
+    tasks: Option<u32>,
+    #[serde(default)]
+    queue: Option<u32>,
+    #[serde(default)]
     reset: bool,
+}
+
+impl LimitsBody {
+    /// The limits it sets, sizes read as `proofkin agent limits` reads them.
+    fn change(&self) -> Result<crate::protocol::ResourceLimits, ApiError> {
+        Ok(crate::protocol::ResourceLimits {
+            memory_floor: parse_size_field("memory floor", self.memory_floor.as_deref())?,
+            disk_floor: parse_size_field("disk floor", self.disk_floor.as_deref())?,
+            cpu_ceiling: self.cpu_ceiling,
+            machine_tasks: self.machine_tasks,
+            tasks: self.tasks,
+            queue: self.queue,
+        })
+    }
+}
+
+/// A size such as "4GiB" from a form's field, saying which field it can't read.
+fn parse_size_field(what: &str, text: Option<&str>) -> Result<Option<u64>, ApiError> {
+    text.map(|text| {
+        crate::resources::parse_size(text).map_err(|why| bad_request(format!("{what}: {why}")))
+    })
+    .transpose()
 }
 
 /// Asks a peer that lets this agent control it to set its machine limits, sizes read as
@@ -4395,23 +4442,144 @@ async fn request_peer_limits(
     if s.agent.trusted().get(&peer).is_none() {
         return Err(bad_request("that peer is not on the allowlist"));
     }
-    let size = |what: &str, text: Option<String>| -> Result<Option<u64>, ApiError> {
-        text.map(|text| {
-            crate::resources::parse_size(&text).map_err(|why| bad_request(format!("{what}: {why}")))
-        })
-        .transpose()
-    };
-    let change = crate::protocol::ResourceLimits {
-        memory_floor: size("memory floor", body.memory_floor)?,
-        disk_floor: size("disk floor", body.disk_floor)?,
-        cpu_ceiling: body.cpu_ceiling,
-        machine_tasks: body.machine_tasks,
-    };
+    let change = body.change()?;
     s.agent
         .request_peer_limits(&id, change, body.reset)
         .await
         .map(Json)
         .map_err(bad_request)
+}
+
+/// This agent's own limits as This agent › Limits shows them: the owner's, the ranges a
+/// controlling boss may set them within, and a boss's changes in effect.
+fn own_limits_json(s: &AppState) -> Result<Value, ApiError> {
+    let config = s.info.profile.reload().map_err(internal)?.config;
+    let effective = config.effective_limits();
+    let resources = s.agent.machine_resources();
+    let bounds = s
+        .agent
+        .limit_bounds(&config.limits, &config.limit_ranges, resources.as_ref());
+    let boss = config.boss_limits.as_ref().map(|boss| {
+        json!({
+            "name": boss.name,
+            "limits": boss.limits,
+            "described": bounds.describe(&boss.limits),
+        })
+    });
+    Ok(json!({
+        "limits": config.limits,
+        "ranges": config.limit_ranges,
+        "effective": effective,
+        "summary": effective.summary(),
+        "ranges_summary": config.limit_ranges.summary(),
+        "bounds": bounds,
+        "boss": boss,
+    }))
+}
+
+async fn get_own_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    own_limits_json(&s).map(Json)
+}
+
+/// The owner's change to this agent's limits and the ranges for a controlling boss
+/// (`proofkin agent limits`); it replaces a boss's changes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnLimitsBody {
+    #[serde(default)]
+    limits: Option<LimitsBody>,
+    #[serde(default)]
+    tasks_max: Option<u32>,
+    #[serde(default)]
+    queue_max: Option<u32>,
+    #[serde(default)]
+    machine_tasks_max: Option<u32>,
+    #[serde(default)]
+    cpu_ceiling_max: Option<u32>,
+    #[serde(default)]
+    memory_floor_min: Option<String>,
+    #[serde(default)]
+    disk_floor_min: Option<String>,
+    /// Clears the ranges first, so a boss may only lower the load.
+    #[serde(default)]
+    reset_ranges: bool,
+}
+
+async fn change_own_limits(
+    State(s): State<AppState>,
+    Json(body): Json<OwnLimitsBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ranges = crate::protocol::LimitRanges {
+        tasks_max: body.tasks_max,
+        queue_max: body.queue_max,
+        machine_tasks_max: body.machine_tasks_max,
+        cpu_ceiling_max: body.cpu_ceiling_max,
+        memory_floor_min: parse_size_field(
+            "lowest memory floor",
+            body.memory_floor_min.as_deref(),
+        )?,
+        disk_floor_min: parse_size_field("lowest disk floor", body.disk_floor_min.as_deref())?,
+    };
+    ranges.validate().map_err(bad_request)?;
+    let (change, reset) = match &body.limits {
+        Some(limits) => (limits.change()?, limits.reset),
+        None => (crate::protocol::ResourceLimits::default(), false),
+    };
+    change.validate().map_err(bad_request)?;
+    let profile = &s.info.profile;
+    if !change.is_empty() || reset {
+        profile.update_limits(&change, reset).map_err(internal)?;
+    }
+    if !ranges.is_empty() || body.reset_ranges {
+        profile
+            .update_limit_ranges(&ranges, body.reset_ranges)
+            .map_err(internal)?;
+    }
+    if !change.is_empty() || reset || !ranges.is_empty() || body.reset_ranges {
+        crate::audit::AuditLog::new(profile.audit_path()).record_limits(
+            crate::audit::LimitsRecord {
+                ts_ms: 0,
+                limits_by: profile.name.clone(),
+                requester: None,
+                limits: change,
+                ranges,
+                reset,
+            },
+        );
+    }
+    own_limits_json(&s).map(Json)
+}
+
+/// Undoes a controlling boss's changes to this agent's limits: the owner's own are in
+/// effect again.
+async fn reset_boss_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = &s.info.profile;
+    let boss = profile
+        .reload()
+        .map_err(internal)?
+        .config
+        .boss_limits
+        .map(|boss| boss.name);
+    if profile.reset_boss_limits().map_err(internal)? {
+        crate::audit::AuditLog::new(profile.audit_path()).record_limits(
+            crate::audit::LimitsRecord {
+                ts_ms: 0,
+                limits_by: profile.name.clone(),
+                requester: None,
+                limits: Default::default(),
+                ranges: Default::default(),
+                reset: true,
+            },
+        );
+        s.system(
+            "info",
+            format!(
+                "Undid {}'s changes to this agent's limits: your own are in effect",
+                boss.as_deref().unwrap_or("the boss")
+            ),
+        );
+    }
+    own_limits_json(&s).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -8861,6 +9029,21 @@ async fn audit(
             )
         })?;
     entries.reverse();
+    // Who changed this agent's limits reads as the CLI's `proofkin audit` says it.
+    let entries: Vec<Value> = entries
+        .into_iter()
+        .map(|record| {
+            let text = match &record {
+                crate::audit::AuditRecord::Limits(limits) => Some(limits.describe()),
+                _ => None,
+            };
+            let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);
+            if let (Some(text), Some(object)) = (text, value.as_object_mut()) {
+                object.insert("limits_text".into(), text.into());
+            }
+            value
+        })
+        .collect();
     Ok(Json(json!({ "enabled": true, "entries": entries })))
 }
 
@@ -9096,6 +9279,8 @@ struct PeerGrantBody {
     /// Omitted settings keep their saved values.
     can_upgrade: Option<bool>,
     can_control: Option<bool>,
+    /// What its control grant covers; absent keeps what is set.
+    control_scope: Option<crate::protocol::ControlScope>,
     /// The peer's Microsoft 365 grant; absent keeps the one set, null removes it.
     #[serde(default, deserialize_with = "nullable")]
     m365: Option<Option<M365Body>>,
@@ -9112,11 +9297,29 @@ async fn change_peer(
     Json(body): Json<PeerGrantBody>,
 ) -> Result<Json<Value>, ApiError> {
     let shares = granted_shares(&s, body.delegate, body.shares)?;
+    if body
+        .control_scope
+        .is_some_and(|scope| !scope.availability && !scope.limits)
+        && body.can_control == Some(true)
+    {
+        return Err(bad_request(
+            "choose what control covers: its availability, its limits or both",
+        ));
+    }
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let peer = s
+    let (peer, scope) = s
         .edit_trust(
             |trust| {
+                if let Some(scope) = body.control_scope {
+                    let id = trust
+                        .peers
+                        .iter()
+                        .find(|peer| peer.id.to_string() == id)
+                        .ok_or(PeerNotAllowed)?
+                        .id;
+                    trust.set_control_scope(&id, scope);
+                }
                 let peer = trust
                     .peers
                     .iter_mut()
@@ -9144,9 +9347,11 @@ async fn change_peer(
                     Access::ReadOnly
                 };
                 peer.shares = shares;
-                Ok(peer.clone())
+                let peer = peer.clone();
+                let scope = trust.control_scope(&peer.id);
+                Ok((peer, scope))
             },
-            |agent, peer| agent.allow(peer.clone()),
+            |agent, (peer, _)| agent.allow(peer.clone()),
         )
         .map_err(trust_edit_error)?;
     if body.can_control == Some(true) {
@@ -9159,6 +9364,18 @@ async fn change_peer(
     }
     let name = peer.name.clone();
     let mut words = grant_words(&peer);
+    if peer.can_control && !scope.is_all() {
+        let control = words
+            .iter_mut()
+            .find(|word| word.as_str() == "may set this agent's availability");
+        if let Some(word) = control {
+            *word = if scope.limits && !scope.availability {
+                "may change this agent's limits within your ranges".to_owned()
+            } else {
+                "may set this agent's availability, not its limits".to_owned()
+            };
+        }
+    }
     if !peer.can_delegate {
         let tasks = if peer.can_upgrade || peer.can_control {
             "may not delegate tasks"

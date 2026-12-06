@@ -3,7 +3,7 @@
 //! keys that are not on the profile's allowlist are dropped, and only peers marked
 //! `can_delegate` may hand this agent LLM tasks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
@@ -14,6 +14,7 @@ use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::Access;
+use crate::protocol::ControlScope;
 use crate::workiq::content::Audience;
 
 pub const DEFAULT_TASKS_PER_HOUR: u32 = 20;
@@ -190,6 +191,11 @@ pub struct TrustStore {
     /// Keys this profile refuses without a notice.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ignored: BTreeSet<EndpointId>,
+    /// What a peer's control grant covers, by its endpoint ID, when not everything
+    /// (`proofkin peers control boss on --availability`). A grant without an entry covers
+    /// availability and limits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub control_scopes: BTreeMap<String, ControlScope>,
 }
 
 impl TrustStore {
@@ -223,6 +229,23 @@ impl TrustStore {
 
     pub fn get(&self, id: &EndpointId) -> Option<&TrustedPeer> {
         self.peers.iter().find(|p| &p.id == id)
+    }
+
+    /// What `id`'s control grant covers, if it may control this agent at all.
+    pub fn control_scope(&self, id: &EndpointId) -> ControlScope {
+        self.control_scopes
+            .get(&id.to_string())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Makes `id`'s control grant cover `scope`.
+    pub fn set_control_scope(&mut self, id: &EndpointId, scope: ControlScope) {
+        if scope.is_all() {
+            self.control_scopes.remove(&id.to_string());
+        } else {
+            self.control_scopes.insert(id.to_string(), scope);
+        }
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<&TrustedPeer> {
@@ -282,6 +305,7 @@ impl TrustStore {
     /// Refuses a key without notices, taking back any allowlist entry for that key.
     pub fn ignore(&mut self, id: EndpointId) {
         self.peers.retain(|p| p.id != id);
+        self.control_scopes.remove(&id.to_string());
         self.ignored.insert(id);
     }
 
@@ -289,8 +313,17 @@ impl TrustStore {
     pub fn remove(&mut self, name_or_id: &str) -> bool {
         let id = EndpointId::from_str(name_or_id).ok();
         let before = self.peers.len();
-        self.peers
-            .retain(|p| p.name != name_or_id && Some(p.id) != id);
+        let mut removed = Vec::new();
+        self.peers.retain(|p| {
+            let keep = p.name != name_or_id && Some(p.id) != id;
+            if !keep {
+                removed.push(p.id.to_string());
+            }
+            keep
+        });
+        for id in removed {
+            self.control_scopes.remove(&id);
+        }
         self.peers.len() != before
     }
 }

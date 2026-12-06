@@ -145,6 +145,10 @@ pub enum Message {
         /// Shared by the agents using this Proofkin home. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<MachineInfo>,
+        /// The most tasks that may wait for one of its slots; past it, tasks are refused.
+        /// Older agents omit it (and queue without a limit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_limit: Option<u32>,
     },
     /// Asks a team member to approve a plan step; answered with `TaskResult`
     /// (`ok` = approved) and withdrawn with `TaskCancel`.
@@ -242,12 +246,16 @@ pub enum Message {
     },
     ControlPermission {
         allowed: bool,
+        /// What the grant covers; older agents omit it, and so does a grant of both.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<ControlScope>,
     },
     ControlAvailability {
         availability: PeerAvailability,
     },
     /// Asks a peer that lets the sender control it to change its resource limits: the
-    /// limits set here replace its own, the rest stay; `reset` first clears them all.
+    /// limits set here replace its own, the rest stay; `reset` first clears them all (back
+    /// to its owner's). The peer keeps them within the ranges its owner allows.
     LimitsRequest {
         request_id: u64,
         #[serde(default)]
@@ -400,6 +408,56 @@ pub struct MachineInfo {
     /// are the defaults.
     #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
     pub limits: ResourceLimits,
+    /// Its owner's own limits and how far a controlling boss may set each. Older agents
+    /// send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerLimits>,
+}
+
+/// An agent's owner's limits, and how far a controlling boss may change them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerLimits {
+    /// The owner's own limits; those left out are the defaults.
+    #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
+    pub limits: ResourceLimits,
+    pub bounds: Bounds,
+    /// The boss whose changes are in effect, if one changed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_by: Option<String>,
+}
+
+/// What a peer's control grant covers (`proofkin peers control boss on --availability`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlScope {
+    /// It may set this agent's availability: online, paused or offline.
+    pub availability: bool,
+    /// It may change this agent's limits, within the ranges its owner allows.
+    pub limits: bool,
+}
+
+impl Default for ControlScope {
+    fn default() -> Self {
+        Self {
+            availability: true,
+            limits: true,
+        }
+    }
+}
+
+impl ControlScope {
+    pub fn is_all(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// "availability and limits", "availability only" or "limits only".
+    pub fn describe(&self) -> &'static str {
+        match (self.availability, self.limits) {
+            (true, true) => "availability and limits",
+            (true, false) => "availability only",
+            (false, true) => "limits only",
+            (false, false) => "nothing",
+        }
+    }
 }
 
 /// Free and total space on a volume, in bytes.
@@ -453,6 +511,13 @@ pub struct ResourceLimits {
     /// Tasks the agents on this machine run at once, all together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_tasks: Option<u32>,
+    /// Peers' tasks this agent runs at once (default 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<u32>,
+    /// Peers' tasks that may wait for one of this agent's slots (default 10); past it,
+    /// tasks are refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<u32>,
 }
 
 impl ResourceLimits {
@@ -467,7 +532,45 @@ impl ResourceLimits {
             disk_floor: change.disk_floor.or(self.disk_floor),
             cpu_ceiling: change.cpu_ceiling.or(self.cpu_ceiling),
             machine_tasks: change.machine_tasks.or(self.machine_tasks),
+            tasks: change.tasks.or(self.tasks),
+            queue: change.queue.or(self.queue),
         }
+    }
+
+    /// The limits set here, in words: "tasks at once 3", "queue 5".
+    pub fn changed(&self) -> Vec<String> {
+        use crate::resources::gib;
+        let mut set = Vec::new();
+        if let Some(n) = self.tasks {
+            set.push(format!("tasks at once {n}"));
+        }
+        if let Some(n) = self.queue {
+            set.push(format!("queue {n}"));
+        }
+        if let Some(n) = self.machine_tasks {
+            set.push(format!("tasks on this machine {n}"));
+        }
+        if let Some(n) = self.cpu_ceiling {
+            set.push(format!("processor ceiling {n}%"));
+        }
+        if let Some(n) = self.memory_floor {
+            set.push(format!("memory floor {}", gib(n)));
+        }
+        if let Some(n) = self.disk_floor {
+            set.push(format!("disk floor {}", gib(n)));
+        }
+        set
+    }
+
+    /// The tasks this agent runs at once.
+    pub fn task_slots(&self) -> u32 {
+        self.tasks
+            .unwrap_or(crate::agent::MAX_CONCURRENT_TASKS as u32)
+    }
+
+    /// The tasks that may wait for one of its slots.
+    pub fn queue_limit(&self) -> u32 {
+        self.queue.unwrap_or(crate::agent::TASK_QUEUE as u32)
     }
 
     /// Refuses a processor ceiling outside 1 to 100 percent and a budget of no tasks.
@@ -481,12 +584,15 @@ impl ResourceLimits {
         if self.machine_tasks == Some(0) {
             anyhow::bail!("the machine's task budget must be at least 1");
         }
+        if self.tasks == Some(0) {
+            anyhow::bail!("the tasks this agent runs at once must be at least 1");
+        }
         Ok(())
     }
 
     /// In words, with the defaults of those left out: "memory floor: 4 GiB; disk floor:
     /// the larger of 10% and 10 GiB; processor ceiling: 90%; tasks on this machine: the
-    /// agents' slots".
+    /// agents' slots; tasks at once: 2; queue: 10".
     pub fn summary(&self) -> String {
         use crate::resources::gib;
         let memory = self
@@ -505,8 +611,244 @@ impl ResourceLimits {
             |budget| budget.to_string(),
         );
         format!(
-            "memory floor: {memory}; disk floor: {disk}; processor ceiling: {ceiling}%; tasks on this machine: {tasks}"
+            "memory floor: {memory}; disk floor: {disk}; processor ceiling: {ceiling}%; tasks on this machine: {tasks}; tasks at once: {}; queue: {}",
+            self.task_slots(),
+            self.queue_limit()
         )
+    }
+}
+
+/// How far an agent's owner lets a controlling boss go with each limit
+/// (`proofkin agent limits --tasks-max 4`). One left out lets a boss only lower the load:
+/// fewer tasks, a shorter queue, higher floors or a lower ceiling than the owner's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitRanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_tasks_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ceiling_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_floor_min: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_floor_min: Option<u64>,
+}
+
+impl LimitRanges {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// These ranges with those set in `change` replacing them.
+    pub fn with(&self, change: &Self) -> Self {
+        Self {
+            tasks_max: change.tasks_max.or(self.tasks_max),
+            queue_max: change.queue_max.or(self.queue_max),
+            machine_tasks_max: change.machine_tasks_max.or(self.machine_tasks_max),
+            cpu_ceiling_max: change.cpu_ceiling_max.or(self.cpu_ceiling_max),
+            memory_floor_min: change.memory_floor_min.or(self.memory_floor_min),
+            disk_floor_min: change.disk_floor_min.or(self.disk_floor_min),
+        }
+    }
+
+    /// Refuses a maximum of no tasks and a ceiling outside 1 to 100 percent.
+    pub fn validate(&self) -> Result<()> {
+        if self.tasks_max == Some(0) {
+            anyhow::bail!("the most tasks at once a boss may set must be at least 1");
+        }
+        if self.machine_tasks_max == Some(0) {
+            anyhow::bail!("the most tasks on this machine a boss may set must be at least 1");
+        }
+        if let Some(ceiling) = self.cpu_ceiling_max {
+            anyhow::ensure!(
+                (1..=100).contains(&ceiling),
+                "the highest processor ceiling a boss may set must be a percentage from 1 to 100, not {ceiling}"
+            );
+        }
+        Ok(())
+    }
+
+    /// In words: "a controlling boss may set tasks at once up to 4 and queue up to 30, and
+    /// only lower the rest".
+    pub fn summary(&self) -> String {
+        use crate::resources::gib;
+        let mut set = Vec::new();
+        let mut push = |name: &str, value: Option<String>| {
+            if let Some(value) = value {
+                set.push(format!("{name} {value}"));
+            }
+        };
+        push("tasks at once up to", self.tasks_max.map(|n| n.to_string()));
+        push("queue up to", self.queue_max.map(|n| n.to_string()));
+        push(
+            "tasks on this machine up to",
+            self.machine_tasks_max.map(|n| n.to_string()),
+        );
+        push(
+            "processor ceiling up to",
+            self.cpu_ceiling_max.map(|n| format!("{n}%")),
+        );
+        push("memory floor down to", self.memory_floor_min.map(gib));
+        push("disk floor down to", self.disk_floor_min.map(gib));
+        if set.is_empty() {
+            return "a controlling boss may only lower the load".to_owned();
+        }
+        let rest = if set.len() == 6 {
+            ""
+        } else {
+            ", and only lower the rest"
+        };
+        format!("a controlling boss may set {}{rest}", set.join(", "))
+    }
+}
+
+/// How far a controlling boss may set each of an agent's limits: its owner's range, or
+/// without one the owner's own value (or default), so the boss only lowers the load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub tasks_max: u32,
+    pub queue_max: u32,
+    /// None: no budget bounds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_tasks_max: Option<u32>,
+    pub cpu_ceiling_max: u32,
+    pub memory_floor_min: u64,
+    pub disk_floor_min: u64,
+}
+
+impl Bounds {
+    /// The bounds the owner's `limits` and `ranges` set, the default floors read from the
+    /// machine's `resources` when it reports them; `env_budget` is the machine's task
+    /// budget from the environment.
+    pub fn new(
+        owner: &ResourceLimits,
+        ranges: &LimitRanges,
+        resources: Option<&MachineResources>,
+        env_budget: Option<u32>,
+    ) -> Self {
+        let memory = resources.and_then(|r| r.memory_total).map_or_else(
+            || owner.memory_floor.unwrap_or(crate::resources::MEMORY_FLOOR),
+            |total| crate::resources::memory_floor(total, owner),
+        );
+        let disk = resources
+            .into_iter()
+            .flat_map(|r| r.home_disk.iter().chain(&r.worktree_disks))
+            .map(|volume| crate::resources::disk_floor(volume.total, owner))
+            .max()
+            .unwrap_or_else(|| owner.disk_floor.unwrap_or(crate::resources::DISK_FLOOR));
+        Self {
+            tasks_max: ranges.tasks_max.unwrap_or(owner.task_slots()),
+            queue_max: ranges.queue_max.unwrap_or(owner.queue_limit()),
+            machine_tasks_max: ranges
+                .machine_tasks_max
+                .or(owner.machine_tasks)
+                .or(env_budget),
+            cpu_ceiling_max: ranges
+                .cpu_ceiling_max
+                .unwrap_or(owner.cpu_ceiling.unwrap_or(crate::resources::CPU_CEILING)),
+            memory_floor_min: ranges.memory_floor_min.unwrap_or(memory),
+            disk_floor_min: ranges.disk_floor_min.unwrap_or(disk),
+        }
+    }
+
+    /// Refuses a boss's `limits` past these bounds, naming each one: "tasks: 6 is over this
+    /// agent's maximum of 4".
+    pub fn check(&self, limits: &ResourceLimits) -> Result<()> {
+        use crate::resources::gib;
+        let mut over = Vec::new();
+        let mut most = |name: &str, value: Option<u32>, max: Option<u32>, unit: &str| {
+            if let (Some(value), Some(max)) = (value, max)
+                && value > max
+            {
+                over.push(format!(
+                    "{name}: {value}{unit} is over this agent's maximum of {max}{unit}"
+                ));
+            }
+        };
+        most("tasks", limits.tasks, Some(self.tasks_max), "");
+        most("queue", limits.queue, Some(self.queue_max), "");
+        most(
+            "machine tasks",
+            limits.machine_tasks,
+            self.machine_tasks_max,
+            "",
+        );
+        most(
+            "processor ceiling",
+            limits.cpu_ceiling,
+            Some(self.cpu_ceiling_max),
+            "%",
+        );
+        let mut least = |name: &str, value: Option<u64>, min: u64| {
+            if let Some(value) = value
+                && value < min
+            {
+                over.push(format!(
+                    "{name}: {} is under this agent's minimum of {}",
+                    gib(value),
+                    gib(min)
+                ));
+            }
+        };
+        least("memory floor", limits.memory_floor, self.memory_floor_min);
+        least("disk floor", limits.disk_floor, self.disk_floor_min);
+        if over.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("{}", over.join("; "))
+        }
+    }
+
+    /// Each limit a boss set in `limits`, with the range it is within: "tasks at once: 3
+    /// (within your range 1 to 4)".
+    pub fn describe(&self, limits: &ResourceLimits) -> Vec<String> {
+        use crate::resources::gib;
+        let mut set = Vec::new();
+        if let Some(n) = limits.tasks {
+            set.push(format!(
+                "tasks at once: {n} (within your range 1 to {})",
+                self.tasks_max
+            ));
+        }
+        if let Some(n) = limits.queue {
+            set.push(format!(
+                "queue: {n} (within your range 0 to {})",
+                self.queue_max
+            ));
+        }
+        if let Some(n) = limits.machine_tasks {
+            let range = self
+                .machine_tasks_max
+                .map_or_else(|| "1 or more".to_owned(), |max| format!("1 to {max}"));
+            set.push(format!(
+                "tasks on this machine: {n} (within your range {range})"
+            ));
+        }
+        if let Some(n) = limits.cpu_ceiling {
+            set.push(format!(
+                "processor ceiling: {n}% (within your range 1% to {}%)",
+                self.cpu_ceiling_max
+            ));
+        }
+        if let Some(n) = limits.memory_floor {
+            set.push(format!(
+                "memory floor: {} (within your range {} or more)",
+                gib(n),
+                gib(self.memory_floor_min)
+            ));
+        }
+        if let Some(n) = limits.disk_floor {
+            set.push(format!(
+                "disk floor: {} (within your range {} or more)",
+                gib(n),
+                gib(self.disk_floor_min)
+            ));
+        }
+        set
     }
 }
 
@@ -1094,6 +1436,89 @@ pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Message)
 mod tests {
     use super::*;
 
+    /// Issue #1107: without a range, a boss may only lower the load from the owner's values
+    /// (fewer tasks, a shorter queue, a lower ceiling, higher floors); the owner's ranges let
+    /// it go further, as far as they say. A refusal names each range passed.
+    #[test]
+    fn a_bosss_limits_are_bounded_by_the_owners_ranges_or_else_may_only_lower_the_load() {
+        let owner = ResourceLimits {
+            tasks: Some(3),
+            cpu_ceiling: Some(80),
+            ..ResourceLimits::default()
+        };
+        let only_lower = Bounds::new(&owner, &LimitRanges::default(), None, None);
+        assert_eq!(
+            only_lower,
+            Bounds {
+                tasks_max: 3,
+                queue_max: 10,
+                machine_tasks_max: None,
+                cpu_ceiling_max: 80,
+                memory_floor_min: 2 << 30,
+                disk_floor_min: 10 << 30,
+            }
+        );
+        let lower = ResourceLimits {
+            tasks: Some(1),
+            queue: Some(0),
+            cpu_ceiling: Some(50),
+            memory_floor: Some(8 << 30),
+            disk_floor: Some(10 << 30),
+            machine_tasks: Some(9),
+        };
+        only_lower.check(&lower).unwrap();
+        let more = ResourceLimits {
+            tasks: Some(4),
+            cpu_ceiling: Some(81),
+            memory_floor: Some(1 << 30),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            only_lower.check(&more).unwrap_err().to_string(),
+            "tasks: 4 is over this agent's maximum of 3; processor ceiling: 81% is over this agent's maximum of 80%; memory floor: 1 GiB is under this agent's minimum of 2 GiB"
+        );
+        assert_eq!(
+            LimitRanges::default().summary(),
+            "a controlling boss may only lower the load"
+        );
+
+        let ranges = LimitRanges {
+            tasks_max: Some(4),
+            queue_max: Some(30),
+            machine_tasks_max: Some(6),
+            cpu_ceiling_max: Some(95),
+            memory_floor_min: Some(1 << 30),
+            disk_floor_min: Some(5 << 30),
+        };
+        let bounded = Bounds::new(&owner, &ranges, None, None);
+        bounded.check(&more).unwrap();
+        let past = ResourceLimits {
+            tasks: Some(6),
+            machine_tasks: Some(7),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            bounded.check(&past).unwrap_err().to_string(),
+            "tasks: 6 is over this agent's maximum of 4; machine tasks: 7 is over this agent's maximum of 6"
+        );
+        assert_eq!(
+            bounded.describe(&ResourceLimits {
+                tasks: Some(3),
+                ..ResourceLimits::default()
+            }),
+            ["tasks at once: 3 (within your range 1 to 4)"]
+        );
+        assert_eq!(
+            ranges.summary(),
+            "a controlling boss may set tasks at once up to 4, queue up to 30, tasks on this machine up to 6, processor ceiling up to 95%, memory floor down to 1 GiB, disk floor down to 5 GiB"
+        );
+        let none = ResourceLimits {
+            tasks: Some(0),
+            ..ResourceLimits::default()
+        };
+        assert!(none.validate().is_err());
+    }
+
     #[test]
     fn uses_tagged_json() {
         let msg = Message::Chat {
@@ -1192,6 +1617,7 @@ mod tests {
                 disk_floor: Some(20 * gib),
                 ..ResourceLimits::default()
             },
+            owner: None,
         };
         let json = serde_json::to_value(&machine).unwrap();
         assert_eq!(
@@ -1327,6 +1753,7 @@ mod tests {
             task_budget: None,
             check_slots: None,
             limits: ResourceLimits::default(),
+            owner: None,
         };
         assert_eq!(machine.under_floor(), None);
         // The worktrees' volume, 30% free, is scarcer than memory (37.5%) or processors (65%).
@@ -1477,6 +1904,7 @@ mod tests {
                 waiting: WaitCounts::default(),
                 paused: false,
                 machine: None,
+                queue_limit: None,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -1494,6 +1922,7 @@ mod tests {
             },
             paused: false,
             machine: None,
+            queue_limit: Some(10),
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(

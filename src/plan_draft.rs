@@ -939,6 +939,7 @@ mod tests {
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),

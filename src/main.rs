@@ -2063,16 +2063,21 @@ skills with them, and the step's folder must offer its MCP servers.")]
         profile: ProfileArg,
     },
     /// Show or set when this agent's tasks and checks wait for the machine: its memory and
-    /// disk floors, processor ceiling and the machine's task budget. A running agent
-    /// applies them within a second.
+    /// disk floors, processor ceiling, the machine's task budget, the tasks it runs at once
+    /// and the tasks that may wait for a slot; and how far a boss it grants control may
+    /// set each. A running agent applies them within a second.
     #[command(after_help = "\
 examples:
   proofkin agent limits --profile boss
   proofkin agent limits --memory-floor 4GiB --disk-floor 20GiB --cpu-ceiling 85 --machine-tasks 3 --profile boss
+  proofkin agent limits --tasks 3 --queue 10 --tasks-max 4 --queue-max 30 --profile worker
+  proofkin agent limits --reset-boss --profile worker
   proofkin agent limits --reset --profile boss")]
     Limits {
         #[command(flatten)]
         limits: LimitsArgs,
+        #[command(flatten)]
+        ranges: LimitRangeArgs,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3121,11 +3126,24 @@ agent's own --access.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Allow or refuse control requests from an allowlisted peer (default: off).
+    /// Allow or refuse control requests from an allowlisted peer (default: off). With
+    /// --availability or --limits, it covers only that; neither or both: everything.
+    #[command(after_help = "\
+examples:
+  proofkin peers control boss on --profile worker
+  proofkin peers control boss on --availability --profile worker
+  proofkin peers control boss on --limits --profile worker")]
     Control {
         peer: String,
         #[arg(value_enum)]
         setting: Switch,
+        /// Let it set this agent's availability: online, paused or offline.
+        #[arg(long)]
+        availability: bool,
+        /// Let it change this agent's limits, within your ranges (`proofkin agent limits
+        /// --tasks-max`).
+        #[arg(long)]
+        limits: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3501,6 +3519,13 @@ struct LimitsArgs {
     /// PROOFKIN_MACHINE_TASKS, else each agent's own task slots).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     machine_tasks: Option<u32>,
+    /// Run at most N of the peers' tasks at once on this agent (default: 2).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    tasks: Option<u32>,
+    /// Let at most N tasks wait for a slot; a task past a full queue is refused (default:
+    /// 10).
+    #[arg(long, value_name = "N")]
+    queue: Option<u32>,
     /// Go back to the defaults first, then apply the options given.
     #[arg(long)]
     reset: bool,
@@ -3513,6 +3538,51 @@ impl LimitsArgs {
             disk_floor: self.disk_floor,
             cpu_ceiling: self.cpu_ceiling,
             machine_tasks: self.machine_tasks,
+            tasks: self.tasks,
+            queue: self.queue,
+        }
+    }
+}
+
+/// How far a boss that this agent grants control may set each limit. Without one, it may
+/// only lower the load: fewer tasks, a shorter queue, higher floors, a lower ceiling.
+#[derive(ClapArgs)]
+struct LimitRangeArgs {
+    /// Let a controlling boss set up to N tasks at once.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    tasks_max: Option<u32>,
+    /// Let a controlling boss set a queue of up to N tasks.
+    #[arg(long, value_name = "N")]
+    queue_max: Option<u32>,
+    /// Let a controlling boss set the machine's task budget up to N.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    machine_tasks_max: Option<u32>,
+    /// Let a controlling boss set the processor ceiling up to PERCENT.
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=100))]
+    cpu_ceiling_max: Option<u32>,
+    /// Let a controlling boss set the memory floor down to SIZE, such as 2GiB.
+    #[arg(long, value_name = "SIZE", value_parser = proofkin::resources::parse_size)]
+    memory_floor_min: Option<u64>,
+    /// Let a controlling boss set the disk floor down to SIZE, such as 10GiB.
+    #[arg(long, value_name = "SIZE", value_parser = proofkin::resources::parse_size)]
+    disk_floor_min: Option<u64>,
+    /// Clear the ranges first, so a boss may only lower the load, then apply those given.
+    #[arg(long)]
+    reset_ranges: bool,
+    /// Undo a controlling boss's changes, so your own limits are in effect again.
+    #[arg(long)]
+    reset_boss: bool,
+}
+
+impl LimitRangeArgs {
+    fn change(&self) -> proofkin::protocol::LimitRanges {
+        proofkin::protocol::LimitRanges {
+            tasks_max: self.tasks_max,
+            queue_max: self.queue_max,
+            machine_tasks_max: self.machine_tasks_max,
+            cpu_ceiling_max: self.cpu_ceiling_max,
+            memory_floor_min: self.memory_floor_min,
+            disk_floor_min: self.disk_floor_min,
         }
     }
 }
@@ -3809,6 +3879,10 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
             }
             AuditRecord::MergeHold(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.text());
+                continue;
+            }
+            AuditRecord::Limits(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }
         };
@@ -6777,15 +6851,48 @@ fn run_agent_command(command: AgentCommand) -> Result<()> {
                 bail!("profile has no agent '{name}' of its own");
             }
         }
-        AgentCommand::Limits { limits, profile } => {
+        AgentCommand::Limits {
+            limits,
+            ranges,
+            profile,
+        } => {
             let profile = Profile::open(&profile.name)?;
             let change = limits.change();
-            let now = if change.is_empty() && !limits.reset {
-                profile.config.limits
-            } else {
-                profile.update_limits(&change, limits.reset)?
-            };
-            println!("profile '{}': {}", profile.name, now.summary());
+            let range_change = ranges.change();
+            let audit = proofkin::audit::AuditLog::new(profile.audit_path());
+            if !change.is_empty() || limits.reset {
+                profile.update_limits(&change, limits.reset)?;
+            }
+            if !range_change.is_empty() || ranges.reset_ranges {
+                profile.update_limit_ranges(&range_change, ranges.reset_ranges)?;
+            }
+            if ranges.reset_boss && profile.reset_boss_limits()? {
+                println!("Undid the controlling boss's changes: your own limits are in effect.");
+            }
+            if !change.is_empty() || limits.reset || !range_change.is_empty() {
+                audit.record_limits(proofkin::audit::LimitsRecord {
+                    ts_ms: 0,
+                    limits_by: profile.name.clone(),
+                    requester: None,
+                    limits: change,
+                    ranges: range_change,
+                    reset: limits.reset,
+                });
+            }
+            let config = profile.reload()?.config;
+            println!(
+                "profile '{}': {}",
+                profile.name,
+                config.effective_limits().summary()
+            );
+            println!("  {}", config.limit_ranges.summary());
+            if let Some(boss) = &config.boss_limits {
+                println!(
+                    "  set by {}: {}; undo with --reset-boss",
+                    boss.name,
+                    boss.limits.changed().join(", ")
+                );
+            }
         }
     }
     Ok(())
@@ -8453,7 +8560,16 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     format!("; factory agents {}", p.agents.join(","))
                 };
                 let upgrades = if p.can_upgrade { "on" } else { "off" };
-                let control = if p.can_control { "on" } else { "off" };
+                let scope = trust
+                    .control_scopes
+                    .get(&p.id.to_string())
+                    .copied()
+                    .unwrap_or_default();
+                let control = match (p.can_control, scope.is_all()) {
+                    (false, _) => "off".to_owned(),
+                    (true, true) => "on".to_owned(),
+                    (true, false) => format!("on ({})", scope.describe()),
+                };
                 let pause = match (p.paused, advertised.contains(&p.id)) {
                     (true, true) => "; paused by you and by its owner",
                     (true, false) => "; paused by you",
@@ -8479,10 +8595,20 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
         PeersCommand::Control {
             peer,
             setting,
+            availability,
+            limits,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
+            let scope = if availability || limits {
+                proofkin::protocol::ControlScope {
+                    availability,
+                    limits,
+                }
+            } else {
+                proofkin::protocol::ControlScope::default()
+            };
             let (name, _) = profile.update_trust(|trust| {
                 let entry = trust
                     .peers
@@ -8492,12 +8618,20 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                         format!("no allowlisted peer {peer} in profile '{}'", profile.name)
                     })?;
                 entry.can_control = enabled;
-                Ok(entry.name.clone())
+                let (id, name) = (entry.id, entry.name.clone());
+                trust.set_control_scope(&id, scope);
+                Ok(name)
             })?;
             if enabled {
                 profile.release_online_choice()?;
             }
-            let state = if enabled { "on" } else { "off" };
+            let state = if !enabled {
+                "off".to_owned()
+            } else if scope.is_all() {
+                "on".to_owned()
+            } else {
+                format!("on ({})", scope.describe())
+            };
             println!("profile '{}': control from {name} is {state}", profile.name);
         }
         PeersCommand::Upgrades {

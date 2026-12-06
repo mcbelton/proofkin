@@ -19,9 +19,9 @@ const SIZE_EVERY: Duration = Duration::from_secs(600);
 const MINUTE: Duration = Duration::from_secs(60);
 const GIB: u64 = 1 << 30;
 /// The least memory work starts with, unless a tenth of the memory is more.
-const MEMORY_FLOOR: u64 = 2 * GIB;
+pub(crate) const MEMORY_FLOOR: u64 = 2 * GIB;
 /// The least free space on a volume work starts with, unless a tenth of it is more.
-const DISK_FLOOR: u64 = 10 * GIB;
+pub(crate) const DISK_FLOOR: u64 = 10 * GIB;
 /// Checks don't start while the processors are busier than this, in percent over a minute.
 pub(crate) const CPU_CEILING: u32 = 90;
 /// `off` in this environment variable starts work without looking at the machine's resources.
@@ -407,6 +407,8 @@ static CHECK_LIMITS: Mutex<ResourceLimits> = Mutex::new(ResourceLimits {
     disk_floor: None,
     cpu_ceiling: None,
     machine_tasks: None,
+    tasks: None,
+    queue: None,
 });
 
 /// Makes this process's checks wait by `limits` (see [`check_limits`]).

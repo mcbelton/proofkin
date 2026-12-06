@@ -211,9 +211,18 @@ impl Agent {
     pub(super) fn refresh_pause(&self, profile: &Profile) -> Result<()> {
         let mut requester = self.inner.controls.transition.lock().unwrap();
         // Serialize the read and broadcast with other Load updates, including on connect.
-        let slots = self.inner.slots.lock().unwrap();
+        let mut slots = self.inner.slots.lock().unwrap();
         let config = profile.reload()?.config;
-        self.inner.apply_limits(config.limits);
+        let limits = config.effective_limits();
+        self.inner.apply_limits(limits);
+        if let Some(machine) = &self.inner.machine {
+            machine.set_owner(
+                config.limits,
+                config.limit_ranges,
+                config.boss_limits.as_ref().map(|boss| boss.name.clone()),
+            );
+        }
+        let resized = slots.set_limits(&limits);
         self.inner
             .work_off
             .store(config.work_off, Ordering::Relaxed);
@@ -238,6 +247,10 @@ impl Agent {
         }
         drop(peers);
         drop(slots);
+        if resized {
+            // More slots may start queued tasks; the peers' cards show the new numbers.
+            self.inner.update_slots(|_| {});
+        }
         if changed {
             if config.standby {
                 self.inner.entered_standby();

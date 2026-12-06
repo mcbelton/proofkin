@@ -549,26 +549,59 @@ own slots allow. A task past the budget waits next in line saying **waiting for 
 on this machine: 3 of 3 in use**, and starts when a task ends on any of the workers.
 
 **Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
-ceiling and task budget; options set them in its profile:
+ceiling, task budget, task slots and queue; options set them in its profile:
 
 ```sh
 proofkin agent limits --memory-floor 4GiB --disk-floor 20GiB --cpu-ceiling 85 --machine-tasks 3 --profile worker
+proofkin agent limits --tasks 3 --queue 20 --profile worker   # 3 peer tasks at once, 20 may wait
 proofkin agent limits --reset --profile worker   # back to the defaults
 ```
 
-Sizes take `MiB`, `GiB` and `TiB` (or `M`, `G`, `T`), and `MB`, `GB` and `TB` in powers of
-1000. A ceiling outside 1 to 100% or a budget of 0 is refused and changes nothing; options
-left out keep their value. A running agent applies the change within a second, to its tasks
-and to the checks it runs, and `--machine-tasks` takes the place of `PROOFKIN_MACHINE_TASKS`
-for that agent. From another agent, `proofkin peers limits worker --disk-floor 20GiB
---profile boss` asks a connected peer that grants it control (`proofkin peers control boss
-on`, on the peer) to change its limits, and with no options shows them. The peer keeps
-them in its own profile, says so in its feed and answers with what it applied; a peer
-that doesn't grant control refuses, and an older release doesn't answer. In the web UI, a
-peer that grants control has **Machine limits…** on its card under **Connected peers**:
-the dialog shows the limits the peer reports, and **Save limits** asks it to keep them as
-typed, each empty field back to its default. A wrong value is named on its field, and the
-peer's refusal shows in the dialog, keeping what was typed.
+`--tasks N` is how many of its peers' tasks the agent runs at once (default 2), and
+`--queue N` how many may wait for a slot (default 10). A task past a full queue is refused
+with the reason, for example **worker's queue is full: 10 of 10**. Sizes take `MiB`, `GiB`
+and `TiB` (or `M`, `G`, `T`), and `MB`, `GB` and `TB` in powers of 1000. A ceiling outside 1
+to 100%, a budget of 0 or 0 tasks at once is refused and changes nothing; options left out
+keep their value. A running agent applies the change within a second, to its tasks and to
+the checks it runs, and `--machine-tasks` takes the place of `PROOFKIN_MACHINE_TASKS` for
+that agent. In the web UI, **This agent > Limits** in Settings sets the same limits and the
+ranges below.
+
+**What a controlling boss may change.** The machine's owner owns its capacity. From
+another agent, `proofkin peers limits worker --disk-floor 20GiB --profile boss` asks a
+connected peer that grants it control of its limits (`proofkin peers control boss on`, on
+the peer) to change them, and with no options shows them. The boss may only go as far as
+the peer's owner allows. For each limit the owner may set a range:
+
+```sh
+proofkin agent limits --tasks-max 4 --queue-max 30 --machine-tasks-max 6 --cpu-ceiling-max 95 \
+  --memory-floor-min 2GiB --disk-floor-min 10GiB --profile worker
+proofkin agent limits --reset-ranges --profile worker   # the boss may only lower the load
+proofkin agent limits --reset-boss --profile worker     # undo the boss's changes
+```
+
+Without a range, a boss may only lower the load: fewer tasks, a shorter queue, higher
+floors or a lower ceiling than the owner's own value, never past it. The peer checks every
+request against its ranges, whatever the boss's dialog allowed, and refuses one past them
+naming the range, for example **tasks: 6 is over this agent's maximum of 4**. The peer
+keeps what it applied in its own profile, says so in its feed ("boss set this agent's
+limits: tasks at once: 3 (within your range 1 to 4)") and its audit log records who changed
+what, and answers with what it applied. A peer that doesn't grant control refuses, and an
+older release doesn't answer.
+
+The owner wins: any change the owner makes (`agent limits` or **This agent > Limits**)
+replaces the boss's. While a boss's change is in effect, **This agent > Limits** says
+**Set by boss: tasks at once: 3 (within your range 1 to 4)**, and **Reset to my values**
+undoes it.
+
+In the web UI, a peer that grants control of its limits has **Machine limits…** on its card
+under **Connected peers**. The dialog shows the limits the peer reports, each with the
+owner's value and how far this boss may set it ("1 to 4"), and **Save limits** asks the
+peer to keep them as typed, each empty field back to the owner's value. A value outside
+the range or otherwise wrong is named on its field before anything is sent, and the peer's
+refusal shows in the dialog, keeping what was typed. Peers on older releases report
+neither task slots, a queue nor ranges: their dialog shows only the other limits, as
+before.
 
 **Disk hygiene.** While free space on the volume of a worker's worktrees is under its disk
 floor, the worker removes the build caches (`<folder>/<peer>/.cache/N`) of its idle
@@ -828,6 +861,12 @@ On Linux, if the service should run before you sign in or after you sign out, ru
 In the peer's web UI, find the boss in **Allowlist**, choose **Change…**, turn on
 **Let boss set this agent's availability**, and save. Or run `proofkin peers control boss on`
 on the peer. Either way, no restart is needed. Your digital workers already let you do this.
+A grant covers availability and limits (**Let boss change this agent's limits, within your
+ranges**; see `proofkin agent limits`). To grant only one, turn off the other in the
+dialog, or run `proofkin peers control boss on --availability` (or `--limits`). A grant for
+availability only refuses limit changes, and the boss's card then offers no **Machine
+limits…**; one for limits only refuses availability changes. Grants made before keep both,
+bounded by the owner's ranges.
 While your request is still in effect, the boss shows
 **paused at your request** or **offline at your request**.
 If the peer's owner paused it instead, it says **paused by its owner**.
@@ -886,7 +925,7 @@ with `/ticket`.
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
-| `proofkin peers control <name> on\|off --profile P` | Let this peer set P's availability, or withdraw that permission (off by default) |
+| `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
 | `proofkin peers offline <name> [--now] --profile P` | Put a controlled peer on standby or stop a digital worker; finish accepted work first unless `--now` |
 | `proofkin peers online <name> --profile P` | Bring a controlled peer back from standby or pause, or start a digital worker |
@@ -2089,7 +2128,12 @@ light and dark themes and Windows high contrast.
 Every peer working for you says what it is doing, and the UI and CLI show it as it changes:
 
 - **Queued**: "waiting for a free slot on worker (2 tasks ahead)". A serving agent runs 2
-  tasks at a time and queues the rest.
+  tasks at a time and queues up to 10 more, unless its owner set others (`proofkin agent
+  limits --tasks N --queue N`).
+  A plan step pinned to a peer whose queue is full doesn't fail: it waits at the boss
+  ("waiting: worker's queue is full, 10 of 10") and goes when the queue has room. A squad
+  step never goes to a member whose queue is full ("on w2: w1 skipped: its queue is full,
+  10 of 10"), and waits at the boss while every member's is.
 - **Working**: "the model is working", "attempt 2 of 3: the model is working, told what
   failed (fmt)", "attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed",
   "attempt 2 of 3: the model is working, going on from where its last run stopped",
@@ -2138,7 +2182,9 @@ Each serving agent also tells its peers how busy it is (tasks running and queued
 many of those are yours). It separately counts tasks waiting on GitHub, for its owner to
 approve a pull request or team plan, or on its team. These waits leave task slots free:
 squads still use only running and queued work to pick the least busy member. The web UI
-shows both kinds of load on connected peers and squad members.
+shows both kinds of load on connected peers and squad members. The report also carries the
+peer's task slots and queue limit, so a card says "1/3 busy · 2 of 10 queued". Peers on
+older releases don't report a queue limit: their queue counts as unlimited, as before.
 
 Tasks carry where they come from, so a worker's activity and audit log say "boss delegated
 step build of run 20261121-… to this agent". Agents that connect over
@@ -4605,8 +4651,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   hexagons, squads rounded squares. The header and the browser tab show this agent's own,
   so tabs of a boss, its workers and a devbox are easy to tell apart.
 - **Connected peers** with the providers they serve and how busy they are ("idle",
-  "1/2 busy", "2/2 busy · 1 queued", or "waiting on GitHub"), live. Hover for the counts
-  and your running tasks' latest progress; other agents' work is shown only as counts.
+  "1/2 busy", "2/2 busy · 1 queued", "1/3 busy · 2 of 10 queued" for a peer that reports
+  its queue limit, or "waiting on GitHub"), live. Hover for the counts, how many may wait
+  and whether its queue is full, and your running tasks' latest progress; other agents'
+  work is shown only as counts.
   If an older peer reports no work but still has a task of yours, it says "waiting".
   A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
   no work left. Hover to see who paused it; **Squads** shows the same state on each member.
@@ -5139,7 +5187,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
   message box and the tasks. Its sections are **This agent** (name and identity, the ticket,
-  pause, keep awake, upgrades, automatic resume and delegation), **Peers and allowlist**
+  pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
   run**, the menu that was next to **Tasks**), **Models and
@@ -6598,8 +6646,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   the worker with your rights, outside the model's sandbox. Review every command before
   accepting. Use `--yes` only for an invite you've already reviewed.
 - An agent runs peer tasks **only** with `--serve`, only for the providers it enabled, only
-  from peers allowlisted with `--delegate`, within their hourly limit, and at most 2 at a
-  time (others queue).
+  from peers allowlisted with `--delegate`, within their hourly limit, and by default at
+  most 2 at a time with up to 10 waiting (`proofkin agent limits --tasks N --queue N`).
 - Peers' tasks run **only in folders you shared with that peer** (see
   [Shared folders](#shared-folders)), by default your profile's `.proofkin-data` folder, read-only.
   Your `--workspace` and every other folder stay private. A peer cannot choose a path or

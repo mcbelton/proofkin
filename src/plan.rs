@@ -3959,6 +3959,10 @@ fn choose_peer_with(
             if let Some(why) = other_refusal(peer) {
                 bail!("{why}");
             }
+            // Its queue is full: the step waits here until it has room, as it would refuse it.
+            if let Some(full) = peer.load.and_then(|load| load.queue_full_text(name)) {
+                return Err(PausedSquad(format!("waiting: {full}")).into());
+            }
             Ok(Choice {
                 peer: peer.clone(),
                 note: pull_request_version_warning(step, peer),
@@ -4036,6 +4040,21 @@ fn choose_peer_with(
                         .map(|(name, why)| format!("{name} skipped in '{share}': {why}")),
                 );
             }
+            // Never a member whose queue is full: it would refuse the task.
+            let full: Vec<String> = pool
+                .iter()
+                .filter_map(|p| p.load?.queue_full_text(&p.name))
+                .collect();
+            if !full.is_empty() {
+                skipped.extend(pool.iter().filter_map(|p| {
+                    let load = p.load.filter(crate::agent::PeerLoad::queue_full)?;
+                    Some(format!(
+                        "{} skipped: its queue is full, {} of {}",
+                        p.name, load.queued, load.queue_limit?
+                    ))
+                }));
+                pool.retain(|p| !p.load.is_some_and(|load| load.queue_full()));
+            }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
             let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
             let paused: Vec<_> = blocked.iter().map(PeerPaused::summary).collect();
@@ -4063,6 +4082,13 @@ fn choose_peer_with(
                     "waiting: work is kept off this machine ({} {} on it) and no member of #{name} elsewhere can run it; proofkin machine work on lets it run here",
                     kept_off.join(", "),
                     if kept_off.len() == 1 { "is" } else { "are" }
+                ))
+                .into());
+            }
+            if best.is_none() && !full.is_empty() {
+                return Err(PausedSquad(format!(
+                    "waiting: every member of #{name} that can run it has a full queue: {}",
+                    full.join("; ")
                 ))
                 .into());
             }
@@ -6111,6 +6137,15 @@ pub fn movable(result: &Result<Delivered>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The wait of a step `peer` refused for its full queue: "waiting: bob's queue is full, 10 of
+/// 10". It goes when the queue has room.
+fn queue_full_wait(peer: &str, output: &str) -> Option<String> {
+    let (queued, limit) = crate::agent::queue_full_in(output)?;
+    Some(format!(
+        "waiting: {peer}'s queue is full, {queued} of {limit}"
+    ))
 }
 
 enum StepMove<'a> {
@@ -8362,6 +8397,14 @@ pub(crate) async fn run_plan_reporting(
                     wait_for_peer(&id, &mut states, pause.waiting(), &mut on_update);
                     continue;
                 }
+                // Refused for a full queue: it waits here and goes when the queue has room.
+                let queue_full = result.as_ref().ok()
+                    .filter(|delivered| delivered.refused)
+                    .and_then(|delivered| queue_full_wait(&peer, &delivered.output));
+                if matches!(step.target, Target::Peer(_)) && let Some(text) = &queue_full {
+                    wait_for_peer(&id, &mut states, text.clone(), &mut on_update);
+                    continue;
+                }
                 // A pinned step its peer refused, or whose peer left, goes to its fallback.
                 if let (Some(fallback), Target::Peer(_)) = (&step.fallback, &step.target)
                     && let Some(why) = movable(&result)
@@ -8406,6 +8449,12 @@ pub(crate) async fn run_plan_reporting(
                         // If there is no other member, this one may take it when available.
                         route.tried.remove(&peer);
                         wait_for_peer(&id, &mut states, pause.waiting(), &mut on_update);
+                        continue;
+                    }
+                    if let Some(text) = queue_full {
+                        // Likewise when its queue has room.
+                        route.tried.remove(&peer);
+                        wait_for_peer(&id, &mut states, text, &mut on_update);
                         continue;
                     }
                 }
@@ -9585,6 +9634,7 @@ mod tests {
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -9711,6 +9761,7 @@ mod tests {
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models,
@@ -9872,6 +9923,7 @@ send after ok @workiq apply=work",
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: BTreeMap::from([(
@@ -10123,6 +10175,7 @@ send after ok @workiq apply=work",
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -10426,6 +10479,7 @@ send after ok @workiq apply=work",
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -10604,6 +10658,7 @@ send after ok @workiq apply=work",
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -11330,6 +11385,7 @@ p after a pr @bob:app {option}"
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -11469,6 +11525,7 @@ p after a pr @bob:app {option}"
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -11900,6 +11957,7 @@ p after a pr @bob:app {option}"
                 task_budget: None,
                 check_slots: None,
                 limits: Default::default(),
+                owner: None,
             });
         }
         let step = Plan::parse("work #any:app verify=test check it")
@@ -11960,6 +12018,7 @@ p after a pr @bob:app {option}"
             task_budget: None,
             check_slots: None,
             limits: Default::default(),
+            owner: None,
         });
         assert_eq!(
             learned(&step, &mixed, &squads, &history, &busy),
@@ -11997,6 +12056,7 @@ p after a pr @bob:app {option}"
             task_budget: None,
             check_slots: None,
             limits: Default::default(),
+            owner: None,
         }
     }
 
@@ -12053,6 +12113,69 @@ p after a pr @bob:app {option}"
             learned(&short, &peers, &squads, &history, &[]),
             ("w2".into(), None),
             "the only member runs it, and waits there"
+        );
+    }
+
+    /// Issue #1107: a squad step skips a member whose queue is full and says so; with every
+    /// member's queue full it waits at the boss, as a step pinned to a full peer does. A peer
+    /// that doesn't report its queue limit (an older release) is never full.
+    #[test]
+    fn squad_placement_skips_a_member_with_a_full_queue_and_a_pinned_step_waits() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        let full = crate::agent::PeerLoad {
+            running: 2,
+            queued: 10,
+            slots: 2,
+            queue_limit: Some(10),
+            ..Default::default()
+        };
+        peers[0].load = Some(full);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let any = parse("work #any:app check it");
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w2".into(),
+                Some("on w2: w1 skipped: its queue is full, 10 of 10".into())
+            )
+        );
+
+        let waiting = |step: &Step, peers: &[PeerInfo]| {
+            let Err(error) = choose_peer(step, peers, &squads, &HashMap::new(), None, &history)
+            else {
+                panic!("the step waits");
+            };
+            pause_wait(&error).expect("a wait at the boss, not a failure")
+        };
+        let pinned = parse("work @w1:app check it");
+        assert_eq!(
+            waiting(&pinned, &peers),
+            "waiting: w1's queue is full, 10 of 10"
+        );
+        peers[1].load = Some(full);
+        assert_eq!(
+            waiting(&any, &peers),
+            "waiting: every member of #any that can run it has a full queue: w1's queue is full, 10 of 10; w2's queue is full, 10 of 10"
+        );
+
+        // A slot frees: the step goes.
+        peers[0].load = Some(crate::agent::PeerLoad { running: 1, ..full });
+        assert_eq!(learned(&pinned, &peers, &squads, &history, &[]).0, "w1");
+        let older = crate::agent::PeerLoad {
+            queue_limit: None,
+            ..full
+        };
+        peers[1].load = Some(older);
+        peers[0].load = Some(full);
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w2".into(),
+                Some("on w2: w1 skipped: its queue is full, 10 of 10".into())
+            ),
+            "an older peer keeps today's unbounded queue"
         );
     }
 
@@ -13227,6 +13350,7 @@ p after a pr @bob:app {option}"
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -13469,6 +13593,7 @@ p after a pr @bob:app {option}"
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),
@@ -13610,6 +13735,7 @@ p after a pr @bob:app {option}"
             load: None,
             paused: false,
             can_control: false,
+            control_scope: Default::default(),
             availability: Default::default(),
             machine: None,
             models: Default::default(),

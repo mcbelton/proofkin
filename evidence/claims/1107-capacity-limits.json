@@ -1,0 +1,51 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-LIMITS-1107-1",
+      "area": "agents",
+      "claim": "An agent's owner sets how many of its peers' tasks it runs at once (proofkin agent limits --tasks N, default 2) and how many may wait for a slot (--queue N, default 10). N tasks run at once, and a task past a full queue is refused with the reason (\"worker's queue is full: 1 of 1\"). Both travel with the load report, so peers see the slots and the queue limit (issue #1107).",
+      "tests": [
+        "lib::agent::slots_run_the_owners_tasks_at_once_and_report_its_queue_limit",
+        "control::a_worker_runs_its_owners_tasks_at_once_and_refuses_a_task_past_its_full_queue"
+      ]
+    },
+    {
+      "id": "CAPACITY-LIMITS-1107-2",
+      "area": "agents",
+      "claim": "The owner sets how far a controlling boss may go with each limit (--tasks-max, --queue-max, --machine-tasks-max, --cpu-ceiling-max, --memory-floor-min, --disk-floor-min). The peer checks every request against them: a request within range applies, and one past it is refused naming the range (\"tasks: 6 is over this agent's maximum of 4\"). Without a range, the boss may only lower the load from the owner's own values. An owner's change replaces the boss's, and the peer records the boss's change as set by it, within the owner's range, and in its audit log (issue #1107).",
+      "tests": [
+        "lib::protocol::a_bosss_limits_are_bounded_by_the_owners_ranges_or_else_may_only_lower_the_load",
+        "lib::profile::a_bosss_limits_stay_within_the_bounds_and_the_owners_change_replaces_them",
+        "control::a_boss_sets_limits_only_within_the_owners_ranges_and_the_owners_change_replaces_them"
+      ]
+    },
+    {
+      "id": "CAPACITY-LIMITS-1107-3",
+      "area": "agents",
+      "claim": "A control grant says what it covers (proofkin peers control boss on --availability, --limits, or both with plain on). A grant for availability only refuses the boss's limit changes (issue #1107).",
+      "tests": [
+        "control::a_grant_for_availability_only_refuses_limit_changes"
+      ]
+    },
+    {
+      "id": "CAPACITY-LIMITS-1107-4",
+      "area": "plans",
+      "claim": "Squad placement doesn't pick a member whose queue is full and says it skipped it. A step pinned to a peer whose queue is full waits at the boss (\"waiting: w1's queue is full, 10 of 10\") instead of failing, and starts when the queue has room. Peers that don't report a queue limit keep today's behavior (issue #1107).",
+      "tests": [
+        "lib::plan::squad_placement_skips_a_member_with_a_full_queue_and_a_pinned_step_waits",
+        "control::a_step_pinned_to_a_peer_with_a_full_queue_waits_at_the_boss_and_starts_when_there_is_room"
+      ]
+    },
+    {
+      "id": "CAPACITY-LIMITS-1107-5",
+      "area": "web-ui",
+      "claim": "In the web UI, This agent > Limits sets the tasks at once, the queue and the other limits with the ranges a controlling boss may use, and says what a boss set (\"within your range 1 to 4\") with Reset to my values. The boss's Machine limits… dialog shows each limit with the owner's value and range and accepts only values within it. A peer card says \"1/3 busy · 2 of 10 queued\" and offers Machine limits… only when the grant covers limits. The Allowlist dialog scopes a control grant to availability, limits or both (issue #1107).",
+      "tests": [
+        "ui::the_limits_setting_shows_the_bosss_change_within_the_owners_range_and_resets_it",
+        "ui::the_machine_limits_dialog_shows_the_owners_ranges_and_accepts_only_values_within_them",
+        "ui::a_peer_card_says_how_much_of_its_queue_waits_and_shows_what_its_grant_covers",
+        "ui::the_allowlist_dialog_scopes_a_control_grant_to_availability_or_limits"
+      ]
+    }
+  ]
+}
