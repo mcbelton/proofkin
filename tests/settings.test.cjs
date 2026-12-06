@@ -153,6 +153,7 @@ const me = {
     {
       name: "app", path: "C:/app", max_access: "workspace-write", task_limit: 2, worktrees: true,
       checks: { fmt: "cargo fmt --check", clippy: "cargo clippy" }, pull_requests: true, pull_request_checks: ["fmt", "clippy"],
+      review_from: ["carol"],
     },
   ],
 };
@@ -433,6 +434,8 @@ async function sectionsCases() {
   assert.match(folders, /app · at most Edit files/);
   assert.match(folders, /Checks: fmt , clippy/);
   assert.match(folders, /Pull request rounds also run: fmt , clippy/);
+  // Whose review comments its rounds act on (#1213): the defaults, then those the owner named.
+  assert.match(folders, /Review rounds act on comments from: Copilot, you, the person who asked, the step's reviewers, @carol/);
   const limit = $("#facts-shares").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Editing task limit for app");
   await fire(limit, "click");
   assert.ok($("#share-tasks-dialog").open);

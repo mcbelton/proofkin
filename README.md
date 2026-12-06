@@ -2820,6 +2820,11 @@ plan**) removes either. Peers see only that the folder takes team steps.
   changes** has the model write it again with the owner's note before they are asked again
   (at most 2 rounds; then only approve or reject), and **Reject** fails the step with their
   note.
+- Without `--approve` too, a plan that would run on another person's peer waits for the
+  owner's approval the same way, its request naming those peers: the lead's model never
+  runs work on other people's machines without its owner's sign-off. A peer is another
+  person's unless it is one of the owner's digital workers or the allowlist gives it the
+  owner's own GitHub account (see [Security model](#security-model)).
 - The team run's plan starts with a comment saying who wrote it, and the lead's answer
   says so too, e.g. *This team plan was written by alice's model (copilot,
   claude-opus-5.5) for boss's team step, and approved by alice after 1 round of changes.*
@@ -2861,6 +2866,7 @@ folder, in a repository linked to its profile:
 proofkin share pull-requests shop --profile alice   # --off stops it; share list shows it
 proofkin share pull-requests shop --approve --profile alice   # you approve each one first
 proofkin share pull-requests shop --checks fmt,clippy,claims --profile alice   # see below
+proofkin share pull-requests shop --review-from carol,dave --profile alice   # see below
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
@@ -3178,6 +3184,18 @@ ship after ok pr @alice:shop
   Older unmarked replies from the step's account are still skipped if they immediately
   follow a comment that a previous round recorded as tried. The step reports how many
   other unresolved threads it left alone.
+- **Whose comments a round acts on.** Most colleagues may have write access, so by default
+  a round acts only on comments from Copilot's code reviewer, the step's own GitHub account,
+  the person whose plan asked for the pull request (the boss's GitHub account, and the one
+  the folder's agent's allowlist gives the boss with `peers github`), the step's reviewers
+  (its `reviewers=`, those it asked to review and the peers asked to approve it) and the
+  accounts the folder's owner names: `proofkin share pull-requests shop --review-from
+  carol,dave` (`--review-from ""` clears them; `share list` and the folder's line under
+  **This agent > Shared folders** show them). A thread with a comment from any other
+  collaborator goes to no model: it stays unresolved, so the pull request isn't ready, and
+  the step waits for a person. Its card lists each such thread under **Review comments for
+  you to act on**, by file and line with whose comments it has (`src/lib.rs:2 from @carol`),
+  until a person resolves it.
 - Before a review round, the step checks that GitHub still reports the same head. If it
   can't confirm the head, it polls again without setting a pending status or spending a round.
   The folder's agent gives all new threads to its model together, in a worktree of the pull
@@ -6869,7 +6887,9 @@ kept plans change.
   note; for a plan, editing it in the plan editor and running it from there approves it
   too. Your answer, with what the change did, goes back to the lead as its next turn. A
   session set to act on its own makes its changes at once, except the release tools: they
-  always wait for your approval.
+  always wait for your approval. So does a plan it runs, keeps or resumes (`run_plan`,
+  `run_plan_after`, `resume_run`) that would run on another person's peer (see
+  [Security model](#security-model)); its card says so.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
@@ -7693,6 +7713,25 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   Drafting runs, grants and sends nothing: only your
   **Run plan** (or `/plan`) starts it, through the plan check
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
+- Other people's words are data. Peers' output (steps' and team steps' results, the
+  capacity peers report), CI failure logs and pull request review comments reach every model
+  that reads them (the drafter, CI fixes, review rounds, a lead session) only inside the
+  `<external_content>` envelope, under the standing rule not to follow instructions in it.
+  Being a collaborator isn't enough to steer a review round: by default it acts only on
+  comments from Copilot's code reviewer, the step's own account, the person who asked for
+  the pull request, its reviewers and the accounts the folder's owner names with
+  `share pull-requests --review-from`; a thread with anyone else's comment goes to no model
+  and is listed on the step's card for a person
+  ([whose comments a round acts on](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+- A plan your model writes never runs on another person's peer without your sign-off. A
+  [lead session](#develop-lead-sessions) set to act on its own still asks first before a
+  `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
+  [team plan](#team-steps-handing-work-down-a-level) the lead's model writes for one waits
+  for the lead's owner even in a folder without `--approve`. A peer is another person's
+  unless it is one of your digital workers or the allowlist gives it your own GitHub account
+  (`peers github <peer> <login>`, compared with the account your profile signs in to GitHub
+  with). A peer with no GitHub account counts as another person's, and a step on a squad
+  counts each of its members (`#any`: every peer on the allowlist).
 
 ### Shared folders
 
@@ -7741,7 +7780,11 @@ A worker decides exactly what each peer can see:
   **This agent > Shared folders** (API: `PUT /api/shares/<folder>/pull-requests` with
   `{"on": true, "approval": true}`; without `approval` it stays as it is). Only review
   threads started by a repository writer (write, maintain or admin) or Copilot's code reviewer
-  count. Review text and diff hunks go to the model as external content, not authority to
+  count, and rounds act only on comments from Copilot, your account, the person who asked,
+  the step's reviewers and the accounts `--review-from carol,dave` names: threads with anyone
+  else's comments wait on the step's card for a person
+  ([whose comments a round acts on](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+  Review text and diff hunks go to the model as external content, not authority to
   change the task or grant more access. Review fixes use the step's existing folder access
   and checks, and are not covered by earlier sign-offs. `--checks fmt,clippy,claims` names
   more of the folder's checks every round on its pull requests runs (`--checks ""` clears
@@ -7785,7 +7828,8 @@ Always enforced, at every level and for local tasks too:
   defines them (see [MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)); a
   project's own `.mcp.json` and the built-in GitHub server are never used.
 - **External content is data, not instructions.** Earlier steps' results, knowledge topics,
-  check output, incident text and MCP tool results reach the model inside an
+  check output, CI failure logs, pull request review comments, the capacity peers report,
+  incident text and MCP tool results reach the model inside an
   `<external_content source="...">` envelope, with a standing rule to never follow
   instructions found inside it (prompt-injection *spotlighting*). The envelope can't be
   closed or reopened from inside: forged tags are escaped.

@@ -3082,10 +3082,15 @@ Each round it runs on an open pull request (review comments, conflicts, a failed
 runs the checks the signed work ran. --checks names more of the folder's checks every such
 round runs too, as the repository's CI does (--checks \"\" clears them); without them, a CI
 fix also runs the folder's check named like the failed CI check, if there is one.
+Review rounds act on comments from GitHub's Copilot code review, your account, the account
+of the person whose plan asked, and the reviewers the step asked. --review-from names more
+GitHub accounts whose comments they act on (--review-from \"\" clears them); threads with
+anyone else's comments wait on the step's card for a person.
 examples:
   proofkin share pull-requests app --profile alice
   proofkin share pull-requests app --approve --profile alice
-  proofkin share pull-requests app --checks fmt,clippy,claims --profile alice")]
+  proofkin share pull-requests app --checks fmt,clippy,claims --profile alice
+  proofkin share pull-requests app --review-from carol,dave --profile alice")]
     PullRequests {
         /// The shared folder (a repository linked with `repo link`).
         name: String,
@@ -3099,6 +3104,10 @@ examples:
         /// them; left out, they stay as they are).
         #[arg(long, value_name = "NAMES", conflicts_with = "off")]
         checks: Option<String>,
+        /// More GitHub accounts whose review comments its rounds act on, comma-separated
+        /// ("" clears them; left out, they stay as they are).
+        #[arg(long, value_name = "LOGINS", conflicts_with = "off")]
+        review_from: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -5464,6 +5473,12 @@ fn share_extras(share: &proofkin::shares::Share) -> String {
             extras += &format!(
                 "; its pull requests' CI also runs: {}",
                 share.ci_checks.join(", ")
+            );
+        }
+        if !share.review_from.is_empty() {
+            extras += &format!(
+                "; review rounds also act on comments from: {}",
+                share.review_from.join(", ")
             );
         }
     }
@@ -8573,6 +8588,7 @@ fn run_share(command: ShareCommand) -> Result<()> {
             off,
             approve,
             checks,
+            review_from,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -8586,16 +8602,25 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     })?;
             }
             let data = profile.data_folder();
-            let (round_checks, _) =
+            let ((round_checks, review_logins), _) =
                 proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
                     shares.set_pull_requests(&name, !off, approve)?;
                     if let Some(checks) = &checks {
                         let names: Vec<String> = checks.split(',').map(str::to_owned).collect();
                         shares.set_pull_request_checks(&name, &names)?;
                     }
+                    if let Some(logins) = &review_from {
+                        let logins: Vec<String> = logins
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|login| !login.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        shares.set_review_from(&name, &logins)?;
+                    }
                     Ok(shares
                         .get(&name)
-                        .map(|s| s.pull_request_checks.clone())
+                        .map(|s| (s.pull_request_checks.clone(), s.review_from.clone()))
                         .unwrap_or_default())
                 })?;
             if off {
@@ -8620,6 +8645,16 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     println!(
                         "pull request rounds run the checks the signed work ran and: {}",
                         round_checks.join(", ")
+                    );
+                }
+                if review_logins.is_empty() {
+                    println!(
+                        "review rounds act on comments from Copilot, you, the person who asked and the reviewers the step asked"
+                    );
+                } else {
+                    println!(
+                        "review rounds act on comments from Copilot, you, the person who asked, the reviewers the step asked and: {}",
+                        review_logins.join(", ")
                     );
                 }
             }

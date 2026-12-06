@@ -336,6 +336,10 @@ pub struct Approval {
     pub arguments: Value,
     pub summary: String,
     pub state: Decision,
+    /// Why it asks in a session that acts on its own (a plan that runs on another person's
+    /// peers, #1213).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     /// The owner's note with their answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -812,7 +816,8 @@ pub fn prompt(session: &Session, checkout: &str, earlier: &[Message], question: 
              cancel_task, resume_run, cancel_retry, review_pull_request) make their change at \
              once; say what you changed. The release tools (release_notes, release_bump, \
              release_publish, upgrade_peers) always ask the owner to approve first and end \
-             your turn; their answer is your next message."
+             your turn; their answer is your next message. So does a plan you run, keep or \
+             resume that runs on another person's peer."
         }
     };
     let woken = session

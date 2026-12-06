@@ -55,9 +55,11 @@ pub struct TrustedPeer {
     /// What this peer may have of this agent's Microsoft 365 data. Absent: nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m365: Option<M365Grant>,
-    /// The peer's GitHub account as this agent's owner typed it. It isn't checked, so it isn't
-    /// used: pull request steps ask the account the peer proved (see
-    /// [`TrustStore::review_login`]); one that disagrees is flagged. Absent: not typed.
+    /// The peer's GitHub account, as this agent's owner knows it. It isn't checked: pull request
+    /// steps ask the account the peer proved (see [`TrustStore::review_login`]), and a typed account
+    /// that disagrees is flagged. A peer on an account different from the owner's, or on none
+    /// known, is another person's: a plan this agent's model makes for it waits for the owner (see
+    /// [`crate::plan::Recipients::others_peers`]). Absent: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
     /// The factory agents this peer may see in its catalog and import, as their owner

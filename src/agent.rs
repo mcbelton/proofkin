@@ -553,6 +553,9 @@ struct FailingTests {
 /// At most this many failing tests of each kind run in a CI fix's round.
 const MAX_FAILING_TESTS: usize = 30;
 
+/// At most this many review threads no round acts on are listed on a step's card (#1213).
+const MAX_HELD_LISTED: usize = 20;
+
 fn failing_tests(log: &str) -> FailingTests {
     fn add(list: &mut Vec<String>, name: &str) {
         if list.len() < MAX_FAILING_TESTS && !list.iter().any(|n| n == name) {
@@ -6552,6 +6555,8 @@ impl Inner {
         approvals_watch.ask_people(ask.people);
         let mut approvals: Option<crate::pulls::approvals::Approvals> = None;
         let mut approvals_sent: Option<crate::pulls::approvals::Approvals> = None;
+        // The review threads its card last listed for a person (#1213).
+        let mut held_sent: Vec<crate::protocol::HeldReview> = Vec::new();
         let (plan_reviewers, _) = crate::pulls::reviewers_to_ask(ask);
         let mut retrying_reviews = false;
         // The last head a maintenance round here pushed, and what that round was: the wait
@@ -6714,7 +6719,7 @@ impl Inner {
                     }
                 }
             }
-            let snapshot = match pulls
+            let mut snapshot = match pulls
                 .review_threads(&share.name, &tip.id, !rounds.loaded)
                 .await
             {
@@ -6730,8 +6735,18 @@ impl Inner {
                     None
                 }
             };
-            if let Some(snapshot) = &snapshot {
+            if let Some(snapshot) = &mut snapshot {
                 rounds.sync(snapshot);
+                // Rounds act only on comments from those the requester and the folder's owner
+                // chose; a person acts on the rest (#1213).
+                if !ask.comments_off {
+                    let asked = plan_reviewers
+                        .iter()
+                        .map(String::as_str)
+                        .chain(reviewing.iter().copied())
+                        .chain(approvals_watch.asked_people());
+                    snapshot.hold_others(&self.review_from(id, &share.name, ask, asked));
+                }
             }
             if unasked_push && rounds.loaded {
                 unasked_push = false;
@@ -7103,11 +7118,20 @@ impl Inner {
                 if can_retry {
                     note.push_str("; you can ask for another round");
                 }
-                if last_wait != note || approvals != approvals_sent {
+                // The threads no round acts on, for a person to (#1213).
+                let held: Vec<crate::protocol::HeldReview> = match &snapshot {
+                    Some(reviews) if kind == Waiting::Person && !ask.comments_off => {
+                        reviews.held.iter().take(MAX_HELD_LISTED).cloned().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if last_wait != note || approvals != approvals_sent || held != held_sent {
                     let mut progress = pull_request_wait(opened, &note, kind);
                     progress.retry = can_retry;
                     progress.approvals = approvals.clone().map(Box::new);
                     approvals_sent.clone_from(&approvals);
+                    progress.held_reviews.clone_from(&held);
+                    held_sent = held;
                     if kind == Waiting::Person
                         && !ask.comments_off
                         && let Some(reviews) = &snapshot
@@ -7237,6 +7261,32 @@ impl Inner {
         );
     }
 
+    /// The GitHub accounts whose review comments the rounds of pull request step `ask`
+    /// from `requester` act on, besides Copilot's and this agent's own (#1213): the
+    /// requester's, the reviewers the step asked (`asked`) and those folder `share`'s owner
+    /// names (`proofkin share pull-requests --review-from`).
+    fn review_from<'a>(
+        &self,
+        requester: &EndpointId,
+        share: &str,
+        ask: &PullRequestAsk,
+        asked: impl Iterator<Item = &'a str>,
+    ) -> Vec<String> {
+        let mut logins: Vec<String> = ask.requester_github.iter().cloned().collect();
+        let listed = self
+            .trust
+            .lock()
+            .unwrap()
+            .get(requester)
+            .and_then(|peer| peer.github.clone());
+        logins.extend(listed);
+        logins.extend(asked.map(str::to_owned));
+        if let Some(live) = self.shares.lock().unwrap().get(share) {
+            logins.extend(live.review_from.iter().cloned());
+        }
+        logins
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn poll_pull_reviews(
         &self,
@@ -7262,10 +7312,15 @@ impl Inner {
             1 => "; 1 review thread from another account left alone".into(),
             n => format!("; {n} review threads from other accounts left alone"),
         };
+        let held = match reviews.held.len() {
+            0 => String::new(),
+            1 => "; 1 review thread with another collaborator's comments left for you".into(),
+            n => format!("; {n} review threads with other collaborators' comments left for you"),
+        };
         let previously_reported = !last_note.is_empty();
         // `waiting` is None while it works on the threads.
         let mut report = |note: &str, waiting: Option<Waiting>| {
-            let note = format!("{}{ignored}", crate::redact::redact(note).0);
+            let note = format!("{}{ignored}{held}", crate::redact::redact(note).0);
             if *last_note != note {
                 match waiting {
                     Some(waiting) => self.pull_wait(id, task_id, opened, &note, waiting),
@@ -9187,7 +9242,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// of this agent's task slots while it writes. A plan that doesn't check out as
     /// [`crate::team::TeamRunner::run`] checks one goes back to it with what is wrong, up
     /// to [`crate::team::PLAN_TRIES`] tries in all; then this agent's own user approves
-    /// it first if the owner asked for that, and may ask for changes instead, up to
+    /// it first if the owner asked for that or it runs on another person's peer (see
+    /// [`crate::plan::Recipients::others_peers`]), and may ask for changes instead, up to
     /// [`crate::team::PLAN_CHANGE_ROUNDS`] times: the model writes it again with their
     /// note (with as many tries), and they are asked again. Returns the plan to run,
     /// which says first (in a comment) who wrote it, and what the lead's answer adds: who
@@ -9222,7 +9278,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let (plan, model, approved) = loop {
             ask.prompt = base.clone();
             let mut tries = 0;
-            let (plan, model) = loop {
+            let (plan, model, filled) = loop {
                 tries += 1;
                 let text = match (tries, &asked) {
                     (1, None) => format!("{}'s model is writing the team plan", self.name),
@@ -9245,7 +9301,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 };
                 let plan = crate::team::written_plan(&ran.output);
                 match runner.check(&agent, &plan, task, request) {
-                    Ok(_) => break (plan, ran.model.or_else(|| ask.model.clone())),
+                    Ok(filled) => break (plan, ran.model.or_else(|| ask.model.clone()), filled),
                     Err(e) if tries < crate::team::PLAN_TRIES => {
                         let problems = format!("{e:#}");
                         ask.prompt = crate::team::plan_again_prompt(&base, &plan, &problems);
@@ -9256,7 +9312,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     ),
                 }
             };
-            if !share.team_approval {
+            // A plan its model writes that runs on another person's peer waits for this
+            // agent's user even in a folder that leaves team plans to it (#1213); so does
+            // one it wrote again with the changes they asked for.
+            let others = runner.others_peers(&agent, &filled);
+            if !share.team_approval && others.is_empty() && asked.is_none() {
                 break (plan, model, None);
             }
             self.send_progress(
@@ -9268,13 +9328,22 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 ),
             );
             let changes = rounds < crate::team::PLAN_CHANGE_ROUNDS;
-            let text = crate::team::approval_text(
+            let mut text = crate::team::approval_text(
                 from,
                 &share.name,
                 request,
                 &plan,
                 asked.as_deref().map(|note| (rounds, note)),
             );
+            if !others.is_empty() {
+                let names: Vec<String> = others.iter().map(|name| format!("@{name}")).collect();
+                text.push_str(&format!(
+                    "\n\nIt runs on another person's peer ({}): a team plan your model writes \
+                     for other people's peers waits for you, even in a folder that leaves \
+                     team plans to it.",
+                    names.join(", ")
+                ));
+            }
             let answer = {
                 let _waiting = self.wait_outside(id, task_id, WaitKind::Owner);
                 self.ask_own_user(ApprovalAsk {
@@ -11634,6 +11703,7 @@ mod tests {
             pull_request_approval: false,
             pull_request_checks: Vec::new(),
             ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
+            review_from: Vec::new(),
         }
     }
 
