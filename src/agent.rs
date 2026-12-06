@@ -10468,13 +10468,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
+        // The skill the folder's owner saved goes first among the task's instructions, unless
+        // its step follows skills of its own.
+        let folder_skill = crate::repo_skill::for_task(share, task);
+        let own_prompt = match folder_skill {
+            Some(skill) => skill.prompt(&share.name, &task.prompt),
+            None => task.prompt.clone(),
+        };
         // Conflicts merging the earlier work left come first: the model resolves them, then
         // does the task.
         let task_prompt = if applied.conflicts.is_empty() {
-            task.prompt.clone()
+            own_prompt
         } else {
             crate::evidence::merge_prompt(
-                &task.prompt,
+                &own_prompt,
                 &crate::worktree::conflicts_named(&applied.conflicts),
             )
         };
@@ -11132,6 +11139,10 @@ Your task:
         summary += &evidence.summary_deferring(defer_to_ci);
         for used in &plain {
             summary += &crate::evidence::context_line(&self.name, used);
+        }
+        // The skill its owner saved for the folder, by its hash, when the task followed it.
+        if let Some(skill) = folder_skill {
+            summary += &skill.summary_line(&share.name);
         }
         // Last, the Microsoft 365 changes its model made, each signed off by the owner.
         summary += &changes_made(&workiq_sessions);
@@ -12179,6 +12190,7 @@ mod tests {
             pull_request_checks: Vec::new(),
             ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
             review_from: Vec::new(),
+            skill: None,
         }
     }
 

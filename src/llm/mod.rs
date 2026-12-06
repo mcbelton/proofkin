@@ -199,6 +199,11 @@ pub struct LlmTask {
     /// workers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The skills the task's step follows, as its requester resolved them (`skill=` on a plan
+    /// step, and its agent's): with any, the worker leaves out the skill its owner saved for
+    /// the folder (see [`crate::repo_skill`]). Older requesters don't send them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     /// A turn of the requester's lead session: the worker runs the model read-only in the
     /// folder and passes its calls to the lead's tools back to the requester, which runs
     /// them (see [`crate::protocol::Message::LeadCall`]). Older workers aren't sent one.
@@ -294,6 +299,7 @@ impl LlmTask {
             record_pull_request_checks: false,
             record_ci_times: false,
             agent: None,
+            skills: Vec::new(),
             lead: None,
             check_run: None,
         }

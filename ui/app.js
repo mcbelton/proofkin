@@ -8129,6 +8129,11 @@ async function loadGithub() {
           title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
           onclick: (e) => docsView.open({ repo: r.name }, e.currentTarget),
         }, "Documents"),
+        el("button", {
+          type: "button", class: "btn small", "data-repo-skill": r.name,
+          title: "Your model drafts a skill for this folder's tasks from the repository's docs and build files; nothing uses it until you save it",
+          onclick: (e) => openRepoSkill(r, e.currentTarget),
+        }, repoSkillLabel(r)),
         el("button", { type: "button", class: "btn small danger", onclick: () => unlinkRepo(r) }, "Unlink")),
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
@@ -8446,6 +8451,8 @@ async function submitRepo(e) {
     $("#repo-dialog").close();
     toast(`Linked as folder ${res.name} (${res.branch})`);
     await loadGithub();
+    // Nothing tells its tasks yet how it is laid out, built and checked: offer to learn it.
+    offerRepoSkill(res.name);
   } catch (err) {
     $("#repo-error").textContent = err.message;
   } finally {
@@ -10464,6 +10471,7 @@ function applyEvent(msg) {
   else if (msg.type === "factory") onFactoryEvent(msg);
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
+  else if (msg.type === "repo-skill") onRepoSkillProgress(msg);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
@@ -10851,7 +10859,7 @@ function init() {
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
@@ -10861,6 +10869,7 @@ function init() {
   initDevelop();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
+  initRepoSkill();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();
