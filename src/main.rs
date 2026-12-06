@@ -153,6 +153,10 @@ enum Command {
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
     #[command(subcommand)]
     Squad(SquadCommand),
+    /// Projects of several repositories (an app and its services): their plans are tracked
+    /// in one repository, and their pull requests merge in the order their changes land.
+    #[command(subcommand)]
+    Project(ProjectCommand),
     /// Evidence runs: saved plan runs with a verdict per claim and signed evidence.
     #[command(subcommand)]
     Runs(RunsCommand),
@@ -1543,6 +1547,49 @@ name a squad of yours).")]
 }
 
 #[derive(Subcommand)]
+enum ProjectCommand {
+    /// Create or replace a project of several linked repositories.
+    #[command(after_help = "\
+examples:
+  proofkin project create shop --repo acme/web --repo acme/api --repo acme/infra --order acme/infra,acme/api
+A plan with `project: shop` is tracked in the project's tracker (by default its first --repo),
+and its pull requests merge in the project's order: here acme/infra's first, then acme/api's,
+then acme/web's. Draft one with proofkin plan draft --project shop.")]
+    Create {
+        name: String,
+        /// A repository it links, in the order their changes land unless --order says
+        /// (repeatable, or comma-separated): at least two.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required = true,
+            value_name = "OWNER/REPO"
+        )]
+        repo: Vec<String>,
+        /// The repositories whose changes land first, in order (comma-separated); the
+        /// others follow in the order --repo gives them.
+        #[arg(long, value_delimiter = ',', value_name = "OWNER/REPO")]
+        order: Vec<String>,
+        /// The repository its plans' runs are tracked in (default: the first --repo).
+        #[arg(long, value_name = "OWNER/REPO")]
+        tracker: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List projects, with their repositories in the order their changes land.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a project: plans that name it no longer check out.
+    Remove {
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
 enum KbCommand {
     /// List topics (troubleshooting guides are marked).
     List {
@@ -2678,6 +2725,10 @@ struct PlanDraftArgs {
     /// Write the plan to this file instead of stdout.
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
+    /// The project of several repositories it plans in (proofkin project create): its steps
+    /// go to the folders linked to its repositories, and its pull requests merge in order.
+    #[arg(long, value_name = "NAME")]
+    project: Option<String>,
     /// Seconds to wait for the profile's peers to connect.
     #[arg(long, default_value_t = 10)]
     wait: u64,
@@ -3676,6 +3727,50 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Show what each peer's tasks used of this profile's model accounts: today, this month
+    /// and the last 7 days, with the caps you set.
+    Usage {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Show or set the caps on what a peer's tasks may use of this profile's model accounts,
+    /// per day and per month (this machine's calendar). Past a cap, its new tasks are refused
+    /// and you are told.
+    #[command(after_help = "\
+examples:
+  proofkin peers caps bob --profile alice
+  proofkin peers caps bob --tasks-per-day 20 --tokens-per-month 5000000 --profile alice
+  proofkin peers caps bob --off --profile alice
+The caps you give replace the peer's caps; 0 refuses all its tasks. Tokens are those its
+models read and wrote; premium requests are GitHub Copilot's. A running agent applies them
+to the peer's next task.")]
+    Caps {
+        /// Peer name or endpoint id.
+        peer: String,
+        /// Tasks a day.
+        #[arg(long, value_name = "N", conflicts_with = "off")]
+        tasks_per_day: Option<u64>,
+        /// Tasks a month.
+        #[arg(long, value_name = "N", conflicts_with = "off")]
+        tasks_per_month: Option<u64>,
+        /// Tokens a day.
+        #[arg(long, value_name = "N", conflicts_with = "off")]
+        tokens_per_day: Option<u64>,
+        /// Tokens a month.
+        #[arg(long, value_name = "N", conflicts_with = "off")]
+        tokens_per_month: Option<u64>,
+        /// Premium requests a day.
+        #[arg(long, value_name = "N", conflicts_with = "off")]
+        requests_per_day: Option<u64>,
+        /// Premium requests a month.
+        #[arg(long, value_name = "N", conflicts_with = "off")]
+        requests_per_month: Option<u64>,
+        /// Remove the peer's caps.
+        #[arg(long)]
+        off: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Remove a peer from the allowlist.
     Remove {
         /// Peer name or endpoint id.
@@ -4203,6 +4298,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Workiq(command)) => run_workiq(command).await,
         Some(Command::Standin(command)) => run_standin(command).await,
         Some(Command::Squad(command)) => run_squad(command),
+        Some(Command::Project(command)) => run_project(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
         Some(Command::Checks(ChecksCommand::Run {
@@ -7402,6 +7498,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 from,
                 note,
                 out,
+                project,
                 wait,
                 network,
                 profile,
@@ -7432,6 +7529,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 plan,
                 note,
                 tree: None,
+                project,
             };
             let drafted = proofkin::plan_draft::draft_offline(
                 &profile,
@@ -8512,6 +8610,61 @@ fn run_squad(command: SquadCommand) -> Result<()> {
             }
             squads.save(&profile.squads_path())?;
             println!("profile '{}': removed squad {name}", profile.name);
+        }
+    }
+    Ok(())
+}
+
+fn run_project(command: ProjectCommand) -> Result<()> {
+    use proofkin::project::{Project, ProjectStore};
+    match command {
+        ProjectCommand::Create {
+            name,
+            repo,
+            order,
+            tracker,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let project = Project::new(&name, &repo, &order, tracker.as_deref())?;
+            ProjectStore::update(&profile.projects_path(), |store| {
+                store.set(project.clone());
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': project {} = {}, in the order their changes land; tracked in {}",
+                profile.name,
+                project.name,
+                project.repos.join(", "),
+                project.tracker
+            );
+        }
+        ProjectCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let store = ProjectStore::load(&profile.projects_path())?;
+            if store.projects.is_empty() {
+                println!(
+                    "profile '{}' has no project: create one with proofkin project create",
+                    profile.name
+                );
+            }
+            for project in store.projects {
+                println!(
+                    "  {:<12} {}; tracked in {}",
+                    project.name,
+                    project.repos.join(", "),
+                    project.tracker
+                );
+            }
+        }
+        ProjectCommand::Remove { name, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let path = profile.projects_path();
+            if ProjectStore::load(&path)?.get(&name).is_none() {
+                bail!("profile '{}' has no project {name}", profile.name);
+            }
+            ProjectStore::update(&path, |store| Ok(store.remove(&name)))?;
+            println!("profile '{}': removed project {name}", profile.name);
         }
     }
     Ok(())
@@ -9850,6 +10003,99 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 "A running agent uses it once it restarts (the web UI's Change… sets it at once)."
             );
         }
+        PeersCommand::Usage { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let ledger = proofkin::peer_usage::Ledger::load(&profile.peer_usage_path())?;
+            // Peers that may delegate, and those whose tasks it still has records of.
+            let mut peers: Vec<(String, String)> = profile
+                .trust()?
+                .peers
+                .into_iter()
+                .filter(|p| p.can_delegate || ledger.requester(&p.id).is_some())
+                .map(|p| (p.name, p.id.to_string()))
+                .collect();
+            for (id, requester) in &ledger.peers {
+                if !peers.iter().any(|(_, known)| known == id) {
+                    let name = match requester.name.as_str() {
+                        "" => "a peer no longer on the allowlist".to_owned(),
+                        name => format!("{name} (no longer on the allowlist)"),
+                    };
+                    peers.push((name, id.clone()));
+                }
+            }
+            if peers.is_empty() {
+                println!(
+                    "profile '{}': no peer may delegate tasks to it",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "profile '{}': what peers' tasks used of its model accounts",
+                    profile.name
+                );
+            }
+            peers.sort();
+            let today = proofkin::peer_usage::today();
+            for (name, id) in peers {
+                let requester = ledger.peers.get(&id).cloned().unwrap_or_default();
+                println!("  {name}  {}", id.chars().take(10).collect::<String>());
+                println!("    today         {}", requester.on(today).describe());
+                println!("    this month    {}", requester.month_to(today).describe());
+                println!("    last 7 days   {}", requester.week_to(today).describe());
+                println!("    caps          {}", requester.caps.describe());
+            }
+        }
+        PeersCommand::Caps {
+            peer,
+            tasks_per_day,
+            tasks_per_month,
+            tokens_per_day,
+            tokens_per_month,
+            requests_per_day,
+            requests_per_month,
+            off,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let entry = profile
+                .trust()?
+                .peers
+                .into_iter()
+                .find(|p| p.name == peer || p.id.to_string() == peer)
+                .with_context(|| {
+                    format!("no allowlisted peer {peer} in profile '{}'", profile.name)
+                })?;
+            let path = profile.peer_usage_path();
+            let caps = proofkin::peer_usage::Caps {
+                tasks_per_day,
+                tasks_per_month,
+                tokens_per_day,
+                tokens_per_month,
+                requests_per_day,
+                requests_per_month,
+            };
+            if caps.is_empty() && !off {
+                let set = proofkin::peer_usage::Ledger::load(&path)?
+                    .requester(&entry.id)
+                    .map(|requester| requester.caps)
+                    .unwrap_or_default();
+                println!(
+                    "profile '{}': {}'s caps: {}",
+                    profile.name,
+                    entry.name,
+                    set.describe()
+                );
+            } else {
+                proofkin::peer_usage::set_caps(&path, &entry.id, &entry.name, caps)?;
+                println!(
+                    "profile '{}': {}'s caps: {}",
+                    profile.name,
+                    entry.name,
+                    caps.describe()
+                );
+                println!("A running agent applies them to its next task.");
+            }
+        }
         PeersCommand::Remove { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
             profile.update_trust(|trust| {
@@ -10307,6 +10553,10 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 .with_context(|| format!("creating the shared data folder {}", data.display()))?;
             config.executor = executor.clone().map(|e| e as Arc<dyn Executor>);
             config.audit = Some(Arc::new(AuditLog::new(profile.audit_path())));
+            // What peers' tasks use of its owner's accounts, within the caps they set (#1212).
+            config.peer_usage = Some(Arc::new(proofkin::peer_usage::UsageBook::new(
+                profile.peer_usage_path(),
+            )));
             config.team = Some(Arc::new(proofkin::team::TeamRunner::new(profile.clone())));
             config.memory = proofkin::factory::memory::WorkerMemory::of(&profile);
             // A deployed factory agent runs its pinned release, checked as it loads.
@@ -10750,6 +11000,10 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 }
                 Event::ApprovalClosed { .. } => {}
                 Event::AutomaticMerge { text } | Event::MergeHold { text } => println!("  {text}"),
+                Event::UsageSummary { text } => println!("  {text}"),
+                Event::UsageCapReached { text, .. } | Event::GithubRateLow { text } => {
+                    println!("! {text}")
+                }
                 Event::NoticeFailed { title, error } => println!(
                     "! the Microsoft 365 notice of the sign-off \"{title}\" wasn't sent (it isn't sent again; the sign-off still waits): {error}"
                 ),

@@ -149,6 +149,12 @@ const SETTINGS = [
     value: ({ tracker }) => tracker && (tracker.linked ? `Issues in ${tracker.tracker?.repo}` : "Not linked"),
   },
   {
+    id: "projects", section: "github", name: "Projects",
+    what: "Apps of several repositories planned together: a lead reads them all, each step goes to its repository, one repository tracks their plans, and their pull requests merge in the order the changes land.",
+    words: "project repositories repos app services frontend api web infra order landing merge develop documents 1158",
+    value: ({ projects }) => projects && settingsCount(projects.length, "project", "None yet"),
+  },
+  {
     id: "merge", section: "github", name: "Merging",
     what: "Whether the boss merges your plans' pull requests, one at a time or as soon as CI passes, holding them all for a release, and the pull requests held one by one.",
     words: "merge automatic merges pull request pr merge queue one at a time strict order main ci hold all merges held release freeze thaw 1093 1125 1198",
@@ -295,6 +301,7 @@ function settingsSnapshot() {
     me: read(() => state.me),
     trusted: read(() => state.trusted),
     squads: read(() => state.squads),
+    projects: read(() => state.projects),
     keepAwake: read(() => keepAwake),
     limits: read(() => agentLimits),
     installReleases: read(() => installReleasesSetting.enabled()),

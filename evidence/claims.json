@@ -387,6 +387,29 @@
       "live": ["worker2 audited boss's task with its grant"]
     },
     {
+      "id": "DEL-USAGE",
+      "area": "delegation",
+      "claim": "A worker records what each peer's tasks used of its model accounts, per requester and day (issue #1212): the tasks it ran, their model use as the provider reported it (tokens, premium requests, cost) and the time they took, before the result goes back. proofkin peers usage shows each peer's use today, this month and in the last 7 days with its caps; the allowlist in the web UI shows what it used today and this month and its caps (the trusted peer's usage in /api/state). Every 7 days the feed sums up who used how much of the owner's accounts in the week before; the first look only starts the week, and a week without tasks has no summary.",
+      "tests": [
+        "agents::a_worker_records_usage_per_requester_and_a_cap_refuses_new_tasks_telling_its_owner",
+        "agents::the_cli_sets_a_peers_caps_and_shows_what_its_tasks_used",
+        "ui::the_allowlist_shows_a_peers_usage_and_sets_its_caps",
+        "lib::peer_usage::the_weekly_summary_says_who_used_how_much_once_a_week"
+      ]
+    },
+    {
+      "id": "DEL-CAPS",
+      "area": "delegation",
+      "claim": "An owner can cap a requester per day and per month, in tasks, tokens and premium requests (issue #1212): proofkin peers caps shows, sets (replacing its caps) and removes them (--off), and so does Usage caps… on the allowlist (PUT /api/trust/{id}/caps, saying so in the feed; a peer not on the allowlist is refused). Tasks still running count toward the task caps, and model use counts once a task has finished. At a cap, the requester's new tasks are refused before they run with the cap as the reason, refused tasks count for nothing, the owner is told once per cap and day or month, and other requesters' tasks still run.",
+      "tests": [
+        "agents::a_worker_records_usage_per_requester_and_a_cap_refuses_new_tasks_telling_its_owner",
+        "agents::the_cli_sets_a_peers_caps_and_shows_what_its_tasks_used",
+        "ui::the_allowlist_shows_a_peers_usage_and_sets_its_caps",
+        "lib::peer_usage::a_task_cap_counts_running_tasks_and_tells_the_owner_once",
+        "lib::peer_usage::caps_on_model_use_count_what_finished_tasks_used_by_day_and_month"
+      ]
+    },
+    {
       "id": "ACC-1",
       "area": "accounts",
       "claim": "Each agent uses only its own profile's identity, accounts and private provider instances, never the machine's global sign-in. Default profiles keep their original secret store and credential service names, including reads from the service before the rename. Profiles in other folders keep their identity and tokens in owner-only secrets/ files and cannot read, overwrite or delete a same-named default profile's secrets. Forcing the credential store scopes its entries to that other folder.",
@@ -3023,6 +3046,16 @@
         "lib::setup::doctor_says_sso_ip_allow_list_and_enterprise_boundary_refusals_of_linked_repositories",
         "github::a_push_refused_for_sso_ip_allow_list_or_enterprise_boundary_says_what_to_do",
         "ui::a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip"
+      ]
+    },
+    {
+      "id": "GH-RATE-LIMIT",
+      "area": "github",
+      "claim": "An agent reads GitHub's rate limit for its token from the headers of each answer (gh api --include), by host and account, keeping only the answer's body for its caller (issue #1212). Its pull request polling (the boss's checks and merges of its plans' pull requests, and a worker's of its steps') waits its usual interval while a fifth or more of the GraphQL or REST limit is left, longer below that so that what is left lasts until the limit resets, and until the reset once nothing is left (an hour at most). The feed says the limit is low, and that it ran out, once each until it resets.",
+      "tests": [
+        "lib::github::rate_limit::the_rate_limit_comes_from_the_headers_gh_prints",
+        "lib::github::rate_limit::polling_slows_when_the_remaining_rate_limit_is_low",
+        "lib::github::rate_limit::a_low_rate_limit_is_told_once_until_it_resets"
       ]
     },
     {

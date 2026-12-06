@@ -860,6 +860,10 @@ pub struct AgentConfig {
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
+    /// Records what each peer's tasks use of its owner's model accounts, refuses them at the
+    /// caps its owner set, and sums it up each week (see [`crate::peer_usage`]). None: it
+    /// records nothing.
+    pub peer_usage: Option<Arc<crate::peer_usage::UsageBook>>,
     /// The profile whose saved allowlist successor statements and revocations change, with
     /// the live one (see [`crate::keys`]). None: they change only the live allowlist.
     pub key_profile: Option<crate::profile::Profile>,
@@ -919,6 +923,7 @@ impl AgentConfig {
             standin: None,
             rust_tools: None,
             reviewer: None,
+            peer_usage: None,
             key_profile: None,
             key_successors: Vec::new(),
             recovery: None,
@@ -1076,6 +1081,21 @@ pub enum Event {
     NoticeFailed {
         title: String,
         error: String,
+    },
+    /// A peer reached a cap its owner set on its use of this agent's model accounts: its
+    /// new tasks are refused until the cap's day or month is over (said once a day).
+    UsageCapReached {
+        name: String,
+        text: String,
+    },
+    /// The week's summary of who used how much of this agent's model accounts.
+    UsageSummary {
+        text: String,
+    },
+    /// GitHub's rate limit for the token this agent checks pull requests with runs low, or
+    /// ran out: it checks them less often until the limit resets.
+    GithubRateLow {
+        text: String,
     },
     /// What a peer publishes to this agent changed (see [`Agent::catalogs`]).
     Catalog {
@@ -1582,6 +1602,9 @@ struct ServedTasks {
 struct TaskRun {
     granted: Option<Access>,
     leftovers: workspace::Leftovers,
+    /// The task's place in its requester's usage of this agent's accounts: recorded once it
+    /// has run (see [`crate::peer_usage`]).
+    counted: Option<crate::peer_usage::Admitted>,
 }
 
 /// What serving a peer's task produced.
@@ -2246,6 +2269,8 @@ struct Inner {
     approved_at: Mutex<Vec<(String, String, u64)>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
+    /// What peers' tasks use of its owner's model accounts, and their caps (#1212).
+    peer_usage: Option<Arc<crate::peer_usage::UsageBook>>,
     /// See [`AgentConfig::key_profile`].
     key_profile: Option<crate::profile::Profile>,
     /// See [`AgentConfig::key_successors`].
@@ -2435,6 +2460,7 @@ impl Agent {
             pull_approvals: Mutex::new(BTreeMap::new()),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
+            peer_usage: config.peer_usage,
             key_profile: config.key_profile,
             key_successors: config.key_successors,
             successors_presented: Mutex::new(HashSet::new()),
@@ -2455,6 +2481,9 @@ impl Agent {
         }
         if inner.github_policy.is_some() && inner.repos_path.is_some() {
             tokio::spawn(inner.clone().watch_github_policy());
+        }
+        if inner.peer_usage.is_some() {
+            tokio::spawn(inner.clone().watch_usage_summary());
         }
         let agent = Self {
             inner: inner.clone(),
@@ -3995,6 +4024,14 @@ impl Agent {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
     }
 
+    /// Says in the activity when GitHub's rate limit for `user`'s token on `host` runs low
+    /// or out, once until it resets (see [`crate::github::rate_limit`]).
+    pub(crate) fn report_github_rate(&self, host: &str, user: &str) {
+        if let Some(text) = crate::github::rate_limit::low_notice(host, user) {
+            let _ = self.inner.events.send(Event::GithubRateLow { text });
+        }
+    }
+
     /// Audits a merge hold or release and says it in the activity (#1125).
     pub fn report_merge_hold(
         &self,
@@ -4776,6 +4813,30 @@ impl Inner {
             }
             tokio::select! {
                 _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+
+    /// Tells the owner once a week who used how much of its model accounts (see
+    /// [`crate::peer_usage::UsageBook::weekly_summary`]): it looks every hour.
+    async fn watch_usage_summary(self: Arc<Self>) {
+        let Some(book) = self.peer_usage.clone() else {
+            return;
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            let (book, today) = (book.clone(), crate::peer_usage::today());
+            let summary = tokio::task::spawn_blocking(move || book.weekly_summary(today)).await;
+            match summary {
+                Ok(Ok(Some(text))) => {
+                    let _ = self.events.send(Event::UsageSummary { text });
+                }
+                Ok(Err(e)) => eprintln!("could not sum up peers' usage of this agent: {e:#}"),
+                _ => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
         }
@@ -5907,9 +5968,15 @@ impl Inner {
         }
     }
 
-    /// Checks the allowlist permission, the shared folder and the hourly quota for
-    /// a task from `id`; returns where and with what access it may run.
-    fn admit_task(&self, id: &EndpointId, task: &LlmTask) -> Result<(TaskContext, Share)> {
+    /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
+    /// its owner's accounts for a task from `id`; returns where and with what access it may
+    /// run, watches unusual delegation and counts the task in `run` toward `id`'s usage.
+    fn admit_task(
+        &self,
+        id: &EndpointId,
+        task: &LlmTask,
+        run: &mut TaskRun,
+    ) -> Result<(TaskContext, Share)> {
         let (entry, name, can_delegate, per_hour, grant, granted_shares) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
@@ -6074,6 +6141,41 @@ impl Inner {
                 self.name
             );
         }
+        // The caps its owner set on what `id` may use of its accounts (#1212).
+        let counted = match &self.peer_usage {
+            None => None,
+            Some(book) => match book.admit(id, &name, crate::peer_usage::today()) {
+                Ok(Ok(admitted)) => Some(admitted),
+                Ok(Err(reached)) => {
+                    if reached.tell {
+                        let text = format!(
+                            "{name} reached the cap of {} you set on its use of your accounts: \
+                             its tasks are refused until {}",
+                            reached.cap, reached.until
+                        );
+                        let _ = self.events.send(Event::UsageCapReached {
+                            name: name.clone(),
+                            text,
+                        });
+                    }
+                    bail!(
+                        "{} refused the task: {name} reached its cap of {} on {}'s accounts; \
+                         its tasks are taken again {}",
+                        self.name,
+                        reached.cap,
+                        self.name,
+                        reached.until
+                    );
+                }
+                Err(e) => {
+                    eprintln!("could not read what peers used of this agent's accounts: {e:#}");
+                    bail!(
+                        "{} refused the task: it couldn't check {name}'s caps",
+                        self.name
+                    );
+                }
+            },
+        };
         // A deployed agent's own rules: its release must run, it takes work only after its
         // canary (its owner's canary tasks meanwhile), and within its budgets.
         if let Some(deployed) = &self.deployed {
@@ -6087,6 +6189,7 @@ impl Inner {
                 })?;
         }
         recent.push_back(now);
+        run.counted = counted;
         drop(log);
         self.watch_delegation(entry, &name, access, per_hour);
         let mut ctx = TaskContext::new(access, share.path.clone());
@@ -6109,6 +6212,7 @@ impl Inner {
         let mut run = TaskRun {
             granted: None,
             leftovers: workspace::Leftovers::new(),
+            counted: None,
         };
         let mut stop = None;
         let mut machine_stop = None;
@@ -6207,6 +6311,13 @@ impl Inner {
             .or_else(|| task.lead.as_ref().map(lead::describe));
         entry.model = result.as_ref().ok().and_then(|s| s.model.clone());
         entry.usage = result.as_ref().ok().and_then(|s| s.usage.clone());
+        // A task that ran counts toward its requester's usage; one refused after all doesn't.
+        if let Some(counted) = run.counted.take()
+            && run.granted.is_some()
+            && let Err(e) = counted.finish(entry.usage.as_ref(), entry.duration_ms)
+        {
+            eprintln!("could not record what {from}'s task used of this agent's accounts: {e:#}");
+        }
         // A deployed agent's tasks are its release's, whatever they asked to act as.
         if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok()) {
             entry.agent = Some(pinned.label());
@@ -6317,7 +6428,7 @@ impl Inner {
         if !executor.providers().contains(&task.provider) {
             bail!("{} does not serve {}", self.name, task.provider);
         }
-        let (mut ctx, share) = self.admit_task(id, task)?;
+        let (mut ctx, share) = self.admit_task(id, task, run)?;
         // A lead turn reads, whatever its requester may do in the folder.
         if task.lead.is_some() {
             ctx.access = Access::ReadOnly;
@@ -6433,7 +6544,7 @@ impl Inner {
             .pulls
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't open pull requests", self.name))?;
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         if !share.pull_requests {
             bail!(
                 "folder '{}' on {} doesn't take pull request steps; its owner allows them with: proofkin share pull-requests {}",
@@ -6921,6 +7032,9 @@ impl Inner {
                 Ok(()) = paused.changed() => false,
             };
             poll_after = pulls.poll();
+            if let Some(text) = pulls.rate_notice() {
+                let _ = self.events.send(Event::GithubRateLow { text });
+            }
             let now = match pulls.status(&share.name, opened.number).await {
                 Ok(now) => now,
                 Err(error) => {
@@ -9394,7 +9508,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .team
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't run team plans", self.name))?;
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         // The folder's own team plan, else one its model writes, with this agent's first
         // provider.
         let writer = if share.team.is_some() {

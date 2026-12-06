@@ -766,6 +766,7 @@ impl RunRecord {
             steps: vec![step.clone()],
             tracker: None,
             track: None,
+            project: None,
             retro_off: false,
             delegate_off: false,
             resume_off: false,

@@ -28,6 +28,8 @@ const developState = {
   seq: 0,
   picker: null,
   leadKey: "",
+  // The projects the new session's Project lists, as last drawn (#1158).
+  projectKey: "",
   // The new session's lead as last drawn (developLead).
   lead: null,
   deciding: null,
@@ -236,6 +238,7 @@ function developSessionWords(session) {
     session.model ?? "its default model",
     session.effort ? `${session.effort} reasoning` : null,
     `reads ${session.folder}`,
+    session.project ? `project ${session.project}` : null,
   ].filter(Boolean).join(" · ");
 }
 
@@ -411,6 +414,7 @@ function renderDevelopLead() {
       folder.disabled = !lead.folders.length;
       developRenderModels();
     }
+    developRenderProjects();
   }
   const mode = session?.mode ?? developState.newMode;
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) radio.checked = radio.value === mode;
@@ -424,6 +428,53 @@ function renderDevelopLead() {
 function developAgents(where) {
   if (where === "local") return state.me ? [state.me] : [];
   return (state.peers ?? []).filter((p) => where && p.name === where);
+}
+
+/** The new session's Project (#1158): the profile's projects, shown once it has one. */
+function developRenderProjects() {
+  const select = $("#develop-project");
+  if (!select) return;
+  const projects = state.projects ?? [];
+  const key = JSON.stringify(projects.map((p) => [p.name, p.repos.map((r) => r.repo)]));
+  if (key === developState.projectKey) return;
+  developState.projectKey = key;
+  const was = select.value;
+  select.replaceChildren(el("option", { value: "" }, "None"),
+    ...projects.map((p) => el("option", { value: p.name }, `${p.name} (${p.repos.map((r) => r.repo).join(", ")})`)));
+  select.value = projects.some((p) => p.name === was) ? was : "";
+  $("#develop-project-field").hidden = !projects.length;
+  $("#develop-project-hint").hidden = !projects.length;
+}
+
+/** A project chosen for the new session: the lead reads a folder linked to one of its
+ * repositories, the first in the order their changes land, unless it reads one already. */
+function developPickProject() {
+  const project = (state.projects ?? []).find((p) => p.name === $("#develop-project").value);
+  const folders = developState.lead?.folders ?? [];
+  if (!project || !folders.length) return;
+  const repos = project.repos.map((r) => r.repo.toLowerCase());
+  const linked = (f) => repos.includes(f.slug.toLowerCase());
+  const folder = $("#develop-folder");
+  if (folders.some((f) => f.name === folder.value && linked(f))) return;
+  const first = repos.map((repo) => folders.find((f) => f.slug.toLowerCase() === repo)).find(Boolean);
+  if (first) folder.value = first.name;
+}
+
+/** Develop on project `name` (its card in Settings): leaves Settings for a new session on the
+ * Develop tab with the project chosen, and a folder linked to it. */
+function developOnProject(name) {
+  if (typeof settingsRoute === "function" && settingsRoute(location.hash).open) {
+    location.hash = "";
+    if (typeof settingsApply === "function") settingsApply(location.hash, false);
+  }
+  document.querySelector('[data-mode="develop"]')?.click();
+  developOpen(null);
+  developRenderProjects();
+  const select = $("#develop-project");
+  if (!select || !(state.projects ?? []).some((p) => p.name === name)) return;
+  select.value = name;
+  developPickProject();
+  select.focus();
 }
 
 function developRenderModels() {
@@ -799,6 +850,7 @@ async function developSend(text) {
   let session = developState.open;
   if (!session) {
     const where = $("#develop-where").value;
+    const project = $("#develop-project")?.value;
     session = await api("/api/develop/sessions", {
       method: "POST",
       body: JSON.stringify({
@@ -807,6 +859,7 @@ async function developSend(text) {
         provider: $("#develop-provider").value,
         ...developState.picker.selected(),
         mode: developState.newMode,
+        ...(project ? { project } : {}),
       }),
     });
     developShow(session);
@@ -1111,6 +1164,7 @@ function initDevelop() {
       if (typeof updateComposer === "function") updateComposer();
     });
   }
+  $("#develop-project")?.addEventListener("change", developPickProject);
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
   }
