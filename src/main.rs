@@ -2668,6 +2668,14 @@ enum PrCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Show what a running pull request step's pull request still needs approved, and by
+    /// whom, as its card does (needs the profile's web UI running).
+    Approvals {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// `proofkin plans merge`: who merges plan pull requests, or holding every merge.
@@ -7294,6 +7302,7 @@ async fn run_pr(command: PrCommand) -> Result<()> {
         PrCommand::Hold { pr, profile } => return hold_pull(&pr, &profile.name, false).await,
         PrCommand::Release { pr, profile } => return hold_pull(&pr, &profile.name, true).await,
         PrCommand::Merge { pr, profile } => return merge_pull(&pr, &profile.name).await,
+        PrCommand::Approvals { pr, profile } => return pull_approvals(&pr, &profile.name).await,
     };
     let profile = Profile::open(&profile.name)?;
     match request(&profile, &pr)? {
@@ -7345,6 +7354,21 @@ async fn merge_pull(pr: &str, profile: &str) -> Result<()> {
         None => bail!(
             "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
              ask the boss to try a merge again",
+            profile.name
+        ),
+    }
+    Ok(())
+}
+
+/// `proofkin pr approvals`: what a running pull request step's pull request still needs
+/// approved, and by whom, from the profile's running web UI, where its plan runs (#1126).
+async fn pull_approvals(pr: &str, profile: &str) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    match proofkin::ui::approvals_in_running_ui(&profile, pr).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             show a pull request's approvals",
             profile.name
         ),
     }

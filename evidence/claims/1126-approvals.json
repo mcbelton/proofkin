@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "PR-APPROVALS-POLICY-1126",
+      "area": "pull-requests",
+      "claim": "A pull request step reads its base branch's approval policy: the rulesets' and the classic branch protection's required approving reviews, code owner review, last push approval and stale review dismissal (the stricter of the two), and, when code owners must approve, the CODEOWNERS owners of each changed path as GitHub matches them, with a team resolved to its members where readable. With the pull request's review decision, latest reviews, review requests and head pusher, it works out the approvals still needed, the code-owned paths not yet approved and their owners, the approvals a push made stale, and whether the last push needs an approval from someone other than its pusher.",
+      "tests": [
+        "lib::pulls::approvals::rulesets_and_branch_protection_read_into_what_is_needed",
+        "lib::pulls::approvals::code_owners_are_read_per_changed_path_with_a_team_resolved_to_its_members",
+        "lib::pulls::approvals::codeowners_patterns_match_as_github_matches_them",
+        "lib::pulls::approvals::approvals_on_an_earlier_head_are_stale_after_a_push",
+        "lib::pulls::approvals::the_last_push_needs_an_approval_from_someone_other_than_its_pusher",
+        "lib::pulls::approvals::the_pull_requests_reviews_are_read_with_its_requests_and_head_pusher"
+      ]
+    },
+    {
+      "id": "PR-APPROVALS-REQUESTS-1126",
+      "area": "pull-requests",
+      "claim": "A pull request step asks GitHub to request reviews from the owners of code-owned paths no one approved yet and from the plan's reviewers= who haven't approved, once per head, and never from the pull request's author or its last pusher, whose approvals GitHub doesn't count, nor from anyone already requested. Requests GitHub refuses are shown with its reason and not repeated. Its wait names what is missing.",
+      "tests": [
+        "lib::pulls::approvals::reviews_are_requested_from_code_owners_and_reviewers_never_the_author_or_pusher",
+        "pull_reviews::a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved"
+      ]
+    },
+    {
+      "id": "PR-APPROVALS-READY-1126",
+      "area": "pull-requests",
+      "claim": "A pull request step reports its pull request ready only with the approvals the policy requires: GitHub's review decision APPROVED, or no review required and nothing the readable policy requires missing. A policy the account can't read is reported, and GitHub's review decision and merge state decide.",
+      "tests": [
+        "lib::pulls::approvals::readiness_needs_the_approvals_the_policy_requires",
+        "lib::pulls::approvals::an_unreadable_policy_falls_back_to_the_review_decision",
+        "pull_reviews::a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved"
+      ]
+    },
+    {
+      "id": "UI-APPROVALS-LINE-1126",
+      "area": "web-ui",
+      "claim": "A running pull request step's card shows an approvals line: the approvals counted of those required, each code-owned path with its owners and when they were asked or who approved it, stale approvals, the last push, who couldn't be asked and what couldn't be read. `proofkin pr approvals <number|url>` and POST /api/pr/approvals print the same line from the running web UI; a step that hasn't read its approvals yet is refused, an unknown pull request isn't found, and without a running web UI the command says to start one.",
+      "tests": [
+        "ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom",
+        "lib::ui::the_approvals_a_pull_request_needs_are_shown_by_number_or_url",
+        "ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile"
+      ]
+    }
+  ]
+}

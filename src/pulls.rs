@@ -22,6 +22,7 @@ use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::{CloneUpdate, GithubCredentials, Repo, TaskBase};
 use crate::tracker::Api;
 
+pub mod approvals;
 pub(crate) mod ci;
 pub(crate) mod claims;
 mod copilot;
@@ -690,6 +691,33 @@ pub trait PullRequests: Send + Sync {
     /// asked.
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review>;
 
+    /// The approval policy of base branch `base` for pull request `number` of folder
+    /// `share`'s repository (see [`approvals::Policy`]); none when this agent doesn't
+    /// follow approvals, and the step then leaves them to GitHub's merge state.
+    async fn approval_policy(
+        &self,
+        _share: &str,
+        _number: u64,
+        _base: &str,
+    ) -> Result<Option<approvals::Policy>> {
+        Ok(None)
+    }
+
+    /// Pull request `number`'s review decision, latest reviews and review requests.
+    async fn approval_reviews(&self, _share: &str, _number: u64) -> Result<approvals::PullReviews> {
+        bail!("this agent doesn't read pull request reviews")
+    }
+
+    /// Asks GitHub to request `reviewer`'s review of pull request `number`.
+    async fn request_review(
+        &self,
+        _share: &str,
+        _number: u64,
+        _reviewer: &approvals::Reviewer,
+    ) -> Result<()> {
+        bail!("this agent doesn't request reviews")
+    }
+
     /// Brings folder `share`'s clone up to its repository's latest commit before a task
     /// starts in it, if the folder is a linked repository's clone (see
     /// [`GithubCredentials::update_clone`] for `max_age`); other folders are left as they are.
@@ -1186,6 +1214,40 @@ impl PullRequests for ProfilePulls {
             });
         }
         reviews
+    }
+
+    async fn approval_policy(
+        &self,
+        share: &str,
+        number: u64,
+        base: &str,
+    ) -> Result<Option<approvals::Policy>> {
+        let (repo, creds) = self.linked(share)?;
+        let api = crate::tracker::GhApi::new(creds);
+        approvals::read_policy(&api, &repo.slug, number, base)
+            .await
+            .map(Some)
+    }
+
+    async fn approval_reviews(&self, share: &str, number: u64) -> Result<approvals::PullReviews> {
+        let (repo, creds) = self.linked(share)?;
+        approvals::read_reviews(&crate::tracker::GhApi::new(creds), &repo.slug, number).await
+    }
+
+    async fn request_review(
+        &self,
+        share: &str,
+        number: u64,
+        reviewer: &approvals::Reviewer,
+    ) -> Result<()> {
+        let (repo, creds) = self.linked(share)?;
+        approvals::request(
+            &crate::tracker::GhApi::new(creds),
+            &repo.slug,
+            number,
+            reviewer,
+        )
+        .await
     }
 
     async fn update(&self, share: &str, max_age: Duration) -> Result<CloneUpdate> {
