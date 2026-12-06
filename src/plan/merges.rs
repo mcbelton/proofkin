@@ -14,7 +14,7 @@ use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Ste
 use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
-use crate::github::{GithubCredentials, PlanMergeCheck, UnattendedPull};
+use crate::github::{GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull};
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
 use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
@@ -50,6 +50,9 @@ struct Pull {
     review_note: Option<(PullRef, String)>,
     /// While its ready pull request is in its repository's merge queue.
     queued: Option<Queued>,
+    /// The note of a merge the boss left to its owner that its card shows, and what the
+    /// step waited for before it (#1132).
+    left_shown: Option<(String, Option<Waiting>)>,
 }
 
 #[derive(Default)]
@@ -190,6 +193,7 @@ impl Merges {
                     checking: false,
                     review_note: None,
                     queued: None,
+                    left_shown: None,
                 },
             );
         }
@@ -323,6 +327,20 @@ impl Merges {
             else {
                 continue;
             };
+            // Its owner asked the boss to try a merge it left to them again (#1132): the note
+            // goes, and the boss checks and merges the pull request below as it would have.
+            if ctx.pauses.take_merge_retry(&step.id)
+                && let Some(ready) = ready(progress)
+                && pull
+                    .sent
+                    .merge_attempts
+                    .get(&ready.head)
+                    .is_some_and(|note| !note.is_empty())
+            {
+                pull.sent.merge_attempts.remove(&ready.head);
+                keep(ctx, &step.id, &pull.sent);
+                changed.push(step.id.clone());
+            }
             tell_hold(
                 &mut self.jobs,
                 ctx,
@@ -515,20 +533,41 @@ impl Merges {
         changed
     }
 
-    pub(super) fn show_note(&self, step: &str, progress: &mut Progress) {
-        let Some(pull) = self.pulls.get(step) else {
+    pub(super) fn show_note(&mut self, step: &str, progress: &mut Progress) {
+        let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
         // The boss's own word on the queue, whatever the folder's agent sent.
         progress.merge_queue = pull.queued.as_ref().and_then(|q| q.shown.clone());
         let merge_note = ready(progress)
             .filter(|_| !pull.checking)
-            .and_then(|ready| pull.sent.merge_attempts.get(&ready.head));
+            .and_then(|ready| pull.sent.merge_attempts.get(&ready.head))
+            .filter(|note| !note.is_empty())
+            .cloned();
+        // A merge it left to its owner that the boss tries again (#1132): the note goes.
+        if let Some((note, waiting)) = pull
+            .left_shown
+            .take_if(|(note, _)| merge_note.as_ref() != Some(note))
+            && progress.merge_left
+        {
+            progress.text = progress.text.replacen(&format!("; {note}"), "", 1);
+            progress.waiting = waiting;
+            progress.merge_left = false;
+        }
+        // A merge left to its owner waits for a person from then on, who may ask the boss to
+        // try it again.
+        if let Some(note) = &merge_note
+            && !progress.merge_left
+        {
+            pull.left_shown = Some((note.clone(), progress.waiting));
+            progress.merge_left = true;
+            progress.waiting = Some(Waiting::Person);
+        }
         let review_note = pull
             .review_note
             .as_ref()
             .and_then(|(pr, note)| (progress.pull.as_ref() == Some(pr)).then_some(note));
-        for note in [review_note, merge_note].into_iter().flatten() {
+        for note in [review_note, merge_note.as_ref()].into_iter().flatten() {
             if !note.is_empty() && !progress.text.contains(note.as_str()) {
                 progress.text.push_str("; ");
                 progress.text.push_str(note);
@@ -1016,6 +1055,8 @@ async fn try_merge(
     {
         bail!("the folder's agent no longer shares the repository of the adopted pull request");
     }
+    let line = repo_line(&host, &slug);
+    let seen = line.merges();
     // Waits while the ready head's checks haven't started or finished.
     let checked = tokio::select! {
         biased;
@@ -1027,94 +1068,360 @@ async fn try_merge(
         PlanMergeCheck::Ready(id) => id,
         PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
     };
-    merge_for_owner(
+    let merge = MergeFor {
         agent,
-        &profile,
-        &creds,
+        profile: &profile,
+        creds: &creds,
         run,
         step,
-        sent.task_id,
+        task_id: sent.task_id,
         task,
-        &slug,
-        &id,
+        slug: &slug,
         ready,
-        &cancelled,
-        Some(&stopped),
+        cancelled: &cancelled,
+        stopped: Some(&stopped),
         started,
-    )
-    .await?;
-    Ok(MergeOutcome::Merged)
+    };
+    let recheck = Recheck::Ready {
+        host: &host,
+        branch: &ask.branch,
+        wait,
+        strict,
+    };
+    match merge.merge(id, &recheck, &line, seen).await? {
+        MergeDone::Behind { base } => Ok(MergeOutcome::Behind { base }),
+        MergeDone::ByBoss | MergeDone::ByOther => Ok(MergeOutcome::Merged),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn merge_for_owner(
-    agent: &Agent,
-    profile: &Profile,
-    creds: &GithubCredentials,
-    run: Option<&str>,
-    step: &str,
+/// How long the boss waits before it tries again a merge GitHub refused in a way that
+/// passes (#1132): 10 s, then 30 s, then 60 s.
+const MERGE_RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// One of [`MERGE_RETRY_WAITS`] (`PROOFKIN_TEST_MERGE_RETRY_MS` shortens each in tests).
+fn merge_retry_wait(wait: Duration) -> Duration {
+    std::env::var("PROOFKIN_TEST_MERGE_RETRY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(wait, Duration::from_millis)
+}
+
+/// How long an adopted pull request checked again may wait for GitHub to compute its
+/// mergeability or finish its checks before the boss tries its merge again.
+const UNATTENDED_RECHECK: Duration = Duration::from_secs(120);
+
+/// The boss's merges into one repository (#1132): they take turns, so they never overlap,
+/// and count the merges made, so the next one checks its pull request again against the
+/// base branch they moved.
+#[derive(Default)]
+struct RepoLine {
+    turn: tokio::sync::Mutex<()>,
+    merged: AtomicU64,
+}
+
+impl RepoLine {
+    /// How many merges the boss made into the repository.
+    fn merges(&self) -> u64 {
+        self.merged.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the repository's turn: held until dropped, and whether the boss merged into
+    /// the repository since it counted `seen` merges.
+    async fn turn(&self, seen: u64) -> (tokio::sync::MutexGuard<'_, ()>, bool) {
+        let turn = self.turn.lock().await;
+        let moved = self.merges() != seen;
+        (turn, moved)
+    }
+
+    fn merged(&self) {
+        self.merged.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The line of the boss's merges into repository `slug` on `host`, for every plan here.
+fn repo_line(host: &str, slug: &str) -> std::sync::Arc<RepoLine> {
+    static LINES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::sync::Arc<RepoLine>>>> =
+        std::sync::LazyLock::new(Default::default);
+    LINES
+        .lock()
+        .unwrap()
+        .entry(merge_queue::repo_key(host, slug))
+        .or_default()
+        .clone()
+}
+
+/// How the boss checks a pull request again before it tries its merge again, or after
+/// another of its merges moved the base branch.
+enum Recheck<'a> {
+    /// A pull request a folder's agent reported ready (see
+    /// [`GithubCredentials::check_plan_merge`]).
+    Ready {
+        host: &'a str,
+        branch: &'a str,
+        wait: ChecksWait,
+        strict: bool,
+    },
+    /// An adopted pull request with no peer (see
+    /// [`GithubCredentials::check_unattended_pull`]).
+    Unattended {
+        host: &'a str,
+        pull: &'a PullRef,
+        branch: &'a str,
+        signed: &'a str,
+    },
+}
+
+/// What [`MergeFor::merge`] found.
+enum MergeDone {
+    /// The boss merged it, and recorded that once.
+    ByBoss,
+    /// Someone else merged it meanwhile.
+    ByOther,
+    /// Checked again, it no longer contains its base branch's current commit.
+    Behind { base: String },
+}
+
+/// A pull request the boss merges for its owner, and where it says so.
+struct MergeFor<'a> {
+    agent: &'a Agent,
+    profile: &'a Profile,
+    creds: &'a GithubCredentials,
+    run: Option<&'a str>,
+    step: &'a str,
     task_id: u64,
-    task: &LlmTask,
-    slug: &str,
-    id: &str,
-    ready: &ReadyPullRequest,
-    cancelled: &RunCancellation,
-    stopped: Option<&RunCancellation>,
+    task: &'a LlmTask,
+    slug: &'a str,
+    ready: &'a ReadyPullRequest,
+    cancelled: &'a RunCancellation,
+    stopped: Option<&'a RunCancellation>,
     started: SystemTime,
-) -> Result<()> {
-    let current = profile.reload()?;
-    if current.config.plan_merge != PlanMerge::Auto {
-        bail!("automatic merges were turned off");
+}
+
+impl MergeFor<'_> {
+    /// Merges the pull request once it is the repository's turn (see [`RepoLine`]), checking
+    /// it again first if another merge moved the base branch meanwhile. When GitHub's
+    /// refusal passes, it tries again after each of [`MERGE_RETRY_WAITS`], checking the pull
+    /// request again before each try as it did for the first; a try whose answer was lost
+    /// may have merged it, and the boss then records that merge once and doesn't merge
+    /// again. Any other refusal, or the last, is an error that says when GitHub refused and
+    /// what it said.
+    async fn merge(
+        &self,
+        mut id: String,
+        recheck: &Recheck<'_>,
+        line: &RepoLine,
+        seen: u64,
+    ) -> Result<MergeDone> {
+        let (_turn, moved) = tokio::select! {
+            biased;
+            why = self.until_stopped() => bail!("{why}"),
+            turn = line.turn(seen) => turn,
+        };
+        let mut tries = 0;
+        loop {
+            if tries > 0 || moved {
+                match self.creds.plan_pull_merged(self.slug, self.ready).await? {
+                    Some(true) => {
+                        line.merged();
+                        self.record(&id).await;
+                        return Ok(MergeDone::ByBoss);
+                    }
+                    Some(false) => return Ok(MergeDone::ByOther),
+                    None => {}
+                }
+                match self.recheck(recheck).await? {
+                    PlanMergeCheck::Ready(again) => id = again,
+                    PlanMergeCheck::Behind { base } => return Ok(MergeDone::Behind { base }),
+                }
+            }
+            self.confirm()?;
+            tries += 1;
+            let error = match self.creds.merge_plan_pull(self.slug, &id, self.ready).await {
+                Ok(()) => {
+                    line.merged();
+                    self.record(&id).await;
+                    return Ok(MergeDone::ByBoss);
+                }
+                Err(error) => error,
+            };
+            let at = chrono::Local::now();
+            let Some(refusal) = error.downcast_ref::<MergeRefusal>() else {
+                return Err(error);
+            };
+            let passes = refusal.passes();
+            if passes.is_some() {
+                // A lost answer may hide a merge: found at once, it is recorded even if the
+                // step ends meanwhile.
+                match self.creds.plan_pull_merged(self.slug, self.ready).await {
+                    Ok(Some(true)) => {
+                        line.merged();
+                        self.record(&id).await;
+                        return Ok(MergeDone::ByBoss);
+                    }
+                    Ok(Some(false)) => return Ok(MergeDone::ByOther),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            if passes.is_some()
+                && let Some(wait) = MERGE_RETRY_WAITS.get(tries - 1)
+            {
+                tokio::select! {
+                    biased;
+                    why = self.until_stopped() => bail!("{why}"),
+                    () = tokio::time::sleep(merge_retry_wait(*wait)) => {}
+                }
+                continue;
+            }
+            let tried = match tries {
+                1 => "tried once".to_owned(),
+                n => format!("tried {n} times"),
+            };
+            let why = passes.map_or_else(|| tried.clone(), |why| format!("{why}; {tried}"));
+            bail!(
+                "GitHub refused the merge at {} ({why}): {}",
+                at.format("%H:%M"),
+                refusal.said
+            );
+        }
     }
-    if current.account_profile()?.config.github
-        != Some(GithubAuth::Gh {
-            user: creds.user.clone(),
-            host: creds.host.clone(),
-        })
-    {
-        bail!("the boss's GitHub account changed while it was checking the pull request");
+
+    /// Resolves once the plan is cancelled or the step ends: why.
+    async fn until_stopped(&self) -> &'static str {
+        let step = async {
+            match self.stopped {
+                Some(stopped) => stopped.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => "the plan was cancelled",
+            () = step => "the step ended before the boss could merge",
+        }
     }
-    if cancelled.requested() || stopped.is_some_and(RunCancellation::requested) || agent.standby() {
-        bail!("the step stopped before the boss could merge");
+
+    async fn recheck(&self, how: &Recheck<'_>) -> Result<PlanMergeCheck> {
+        let (creds, slug, ready) = (self.creds, self.slug, self.ready);
+        let check = async {
+            match *how {
+                Recheck::Ready {
+                    host,
+                    branch,
+                    wait,
+                    strict,
+                } => {
+                    creds
+                        .check_plan_merge(host, slug, branch, ready, wait, strict)
+                        .await
+                }
+                Recheck::Unattended {
+                    host,
+                    pull,
+                    branch,
+                    signed,
+                } => {
+                    let since = Instant::now();
+                    loop {
+                        match creds
+                            .check_unattended_pull(host, slug, pull, branch, signed)
+                            .await?
+                        {
+                            UnattendedPull::Ready { id, ready: now } if now.head == ready.head => {
+                                return Ok(PlanMergeCheck::Ready(id));
+                            }
+                            UnattendedPull::Ready { .. } => {
+                                bail!("the pull request's head changed on GitHub")
+                            }
+                            UnattendedPull::Waiting(why) => {
+                                if since.elapsed() >= UNATTENDED_RECHECK {
+                                    bail!("{why}");
+                                }
+                                let every = merge_retry_wait(Duration::from_secs(5));
+                                tokio::time::sleep(every).await;
+                            }
+                            UnattendedPull::Merged => bail!("the pull request was merged"),
+                            UnattendedPull::Closed => bail!("the pull request was closed"),
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            why = self.until_stopped() => bail!("{why}"),
+            checked = check => checked,
+        }
     }
-    creds.merge_plan_pull(slug, id, ready).await?;
-    let location = run.map_or_else(
-        || format!("step {step}"),
-        |run| format!("step {step} of run {run}"),
-    );
-    let text = format!(
-        "{}{} for its owner ({location}, head {}, GitHub account {}).",
-        crate::audit::MERGE_RECORD,
-        ready.url,
-        ready.head,
-        creds.user
-    );
-    let mut entry = AuditEntry::from_result(
-        agent.name(),
-        &agent.id(),
-        task_id,
-        task,
-        Some(Access::Full),
-        Ok(()),
-        started,
-    );
-    entry.origin = Some(text.clone());
-    entry.automatic_merge = true;
-    AuditLog::new(profile.audit_path()).record(&entry);
-    let comment = creds
-        .comment_on_pull_request(
-            id,
-            "The Proofkin boss merged this pull request for its owner.",
-        )
-        .await;
-    agent.report_automatic_merge(match comment {
-        Ok(()) => text,
-        Err(error) => format!(
-            "{text} It couldn't comment on GitHub: {}",
-            crate::redact::redact(&format!("{error:#}")).0
-        ),
-    });
-    Ok(())
+
+    /// Whether the boss may still merge for the owner: automatic merges are on, with the
+    /// same GitHub account, and the step goes on.
+    fn confirm(&self) -> Result<()> {
+        let current = self.profile.reload()?;
+        if current.config.plan_merge != PlanMerge::Auto {
+            bail!("automatic merges were turned off");
+        }
+        if current.account_profile()?.config.github
+            != Some(GithubAuth::Gh {
+                user: self.creds.user.clone(),
+                host: self.creds.host.clone(),
+            })
+        {
+            bail!("the boss's GitHub account changed while it was checking the pull request");
+        }
+        if self.cancelled.requested()
+            || self.stopped.is_some_and(RunCancellation::requested)
+            || self.agent.standby()
+        {
+            bail!("the step stopped before the boss could merge");
+        }
+        Ok(())
+    }
+
+    /// Audits the boss's merge, comments on the pull request and says so in the activity.
+    async fn record(&self, id: &str) {
+        let (agent, creds, ready) = (self.agent, self.creds, self.ready);
+        let step = self.step;
+        let location = self.run.map_or_else(
+            || format!("step {step}"),
+            |run| format!("step {step} of run {run}"),
+        );
+        let text = format!(
+            "{}{} for its owner ({location}, head {}, GitHub account {}).",
+            crate::audit::MERGE_RECORD,
+            ready.url,
+            ready.head,
+            creds.user
+        );
+        let mut entry = AuditEntry::from_result(
+            agent.name(),
+            &agent.id(),
+            self.task_id,
+            self.task,
+            Some(Access::Full),
+            Ok(()),
+            self.started,
+        );
+        entry.origin = Some(text.clone());
+        entry.automatic_merge = true;
+        AuditLog::new(self.profile.audit_path()).record(&entry);
+        let comment = creds
+            .comment_on_pull_request(
+                id,
+                "The Proofkin boss merged this pull request for its owner.",
+            )
+            .await;
+        agent.report_automatic_merge(match comment {
+            Ok(()) => text,
+            Err(error) => format!(
+                "{text} It couldn't comment on GitHub: {}",
+                crate::redact::redact(&format!("{error:#}")).0
+            ),
+        });
+    }
 }
 
 pub(super) fn watch_progress(pull: &ContinuedPull, text: &str, waiting: Waiting) -> Progress {
@@ -1186,15 +1493,24 @@ pub(super) async fn watch_without_peer(
         }
     });
     let mut last = String::new();
-    let mut waiting = |text: String, kind: Waiting| {
+    let mut waiting = |text: String, kind: Waiting, left: bool| {
         if last != text {
-            report(watch_progress(pull, &text, kind));
+            let mut progress = watch_progress(pull, &text, kind);
+            progress.merge_left = left;
+            report(progress);
             last = text;
         }
     };
     let mut pause_changes = ctx.pauses.subscribe();
     let (merged, by_boss, creds) = loop {
         let started = SystemTime::now();
+        // Its owner asked the boss to try a merge it left to them again (#1132).
+        if ctx.pauses.take_merge_retry(&step.id) {
+            sent.merge_attempts.retain(|_, note| note.is_empty());
+            keep(ctx, &step.id, &sent);
+        }
+        let line = repo_line(host, slug);
+        let seen = line.merges();
         let checked = async {
             let current = profile.reload()?;
             let creds = current.github()?;
@@ -1212,50 +1528,68 @@ pub(super) async fn watch_without_peer(
         match checked {
             Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds),
             Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds),
-            Ok((_, UnattendedPull::Waiting(why), ..)) => waiting(why.into(), Waiting::Github),
+            Ok((_, UnattendedPull::Waiting(why), ..)) => {
+                waiting(why.into(), Waiting::Github, false)
+            }
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze)) => {
                 let approved = *approved.borrow();
                 if ctx.pauses.holds(&step.id) {
                     waiting(
                         "ready to merge; paused by the plan's owner until it is resumed".into(),
                         Waiting::Person,
+                        false,
                     );
                 } else if let Some(hold) = ctx.pauses.merge_hold(&step.id).or(freeze) {
                     waiting(
                         format!("ready to merge; held by {} until released", hold.by),
                         Waiting::Merge,
+                        false,
                     );
                 } else if step.merge_owner || mode == PlanMerge::Owner {
-                    waiting("ready for you to merge".into(), Waiting::Merge);
+                    waiting("ready for you to merge".into(), Waiting::Merge, false);
                 } else if !approved {
                     waiting(
                         "ready to merge; the boss is waiting for the plan's sign-offs".into(),
                         Waiting::Signoff,
+                        false,
                     );
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
-                    waiting(note.clone(), Waiting::Merge);
+                    waiting(note.clone(), Waiting::Person, true);
                 } else {
-                    sent.merge_attempts.insert(ready.head.clone(),
-                        "the boss's previous merge attempt was interrupted; the merge is left to you".into());
+                    sent.merge_attempts.insert(
+                        ready.head.clone(),
+                        "the boss's previous merge attempt was interrupted; the merge is left to \
+                         you"
+                        .into(),
+                    );
                     keep(ctx, &step.id, &sent);
-                    match merge_for_owner(
+                    let merge = MergeFor {
                         agent,
                         profile,
-                        &creds,
-                        ctx.run_id.as_deref(),
-                        &step.id,
-                        sent.task_id,
-                        &task,
+                        creds: &creds,
+                        run: ctx.run_id.as_deref(),
+                        step: &step.id,
+                        task_id: sent.task_id,
+                        task: &task,
                         slug,
-                        &id,
-                        &ready,
-                        &ctx.cancellation,
-                        None,
+                        ready: &ready,
+                        cancelled: &ctx.cancellation,
+                        stopped: None,
                         started,
-                    )
-                    .await
-                    {
-                        Ok(()) => break (true, true, creds),
+                    };
+                    let recheck = Recheck::Unattended {
+                        host,
+                        pull: pr,
+                        branch: &git.branch,
+                        signed: commit,
+                    };
+                    let done = merge.merge(id, &recheck, &line, seen).await;
+                    match done.and_then(|done| match done {
+                        MergeDone::ByBoss => Ok(true),
+                        MergeDone::ByOther => Ok(false),
+                        MergeDone::Behind { base } => bail!("{base} moved since its CI ran"),
+                    }) {
+                        Ok(by_boss) => break (true, by_boss, creds),
                         Err(error) => {
                             let note = format!(
                                 "the boss left the merge to you: {}",
@@ -1263,7 +1597,7 @@ pub(super) async fn watch_without_peer(
                             );
                             sent.merge_attempts.insert(ready.head, note.clone());
                             keep(ctx, &step.id, &sent);
-                            waiting(note, Waiting::Merge);
+                            waiting(note, Waiting::Person, true);
                         }
                     }
                 }
@@ -1274,6 +1608,7 @@ pub(super) async fn watch_without_peer(
                     waiting_reason(&error)
                 ),
                 Waiting::Person,
+                false,
             ),
         }
         tokio::select! {
@@ -1348,4 +1683,57 @@ pub(super) async fn watch_without_peer(
 fn waiting_reason(error: &anyhow::Error) -> String {
     let why = crate::redact::redact(&format!("{error:#}")).0;
     super::cut_text(&crate::runs::one_line(&why), 500)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #1132: two ready pull requests of one repository merge one after the other, never
+    /// at the same time, whatever the merge queue: the second waits for the first's turn to
+    /// end, then knows the base branch moved, so it checks its pull request again first. A
+    /// merge into another repository doesn't wait.
+    #[tokio::test]
+    async fn the_boss_merges_into_one_repository_one_at_a_time() {
+        let merging = std::sync::Arc::new(AtomicU64::new(0));
+        let most = std::sync::Arc::new(AtomicU64::new(0));
+        let (first_in, first_turn) = tokio::sync::oneshot::channel();
+        let merge = |line: std::sync::Arc<RepoLine>, wait: Duration| {
+            let (merging, most) = (merging.clone(), most.clone());
+            let seen = line.merges();
+            async move {
+                let (_turn, moved) = line.turn(seen).await;
+                let now = merging.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(wait).await;
+                line.merged();
+                merging.fetch_sub(1, Ordering::SeqCst);
+                moved
+            }
+        };
+        let line = repo_line("github.com", "Acme/Turns-Test");
+        let first = tokio::spawn({
+            let merge = merge(line.clone(), Duration::from_millis(200));
+            async move {
+                let _ = first_in.send(());
+                merge.await
+            }
+        });
+        first_turn.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = tokio::spawn(merge(
+            repo_line("github.com", "acme/turns-test"),
+            Duration::from_millis(10),
+        ));
+        let other = repo_line("github.com", "acme/other-turns-test");
+        let (_held, _) = other.turn(other.merges()).await;
+        assert!(!second.is_finished(), "the second waits for the first");
+        assert!(!first.await.unwrap(), "nothing merged before the first");
+        assert!(
+            second.await.unwrap(),
+            "the second checks again: the base moved"
+        );
+        assert_eq!(most.load(Ordering::SeqCst), 1, "never two at once");
+        assert_eq!(line.merges(), 2);
+    }
 }

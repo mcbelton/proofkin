@@ -2244,8 +2244,10 @@ function stepRetryChoice(task, progress, runs) {
   if (task.plan == null) return null;
   if (task.status === "running") {
     const pr = progress?.pull?.url ?? task.pull?.url;
-    return task.pull_request && progress?.retry === true && pr
-      ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
+    if (!task.pull_request || !pr) return null;
+    // The boss left the merge to its owner, who may ask it to try again (#1132).
+    if (progress?.merge_left === true) return { kind: "merge", url: "/api/pr/merge", body: { pr } };
+    return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
   }
   if (task.status !== "failed" && task.status !== "cancelled") return null;
   const run = runs.find((r) => r.id === task.run);
@@ -2288,12 +2290,15 @@ function stepRetryNode(t, choice) {
   }
   if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
   const round = choice.kind === "round";
+  const merge = choice.kind === "merge";
   const busy = stepRetryRequests.has(stepRetryKey(t, choice));
-  const label = round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+  const label = merge ? (busy ? "Merging…" : "Try the merge again")
+    : round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+  const title = merge ? "Ask the boss to check the pull request and merge it again"
+    : round ? "Ask this pull request step to try another round" : "Resume the run this step is in";
   return el("div", { class: "task-actions" },
     el("button", {
-      type: "button", class: "btn small", disabled: busy,
-      title: round ? "Ask this pull request step to try another round" : "Resume the run this step is in",
+      type: "button", class: "btn small", disabled: busy, title,
       onclick: () => retryStep(t, choice),
     }, label),
     el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) }));

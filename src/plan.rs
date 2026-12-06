@@ -5325,6 +5325,10 @@ pub struct Paused {
     /// a warning on its card, which holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlaps: Vec<Overlap>,
+    /// Pull request steps whose owner asked the boss to try again a merge it left to them
+    /// (#1132), until the boss takes the request up.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub merge_retries: BTreeSet<String>,
 }
 
 /// That pull request `pull` (its URL) was told its merge is held, or released.
@@ -5358,6 +5362,7 @@ impl Paused {
             && self.merge_holds.is_empty()
             && self.planned_holds.is_empty()
             && self.merge_told.is_empty()
+            && self.merge_retries.is_empty()
     }
 
     /// Only the pauses, without merge holds.
@@ -5477,6 +5482,20 @@ impl RunPauses {
     /// Releases step `id`'s merge hold; false if it wasn't held.
     pub fn release_merge(&self, id: &str) -> bool {
         self.change(|p| p.merge_holds.remove(id).is_some())
+    }
+
+    /// Asks the boss to try again the merge of step `id` it left to its owner (#1132); false
+    /// if that was asked already.
+    pub fn retry_merge(&self, id: &str) -> bool {
+        self.change(|p| p.merge_retries.insert(id.to_owned()))
+    }
+
+    /// Takes up the request to try step `id`'s merge again: whether there was one.
+    pub(crate) fn take_merge_retry(&self, id: &str) -> bool {
+        if !self.tx.borrow().merge_retries.contains(id) {
+            return false;
+        }
+        self.change(|p| p.merge_retries.remove(id))
     }
 
     /// Holds step `id`'s merge for its plan's `merge=hold`, once per run: false if it was
