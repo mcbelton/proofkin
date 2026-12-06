@@ -4810,6 +4810,38 @@ message as soon as it opens (the comment `: open` and `retry: 3000`), so the tun
 holds a response's headers until its first body chunk, passes them on without waiting for
 the first event.
 
+The page doesn't depend on the live stream to show what's there: it loads the state as it
+starts. If the stream hasn't opened within 5 seconds, or sends nothing for 30 seconds (two
+periods of the `keepalive` event it sends every 15 seconds while nothing happens), the status
+pill at the top says **Live updates delayed: refreshing every 10 s**: the page reads the
+state every 10 seconds while the tab is shown (not while it's hidden), and tries a new stream
+every 30 seconds. Once one opens, the refreshing stops and the pill shows the network again.
+
+If the page keeps saying **Live updates delayed**, the tunnel's port may be wedged: a Dev
+Tunnels relay can stop passing one port's streams on while the agent answers them at once
+([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)); restarting
+`devtunnel host`, re-creating the port or changing its timeout didn't help. To check, open
+the browser's developer tools on the tab (**Network**): its `GET /api/state` requests answer,
+but `GET /api/events` stays pending with no response headers. The fix is a new tunnel, or a
+new port on it, then the new host in and the old one out:
+
+```powershell
+devtunnel create boss-ui-2
+devtunnel port create boss-ui-2 -p 7420 --protocol http --host-header unchanged --origin-header unchanged
+devtunnel host boss-ui-2
+proofkin ui hosts add boss-ui-2-7420.usw2.devtunnels.ms --profile boss     # the new address
+proofkin ui hosts remove boss-ui-7420.usw2.devtunnels.ms --profile boss    # the wedged one
+```
+
+**Each open tab uses about 5 to 7 KB/s** of the tunnel's traffic (its live stream carries
+every event), and Dev Tunnels allows 5 GB a month per user: a tab left open all the time uses
+that up in about 11 days. Close tabs you don't use. A relay may never tell the agent that a
+tab went away, so the agent ends each of the page's live streams after 10 minutes (other
+agents' A2A streams too, which subscribe again) and an open page opens it again at once and
+reloads the state, missing no change: a stream whose tab is gone stops within those 10
+minutes. `PROOFKIN_UI_STREAM_SECS` in the agent's environment changes that lifetime, in
+seconds.
+
 Use it safely:
 
 - **Keep the tunnel private**: sign in with `devtunnel user login -g` (or `devtunnel user
@@ -6681,6 +6713,7 @@ table covers install, sign-in and connection errors.
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
 | Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
+| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |

@@ -112,7 +112,8 @@ pub fn dev_tunnel_fix(port: &str) -> String {
 }
 
 /// For a Dev Tunnel's host (`<tunnel>-<port>.<region>.devtunnels.ms`): that its port must keep
-/// the `Host` and `Origin` headers, and how.
+/// the `Host` and `Origin` headers, and how; and what to do if its port stops passing the
+/// live stream on (#1080).
 pub fn dev_tunnel_hint(host: &str) -> Option<String> {
     let name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
     if !name.ends_with(".devtunnels.ms") {
@@ -127,8 +128,16 @@ pub fn dev_tunnel_hint(host: &str) -> Option<String> {
         .unwrap_or("<port>");
     Some(format!(
         "The tunnel's port must keep the Host and Origin headers: a Dev Tunnel rewrites them to \
-         localhost by default, and the web UI then refuses its tabs. Run: {}",
-        dev_tunnel_fix(port)
+         localhost by default, and the web UI then refuses its tabs. Run: {}\n\
+         If the page says \"Live updates delayed: refreshing every 10 s\", the tunnel isn't \
+         passing its live stream on, and the page reads the state every 10 seconds instead. A \
+         tunnel port can wedge so: in the tab's developer tools (Network), GET \
+         https://{shown}/api/state answers, but /api/events never gets response headers. Make \
+         a new tunnel or port, add its host with proofkin ui hosts add <NEW_HOST>, then remove \
+         this one with proofkin ui hosts remove {shown}. Each open tab uses about 5 to 7 KB/s \
+         of the tunnel's monthly allowance.",
+        dev_tunnel_fix(port),
+        shown = host.trim().to_ascii_lowercase(),
     ))
 }
 
@@ -432,6 +441,17 @@ mod tests {
         );
         let hint = dev_tunnel_hint("MyBox.euw.DevTunnels.ms:443").unwrap();
         assert!(hint.contains("-p <port> --host-header unchanged"), "{hint}");
+        // And what to do about a port that holds the live stream back (#1080).
+        for part in [
+            "Live updates delayed: refreshing every 10 s",
+            "GET https://mybox.euw.devtunnels.ms:443/api/state answers",
+            "/api/events never gets response headers",
+            "proofkin ui hosts add <NEW_HOST>",
+            "proofkin ui hosts remove mybox.euw.devtunnels.ms:443.",
+            "5 to 7 KB/s",
+        ] {
+            assert!(hint.contains(part), "{part}: {hint}");
+        }
         for host in [
             "box.example.com",
             "devtunnels.ms",

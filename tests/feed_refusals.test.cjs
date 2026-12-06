@@ -43,7 +43,8 @@ const page = {
     assert.equal(options.method, "POST");
   },
   renderPeers: () => page.hideResolvedRefusals(), renderSquads() {}, renderWorkers() {}, redrawChats() {},
-  EventSource: class { constructor() { events = this; } },
+  EventSource: class { constructor() { events = this; } addEventListener() {} close() {} },
+  setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
 };
 vm.runInNewContext([
   section("function resolvedRefusal(", "// ---------- chat conversations ----------"),

@@ -195,6 +195,8 @@ function showAuthError() {
   token = "";
   events?.close();
   clearTimeout(eventsRetry);
+  clearTimeout(streamWatch);
+  clearInterval(delayedRefresh);
   clearInterval(opsRefresh);
   clearInterval(elapsedTicker);
   clearTimeout(ghFlowTimer);
@@ -566,11 +568,14 @@ function renderMe() {
   $("#ticket").textContent = me.ticket;
 
   const pill = $("#net-status");
-  const online = me.network === "local" || !!me.relay;
-  pill.dataset.state = online ? "online" : "offline";
-  pill.querySelector(".label").textContent =
-    me.network === "local" ? "Local network" : me.relay ? "Online" : "Offline";
-  pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
+  // While live updates are held back, the pill says so (see showStreamDelayed).
+  if (pill.dataset.state !== "delayed") {
+    const online = me.network === "local" || !!me.relay;
+    pill.dataset.state = online ? "online" : "offline";
+    pill.querySelector(".label").textContent =
+      me.network === "local" ? "Local network" : me.relay ? "Online" : "Offline";
+    pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
+  }
 
   const facts = $("#facts");
   facts.replaceChildren();
@@ -1979,6 +1984,12 @@ function connectPrivateChat() {
     catchUp();
   };
   source.addEventListener("refresh", catchUp);
+  // The agent ends each stream after a while: open a new one at once, which catches up.
+  source.addEventListener("reopen", () => {
+    if (chat.source !== source) return;
+    source.close();
+    connectPrivateChat();
+  });
   source.onmessage = (update) => rememberPrivate([JSON.parse(update.data)], true);
 }
 
@@ -7607,6 +7618,7 @@ async function loadState() {
     runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
   });
   renderMe();
+  if (delayedRefresh) showStreamDelayed();
   renderPlanDraftModels();
   renderPeers();
   renderFeed();
@@ -7648,26 +7660,113 @@ function connectEvents() {
   if (authLost) return;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
+  watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
   source.onopen = () => {
+    watchStream(source, STREAM_SILENCE);
+    endStreamDelay();
     // A reconnect can be to a restarted agent whose sequence starts over.
     heldEvents = [];
     snapshotSeq = undefined;
     if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
     loadState().catch((err) => toast(err.message, "error"));
   };
-  source.onmessage = (e) => receiveEvent(JSON.parse(e.data));
+  source.onmessage = (e) => {
+    watchStream(source, STREAM_SILENCE);
+    receiveEvent(JSON.parse(e.data));
+  };
+  source.addEventListener("keepalive", () => watchStream(source, STREAM_SILENCE));
+  // The agent ends each stream after a while (a relay may never say a tab went away): open
+  // a new one at once; it reloads the state as it opens, so no change is missed.
+  source.addEventListener("reopen", () => {
+    if (events !== source) return;
+    source.close();
+    connectEvents();
+  });
   source.onerror = () => {
-    if (authLost) return;
-    const pill = $("#net-status");
-    pill.dataset.state = "offline";
-    pill.querySelector(".label").textContent = "Reconnecting…";
+    if (authLost || events !== source) return;
+    watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_RETRY_WAIT + STREAM_OPEN_WAIT);
+    if (!delayedRefresh) {
+      const pill = $("#net-status");
+      pill.dataset.state = "offline";
+      pill.querySelector(".label").textContent = "Reconnecting…";
+    }
     // EventSource can't see status codes; probe once to tell "agent down" from "token rejected".
     fetch("/api/state", { cache: "no-store", headers: { Authorization: `Bearer ${token}` } })
       .then((res) => { if (res.status === 401) showAuthError(); })
       .catch(() => {});
     // Some browsers stop retrying if no server answers. Reopen until it comes back.
-    if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, 3000);
+    if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, STREAM_RETRY_WAIT);
   };
+}
+
+// A relay can hold a stream back without failing it, such as a wedged Dev Tunnel port (#1080).
+// If the stream hasn't opened within 5 s, or sends nothing, not even its keepalive (every
+// 15 s), for two keepalive periods, the page reads its state every 10 s while the tab is
+// shown, and tries a new stream every 30 s until one opens.
+const STREAM_RETRY_WAIT = 3000;
+const STREAM_OPEN_WAIT = 5000;
+const STREAM_SILENCE = 30000;
+const DELAYED_REFRESH = 10000;
+let streamWatch = null;
+let delayedRefresh = null;
+let watchingVisibility = false;
+
+function watchStream(source, wait) {
+  clearTimeout(streamWatch);
+  streamWatch = setTimeout(() => {
+    if (authLost || events !== source) return;
+    startStreamDelay();
+    source.close();
+    clearTimeout(eventsRetry);
+    if (chat.source && chat.source.readyState !== EventSource.OPEN) {
+      chat.source.close();
+      connectPrivateChat();
+    }
+    connectEvents();
+  }, wait);
+}
+
+function startStreamDelay() {
+  showStreamDelayed();
+  if (delayedRefresh) return;
+  delayedRefresh = setInterval(refreshWhileDelayed, DELAYED_REFRESH);
+  if (!watchingVisibility) {
+    watchingVisibility = true;
+    document.addEventListener("visibilitychange", () => { if (delayedRefresh) refreshWhileDelayed(); });
+  }
+  refreshWhileDelayed();
+}
+
+function endStreamDelay() {
+  if (!delayedRefresh) return;
+  clearInterval(delayedRefresh);
+  delayedRefresh = null;
+  const pill = $("#net-status");
+  pill.dataset.state = "online";
+  pill.title = "";
+  if (state.me) renderMe();
+  else pill.querySelector(".label").textContent = "Online";
+}
+
+function showStreamDelayed() {
+  const pill = $("#net-status");
+  pill.dataset.state = "delayed";
+  pill.querySelector(".label").textContent = "Live updates delayed: refreshing every 10 s";
+  pill.title = "Live updates aren't getting through. The page reads the latest state every 10 seconds while it's shown, and keeps trying live updates.";
+}
+
+/** While the stream is held back: the state again, unless the tab is hidden. */
+function refreshWhileDelayed() {
+  if (authLost || document.visibilityState === "hidden") return;
+  loadState().catch(() => {
+    if (authLost || !delayedRefresh) return;
+    const pill = $("#net-status");
+    pill.dataset.state = "offline";
+    pill.querySelector(".label").textContent = "Reconnecting…";
+  });
+  if (chat.source && chat.source.readyState !== EventSource.OPEN) {
+    api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
+  }
 }
 
 function applyEvent(msg) {
@@ -7768,6 +7867,8 @@ async function startSession() {
   // A load the sign-in's end stopped adds no toast: the banner says so, once.
   const loadFailed = (err) => { if (!authLost) toast(err.message, "error"); };
   for (const load of [loadPlaybooks, loadSkills, loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
+  // The state loads now, not only once the stream opens: a relay may never pass it on (#1080).
+  loadState().catch(loadFailed);
   connectEvents();
   connectPrivateChat();
 }

@@ -357,7 +357,16 @@ them to localhost, and the web UI refuses its tabs (fix an existing port with de
 update <tunnel> -p 7420 --host-header unchanged --origin-header unchanged).
 Keep the tunnel private, so only your Microsoft or GitHub account can open it: never
 --allow-anonymous. A GitHub sign-in lasts until its tab closes, 12 hours at most;
-proofkin open --sign-out signs out every tab. Remove the host when you're done.")]
+proofkin open --sign-out signs out every tab. Remove the host when you're done.
+If the page says \"Live updates delayed: refreshing every 10 s\", the tunnel isn't passing the
+page's live stream on, and the page reads the state every 10 seconds instead. A tunnel port
+can wedge so: in the tab's developer tools (Network), GET https://HOST/api/state answers, but
+GET https://HOST/api/events never gets response headers. Make a new tunnel (or port), add its
+host with proofkin ui hosts add, then
+remove the old one with proofkin ui hosts remove. Each open tab uses about 5 to 7 KB/s of the
+tunnel's monthly allowance (5 GB a month per user): close tabs you don't use. The agent ends
+each live stream after 10 minutes and the page opens it again, so a tab that's gone stops
+using the tunnel within that time.")]
     Add {
         /// The host name, with a port only if requests name one (abc123-7420.usw2.devtunnels.ms).
         host: String,

@@ -129,8 +129,8 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .status-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .status-pill[data-state="online"] { background: var(--success-soft); color: var(--success); }
 .status-pill[data-state="online"] .dot { background: var(--success); }
-.status-pill[data-state="offline"] { background: var(--warn-soft); color: var(--warn); }
-.status-pill[data-state="offline"] .dot { background: var(--warn); }
+.status-pill[data-state="offline"], .status-pill[data-state="delayed"] { background: var(--warn-soft); color: var(--warn); }
+.status-pill[data-state="offline"] .dot, .status-pill[data-state="delayed"] .dot { background: var(--warn); }
 
 .theme-switch, .segmented, .feed-filter {
   display: inline-flex; padding: 3px; gap: 2px;

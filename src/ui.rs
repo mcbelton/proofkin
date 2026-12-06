@@ -2615,30 +2615,93 @@ async fn events_stream(
     live_events(s.tx.subscribe())
 }
 
-/// A page's live stream: the messages sent from now on, until the channel closes, when it
-/// ends. A page too slow to keep up misses those it fell behind on and goes on with the rest.
+/// A page's live stream: the messages sent from now on, until the channel closes or the
+/// stream's lifetime is up (see [`page_stream`]). A page too slow to keep up misses those it
+/// fell behind on and goes on with the rest.
 fn live_events(
     rx: broadcast::Receiver<String>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let stream = BroadcastStream::new(rx)
         .filter_map(|msg| msg.ok())
         .map(|msg| Ok(SseEvent::default().data(msg)));
-    live_stream(stream).keep_alive(KeepAlive::default())
+    page_stream(stream).keep_alive(page_keep_alive())
+}
+
+/// A page's stream says it is still open every 15 seconds while nothing else is sent, as a
+/// `keepalive` event: a page sees an event, but not a comment, so it can tell a stream a
+/// relay holds back from a quiet one (#1080).
+fn page_keep_alive() -> KeepAlive {
+    KeepAlive::new().interval(Duration::from_secs(15)).event(
+        SseEvent::default()
+            .event("keepalive")
+            .data(r#"{"type":"keepalive"}"#),
+    )
 }
 
 /// How long a page waits before it opens a live stream again once it drops.
 const STREAM_RETRY: Duration = Duration::from_secs(3);
 
-/// Every live stream (`text/event-stream`): an opening message, then `events`. The opening
-/// (the comment `: open` and `retry: 3000`) goes out as soon as the stream opens, before any
-/// event, so a proxy that holds a response's headers until its first body chunk, such as a
-/// Dev Tunnel, passes them on at once rather than with the first event (#1000).
+/// How long a live stream stays open by default (see [`stream_lifetime`]).
+const STREAM_LIFETIME: Duration = Duration::from_secs(600);
+
+/// How long each live stream stays open before the agent ends it:
+/// `PROOFKIN_UI_STREAM_SECS` seconds, or 10 minutes. A relay such as a Dev Tunnel may never
+/// say that a tab went away, and would carry every event to it until the relay restarts; a
+/// bounded stream stops within this time (#1080).
+fn stream_lifetime() -> Duration {
+    static LIFETIME: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LIFETIME.get_or_init(|| {
+        crate::profile::env_setting("UI_STREAM_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .map_or(STREAM_LIFETIME, Duration::from_secs)
+    })
+}
+
+/// Every live stream (`text/event-stream`): an opening message, then `events` until the
+/// stream's lifetime is up (see [`stream_lifetime`]). The opening (the comment `: open` and
+/// `retry: 3000`) goes out as soon as the stream opens, before any event, so a proxy that
+/// holds a response's headers until its first body chunk, such as a Dev Tunnel, passes them
+/// on at once rather than with the first event (#1000). An A2A client subscribes again to a
+/// task still running.
 fn live_stream<S>(events: S) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
 where
     S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
 {
+    bounded_stream(events, None)
+}
+
+/// A page's live stream: [`live_stream`], ending with a `reopen` event, on which the page
+/// opens the stream again at once and reloads what it shows, so it misses no change made
+/// while the stream was closed.
+fn page_stream<S>(events: S) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+{
+    bounded_stream(
+        events,
+        Some(
+            SseEvent::default()
+                .event("reopen")
+                .data(r#"{"type":"reopen"}"#),
+        ),
+    )
+}
+
+fn bounded_stream<S>(
+    events: S,
+    last: Option<SseEvent>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+{
     let opening = SseEvent::default().comment("open").retry(STREAM_RETRY);
-    Sse::new(tokio_stream::once(Ok(opening)).chain(events))
+    let events = futures_util::StreamExt::take_until(events, tokio::time::sleep(stream_lifetime()));
+    Sse::new(
+        tokio_stream::once(Ok(opening))
+            .chain(events)
+            .chain(tokio_stream::iter(last.map(Ok))),
+    )
 }
 
 #[derive(Deserialize)]
@@ -7770,7 +7833,8 @@ mod tests {
     }
 
     /// A page's live stream goes on past what a page too slow to keep up missed, and ends once
-    /// its channel closes rather than trying it again (#855).
+    /// its channel closes rather than trying it again (#855), with the `reopen` that tells the
+    /// page to open it again and reload what it shows (#1080).
     #[tokio::test]
     async fn the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes() {
         let (tx, rx) = broadcast::channel(2);
@@ -7780,7 +7844,7 @@ mod tests {
         drop(tx);
         assert_eq!(
             sent_until_it_ends(live_events(rx)).await,
-            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\n"
+            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\nevent: reopen\ndata: {\"type\":\"reopen\"}\n\n"
         );
     }
 
