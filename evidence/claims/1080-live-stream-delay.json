@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "UI-LIVE-STREAM-DELAY-1080",
+      "area": "ui",
+      "claim": "The web UI keeps showing the agent's state when a relay never passes its live stream on, such as a wedged Dev Tunnel port (issue #1080). The page loads the state as it starts, without waiting for the stream to open. If the stream hasn't opened within 5 s, or sends nothing (not even its keepalive event, every 15 s) for 30 s, the status pill says \"Live updates delayed: refreshing every 10 s\", the page reads the state every 10 s while the tab is shown (not while hidden; at once when shown again) and tries a new stream every 30 s; once a stream opens the refreshing stops and the pill is live again. The agent ends each live stream after a bounded lifetime (PROOFKIN_UI_STREAM_SECS, 10 minutes by default), the page's streams with a reopen event, on which the page opens /api/events and the private chat's stream again at once and reloads, so a change made while the stream was closed shows. proofkin ui hosts add (its help and its hint for a devtunnels.ms host), the README and docs/troubleshooting.md say what the delayed status means, how to tell a wedged port (/api/state answers, /api/events gets no headers), the fix (a new tunnel or port, proofkin ui hosts add, then proofkin ui hosts remove) and that each open tab uses about 5 to 7 KB/s of the tunnel's monthly allowance.",
+      "tests": [
+        "ui::a_stream_that_never_opens_still_loads_the_state_and_refreshes_until_one_opens",
+        "ui::refreshing_while_live_updates_are_delayed_pauses_while_the_tab_is_hidden",
+        "ui::the_page_reopens_a_stream_the_agent_ended_and_reloads_the_state",
+        "ui::each_live_stream_ends_after_its_lifetime_and_a_change_made_meanwhile_is_in_the_state",
+        "ui::the_page_loads_its_panels_only_once_signed_in",
+        "ui::each_live_stream_sends_its_opening_within_a_second_with_no_event_sent",
+        "lib::ui::hosts::a_dev_tunnel_host_gets_the_hint_to_keep_its_host_and_origin_headers"
+      ]
+    }
+  ]
+}

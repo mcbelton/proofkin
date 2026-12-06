@@ -195,6 +195,9 @@ async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool)
             // SSE data is a JSON line; HTTP chunk lengths and keepalives are not.
             if let Some(data) = line.strip_prefix("data: ") {
                 let event: Value = serde_json::from_str(data).unwrap();
+                if event["type"] == "keepalive" {
+                    continue;
+                }
                 if !public {
                     return event;
                 }
@@ -10399,6 +10402,62 @@ async fn a_signed_out_sessions_stream_sends_nothing() {
     }
 }
 
+/// Each live stream ends once its lifetime is up (`PROOFKIN_UI_STREAM_SECS`, 3 s here; 10
+/// minutes by default), even if its tab never goes away, as behind a relay that doesn't say
+/// so (#1080): the page's streams end with a `reopen` event. A change made while the stream
+/// is closed is in the state the page reloads as it reopens, and the reopened stream carries
+/// what comes next.
+#[tokio::test]
+async fn each_live_stream_ends_after_its_lifetime_and_a_change_made_meanwhile_is_in_the_state() {
+    let fixture = TrackerFixture::new();
+    let (mut child, port, link, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "0"),
+            ("PROOFKIN_UI_STREAM_SECS", "3"),
+        ])
+        .await;
+    let host = format!("127.0.0.1:{port}");
+    let session = new_ui_session(port, &link).await;
+    for path in ["/api/events", "/api/private-chat/events"] {
+        let opened = std::time::Instant::now();
+        let mut events = ui_events(port, path, &session).await;
+        let mut lines = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(Some(line)) = events.next_line().await {
+                lines.push(line);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{path} ended within 10 s: {lines:?}"));
+        let lasted = opened.elapsed();
+        assert!(lasted >= Duration::from_millis(2500), "{path}: {lasted:?}");
+        let reopen = lines
+            .iter()
+            .position(|line| line == "event: reopen")
+            .unwrap_or_else(|| panic!("{path} ended with a reopen event: {lines:?}"));
+        assert_eq!(lines[reopen + 1], r#"data: {"type":"reopen"}"#, "{path}");
+    }
+
+    // The page reopens at once and reloads the state: what changed meanwhile is in it.
+    let chat = r#"{"text":"said while the stream was closed"}"#;
+    let sent = request(port, "POST", "/api/chat", &host, Some(&session), Some(chat)).await;
+    assert_eq!(sent.status, 200);
+    let mut events = ui_events(port, "/api/events", &session).await;
+    let state = request(port, "GET", "/api/state", &host, Some(&session), None).await;
+    assert_eq!(state.status, 200);
+    assert!(
+        state.body.contains("said while the stream was closed"),
+        "{}",
+        state.body
+    );
+    let chat = r#"{"text":"said after the stream reopened"}"#;
+    let sent = request(port, "POST", "/api/chat", &host, Some(&session), Some(chat)).await;
+    assert_eq!(sent.status, 200);
+    let feed = next_chat_event(&mut events, true).await;
+    assert_eq!(feed["text"], "said after the stream reopened");
+    child.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not() {
     let fixture = TrackerFixture::new();
@@ -13206,6 +13265,45 @@ fn reconnect_case(case: &str) {
         .arg(case)
         .output()
         .expect("node must be installed to run the web UI reconnect tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Through a relay that never passes the stream on (a wedged Dev Tunnel port, #1080), the
+/// page still loads its state as it starts; within 6 s its pill says "Live updates delayed:
+/// refreshing every 10 s", it reads the state every 10 s and tries a new stream every 30 s;
+/// once one opens the refreshing stops and the pill is live again. An open stream silent for
+/// two keepalive periods counts as delayed too (tests/stream_delay.test.cjs).
+#[test]
+fn a_stream_that_never_opens_still_loads_the_state_and_refreshes_until_one_opens() {
+    stream_delay_case("never-opens");
+}
+
+/// While live updates are delayed, a hidden tab reads nothing; shown again, it refreshes at
+/// once and every 10 s from then on (tests/stream_delay.test.cjs).
+#[test]
+fn refreshing_while_live_updates_are_delayed_pauses_while_the_tab_is_hidden() {
+    stream_delay_case("hidden");
+}
+
+/// When the agent ends a stream (its `reopen` event), the page opens the stream and the
+/// private chat's again at once and reloads them, so a change made while the stream was
+/// closed shows (tests/stream_delay.test.cjs).
+#[test]
+fn the_page_reopens_a_stream_the_agent_ended_and_reloads_the_state() {
+    stream_delay_case("reopen");
+}
+
+fn stream_delay_case(case: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("stream_delay.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the web UI live update tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

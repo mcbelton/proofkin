@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
 use axum::http::header;
 use axum::response::IntoResponse;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,8 +16,8 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
 use super::{
-    ApiError, AppState, TaskBody, bad_request, live_stream, now_ms, standalone_task,
-    start_task_with,
+    ApiError, AppState, TaskBody, bad_request, now_ms, page_keep_alive, page_stream,
+    standalone_task, start_task_with,
 };
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
@@ -84,8 +84,9 @@ pub(super) async fn events(State(app): State<AppState>) -> impl IntoResponse {
     no_store(live_updates(rx))
 }
 
-/// The private chat's live stream: the messages sent from now on, until the channel closes,
-/// when it ends. A page too slow to keep up gets a `refresh` to read the history again.
+/// The private chat's live stream: the messages sent from now on, until the channel closes
+/// or the stream's lifetime is up (see [`page_stream`]). A page too slow to keep up gets a
+/// `refresh` to read the history again.
 fn live_updates(
     rx: broadcast::Receiver<Item>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -95,7 +96,7 @@ fn live_updates(
             Err(_) => Event::default().event("refresh").data("history"),
         })
     });
-    live_stream(stream).keep_alive(KeepAlive::default())
+    page_stream(stream).keep_alive(page_keep_alive())
 }
 
 #[derive(Deserialize)]

@@ -20,7 +20,7 @@ const init = fn("function init() {");
 for (const load of Object.keys(LOADS)) assert.ok(!init.includes(`${load}()`), `init() calls ${load}()`);
 
 function page(token, answer) {
-  const seen = { toasts: [], fetched: [], feed: null, connected: 0 };
+  const seen = { toasts: [], fetched: [], feed: null, connected: 0, stateLoads: 0 };
   const context = vm.createContext({
     signIn: Promise.resolve(null), authLost: false, token,
     fetch: async (url) => { seen.fetched.push(url); return answer(url); },
@@ -28,6 +28,7 @@ function page(token, answer) {
     $: (selector) => ({ replaceChildren: (...nodes) => { if (selector === "#feed") seen.feed = nodes; } }),
     el: (tag, attrs, ...children) => ({ tag, text: attrs?.text, children }),
     connectEvents: () => seen.connected++, connectPrivateChat() {},
+    loadState: async () => { seen.stateLoads++; },
   });
   vm.runInContext([
     constant("SESSION_ENDED"), constant("UNREACHABLE"), fn("async function api(path, options = {}) {"),
@@ -49,6 +50,7 @@ const everyLoad = Object.values(LOADS).sort();
     assert.deepEqual(seen.toasts, []);
     assert.deepEqual(seen.fetched, []);
     assert.equal(seen.connected, 0);
+    assert.equal(seen.stateLoads, 0);
     assert.equal(seen.feed[0].children[0].text, "Access token missing");
   }
   {
@@ -67,6 +69,7 @@ const everyLoad = Object.values(LOADS).sort();
     assert.deepEqual(seen.fetched.sort(), everyLoad);
     assert.deepEqual(seen.toasts, [{ text: "git is not installed", kind: "error" }]);
     assert.equal(seen.connected, 1);
+    assert.equal(seen.stateLoads, 1, "the state loads at once, not only once the stream opens");
   }
   console.log("ok: the page loads its panels only once signed in, and a signed-out tab's loads add no toasts");
 })().catch((err) => {

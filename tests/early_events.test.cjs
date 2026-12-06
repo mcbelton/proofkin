@@ -54,7 +54,11 @@ function earlyPage() {
     EventSource: class {
       static CLOSED = 2;
       constructor() { source = this; }
+      addEventListener() {}
+      close() {}
     },
+    // The stream's open and silence watches don't fire here (tests/stream_delay.test.cjs).
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     api: (route) => {
       assert.equal(route, "/api/state");
       return new Promise((resolve) => { seen.answer = resolve; });
