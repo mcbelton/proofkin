@@ -1812,6 +1812,10 @@ async fn start_inner(
             "/api/plans/merge",
             get(merge_setting).put(change_merge_setting),
         )
+        .route(
+            "/api/plans/checks",
+            get(checks_setting).put(change_checks_setting),
+        )
         .route("/api/schedules", get(list_schedules).post(add_schedule))
         .route(
             "/api/schedules/{name}",
@@ -4022,6 +4026,31 @@ async fn change_merge_setting(
     s.info
         .profile
         .set_plan_merge(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "mode": setting.mode })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanChecksSetting {
+    mode: crate::profile::PlanChecks,
+}
+
+/// Where the checks a folder's pull request CI also runs go (`proofkin plan checks`).
+async fn checks_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "mode": profile.config.plan_checks })))
+}
+
+async fn change_checks_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanChecksSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_checks(setting.mode)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "mode": setting.mode })))

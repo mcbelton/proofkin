@@ -40,6 +40,9 @@
 //! `about: <summary>` (with the lines indented under it) describes it in Markdown: the
 //! issues its tracked run makes get the kind's type and label, and the run's issue the
 //! description.
+//!
+//! `checks: local|ci|auto` says where steps whose work goes to a pull request step run the
+//! checks their folder's pull request CI also runs (see [`crate::profile::PlanChecks`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -773,6 +776,10 @@ pub struct Plan {
     /// Its description in Markdown (`about:`), whose first line is its summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    /// Where its steps run the checks their folder's pull request CI also runs (`checks:`);
+    /// by default, as the profile says (`proofkin plan checks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<crate::profile::PlanChecks>,
 }
 
 impl Plan {
@@ -795,6 +802,7 @@ impl Plan {
         let mut effort = None;
         let mut kind = None;
         let mut about = None;
+        let mut checks = None;
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut n = 0;
@@ -869,6 +877,21 @@ impl Plan {
                 } else {
                     parse_kind(rest).map(|k| kind = Some(k))
                 }
+            } else if let Some(rest) = line.strip_prefix("checks:") {
+                let mode = rest.trim().to_ascii_lowercase();
+                if checks.is_some() {
+                    Err(anyhow!("checks: is given twice; a plan has one"))
+                } else {
+                    crate::profile::PlanChecks::parse(&mode)
+                        .map(|mode| checks = Some(mode))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "checks: takes local, ci or auto (where checks its folders' pull \
+                                 request CI also runs go), got {:?}",
+                                rest.trim()
+                            )
+                        })
+                }
             } else if let Some(rest) = line.strip_prefix("about:") {
                 let (continuation, next) = continuation_after(&lines, at);
                 n = next;
@@ -902,6 +925,7 @@ impl Plan {
             effort,
             kind,
             about,
+            checks,
         };
         (plan.validate().map(|()| plan), untracked)
     }
@@ -1622,6 +1646,10 @@ tracking repository gets a new issue. A step's `issue=` can't be the run's own `
 or `track: owner/repo#N`: name the same issue one way, not both.
 - `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
+- `checks: local|ci|auto`: where steps whose work goes to a `pr` step run the checks their \
+folder's pull request CI also runs, at most one: `local` on the worker, `ci` left to the pull \
+request's CI, `auto` wherever they finished faster in recent runs (CI while either time is \
+unknown). Without it, the profile's setting decides (`local` by default).
 - A step: `id [after a,b] [approve|team|pr] who [using provider] [options] what to do`.
 
 A step's id is letters, digits, '-', '_' or '.', and unique in the plan. `after a,b` runs it \
@@ -4281,6 +4309,45 @@ fn same_pr_folder(left: &Step, right: &Step) -> bool {
             || matches!(right.target, Target::Squad(_)))
 }
 
+/// Where a run's checks that a folder's pull request CI also runs go: as the plan's
+/// `checks:` says, else as its owner's profile does (`proofkin plan checks`), else on the
+/// worker.
+fn plan_checks(plan: &Plan, ctx: &RunContext) -> crate::profile::PlanChecks {
+    plan.checks.unwrap_or_else(|| {
+        ctx.owner_profile
+            .as_ref()
+            .and_then(|profile| profile.reload().ok())
+            .map(|profile| profile.config.plan_checks)
+            .unwrap_or_default()
+    })
+}
+
+/// The checks of `step`, whose work goes to a pull request, that the boss leaves to that
+/// pull request's CI in `mode`: those `peer`'s folder says its pull requests' CI also runs,
+/// where the mode (for `auto`, the checks' recorded times) puts them (see
+/// [`crate::check_history::place`]).
+fn left_to_ci(
+    mode: crate::profile::PlanChecks,
+    peer: &PeerInfo,
+    step: &Step,
+    history: &CheckHistory,
+) -> Vec<String> {
+    let Some(folder) = step.share.as_deref() else {
+        return Vec::new();
+    };
+    let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
+        return Vec::new();
+    };
+    step.checks
+        .iter()
+        .filter(|name| share.ci_checks.contains(name))
+        .filter(|name| {
+            history.place(mode, &peer.name, folder, name).0 == crate::check_history::Place::Ci
+        })
+        .cloned()
+        .collect()
+}
+
 fn previous_prs<'a>(
     plan: &'a Plan,
     pr: &Step,
@@ -4718,6 +4785,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         effort: None,
         kind: None,
         about: None,
+        checks: None,
     }
 }
 
@@ -6331,12 +6399,17 @@ pub(crate) async fn run_plan_reporting(
     for step in &plan.steps {
         on_update(&step.id, &states[&step.id], None);
     }
-    // What the boss's evidence runs say about squad members' checks (see [`choose_peer`]):
-    // read once here, and again when a step ends.
+    // What the boss's evidence runs say about squad members' checks (see [`choose_peer`]),
+    // and, for `checks: auto`, how long the checks a pull request's CI also runs take there
+    // and on the workers: read once here, and again when a step ends.
+    let checks_mode = || plan_checks(plan, ctx);
     let learns = plan
         .steps
         .iter()
-        .any(|s| matches!(s.target, Target::Squad(_)) && !s.checks.is_empty());
+        .any(|s| matches!(s.target, Target::Squad(_)) && !s.checks.is_empty())
+        || (plan.steps.iter().any(|s| s.pr)
+            && plan.steps.iter().any(|s| !s.checks.is_empty())
+            && checks_mode() == crate::profile::PlanChecks::Auto);
     let history_dir = ctx.recipients.runs_dir.as_deref().filter(|_| learns);
     let mut history = history_dir
         .map(|dir| CheckHistory::load(dir, crate::runs::unix_now()))
@@ -6920,6 +6993,21 @@ pub(crate) async fn run_plan_reporting(
                             (applies || opens()).then(|| later.id.clone())
                         });
                     }
+                    // The checks the folder's pull request CI also runs: left to that CI, or
+                    // run on the worker, as the plan or the profile says.
+                    if task.for_pull_request {
+                        let left = left_to_ci(checks_mode(), &peer, step, &history);
+                        if !left.is_empty() {
+                            task.checks.retain(|name| !left.contains(name));
+                            let said =
+                                format!("{} {}", left.join(", "), crate::evidence::LEFT_TO_CI);
+                            note = Some(match note.take() {
+                                Some(note) => format!("{note}; {said}"),
+                                None => said,
+                            });
+                            task.left_to_ci = left;
+                        }
+                    }
                     task.context = context.into_iter().collect();
                     // What it holds, so its worker marks what it learns from it.
                     task.m365 =
@@ -7048,6 +7136,8 @@ pub(crate) async fn run_plan_reporting(
                                 task.pull_request = Some(Box::new(ask));
                                 task.record_pull_request_checks =
                                     record_pull_request_checks && plan.claims.is_empty();
+                                // How long its CI took, for `checks: auto` to compare.
+                                task.record_ci_times = ctx.chain.is_empty();
                             }
                             Err(e) => {
                                 let state = StepState::failed(Some(peer.name), format!("{e:#}"));
@@ -8915,6 +9005,7 @@ send after ok @workiq apply=work",
             pull_request_takeover: false,
             pull_request_approval: false,
             toolchain: None,
+            ci_checks: Vec::new(),
         };
         let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
             name: name.into(),
@@ -10279,6 +10370,67 @@ p after a pr @bob:app {option}"
             models: Default::default(),
             offers: Default::default(),
         }
+    }
+
+    /// Issue #1049: a plan's `checks:` line says where the checks a folder's pull request CI
+    /// also runs go, once, as local, ci or auto. A step whose work goes to a pull request
+    /// leaves to that CI those of its checks the peer's folder names (`share checks --ci`):
+    /// none in `local`, all in `ci`, and in `auto` those its recorded times put there, all
+    /// while a time is unknown.
+    #[test]
+    fn the_checks_mode_leaves_a_folders_ci_checks_to_ci_or_runs_them_on_the_worker() {
+        use crate::check_history::testing::{merged, run, step as ran};
+        use crate::profile::PlanChecks;
+        assert_eq!(Plan::parse("a @x Do it").unwrap().checks, None);
+        assert_eq!(
+            Plan::parse("checks: Auto\na @x Do it").unwrap().checks,
+            Some(PlanChecks::Auto)
+        );
+        for bad in [
+            "checks: sometimes\na @x Do it",
+            "checks: ci\nchecks: local\na @x Do it",
+        ] {
+            assert!(Plan::parse(bad).is_err(), "{bad}");
+        }
+
+        let step = Plan::parse("a @w1:app verify=fmt,claims Do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let mut peer = any_peer("w1", vec![Provider::Copilot], &["app"]);
+        let unknown = CheckHistory::default();
+        assert!(left_to_ci(PlanChecks::Ci, &peer, &step, &unknown).is_empty());
+        peer.shares[0].ci_checks = vec!["claims".into(), "test".into()];
+        assert!(left_to_ci(PlanChecks::Local, &peer, &step, &unknown).is_empty());
+        assert_eq!(
+            left_to_ci(PlanChecks::Ci, &peer, &step, &unknown),
+            ["claims"]
+        );
+        assert_eq!(
+            left_to_ci(PlanChecks::Auto, &peer, &step, &unknown),
+            ["claims"]
+        );
+        let elsewhere = Plan::parse("a @w1:web verify=claims Do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert!(left_to_ci(PlanChecks::Ci, &peer, &elsewhere, &unknown).is_empty());
+
+        let now = crate::runs::unix_now();
+        let times = |worker: u64| {
+            CheckHistory::of_runs(
+                &[run(vec![
+                    ran("w1", "app", now - 60, &[("claims", worker, Some(0))]),
+                    merged("w1", "app", now - 60, &[("test", 600)]),
+                ])],
+                now,
+            )
+        };
+        assert!(left_to_ci(PlanChecks::Auto, &peer, &step, &times(300)).is_empty());
+        assert_eq!(
+            left_to_ci(PlanChecks::Auto, &peer, &step, &times(1200)),
+            ["claims"]
+        );
     }
 
     #[test]
@@ -11718,6 +11870,7 @@ p after a pr @bob:app {option}"
                 pull_request_takeover: false,
                 pull_request_approval: false,
                 toolchain: None,
+                ci_checks: Vec::new(),
             }],
             owner: None,
             role: None,
@@ -11959,6 +12112,7 @@ p after a pr @bob:app {option}"
                 pull_request_takeover: false,
                 pull_request_approval: false,
                 toolchain: None,
+                ci_checks: Vec::new(),
             }],
             owner: None,
             role: None,
@@ -12099,6 +12253,7 @@ p after a pr @bob:app {option}"
                 pull_request_takeover: false,
                 pull_request_approval: false,
                 toolchain: None,
+                ci_checks: Vec::new(),
             }],
             owner: None,
             role: None,

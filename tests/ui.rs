@@ -4830,6 +4830,41 @@ async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes(
     server.stopped().await.unwrap();
 }
 
+/// Issue #1049: the Tasks panel's switch for where the checks a folder's pull request CI
+/// also runs go: local by default, each mode saved to the profile, a bad one refused.
+#[tokio::test]
+async fn the_tasks_checks_setting_defaults_to_local_and_persists_each_mode() {
+    use proofkin::profile::PlanChecks;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/checks";
+    assert_eq!(page.call("GET", path, None).await.json()["mode"], "local");
+    for (mode, expected) in [
+        ("ci", PlanChecks::Ci),
+        ("auto", PlanChecks::Auto),
+        ("local", PlanChecks::Local),
+    ] {
+        let response = page.call("PUT", path, Some(json!({ "mode": mode }))).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["mode"], mode);
+        assert_eq!(profile.reload().unwrap().config.plan_checks, expected);
+        assert_eq!(page.call("GET", path, None).await.json()["mode"], mode);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "mode": "sometimes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_checks,
+        PlanChecks::Local
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 #[test]
 fn merge_owner_is_the_only_merge_option_and_only_pull_request_steps_take_it() {
     let parse = |option| {

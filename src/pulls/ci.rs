@@ -27,6 +27,7 @@ const CHECKS: &str = "(
                 nodes {
                     ... on CheckRun {
                         name status conclusion detailsUrl checkSuite { app { slug } }
+                        startedAt completedAt
                         isRequired(pullRequestNumber: $number)
                     }
                     ... on StatusContext {
@@ -294,6 +295,7 @@ async fn check_results(
                 result: result
                     .context("GitHub didn't report a check's result")?
                     .to_owned(),
+                millis: run_millis(&check),
             });
         }
         after = page.page_info.next(after.as_deref())?;
@@ -301,6 +303,13 @@ async fn check_results(
             return Ok((head, checks));
         }
     }
+}
+
+/// How long a finished check run took, from its `startedAt` and `completedAt`.
+fn run_millis(check: &Value) -> Option<u64> {
+    let at = |field: &str| chrono::DateTime::parse_from_rfc3339(check[field].as_str()?).ok();
+    let took = at("completedAt")? - at("startedAt")?;
+    u64::try_from(took.num_milliseconds()).ok()
 }
 
 fn actions_job(repo: &Repo, url: &str) -> Option<NonZeroU64> {

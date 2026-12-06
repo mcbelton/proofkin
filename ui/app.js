@@ -3361,6 +3361,61 @@ async function changeMergeSetting() {
   }
 }
 
+// Where the checks a folder's pull request CI also runs go (proofkin plan checks).
+const CHECKS_PLACES = [
+  { mode: "local", text: "On the worker", short: "on the worker",
+    hint: "Steps run every check before the pull request, as without this setting." },
+  { mode: "ci", text: "Left to the pull request's CI", short: "left to CI",
+    hint: "Steps skip the checks the folder's CI also runs; that CI is their gate." },
+  { mode: "auto", text: "Whichever is faster", short: "whichever is faster",
+    hint: "By the recorded times of the worker's check and the CI job; CI while either is unknown." },
+];
+let checksMode;
+let savingChecks = false;
+
+function renderChecksSetting() {
+  const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
+  const label = savingChecks ? "Saving…" : place ? `CI's checks: ${place.short}` : "Loading…";
+  $("#task-checks-control").replaceChildren(menuButton({
+    id: "task-checks", label,
+    ariaLabel: `${label}. Where steps run the checks a folder's pull request CI also runs`,
+    title: "Where steps run the checks a folder's pull request CI also runs",
+    disabled: savingChecks || !place,
+    items: CHECKS_PLACES.map((p) => ({
+      text: p.text, hint: p.hint, checked: p.mode === checksMode,
+      onclick: () => p.mode === checksMode ? undefined : changeChecksSetting(p.mode),
+    })),
+  }));
+}
+
+async function loadChecksSetting() {
+  try {
+    const { mode } = await api("/api/plans/checks");
+    if (!savingChecks) checksMode = mode;
+    $("#task-checks-error").textContent = "";
+  } catch (err) {
+    $("#task-checks-error").textContent = err.message;
+  }
+  renderChecksSetting();
+}
+
+async function changeChecksSetting(mode) {
+  savingChecks = true;
+  $("#task-checks-error").textContent = "";
+  renderChecksSetting();
+  try {
+    ({ mode: checksMode } = await api("/api/plans/checks", {
+      method: "PUT", body: JSON.stringify({ mode }),
+    }));
+  } catch (err) {
+    $("#task-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    $("#task-checks")?.focus();
+  }
+}
+
 function upgradeToggle(name, label) {
   const selector = `#plan-${name}`;
   const path = `/api/plans/${name}`;
@@ -6843,6 +6898,7 @@ function folderChoiceLabel(share, { details = false, lowerAccess = false } = {})
   if (details) {
     if (share.worktrees) parts.push("worktrees");
     if (share.checks?.length) parts.push(`checks: ${share.checks.join(", ")}`);
+    if (share.ci_checks?.length) parts.push(`its pull requests' CI also runs: ${share.ci_checks.join(", ")}`);
     if (share.mcp?.length) parts.push(`MCP: ${share.mcp.join(", ")}`);
   }
   return `${share.name} (${parts.filter(Boolean).join(", ")})`;
@@ -7557,7 +7613,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null]);
@@ -7630,6 +7686,7 @@ function applyEvent(msg) {
     loadRuns().catch((err) => toast(err.message, "error"));
     loadDelegateSetting();
     loadMergeSetting();
+    loadChecksSetting();
     loadUpgradeSettings();
   }
   else if (msg.type === "tools") {

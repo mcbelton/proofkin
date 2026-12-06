@@ -340,6 +340,43 @@ impl PlanMerge {
     }
 }
 
+/// Where a plan step runs the checks its folder's pull request CI also runs (the folder's
+/// `ci_checks`), when the step's work goes to a pull request step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanChecks {
+    /// On the worker, before the pull request.
+    #[default]
+    Local,
+    /// Left to the pull request's CI.
+    Ci,
+    /// Whichever finished them faster in the last runs; CI while either time is unknown.
+    Auto,
+}
+
+impl PlanChecks {
+    fn is_local(&self) -> bool {
+        *self == Self::Local
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Ci => "ci",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "local" => Some(Self::Local),
+            "ci" => Some(Self::Ci),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
 /// When Proofkin may prevent idle system sleep while it has work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -405,6 +442,10 @@ pub struct ProfileConfig {
     /// Who merges ready pull requests from this profile's own plan runs.
     #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
     pub plan_merge: PlanMerge,
+    /// Where this profile's plan steps run the checks their folder's pull request CI also
+    /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
+    #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
+    pub plan_checks: PlanChecks,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -839,6 +880,15 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_merge = mode;
+        profile.write_config()
+    }
+
+    /// Where this profile's plan steps run the checks their folder's pull request CI also
+    /// runs (see [`PlanChecks`]).
+    pub fn set_plan_checks(&self, mode: PlanChecks) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_checks = mode;
         profile.write_config()
     }
 

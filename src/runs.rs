@@ -327,8 +327,9 @@ pub fn utc(secs: u64) -> String {
     )
 }
 
-/// What a finished step proves on its own.
-fn step_verdict(record: &StepRecord) -> Verdict {
+/// What a finished step proves on its own. A step that left checks to its pull request's CI
+/// proves what that CI's verdict does (see [`RunRecord::ci_gate`]), once its own checks pass.
+fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -> Verdict {
     match &record.state {
         StepState::Waiting
         | StepState::WaitingForPeer { .. }
@@ -348,6 +349,9 @@ fn step_verdict(record: &StepRecord) -> Verdict {
                 Some(run) if *verified && run.passed() => Verdict::Proven,
                 _ => Verdict::Unverified,
             },
+            Some(e) if *verified && !e.left_to_ci.is_empty() && e.checks_passed() => {
+                ci_gate(record)
+            }
             Some(e) if *verified && !e.checks.is_empty() && e.checks_passed() => Verdict::Proven,
             _ => Verdict::Unverified,
         },
@@ -438,7 +442,10 @@ impl RunRecord {
                     .iter()
                     .filter(|s| s.step.claims.contains(&claim.id))
                     .collect();
-                let verdicts: Vec<Verdict> = steps.iter().map(|s| step_verdict(s)).collect();
+                let verdicts: Vec<Verdict> = steps
+                    .iter()
+                    .map(|s| step_verdict(s, |s| self.ci_gate(s)))
+                    .collect();
                 let verdict = if verdicts.is_empty() {
                     Verdict::Unverified
                 } else if verdicts.contains(&Verdict::Failed) {
@@ -463,6 +470,40 @@ impl RunRecord {
         self.steps
             .iter()
             .any(|s| matches!(s.state, StepState::Cancelled { .. }))
+    }
+
+    /// What the pull request CI that `record`'s step left checks to says: proven once a pull
+    /// request step of its folder signed that its merged head's CI passed, pending while one
+    /// hasn't finished, else unverified.
+    fn ci_gate(&self, record: &StepRecord) -> Verdict {
+        let mut pending = false;
+        for s in &self.steps {
+            if !s.step.pr || s.step.share != record.step.share {
+                continue;
+            }
+            match &s.state {
+                StepState::Done {
+                    evidence: Some(evidence),
+                    verified: true,
+                    ..
+                } if evidence
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|pull| pull.has_passing_checks()) =>
+                {
+                    return Verdict::Proven;
+                }
+                StepState::Waiting
+                | StepState::WaitingForPeer { .. }
+                | StepState::Running { .. } => pending = true,
+                _ => {}
+            }
+        }
+        if pending {
+            Verdict::Pending
+        } else {
+            Verdict::Unverified
+        }
     }
 
     /// A run passes when it wasn't cancelled, has claims and every one is proven.
@@ -714,6 +755,7 @@ impl RunRecord {
             effort: None,
             kind: None,
             about: None,
+            checks: None,
         };
         let state = StepState::from_delivered(peer.to_owned(), &step, delivered);
         let states = BTreeMap::from([("task".to_owned(), state)]);
@@ -1036,7 +1078,7 @@ impl RunRecord {
             md += &format!(
                 "- Claims: {} ({})\n",
                 step.claims.join(", "),
-                step_verdict(s).label()
+                step_verdict(s, |s| self.ci_gate(s)).label()
             );
         }
         if let Some(apply) = &step.apply {
@@ -1508,6 +1550,59 @@ mod tests {
         );
         let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
+    }
+
+    /// Issue #1049: a step that left a check to its pull request's CI proves its claim only
+    /// once its own checks pass and its folder's pull request step signed that the merged
+    /// head's CI passed: pending while that step runs, unverified when it gave no such proof.
+    #[test]
+    fn a_step_that_left_checks_to_ci_proves_its_claim_by_the_pull_requests_ci() {
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        let text = "claim: C-1 the parser handles empty input\n\
+                    impl @worker:repo verify=fmt,claims claims=C-1 Fix the parser\n\
+                    ship after impl pr @worker:repo Fix the parser";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let mut base = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+        base.left_to_ci = vec!["claims".into()];
+        let work = |passed| {
+            let mut e = base.clone();
+            e.checks = task_evidence(&key, "fixed", passed).checks;
+            e.sign("fixed", &key)
+        };
+        let pull = |result: &str| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 2);
+            e.pull_request = Some(MergedPullRequest {
+                number: 7,
+                head: "abc".into(),
+                checks: vec![PullRequestCheck {
+                    name: "CI / test".into(),
+                    required: true,
+                    result: result.into(),
+                    millis: None,
+                }],
+            });
+            done("merged", Some(e.sign("merged", &key)), true)
+        };
+        let verdict = |work: StepState, ship: StepState| {
+            let states = BTreeMap::from([("impl".to_owned(), work), ("ship".to_owned(), ship)]);
+            RunRecord::new("boss", "x", text, &plan, &states, 0).claim_results()[0].verdict
+        };
+        let running = || StepState::Running {
+            peer: "worker".into(),
+            progress: None,
+        };
+        let worked = || done("fixed", Some(work(true)), true);
+        assert_eq!(verdict(worked(), StepState::Waiting), Verdict::Pending);
+        assert_eq!(verdict(worked(), running()), Verdict::Pending);
+        assert_eq!(verdict(worked(), pull("SUCCESS")), Verdict::Proven);
+        assert_eq!(verdict(worked(), pull("FAILURE")), Verdict::Unverified);
+        assert_eq!(
+            verdict(worked(), done("merged", None, false)),
+            Verdict::Unverified
+        );
+        let failing = done("fixed", Some(work(false)), true);
+        assert_eq!(verdict(failing, pull("SUCCESS")), Verdict::Unverified);
     }
 
     #[test]

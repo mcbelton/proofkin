@@ -560,10 +560,12 @@
         <div class="card-head panel-head">
           <h2 id="tasks-h" tabindex="-1">Tasks</h2>
           <span class="head-actions">
+            <span id="task-checks-control"></span>
             <button type="button" class="btn small" id="clear-tasks-btn" hidden>Clear finished</button>
             <span class="count" id="task-count"></span>
           </span>
         </div>
+        <p class="form-error" id="task-checks-error" role="alert"></p>
         <div class="task-clear-bar" id="task-clear-bar" role="group" aria-label="Clear the selected tasks" hidden>
           <button type="button" class="btn small" id="select-failed-btn">Select failed</button>
           <button type="button" class="btn small" id="select-finished-btn">Select all finished</button>

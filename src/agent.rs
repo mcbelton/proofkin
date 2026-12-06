@@ -244,7 +244,9 @@ fn pull_work_basis(
 
 /// The checks a pull request round runs: the signed work's, then the folder's pull request
 /// checks, each once. Without pull request checks, a CI fix also runs the folder's check
-/// named like the failed CI check, when the requester may run it.
+/// named like the failed CI check, when the requester may run it. A CI fix in a folder whose
+/// pull requests' CI runs some checks runs only the quick ones: CI runs the rest, and the
+/// round runs the tests its log names instead (see [`failing_tests_check`]).
 fn pull_round_checks(
     signed: &Evidence,
     share: &Share,
@@ -252,8 +254,9 @@ fn pull_round_checks(
     failed: Option<&str>,
 ) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let slow = |name: &str| failed.is_some() && share.ci_checks.iter().any(|c| c == name);
     let mut add = |name: &str| {
-        if !names.iter().any(|n| n == name) {
+        if !slow(name) && !names.iter().any(|n| n == name) {
             names.push(name.to_owned());
         }
     };
@@ -277,6 +280,137 @@ fn pull_round_checks(
         }
     }
     names
+}
+
+/// The name a CI fix gives the run of the tests CI's log says failed.
+const FAILING_TESTS: &str = "failing tests";
+
+/// The tests a CI log says failed: Rust tests (from cargo's `test <name> ... FAILED` and the
+/// claims check's `TEST FAILED <id>`) and Node test files (`not ok N - <file>`, `✖ <file>`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FailingTests {
+    cargo: Vec<String>,
+    node: Vec<String>,
+}
+
+/// At most this many failing tests of each kind run in a CI fix's round.
+const MAX_FAILING_TESTS: usize = 30;
+
+fn failing_tests(log: &str) -> FailingTests {
+    fn add(list: &mut Vec<String>, name: &str) {
+        if list.len() < MAX_FAILING_TESTS && !list.iter().any(|n| n == name) {
+            list.push(name.to_owned());
+        }
+    }
+    let rust_name = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with(':')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    };
+    let node_file = |file: &str| {
+        [".js", ".cjs", ".mjs", ".ts"]
+            .iter()
+            .any(|ext| file.ends_with(ext))
+            && !file.starts_with(['-', '/'])
+            && !file.split('/').any(|part| part == "..")
+            && file
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
+    };
+    let mut found = FailingTests::default();
+    for line in log.lines() {
+        let line = strip_ansi(line);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for (i, word) in words.iter().enumerate() {
+            let next = |n: usize| words.get(i + n).copied().unwrap_or("");
+            match *word {
+                "test" if next(2) == "..." && next(3) == "FAILED" && rust_name(next(1)) => {
+                    add(&mut found.cargo, next(1));
+                }
+                // The claims check names a test by its target, then its path.
+                "TEST" if next(1) == "FAILED" && rust_name(next(2)) => {
+                    let id = next(2);
+                    add(&mut found.cargo, id.rsplit("::").next().unwrap_or(id));
+                }
+                "not" if next(1) == "ok" && next(3) == "-" && node_file(next(4)) => {
+                    add(&mut found.node, next(4));
+                }
+                "✖" if node_file(next(1)) => add(&mut found.node, next(1)),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The command a CI fix's round runs for the tests CI's log says failed, in a folder whose
+/// pull requests' CI runs some of its checks: the folder's `cargo test` check (or plain
+/// `cargo test`) filtered to those tests, and `node --test` with the failing files.
+fn failing_tests_check(log: &str, share: &Share) -> Option<String> {
+    if share.ci_checks.is_empty() {
+        return None;
+    }
+    let failing = failing_tests(log);
+    let mut commands = Vec::new();
+    if !failing.cargo.is_empty() {
+        let mut command = share
+            .checks
+            .values()
+            .find(|command| command.trim_start().starts_with("cargo test"))
+            .map_or("cargo test", |command| command.trim())
+            .to_owned();
+        if !command.split_whitespace().any(|word| word == "--") {
+            command += " --";
+        }
+        commands.push(format!("{command} {}", failing.cargo.join(" ")));
+    }
+    if !failing.node.is_empty() {
+        commands.push(format!("node --test {}", failing.node.join(" ")));
+    }
+    (!commands.is_empty()).then(|| commands.join(" && "))
+}
+
+/// Splits a step's checks into those it leaves to the pull request's CI and those it runs.
+/// A check the boss left to CI is left only in work for a pull request of a folder whose CI
+/// runs it; otherwise it runs here like the step's other checks.
+fn checks_to_run<'a>(
+    task: &'a LlmTask,
+    share: &Share,
+    use_worktree: bool,
+) -> (Vec<String>, Vec<&'a String>) {
+    let to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+    let mut left: Vec<String> = Vec::new();
+    let mut run: Vec<&String> = task.checks.iter().collect();
+    for name in &task.left_to_ci {
+        if run.contains(&name) || left.contains(name) {
+            continue;
+        }
+        if to_ci && share.ci_checks.contains(name) {
+            left.push(name.clone());
+        } else {
+            run.push(name);
+        }
+    }
+    (left, run)
 }
 
 /// Says that a round merged its base first, as CI builds the pull request.
@@ -4822,15 +4956,21 @@ impl Inner {
             })?;
         let access = effective_access(grant, share.max_access);
         // Unlike the read-only built-ins, deps invokes Cargo and writes to the worktree.
-        if task.checks.iter().any(|c| c == crate::spec::DEPS)
+        if task
+            .checks
+            .iter()
+            .chain(&task.left_to_ci)
+            .any(|c| c == crate::spec::DEPS)
             && let Some(reason) =
                 crate::shares::deps_refusal(access, share.worktrees, || share.has_cargo_lock())
         {
             bail!("folder '{}' on {}: {reason}", share.name, self.name);
         }
+        // Checks left to the pull request's CI run here when this worker doesn't leave them.
         let owner_checks: Vec<&String> = task
             .checks
             .iter()
+            .chain(&task.left_to_ci)
             .filter(|c| !crate::spec::is_built_in(c))
             .collect();
         for check in &owner_checks {
@@ -5125,6 +5265,7 @@ impl Inner {
             && (task.team.is_some()
                 || !task.mcp.is_empty()
                 || !task.checks.is_empty()
+                || !task.left_to_ci.is_empty()
                 || task.attempts.is_some()
                 || task.patch.is_some()
                 || task.pull_request.is_some()
@@ -5584,7 +5725,10 @@ impl Inner {
                 .filter(|check| check.fails_anyway())
                 .map(|check| check.name.clone())
                 .collect();
-            if merged && (task.record_pull_request_checks || !deferred.is_empty()) {
+            // The work's checks the boss left to the pull request's CI: that CI is their gate.
+            let left = &signed.left_to_ci;
+            let record = task.record_pull_request_checks || !left.is_empty();
+            if merged && (record || !deferred.is_empty()) {
                 match pulls
                     .merged_evidence(&share.name, opened.number, &ask.branch)
                     .await
@@ -5594,9 +5738,20 @@ impl Inner {
                             let decided = crate::pulls::ci_decided(&deferred, pull);
                             output += &format!("\n\n{decided}");
                         }
-                        evidence.pull_request = pull.filter(|pull| {
-                            task.record_pull_request_checks && pull.has_passing_checks()
-                        });
+                        if let Some(pull) = pull.as_ref().filter(|_| !left.is_empty()) {
+                            output += &format!("\n\n{}", crate::pulls::ci_left(left, pull));
+                        }
+                        evidence.pull_request = pull
+                            .filter(|pull| record && pull.has_passing_checks())
+                            .map(|mut pull| {
+                                // Older requesters can't verify a job's time they don't know.
+                                if !task.record_ci_times {
+                                    for check in &mut pull.checks {
+                                        check.millis = None;
+                                    }
+                                }
+                                pull
+                            });
                     }
                     Err(error) => {
                         let detail = crate::redact::redact(&format!("{error:#}")).0;
@@ -7258,6 +7413,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             _ => None,
         };
         let names = pull_round_checks(signed, share, access, failed);
+        // A CI fix runs the tests CI's log names, not the checks CI runs whole.
+        let failing_command = match work {
+            PullTask::Ci(_, log) if access >= Access::Full => failing_tests_check(log, share),
+            _ => None,
+        };
+        let failing_name = FAILING_TESTS.to_owned();
         let mut checks = names
             .iter()
             .map(|name| {
@@ -7276,6 +7437,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Some(command) = &failing_command {
+            checks.push((&failing_name, Some(command)));
+        }
         let ctx = TaskContext::new(access, &wt.path);
         // Tests added late must be named in a claim too, or the pull request's claims gate fails.
         let claims_offered = ctx.mcp.contains_key(crate::checks_mcp::SERVER)
@@ -8281,7 +8445,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .map(|wt| self.workspaces.worktree(&wt.path, leftovers));
         // In a step checked with deps, the model's checks update Cargo.lock first once a
         // manifest differs from what it is at the start, before any earlier work is applied.
-        let deps = task.checks.iter().any(|name| name == crate::spec::DEPS);
+        let (left_to_ci, wanted) = checks_to_run(task, share, use_worktree);
+        let deps = wanted.iter().any(|name| *name == crate::spec::DEPS);
         let manifests = if deps && self.task_checks.is_some() {
             Some(crate::checks_mcp::manifests(&ctx.workspace).await)
         } else {
@@ -8301,9 +8466,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             None
         };
         // (name, owner command); built-in checks have no command.
-        let checks: Vec<(&String, Option<&String>)> = task
-            .checks
+        let checks: Vec<(&String, Option<&String>)> = wanted
             .iter()
+            .copied()
             .filter_map(|name| {
                 if crate::spec::is_built_in(name) {
                     Some((name, None))
@@ -8938,6 +9103,7 @@ Your task:
         evidence.context.extend(labeled);
         evidence.attempts = used;
         evidence.checks = results;
+        evidence.left_to_ci = left_to_ci;
         evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
         evidence.agent = pinned
@@ -8982,7 +9148,7 @@ Your task:
                     if stopped.is_some() {
                         output += &unfinished_location(&commit);
                     }
-                    if !task.checks.iter().any(|name| name == crate::spec::DEPS) {
+                    if !deps {
                         match wt.missing_cargo_lock_update(&commit).await {
                             Ok(true) => {
                                 output += "\n\n";
@@ -9907,6 +10073,132 @@ mod tests {
             github: None,
             agents: Vec::new(),
         }
+    }
+
+    fn ci_share(ci_checks: &[&str]) -> Share {
+        Share {
+            name: "app".into(),
+            path: PathBuf::from("app"),
+            max_access: Access::Full,
+            checks: [
+                ("fmt", "cargo fmt --check"),
+                ("clippy", "cargo clippy -- -D warnings"),
+                ("test", "cargo test --locked"),
+                ("claims", "python scripts/evidence.py"),
+            ]
+            .into_iter()
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .collect(),
+            worktrees: true,
+            task_limit: None,
+            mcp: BTreeMap::new(),
+            team: None,
+            team_model: false,
+            team_approval: false,
+            pull_requests: true,
+            pull_request_approval: false,
+            pull_request_checks: Vec::new(),
+            ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    /// Issue #1049: a CI fix in a folder whose pull requests' CI also runs some checks runs
+    /// the work's quick checks, and just the tests CI's log names as failing (cargo's and
+    /// the claims check's Rust tests through the folder's `cargo test`, Node test files
+    /// through `node --test`), not the whole suite. Names that aren't plain test names or
+    /// files in the repository are left out. Review rounds, and folders that name no such
+    /// checks, run what they did.
+    #[test]
+    fn a_ci_fix_round_runs_only_the_failing_tests_its_log_names_and_the_quick_checks() {
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w", key, key, 1);
+        signed.checks = ["fmt", "clippy", "claims"]
+            .into_iter()
+            .map(|name| CheckResult {
+                name: name.into(),
+                command: format!("run {name}"),
+                exit_code: Some(0),
+                passed: true,
+                fails_without_change: false,
+                millis: 1,
+                output: String::new(),
+            })
+            .collect();
+        let share = ci_share(&["claims", "test"]);
+        let round = |share: &Share, failed| pull_round_checks(&signed, share, Access::Full, failed);
+        assert_eq!(round(&share, Some("CI / test")), ["fmt", "clippy"]);
+        assert_eq!(round(&share, None), ["fmt", "clippy", "claims"]);
+        let plain = ci_share(&[]);
+        assert_eq!(
+            round(&plain, Some("CI / test")),
+            ["fmt", "clippy", "claims", "test"]
+        );
+
+        let log = concat!(
+            "2026-05-01T10:00:00.0Z test shares::tests::keeps_ci_checks ... FAILED\n",
+            "\u{1b}[31mtest plan::tests::parses ... FAILED\u{1b}[0m\n",
+            "test plan::tests::fine ... ok\n",
+            "  TEST FAILED            ui::the_tasks_checks_setting_persists\n",
+            "not ok 3 - tests/plan_text.test.cjs\n",
+            "\u{2716} tests/menu.test.cjs (12ms)\n",
+            "test evil;rm ... FAILED\n",
+            "not ok 4 - ../outside.js\n",
+            "\u{2716} -r.js\n",
+            "test shares::tests::keeps_ci_checks ... FAILED\n",
+        );
+        assert_eq!(
+            failing_tests(log),
+            FailingTests {
+                cargo: vec![
+                    "shares::tests::keeps_ci_checks".into(),
+                    "plan::tests::parses".into(),
+                    "the_tasks_checks_setting_persists".into(),
+                ],
+                node: vec![
+                    "tests/plan_text.test.cjs".into(),
+                    "tests/menu.test.cjs".into()
+                ],
+            }
+        );
+        assert_eq!(
+            failing_tests_check(log, &share).as_deref(),
+            Some(concat!(
+                "cargo test --locked -- shares::tests::keeps_ci_checks plan::tests::parses ",
+                "the_tasks_checks_setting_persists && node --test tests/plan_text.test.cjs ",
+                "tests/menu.test.cjs"
+            ))
+        );
+        assert_eq!(failing_tests_check(log, &plain), None);
+        assert_eq!(
+            failing_tests_check("error: could not compile", &share),
+            None
+        );
+        let mut bare = ci_share(&["claims"]);
+        bare.checks.remove("test");
+        assert_eq!(
+            failing_tests_check("test a::b ... FAILED", &bare).as_deref(),
+            Some("cargo test -- a::b")
+        );
+    }
+
+    /// Issue #1049: the worker leaves to the pull request's CI only the checks the boss
+    /// left there that its folder names as run by that CI, in work for a pull request; it
+    /// runs any other the boss named, like the step's own checks.
+    #[test]
+    fn the_worker_leaves_only_its_folders_ci_checks_to_ci_in_work_for_a_pull_request() {
+        let mut task =
+            LlmTask::new(Provider::Copilot, "Do it").with_checks(vec!["fmt".into()], None);
+        task.left_to_ci = vec!["claims".into(), "clippy".into(), "fmt".into()];
+        task.for_pull_request = true;
+        let share = ci_share(&["claims"]);
+        let (left, run) = checks_to_run(&task, &share, true);
+        assert_eq!(left, ["claims"]);
+        assert_eq!(run, ["fmt", "clippy"]);
+        let (left, run) = checks_to_run(&task, &share, false);
+        assert!(left.is_empty());
+        assert_eq!(run, ["fmt", "claims", "clippy"]);
+        task.for_pull_request = false;
+        assert!(checks_to_run(&task, &share, true).0.is_empty());
     }
 
     #[tokio::test]

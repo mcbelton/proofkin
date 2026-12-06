@@ -67,7 +67,7 @@ function earlyPage() {
     renderTasks: () => seen.taskRenders.push(Array.from(state.tasks, (t) => `${t.id}:${t.status}`)),
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
-    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop,
+    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadChecksSetting: noop,
     loadUpgradeSettings: noop, loadKeepAwake: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop,
   };
