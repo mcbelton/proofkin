@@ -1110,6 +1110,7 @@ function renderPeers() {
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: p.name, title: p.name }),
           loadBadge(p),
+          peerReviewsBadge(p),
           peerDetailsToggle(p, detailsId, open)),
         el("span", { class: "peer-meta" },
           p.version ? `Proofkin v${p.version}` : "Version not reported",
@@ -1595,6 +1596,22 @@ async function submitChecksRun(e) {
     button.textContent = "Run checks";
     if (dialog.open && focusLost()) button.focus();
   }
+}
+
+/** A peer that reviews pull requests for this agent (#1127): "reviews PRs", with what it
+ * reviews, how and as whom in its title. */
+function peerReviewsBadge(p) {
+  if (!p.reviews?.length) return null;
+  const lines = p.reviews.map((r) => {
+    const how = [r.model, r.engine].filter(Boolean).join(", ");
+    const as = r.login ? ` as @${r.login}` : "";
+    return `${r.repo}${how ? ` (${how})` : ""}${as}${r.checks ? ", runs its checks" : ""}`;
+  });
+  return el("span", {
+    class: "badge peer-reviews",
+    title: `Reviews pull requests for this agent: ${lines.join("; ")}`,
+    text: "reviews PRs",
+  });
 }
 
 function resolvedRefusal(peer) {
@@ -2411,6 +2428,35 @@ function approvalsNode(a) {
   return el("p", { class: `task-progress approvals${a.ready ? " ready" : ""}` }, ...line);
 }
 
+/** How long, in whole minutes, for a peer review's line: "3 min", "under a minute". */
+function reviewMinutes(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  return minutes < 1 ? "under a minute" : minutes < 120 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`;
+}
+
+/** A peer's review of a pull request step's pull request (#1127): "belton-devbox reviewing
+ * (claude-opus-5.5, code-review), 3 min", then what it posted, with a link to its review. */
+function peerReviewNode(r) {
+  const what = [r.model, r.engine].filter(Boolean).join(", ");
+  const how = what ? ` (${what})` : "";
+  const comments = r.findings ? `, ${r.findings} comment${r.findings === 1 ? "" : "s"}` : "";
+  const again = r.round ? ` · re-review ${r.round}` : "";
+  const text = {
+    reviewing: `${r.peer} reviewing${how}, ${reviewMinutes(Date.now() - r.since_ms)}${again}`,
+    commented: `${r.peer} reviewed${how}: commented${comments}${again}`,
+    changes_requested: `${r.peer} reviewed${how}: changes requested${comments}${again}`,
+    copilot_requested: `${r.peer} asked GitHub's Copilot code review${again}`,
+    refused: `${r.peer} didn't review: ${r.error ?? "it doesn't review this repository for this agent"}`,
+    failed: `${r.peer} couldn't review${how}: ${r.error ?? "no reason given"}`,
+  }[r.state] ?? `${r.peer}: ${r.state}`;
+  const problem = r.state === "refused" || r.state === "failed";
+  return el("p", { class: `task-progress peer-review ${r.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(r.since_ms)}` },
+    text,
+    r.url ? " · " : null,
+    r.url ? externalLink(r.url, r.state === "copilot_requested" ? "pull request" : "review",
+      `${r.peer}'s review on GitHub`) : null);
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -2703,10 +2749,19 @@ function taskNode(t, planGoing = false) {
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+    // While its base is merged in: since when the queue waits for it (#1164).
+    if (t.progress.merge_queue_since_ms) {
+      node.append(el("p", { class: "task-activity merge-queue-since",
+        text: `waiting since ${stamp(t.progress.merge_queue_since_ms)}` }));
+    }
   }
   // What its pull request still needs approved, and by whom (#1126).
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {
     node.append(approvalsNode(t.progress.approvals));
+  }
+  // The peers reviewing its pull request for this boss, and how each review stands (#1127).
+  if (t.status === "running" && t.pull_request && t.progress?.peer_reviews?.length) {
+    node.append(...t.progress.peer_reviews.map(peerReviewNode));
   }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {
@@ -4521,6 +4576,163 @@ async function resetBossLimits() {
   }
 }
 
+// This agent › Pull request reviews (#1127): the repositories whose pull requests this agent
+// reviews for which peers, how, and the form that opts it in. It posts with its own GitHub
+// account, never approving.
+let peerReviews;
+let savingPeerReviews = false;
+const PEER_REVIEW_HOW = {
+  "code-review": { engine: () => "skill:code-review", name: null },
+  skill: { engine: (name) => `skill:${name}`, name: "Skill" },
+  agent: { engine: (name) => `agent:${name}`, name: "Agent role" },
+  "copilot-review": { engine: () => "copilot-review", name: null },
+};
+
+/** The setting's value in words: "ada/app for boss, carol", or "Off". */
+function peerReviewsValue(info) {
+  if (!info) return null;
+  if (!info.offers.length) return "Off";
+  return info.offers.map((o) => `${o.repo} for ${o.requesters.join(", ")}`).join(" · ");
+}
+
+/** An offer in words: "ada/app for boss, carol · code-review (gpt-5) · runs the folder's checks". */
+function peerReviewOfferText(o) {
+  const how = o.model ? `${o.engine_label} (${o.model})` : o.engine_label;
+  return `${o.repo} for ${o.requesters.join(", ")} · ${how}${o.folder ? " · runs the folder's checks" : ""}`;
+}
+
+/** The form's request, or what is wrong with it: { body } or { problem }. */
+function peerReviewsBody(typed) {
+  const repo = typed.repo.trim();
+  if (!repo) return { problem: "Name a shared folder or an owner/repo." };
+  if (!typed.requesters.length) return { problem: "Choose at least one peer to review for." };
+  const how = PEER_REVIEW_HOW[typed.how];
+  const name = typed.name.trim();
+  if (how.name && !name) return { problem: `Name the ${how.name.toLowerCase()} that reviews.` };
+  const body = { repo, on: true, requesters: typed.requesters, engine: how.engine(name) };
+  const model = typed.model.trim();
+  if (model && typed.how !== "copilot-review") body.model = model;
+  return { body };
+}
+
+function renderPeerReviewsHow() {
+  const how = PEER_REVIEW_HOW[$("#peer-reviews-engine").value];
+  $("#peer-reviews-name-field").hidden = !how.name;
+  $("#peer-reviews-name-label").textContent = how.name ?? "Skill";
+  $("#peer-reviews-model-field").hidden = $("#peer-reviews-engine").value === "copilot-review";
+  const names = how.name === "Agent role" ? peerReviews?.agents : peerReviews?.skills;
+  $("#peer-reviews-names").replaceChildren(...(names ?? []).map((value) => el("option", { value })));
+}
+
+function renderPeerReviews() {
+  const info = peerReviews;
+  $("#peer-reviews-account").textContent = !info ? "Loading…"
+    : !info.serving ? "This agent reviews only while it serves peers: start it with --serve."
+    : info.login ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes; never approvals.`
+    : "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.";
+  $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
+    el("span", { class: "small", text: peerReviewOfferText(o) }),
+    el("button", {
+      type: "button", class: "btn small", disabled: savingPeerReviews,
+      "aria-label": `Stop reviewing ${o.repo}'s pull requests`,
+      onclick: () => stopPeerReviews(o),
+    }, "Stop"))));
+  $("#peer-reviews-folders").replaceChildren(...(info?.folders ?? []).map((value) => el("option", { value })));
+  const checked = new Set([...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value));
+  $("#peer-reviews-peers").replaceChildren(...(info?.peers?.length ? info.peers.map((name) => el("label", { class: "check" },
+    el("input", { type: "checkbox", value: name, checked: checked.has(name) }), el("span", { text: name })))
+    : [el("span", { class: "muted small", text: "No peers on the allowlist yet." })]));
+  renderPeerReviewsHow();
+  renderPeerReviewsControls();
+}
+
+function renderPeerReviewsControls() {
+  const save = $("#peer-reviews-save");
+  save.disabled = savingPeerReviews || !peerReviews;
+  save.textContent = savingPeerReviews ? "Saving…" : "Review pull requests";
+  $("#peer-reviews-cancel").disabled = savingPeerReviews;
+}
+
+async function loadPeerReviews() {
+  try {
+    peerReviews = await api("/api/reviews");
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    if (!peerReviews) $("#peer-reviews-error").textContent = err.message;
+  }
+  renderPeerReviews();
+}
+
+async function savePeerReviews(event) {
+  event.preventDefault();
+  if (savingPeerReviews || !peerReviews) return;
+  const error = $("#peer-reviews-error");
+  error.textContent = "";
+  const { body, problem } = peerReviewsBody({
+    repo: $("#peer-reviews-repo").value,
+    requesters: [...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value),
+    how: $("#peer-reviews-engine").value,
+    name: $("#peer-reviews-name").value,
+    model: $("#peer-reviews-model").value,
+  });
+  if (!body) {
+    error.textContent = problem;
+    return;
+  }
+  savingPeerReviews = true;
+  renderPeerReviewsControls();
+  try {
+    peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
+    $("#peer-reviews-form").reset();
+    for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+    toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+  }
+}
+
+function cancelPeerReviews() {
+  $("#peer-reviews-form").reset();
+  for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+  $("#peer-reviews-error").textContent = "";
+  renderPeerReviewsHow();
+}
+
+async function stopPeerReviews(offer) {
+  const yes = await confirmDialog({
+    title: `Stop reviewing ${offer.repo}?`,
+    body: `${offer.requesters.join(", ")} can no longer ask this agent to review ${offer.repo}'s pull requests. Reviews it already posted stay on GitHub.`,
+    confirm: "Stop reviewing",
+    danger: true,
+    focusFallback: $("#peer-reviews-repo"),
+  });
+  if (!yes) return;
+  savingPeerReviews = true;
+  renderPeerReviews();
+  try {
+    peerReviews = await api("/api/reviews", {
+      method: "POST", body: JSON.stringify({ repo: offer.repo, on: false, requesters: offer.requesters }),
+    });
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    $("#peer-reviews-error").textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+    // Its Stop button left with it: focus goes on to the form.
+    if (focusLost()) $("#peer-reviews-repo").focus();
+  }
+}
+
+function initPeerReviews() {
+  $("#peer-reviews-form").addEventListener("submit", savePeerReviews);
+  $("#peer-reviews-cancel").addEventListener("click", cancelPeerReviews);
+  $("#peer-reviews-engine").addEventListener("change", renderPeerReviewsHow);
+}
+
 // ---------- schedules ----------
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 const andList = new Intl.ListFormat(undefined, { type: "conjunction" });
@@ -4854,6 +5066,7 @@ async function openRun(id) {
     renderRunWorkiq(run.workiq ?? []);
     renderRunGraph(run.graph ?? []);
     await renderRunE2e(id, run.e2e ?? 0);
+    await renderRunPerf(id, run.perf ?? 0);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
     // Already open when another run is opened from it (the run it resumes, or resumes it).
     if (!$("#run-dialog").open) $("#run-dialog").showModal();
@@ -4937,6 +5150,241 @@ function e2eTestNode(runId, t) {
       type: "button", class: "btn small", "aria-label": `Download the ${what.toLowerCase()} of ${t.title}`,
       onclick: (e) => downloadE2eFile(runId, f, e.currentTarget),
     }, `${what} (${bytesText(f.bytes)})`))) : null);
+}
+
+/** A latency in milliseconds, in the unit that reads best ("420.5 ms", "105 ns"). */
+function perfMs(ms) {
+  if (ms === null || ms === undefined) return "–";
+  if (ms < 0.001) return `${Math.round(ms * 1e6)} ns`;
+  if (ms < 1) return `${(ms * 1000).toFixed(1)} µs`;
+  if (ms < 10_000) return `${ms.toFixed(1)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+const perfRate = (rate) => (rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`);
+const perfErrors = (rate) => (rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`);
+const perfBytes = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+
+/** The rows a perf report's charts and table show: each endpoint, or the whole run if the
+ * tool measured no endpoints. */
+function perfRows(report) {
+  if (report.endpoints?.length) return report.endpoints;
+  if (!report.total) return [];
+  return [{ ...report.total, name: "Whole run", baseline: report.baseline?.total ?? null, slo: report.total_slo }];
+}
+
+/** A bar chart (SVG) of `rows`: a bar for each of `bars` ({key, cls, label}) per row, with
+ * the baseline's value of `mark` as a solid line and its SLO as a dashed one. Its text is set
+ * with textContent; the table beside it has the same numbers. */
+function perfChart({ title, rows, bars, mark, format }) {
+  const width = 640;
+  const left = 190;
+  const barH = 9;
+  const rowH = bars.length * (barH + 3) + 14;
+  const top = 6;
+  const height = top + rows.length * rowH + 24;
+  const values = rows.flatMap((r) => [...bars.map((b) => r[b.key]), r.baseline?.[mark], r.slo?.[mark]])
+    .filter((v) => typeof v === "number" && v > 0);
+  const scale = values.length ? Math.max(...values) : 1;
+  const x = (v) => left + (width - left - 16) * (Math.max(0, v ?? 0) / scale);
+  const svg = svgNode("svg", {
+    viewBox: `0 0 ${width} ${height}`, class: "perf-chart", role: "img", focusable: "false",
+    "aria-label": `${title}, by endpoint: bars for ${bars.map((b) => b.label).join(", ")}; a solid line marks the baseline, a dashed line the SLO. The table below has the numbers.`,
+  });
+  rows.forEach((r, i) => {
+    const y = top + i * rowH;
+    const name = svgNode("text", { x: String(left - 8), y: String(y + rowH / 2), "text-anchor": "end", "dominant-baseline": "middle", class: "perf-label" });
+    name.textContent = r.name.length > 28 ? `${r.name.slice(0, 27)}…` : r.name;
+    const row = svgNode("g", {}, name);
+    const tip = svgNode("title", {});
+    tip.textContent = `${r.name}: ${bars.map((b) => `${b.label} ${format(r[b.key])}`).join(", ")}`
+      + (typeof r.baseline?.[mark] === "number" ? `; baseline ${format(r.baseline[mark])}` : "")
+      + (typeof r.slo?.[mark] === "number" ? `; SLO ${format(r.slo[mark])}` : "");
+    row.append(tip);
+    bars.forEach((b, j) => row.append(svgNode("rect", {
+      x: String(left), y: String(y + 4 + j * (barH + 3)), height: String(barH),
+      width: String(Math.max(1, x(r[b.key]) - left)), class: `perf-bar ${b.cls}`,
+    })));
+    const line = (value, cls) => row.append(svgNode("line", {
+      x1: String(x(value)), x2: String(x(value)), y1: String(y + 1), y2: String(y + rowH - 9), class: `perf-mark ${cls}`,
+    }));
+    if (typeof r.baseline?.[mark] === "number") line(r.baseline[mark], "baseline");
+    if (typeof r.slo?.[mark] === "number") line(r.slo[mark], "slo");
+    svg.append(row);
+  });
+  const axisY = top + rows.length * rowH + 4;
+  svg.append(svgNode("line", { x1: String(left), x2: String(width - 16), y1: String(axisY), y2: String(axisY), class: "perf-axis" }));
+  for (const at of [0, 0.5, 1]) {
+    const tick = svgNode("text", { x: String(x(scale * at)), y: String(axisY + 14), "text-anchor": at === 0 ? "start" : at === 1 ? "end" : "middle", class: "perf-tick" });
+    tick.textContent = format(scale * at);
+    svg.append(tick);
+  }
+  return el("figure", { class: "perf-figure" }, svg,
+    el("figcaption", { class: "perf-legend muted small" },
+      ...bars.map((b) => el("span", {}, el("span", { class: `perf-swatch ${b.cls}`, "aria-hidden": "true" }), b.label)),
+      el("span", {}, el("span", { class: "perf-swatch baseline", "aria-hidden": "true" }), "Baseline"),
+      el("span", {}, el("span", { class: "perf-swatch slo", "aria-hidden": "true" }), "SLO")));
+}
+
+/** Every number of a perf report, beside its baseline and SLO, as a table. */
+function perfTable(report) {
+  const rows = report.endpoints?.length && report.total
+    ? [{ ...report.total, name: "Whole run", baseline: report.baseline?.total ?? null, slo: report.total_slo }, ...report.endpoints]
+    : perfRows(report);
+  const vs = (value, base, format) => (base ? `${format(value)} (was ${format(base)})` : format(value));
+  return el("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": `Metrics of ${report.check}` },
+    el("table", { class: "perf-table" },
+      el("caption", { class: "muted small", text: report.baseline ? "Each value with its baseline's in brackets." : "No baseline yet." }),
+      el("thead", {}, el("tr", {}, ...["Endpoint", "p50", "p95", "p99", "Max", "Throughput", "Errors", "Requests", "SLO"]
+        .map((h) => el("th", { scope: "col", text: h })))),
+      el("tbody", {}, ...rows.map((r) => el("tr", { class: r.name === report.slowest ? "slowest" : null },
+        el("th", { scope: "row", class: "mono", text: r.name === report.slowest ? `${r.name} (slowest)` : r.name }),
+        el("td", { text: vs(r.p50_ms, r.baseline?.p50_ms, perfMs) }),
+        el("td", { text: vs(r.p95_ms, r.baseline?.p95_ms, perfMs) }),
+        el("td", { text: vs(r.p99_ms, r.baseline?.p99_ms, perfMs) }),
+        el("td", { text: perfMs(r.max_ms) }),
+        el("td", { text: vs(r.throughput, r.baseline?.throughput, perfRate) }),
+        el("td", { text: vs(r.error_rate, r.baseline?.error_rate, perfErrors) }),
+        el("td", { text: String(r.requests) }),
+        el("td", { text: perfSloText(r.slo) }))))));
+}
+
+function perfSloText(slo) {
+  if (!slo) return "–";
+  const parts = [["p50", slo.p50_ms, perfMs], ["p95", slo.p95_ms, perfMs], ["p99", slo.p99_ms, perfMs],
+    ["max", slo.max_ms, perfMs], ["errors", slo.error_rate, perfErrors]]
+    .filter(([, v]) => v !== null && v !== undefined)
+    .map(([k, v, f]) => `${k} ≤ ${f(v)}`);
+  if (slo.throughput !== null && slo.throughput !== undefined) parts.push(`throughput ≥ ${perfRate(slo.throughput)}`);
+  return `${parts.join(", ")}${slo.source ? ` (${slo.source})` : ""}`;
+}
+
+/** A link to issue `issue` ({repo, number, url, title}) on GitHub, in a new tab. */
+function perfIssueLink(issue) {
+  const href = webAddressOf(issue.url);
+  const text = `Filed as #${issue.number}`;
+  return href
+    ? el("a", { href, target: "_blank", rel: "noopener", class: "small", "aria-label": `${text} in ${issue.repo} on GitHub (opens in a new tab)` }, text)
+    : el("span", { class: "small", text });
+}
+
+/** The model's analysis of a perf report: what is slow, then its fixes, each with a box to
+ * file it as an issue on this agent's tracker (once). */
+function perfAnalysisNode(runId, report) {
+  const a = report.analysis;
+  const issues = report.issues ?? {};
+  const boxes = [];
+  const items = new Map();
+  const list = el("ul", { class: "perf-fixes", "aria-label": "Suggested fixes" }, ...a.fixes.map((f) => {
+    const filed = issues[f.id];
+    const box = el("input", { type: "checkbox", id: `perf-fix-${report.index}-${f.id}`, value: f.id, disabled: Boolean(filed) });
+    if (!filed) boxes.push(box);
+    const item = el("li", { class: "perf-fix" },
+      el("p", { class: "perf-fix-head" },
+        el("label", { for: box.id }, box, el("strong", { text: `${f.id}: ${f.title}` })),
+        filed ? perfIssueLink(filed) : null),
+      el("dl", {},
+        el("dt", { text: "Cause" }), el("dd", { text: f.cause }),
+        f.place ? [el("dt", { text: "Where" }), el("dd", { class: "mono", text: f.place })] : null,
+        el("dt", { text: "Fix" }), el("dd", { text: f.fix })));
+    items.set(f.id, item);
+    return item;
+  }));
+  const error = el("p", { class: "form-error", role: "alert" });
+  const button = el("button", { type: "submit", class: "btn primary", disabled: !boxes.length }, "File issues");
+  const form = el("form", {
+    class: "perf-analysis-form",
+    "aria-label": `File fixes of ${report.check} as issues`,
+    onsubmit: async (e) => {
+      e.preventDefault();
+      error.textContent = "";
+      const fixes = boxes.filter((b) => b.checked && !b.disabled).map((b) => b.value);
+      if (!fixes.length) {
+        error.textContent = "Choose the fixes to file.";
+        return;
+      }
+      button.disabled = true;
+      button.textContent = "Filing…";
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/perf/issues`, {
+          method: "POST", body: JSON.stringify({ report: report.index, fixes }),
+        });
+        for (const issue of res.issues ?? []) {
+          const box = boxes.find((b) => b.value === issue.fix);
+          if (box) { box.checked = false; box.disabled = true; }
+          items.get(issue.fix)?.querySelector(".perf-fix-head")?.append(perfIssueLink(issue));
+        }
+        if (res.errors?.length) error.textContent = res.errors.join(" ");
+        const made = (res.issues ?? []).filter((i) => !i.already).length;
+        if (made) toast(`Filed ${nOf(made, "issue")}`);
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        button.textContent = "File issues";
+        button.disabled = !boxes.some((b) => !b.disabled);
+      }
+    },
+  },
+  list,
+  el("p", { class: "muted small", text: "Each fix you choose becomes an enhancement issue, labeled performance, on this agent's tracker. A fix is filed once." }),
+  error,
+  el("div", { class: "form-actions" }, button));
+  return el("div", { class: "perf-analysis" },
+    el("h4", { text: "Analysis" }),
+    el("p", {}, el("strong", { text: "Slowest: " }), a.slowest),
+    a.summary ? el("p", { text: a.summary }) : null,
+    form);
+}
+
+/** What run `id`'s perf checks measured (`count` reports): each check's result, charts of
+ * its latency, throughput and error rate against the baseline and the SLOs, the table of
+ * them, what missed, and the model's analysis with fixes to file as issues. */
+async function renderRunPerf(id, count) {
+  const section = $("#run-perf");
+  const view = $("#run-perf-view");
+  section.hidden = !count;
+  view.replaceChildren();
+  if (!count) return;
+  let reports;
+  try {
+    reports = (await api(`/api/runs/${encodeURIComponent(id)}/perf`)).reports ?? [];
+  } catch (err) {
+    view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the performance tests: ${err.message}` }));
+    return;
+  }
+  for (const report of reports) {
+    const where = report.branch ? ` · branch ${report.branch} at ${String(report.commit ?? "").slice(0, 12)}` : "";
+    view.append(el("p", { class: `perf-tally${report.passed ? "" : " bad"}` },
+      el("strong", { class: "mono", text: report.check }),
+      `: ${report.passed ? "✓ Passed" : "✗ Failed"} · ${report.tool ?? "no results"}${where} · ${stamp(report.at * 1000)}`));
+    const base = report.baseline;
+    view.append(el("p", { class: "muted small", text: base
+      ? `Compared with commit ${base.commit.slice(0, 12)} (${base.source === "pinned" ? "the owner's pinned baseline" : `the ${base.branch} branch's last run`}, ${stamp(base.at * 1000)}); a regression beyond ${report.margin_percent}% fails.`
+      : `No baseline yet: the main branch's first run becomes it. A regression beyond ${report.margin_percent}% fails.` }));
+    const u = report.usage;
+    if (u) {
+      view.append(el("p", { class: "muted small", text: `${u.service ? "Service" : "Check"}: CPU ${u.cpu_avg_percent}% average, ${u.cpu_peak_percent}% peak (of one core); memory ${perfBytes(u.memory_avg_bytes)} average, ${perfBytes(u.memory_peak_bytes)} peak.` }));
+    }
+    if (report.findings?.length) {
+      view.append(el("ul", { class: "perf-findings", "aria-label": "What missed" },
+        ...report.findings.map((f) => el("li", {}, el("span", { class: "perf-kind", text: f.kind === "slo" ? "✗ SLO" : "✗ Regression" }), ` ${f.text}`))));
+    }
+    for (const error of report.errors ?? []) view.append(el("pre", { class: "e2e-error", tabindex: "0", text: error }));
+    for (const note of report.notes ?? []) view.append(el("p", { class: "muted small", text: note }));
+    const rows = perfRows(report);
+    if (rows.length) {
+      view.append(
+        perfChart({ title: "Latency", rows, mark: "p95_ms", format: perfMs, bars: [
+          { key: "p50_ms", cls: "p50", label: "p50" }, { key: "p95_ms", cls: "p95", label: "p95" }, { key: "p99_ms", cls: "p99", label: "p99" }] }),
+        perfChart({ title: "Throughput", rows, mark: "throughput", format: perfRate, bars: [{ key: "throughput", cls: "p95", label: "Throughput" }] }),
+        perfChart({ title: "Error rate", rows, mark: "error_rate", format: perfErrors, bars: [{ key: "error_rate", cls: "errors", label: "Error rate" }] }),
+        perfTable(report));
+    }
+    if (report.profile) {
+      view.append(el("details", { class: "worker-log" }, el("summary", { text: "Profile" }),
+        el("pre", { tabindex: "0", text: report.profile })));
+    }
+    if (report.analysis) view.append(perfAnalysisNode(id, report));
+  }
 }
 
 /** Saves a screenshot, trace or video an e2e check kept with run `runId`. */
@@ -6478,6 +6926,8 @@ function runDialogFor(title) {
   $("#run-graph").hidden = true;
   $("#run-e2e").hidden = true;
   $("#run-e2e-view").replaceChildren();
+  $("#run-perf").hidden = true;
+  $("#run-perf-view").replaceChildren();
   $("#run-download").hidden = true;
 }
 
@@ -7933,6 +8383,15 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: this agent reviewed a peer's pull request with its GitHub account (#1127).
+    if (e.peer_review) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.peer_review_text ?? `Reviewed a pull request for ${e.requester}` }),
+        el("div", { class: "task-meta" }, stamp(e.ts_ms),
+          e.review_url ? " · " : null,
+          e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null)));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
@@ -8774,7 +9233,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -8946,6 +9405,8 @@ function applyEvent(msg) {
   }
   else if (msg.type === "tools") {
     loadTools().catch((err) => toast(err.message, "error"));
+    // A folder or the reviews this agent does for peers changed (#1127).
+    loadPeerReviews();
     // Skills and agents changed: a plan naming them is checked again.
     loadSkills().then(schedulePlanCheck).catch(() => {});
   }
@@ -9233,6 +9694,7 @@ function init() {
   $("#agent-limits-form").addEventListener("submit", saveAgentLimits);
   $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
   $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
+  initPeerReviews();
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);

@@ -1253,6 +1253,24 @@ impl RunRecord {
             .flatten()
     }
 
+    /// What the perf checks of its steps measured, step by step.
+    pub fn perf_reports(&self) -> impl Iterator<Item = &crate::perf::PerfReport> {
+        self.steps
+            .iter()
+            .filter_map(|s| match &s.state {
+                StepState::Done {
+                    evidence: Some(evidence),
+                    ..
+                }
+                | StepState::Failed {
+                    evidence: Some(evidence),
+                    ..
+                } => Some(&evidence.perf),
+                _ => None,
+            })
+            .flatten()
+    }
+
     /// Saves `run.json`, `report.md`, step patches, the Work IQ context of the steps that
     /// had some (`<step>.workiq.md`, never in run.json) and the screenshots and recordings of
     /// their e2e checks (`e2e/<sha256>`) in `runs_dir/<id>/`.

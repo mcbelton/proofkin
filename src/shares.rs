@@ -191,15 +191,18 @@ pub struct McpOffer {
 }
 
 /// Parses `name=command` check definitions. A bare `e2e` runs the folder's Playwright tests
-/// ([`crate::e2e::DEFAULT_COMMAND`]).
+/// ([`crate::e2e::DEFAULT_COMMAND`]), and a bare `perf` its k6 load test
+/// ([`crate::perf::DEFAULT_COMMAND`]).
 pub fn parse_checks(defs: &[String]) -> Result<BTreeMap<String, String>> {
     let mut checks = BTreeMap::new();
     for def in defs {
-        if def.trim() == crate::e2e::CHECK {
-            checks.insert(
-                def.trim().to_owned(),
-                crate::e2e::DEFAULT_COMMAND.to_owned(),
-            );
+        let bare = match def.trim() {
+            crate::e2e::CHECK => Some(crate::e2e::DEFAULT_COMMAND),
+            crate::perf::CHECK => Some(crate::perf::DEFAULT_COMMAND),
+            _ => None,
+        };
+        if let Some(command) = bare {
+            checks.insert(def.trim().to_owned(), command.to_owned());
             continue;
         }
         let (name, command) = def
@@ -236,6 +239,10 @@ pub fn effective_access(peer_grant: Access, share_max: Access) -> Access {
 pub struct ShareStore {
     #[serde(default)]
     pub shares: Vec<Share>,
+    /// The repositories whose pull requests this agent reviews for peers (#1127): off
+    /// unless its owner opts in, per requester and repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<crate::pulls::peer_review::ReviewOffer>,
 }
 
 impl ShareStore {
@@ -258,6 +265,7 @@ impl ShareStore {
                 pull_request_checks: Vec::new(),
                 ci_checks: Vec::new(),
             }],
+            reviews: Vec::new(),
         }
     }
 
@@ -274,6 +282,7 @@ impl ShareStore {
         store
             .shares
             .extend(saved.shares.into_iter().filter(|s| s.name != DATA_SHARE));
+        store.reviews = saved.reviews;
         // A built-in server saved before its preset needed more rules gets them.
         for server in store.shares.iter_mut().flat_map(|s| s.mcp.values_mut()) {
             if let Some(preset) = server.preset.clone() {
@@ -292,6 +301,7 @@ impl ShareStore {
                 .filter(|s| s.name != DATA_SHARE)
                 .cloned()
                 .collect(),
+            reviews: self.reviews.clone(),
         };
         crate::store::write_atomic(path, &serde_json::to_vec_pretty(&owned)?)
     }
@@ -702,6 +712,13 @@ mod tests {
         assert_eq!(checks["e2e"], crate::e2e::DEFAULT_COMMAND);
         assert_eq!(checks["test"], "cargo test");
         assert!(parse_checks(&["lint".into()]).is_err());
+    }
+
+    #[test]
+    fn a_bare_perf_check_runs_the_folders_k6_load_test() {
+        let checks = parse_checks(&["perf".into(), "bench=cargo bench".into()]).unwrap();
+        assert_eq!(checks["perf"], crate::perf::DEFAULT_COMMAND);
+        assert_eq!(checks["bench"], "cargo bench");
     }
 
     #[test]

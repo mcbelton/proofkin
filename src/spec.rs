@@ -52,6 +52,7 @@ pub const BUILT_IN_CHECKS: &[&str] = &[
     crate::ready::REQUIREMENTS,
     crate::ready::CHECKLIST,
     crate::ready::GAPS,
+    crate::perf::ANALYSIS,
 ];
 
 pub fn is_built_in(check: &str) -> bool {
@@ -122,6 +123,9 @@ pub fn about(check: &str) -> &'static str {
             "ready/report.md backs each readiness checklist item with evidence or an issue"
         }
         crate::ready::GAPS => "lists the readiness gaps without an issue, for the tracker to file",
+        crate::perf::ANALYSIS => {
+            "perf/analysis.md names the slowest endpoint the perf check measured, with fixes"
+        }
         _ => "",
     }
 }
@@ -167,6 +171,7 @@ pub fn run(name: &str, dir: &Path) -> Report {
         }
         _ if name.starts_with("agent:") => crate::factory::code::run(name, dir),
         _ if name.starts_with("ready:") => crate::ready::run(name, dir),
+        crate::perf::ANALYSIS => crate::perf::check_analysis(dir),
         _ => Report {
             problems: vec![format!("unknown built-in check {name}")],
             notes: vec![],

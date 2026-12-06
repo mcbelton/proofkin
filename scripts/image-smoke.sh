@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Smoke test of Proofkin's container image (issue #1057, docs/vps.md), run by CI on every
-# pull request and by the release before an image is pushed:
+# Smoke test of Proofkin's container image (issue #1057, docs/vps.md), run by CI on main and
+# on pull requests that change what the image is built from, and by the release before an
+# image is pushed:
 #
 #   scripts/image-smoke.sh IMAGE
 #

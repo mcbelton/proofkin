@@ -37,7 +37,8 @@ pub(crate) struct CheckSlots {
 
 pub(crate) struct Slot {
     pub waited: Option<Duration>,
-    _lock: Lock,
+    /// One slot's lock, or every slot's for a check that runs alone.
+    _locks: Vec<Lock>,
 }
 
 /// What a check waits for before it takes a slot.
@@ -378,7 +379,7 @@ struct Ticket {
 }
 
 enum Admission {
-    Granted(Lock),
+    Granted(Vec<Lock>),
     Waiting(usize),
     /// First in line, waiting for the machine's resources.
     Held(String),
@@ -426,16 +427,19 @@ impl CheckSlots {
 
     #[cfg(test)]
     pub async fn acquire(&self, on_wait: impl FnMut(SlotWait)) -> Result<Slot> {
-        self.acquire_for(None, on_wait).await
+        self.acquire_with(None, false, on_wait).await
     }
 
     /// Dropping this future leaves at most an unlocked ticket for the next waiter to reap.
     /// When first in line, it waits while the machine is short of memory, of free space on
     /// the volume of the Proofkin home or of `check_dir`, or of processor time. `on_wait`
-    /// hears each new reason to wait.
-    pub async fn acquire_for(
+    /// hears each new reason to wait. When `exclusive`, it takes every slot: the check runs
+    /// alone on the machine (a performance test, #1039), once the checks running finish, and
+    /// none starts until it is done.
+    pub async fn acquire_with(
         &self,
         check_dir: Option<&Path>,
+        exclusive: bool,
         mut on_wait: impl FnMut(SlotWait),
     ) -> Result<Slot> {
         let dir = self.home.join("check-slots");
@@ -445,17 +449,18 @@ impl CheckSlots {
         let mut reported: Option<SlotWait> = None;
         loop {
             let should_report = !matches!(reported, Some(SlotWait::Queue(_)));
-            let wait = match self.admit(&dir, &mut ticket, should_report, check_dir)? {
-                Admission::Granted(lock) => {
-                    return Ok(Slot {
-                        waited: reported.is_some().then(|| requested.elapsed()),
-                        _lock: lock,
-                    });
-                }
-                Admission::Waiting(running) => Some(SlotWait::Queue(running)),
-                Admission::Held(why) => Some(SlotWait::Resources(why)),
-                Admission::Retry => None,
-            };
+            let wait =
+                match self.admit_with(&dir, &mut ticket, should_report, check_dir, exclusive)? {
+                    Admission::Granted(locks) => {
+                        return Ok(Slot {
+                            waited: reported.is_some().then(|| requested.elapsed()),
+                            _locks: locks,
+                        });
+                    }
+                    Admission::Waiting(running) => Some(SlotWait::Queue(running)),
+                    Admission::Held(why) => Some(SlotWait::Resources(why)),
+                    Admission::Retry => None,
+                };
             if let Some(wait) = wait
                 && reported.as_ref() != Some(&wait)
             {
@@ -466,12 +471,26 @@ impl CheckSlots {
         }
     }
 
+    #[cfg(test)]
     fn admit(
         &self,
         dir: &Path,
         ticket: &mut Option<Ticket>,
         should_report: bool,
         check_dir: Option<&Path>,
+    ) -> Result<Admission> {
+        self.admit_with(dir, ticket, should_report, check_dir, false)
+    }
+
+    /// An exclusive admission, first in line, takes every slot or none: it keeps its ticket
+    /// while any is busy, so the checks behind it wait too.
+    fn admit_with(
+        &self,
+        dir: &Path,
+        ticket: &mut Option<Ticket>,
+        should_report: bool,
+        check_dir: Option<&Path>,
+        exclusive: bool,
     ) -> Result<Admission> {
         // The queue and slot files stay in place: deleting a locked file could let two
         // processes lock different files by the same name. The queue lock is never held
@@ -510,13 +529,24 @@ impl CheckSlots {
             None
         };
         if first && held.is_none() {
+            let mut locks = Vec::new();
             for number in 1..=limit {
-                if let Some(lock) = try_lock(&slot_path(dir, number))? {
-                    if let Some(own) = ticket.take() {
-                        remove_ticket(&ticket_path(dir, own.number), own.lock)?;
+                match try_lock(&slot_path(dir, number))? {
+                    Some(lock) => {
+                        locks.push(lock);
+                        if !exclusive {
+                            break;
+                        }
                     }
-                    return Ok(Admission::Granted(lock));
+                    None if exclusive => break,
+                    None => {}
                 }
+            }
+            if (exclusive && locks.len() == limit) || (!exclusive && !locks.is_empty()) {
+                if let Some(own) = ticket.take() {
+                    remove_ticket(&ticket_path(dir, own.number), own.lock)?;
+                }
+                return Ok(Admission::Granted(locks));
             }
         }
         if ticket.is_none() {
@@ -537,7 +567,7 @@ impl CheckSlots {
         if !should_report {
             return Ok(Admission::Retry);
         }
-        let running = if first {
+        let running = if first && !exclusive {
             limit
         } else {
             let mut running = 0;
@@ -950,7 +980,7 @@ mod tests {
         };
         fake.set(|r| r.memory = (16 * GIB, tenths(14)));
         let waits = std::sync::Mutex::new(Vec::new());
-        let mut check = Box::pin(slots.acquire_for(Some(worktree.as_path()), |wait| {
+        let mut check = Box::pin(slots.acquire_with(Some(worktree.as_path()), false, |wait| {
             waits.lock().unwrap().push(wait)
         }));
         let wait_a_while = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
@@ -1020,6 +1050,44 @@ mod tests {
         assert!(matches!(
             slots.admit(&dir, &mut third, true, None).unwrap(),
             Admission::Granted(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_perf_check_takes_every_slot_once_free_and_holds_back_the_checks_behind_it() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("check-slots");
+        let slots = CheckSlots {
+            limit: NonZeroUsize::new(2).unwrap(),
+            ..one_slot(home.path())
+        };
+        let running = slots.acquire(|_| panic!("a slot is free")).await.unwrap();
+        let (mut perf, mut other) = (None, None);
+        // One slot is free, but the perf check waits for both, keeping its place in line.
+        assert!(matches!(
+            slots.admit_with(&dir, &mut perf, true, None, true).unwrap(),
+            Admission::Waiting(1)
+        ));
+        assert!(matches!(
+            slots.admit(&dir, &mut other, true, None).unwrap(),
+            Admission::Waiting(1)
+        ));
+        drop(running);
+        let Admission::Granted(locks) =
+            slots.admit_with(&dir, &mut perf, true, None, true).unwrap()
+        else {
+            panic!("the perf check should take the free slots");
+        };
+        assert_eq!(locks.len(), 2);
+        // While it runs, no other check starts, not even in a free-looking slot.
+        assert!(matches!(
+            slots.admit(&dir, &mut other, true, None).unwrap(),
+            Admission::Waiting(2)
+        ));
+        drop(locks);
+        assert!(matches!(
+            slots.admit(&dir, &mut other, true, None).unwrap(),
+            Admission::Granted(locks) if locks.len() == 1
         ));
     }
 

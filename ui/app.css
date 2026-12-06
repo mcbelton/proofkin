@@ -860,6 +860,51 @@ textarea { resize: vertical; }
 .e2e-shots figure { margin: 0; max-width: min(100%, 320px); }
 .e2e-shots img { display: block; max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .e2e-violations li { font-size: 12.5px; overflow-wrap: anywhere; }
+/* A run's performance: charts against the baseline and the SLOs, the numbers, the analysis. */
+.run-perf { max-height: 70vh; }
+.perf-tally { margin: 0; }
+.perf-tally.bad strong { color: var(--danger); }
+.perf-findings { margin: 0; padding-left: 0; list-style: none; display: grid; gap: 4px; font-size: 12.5px; }
+.perf-findings li { padding: 4px 8px; border-radius: var(--radius-sm); background: var(--danger-soft); color: var(--text); overflow-wrap: anywhere; }
+.perf-kind { font-weight: 600; color: var(--danger); }
+.perf-figure { margin: 0; }
+.perf-chart { display: block; width: 100%; max-width: 640px; height: auto; }
+.perf-label, .perf-tick { fill: var(--text); font-size: 12px; font-family: var(--font); }
+.perf-tick { fill: var(--muted); }
+.perf-axis { stroke: var(--border); stroke-width: 1; }
+.perf-bar.p50 { fill: var(--info); }
+.perf-bar.p95 { fill: var(--accent); }
+.perf-bar.p99 { fill: var(--warn); }
+.perf-bar.errors { fill: var(--danger); }
+.perf-mark { stroke-width: 2; }
+.perf-mark.baseline { stroke: var(--text); }
+.perf-mark.slo { stroke: var(--danger); stroke-dasharray: 4 3; }
+.perf-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 2px; }
+.perf-legend > span { display: inline-flex; align-items: center; gap: 4px; }
+.perf-swatch { display: inline-block; width: 12px; height: 10px; border-radius: 2px; }
+.perf-swatch.p50 { background: var(--info); }
+.perf-swatch.p95 { background: var(--accent); }
+.perf-swatch.p99 { background: var(--warn); }
+.perf-swatch.errors { background: var(--danger); }
+.perf-swatch.baseline { width: 3px; height: 12px; background: var(--text); }
+.perf-swatch.slo { width: 3px; height: 12px; background: repeating-linear-gradient(var(--danger) 0 3px, transparent 3px 5px); }
+.perf-table { border-collapse: collapse; font-size: 12.5px; width: 100%; }
+.perf-table caption { text-align: left; caption-side: top; padding-bottom: 4px; }
+.perf-table th, .perf-table td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; white-space: nowrap; }
+.perf-table thead th { background: var(--surface-3); }
+.perf-table tr.slowest th { font-weight: 700; }
+.perf-analysis h4 { margin-top: 6px; }
+.perf-analysis > p { margin: 4px 0; }
+.perf-fixes { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.perf-fix { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.perf-fix-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0; }
+.perf-fix-head label { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; cursor: pointer; }
+.perf-fix-head input { width: 18px; height: 18px; margin: 0; }
+.perf-fix dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 6px 0 0; font-size: 12.5px; }
+.perf-fix dt { color: var(--muted); }
+.perf-fix dd { margin: 0; overflow-wrap: anywhere; }
+.perf-analysis-form { display: grid; gap: 6px; }
+.perf-analysis-form .form-error:empty { display: none; }
 .worker-log { margin-top: 6px; }
 .worker-log > summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
 .worker-log pre {
@@ -1550,6 +1595,11 @@ a.btn { text-decoration: none; }
 .confirm-body { margin: 0; color: var(--muted); }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .form-actions.start { justify-content: flex-start; }
+/* This agent › Pull request reviews (#1127): what it reviews, each with Stop, and whom for. */
+.peer-reviews-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+.peer-reviews-list:empty { display: none; }
+.peer-reviews-offer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.peer-reviews-peers { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .file-btn { position: relative; }
 .file-btn input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }

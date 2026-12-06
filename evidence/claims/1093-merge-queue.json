@@ -13,7 +13,7 @@
     {
       "id": "PR-MERGE-QUEUE-LATEST-MAIN-1093",
       "area": "pull-requests",
-      "claim": "The first pull request in the merge queue merges only when its passing CI ran on a commit that contains the current base branch, which the boss checks with GitHub's compare API. When main moved since, the boss asks the step's folder agent to merge main into the branch, as for a conflict; the card says main moved and that it keeps its place; the boss waits for CI on the merge commit and merges that head, while the pull requests after it wait.",
+      "claim": "The first pull request in the merge queue merges only when its passing CI ran on a commit that contains the current base branch, which the boss checks with GitHub's compare API. When main moved since, the boss asks the step's folder agent to merge main into the branch, as for a conflict; the card says it waits for its agent to merge main in and for CI on the merge, and that it keeps its place; the boss waits for CI on the merge commit and merges that head, while the pull requests after it wait.",
       "tests": [
         "pull_reviews::a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place"
       ]

@@ -672,6 +672,50 @@
             <p class="muted small setting-what" id="plan-delegate-hint">Let the boss's model review and answer your plan sign-offs. You can still answer first. Microsoft 365 changes always need you.</p>
             <p class="form-error" id="plan-delegate-error" role="alert"></p>
           </section>
+          <section class="card setting" aria-labelledby="setting-pull-request-reviews-h" data-setting="pull-request-reviews">
+            <div class="card-head"><h3 id="setting-pull-request-reviews-h">Pull request reviews</h3></div>
+            <div class="setting-about"></div>
+            <p class="small" id="peer-reviews-account" role="status">Loading…</p>
+            <ul class="peer-reviews-list" id="peer-reviews-list" aria-label="Repositories this agent reviews"></ul>
+            <form id="peer-reviews-form" novalidate>
+              <label class="field">
+                <span>Repository</span>
+                <input id="peer-reviews-repo" type="text" list="peer-reviews-folders" autocomplete="off" spellcheck="false" aria-describedby="peer-reviews-repo-hint">
+                <datalist id="peer-reviews-folders"></datalist>
+                <span class="muted small" id="peer-reviews-repo-hint">A shared folder linked to a GitHub repository, whose reviews can run its checks on the pull request's head; or owner/repo, to review only the diff.</span>
+              </label>
+              <fieldset class="field">
+                <legend>Review for</legend>
+                <div id="peer-reviews-peers" class="peer-reviews-peers"></div>
+                <span class="muted small">The allowlisted peers that may ask this agent for reviews. Off for everyone else.</span>
+              </fieldset>
+              <label class="field">
+                <span>Review with</span>
+                <select id="peer-reviews-engine" aria-describedby="peer-reviews-engine-hint">
+                  <option value="code-review">A model with the code-review skill</option>
+                  <option value="skill">A model with another skill</option>
+                  <option value="agent">An agent role</option>
+                  <option value="copilot-review">GitHub's Copilot code review</option>
+                </select>
+                <span class="muted small" id="peer-reviews-engine-hint">Copilot code review is requested with this agent's GitHub account.</span>
+              </label>
+              <label class="field" id="peer-reviews-name-field" hidden>
+                <span id="peer-reviews-name-label">Skill</span>
+                <input id="peer-reviews-name" type="text" list="peer-reviews-names" autocomplete="off" spellcheck="false">
+                <datalist id="peer-reviews-names"></datalist>
+              </label>
+              <label class="field" id="peer-reviews-model-field">
+                <span>Model</span>
+                <input id="peer-reviews-model" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-reviews-model-hint">
+                <span class="muted small" id="peer-reviews-model-hint">Empty: this agent's default model.</span>
+              </label>
+              <p class="form-error" id="peer-reviews-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="peer-reviews-cancel">Cancel</button>
+                <button type="submit" class="btn small primary" id="peer-reviews-save" disabled>Review pull requests</button>
+              </div>
+            </form>
+          </section>
         </section>
         <section class="settings-section" id="settings-peers" aria-labelledby="settings-peers-h">
           <h2 id="settings-peers-h" tabindex="-1">Peers and allowlist</h2>
@@ -1821,6 +1865,10 @@
       <section id="run-e2e" class="run-e2e" tabindex="0" aria-labelledby="run-e2e-h" hidden>
         <h3 id="run-e2e-h">End-to-end tests</h3>
         <div id="run-e2e-view"></div>
+      </section>
+      <section id="run-perf" class="run-e2e run-perf" tabindex="0" aria-labelledby="run-perf-h" hidden>
+        <h3 id="run-perf-h">Performance</h3>
+        <div id="run-perf-view"></div>
       </section>
       <div id="run-report" class="result" tabindex="0"></div>
     </div>

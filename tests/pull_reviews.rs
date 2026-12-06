@@ -675,6 +675,22 @@ impl Fixture {
         status_pause: Option<Arc<StatusPause>>,
         boss_model: Option<Arc<dyn Executor>>,
     ) -> Self {
+        Self::build(gh, mode, threads, status_pause, boss_model, None).await
+    }
+
+    /// A fixture whose folder's agent announces release `version`.
+    async fn with_worker_version(gh: &Path, mode: Mode, version: &str) -> Self {
+        Self::build(gh, mode, Vec::new(), None, None, Some(version)).await
+    }
+
+    async fn build(
+        gh: &Path,
+        mode: Mode,
+        threads: Vec<Value>,
+        status_pause: Option<Arc<StatusPause>>,
+        boss_model: Option<Arc<dyn Executor>>,
+        worker_version: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let origin = root.join("origin");
@@ -786,6 +802,9 @@ impl Fixture {
             saw_main: Mutex::default(),
         });
         let mut worker = AgentConfig::new("worker", worker_key);
+        if let Some(version) = worker_version {
+            worker.version = version.to_owned();
+        }
         worker.network = Network::Local;
         worker.worktrees_dir = root.join("maintenance");
         let checks_start_wait = Arc::new(AtomicU64::new(30 * 60 * 1000));
@@ -1189,7 +1208,9 @@ exec node '{}' "$@"
         // Tries for a failed job's log wait 50 ms apart here, not 150 s.
         .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50")
         // And the boss tries a refused merge again 50 ms later, not 10 s.
-        .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50");
+        .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50")
+        // And a refused push waits 10 ms for each second it reports: 50 ms for "5 s".
+        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -2646,8 +2667,9 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
             queue_other(&profile, 9, "third");
             unqueue_others(&profile, &["first"]);
             run.queue_says(
-                "1st in the merge queue for acme/app: main moved since its CI ran, so the boss \
-                 asked for main to be merged in; it keeps its place",
+                "1st in the merge queue for acme/app: waiting for its agent to merge main in, and \
+                 for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: \
+                 main moved since its CI ran",
             )
             .await;
             assert_eq!(
@@ -2661,6 +2683,10 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
             assert_eq!(
                 bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
                 format!("{} {main}", f.signed)
+            );
+            assert!(
+                f.calls("BossUpdateBranch").is_empty(),
+                "its agent merged main in"
             );
             boss_checks_again(&f, 3).await;
             assert!(
@@ -2679,6 +2705,143 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 Some(&json!({"head": head, "behind": 0}))
             );
             assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Where the other plan's step `step` is in the merge queue for acme/app.
+fn place_of(profile: &Profile, step: &str) -> Option<String> {
+    let entries = merge_queue::read(&profile.merge_queue_path());
+    merge_queue::place(&entries, OTHER_RUN, step)
+}
+
+#[test]
+fn a_pull_request_whose_agent_runs_an_older_release_gets_main_merged_in_through_github_and_keeps_its_place()
+ {
+    with_fake_gh(
+        "a_pull_request_whose_agent_runs_an_older_release_gets_main_merged_in_through_github_and_keeps_its_place",
+        async |gh| {
+            // The step's agent runs a release that doesn't know the boss's request to merge
+            // main in.
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let main = f.advance_main("from-main.txt", "New work on main");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            unqueue_others(&profile, &["first"]);
+            // The boss merges main in through GitHub at once, with a merge commit.
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for CI on the merge: the boss \
+                 merged main in through GitHub (its agent runs v0.50.0); it keeps its place. \
+                 GitHub's Ready to merge isn't enough: main moved since its CI ran",
+            )
+            .await;
+            let calls = f.calls("BossUpdateBranch");
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0]["head"], f.signed.as_str());
+            let head = f.head();
+            assert_eq!(calls[0]["updated"], head.as_str());
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                format!("{} {main}", f.signed)
+            );
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.merge_queue.is_some() && p.merge_queue_since_ms.is_some()),
+                "the card says since when it waits"
+            );
+            // CI runs on the new head: it keeps its first place, and the others wait.
+            boss_checks_again(&f, 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss waits for CI on the merge"
+            );
+            assert_eq!(queued(&profile), [7, 9], "it kept its place");
+            assert_eq!(
+                place_of(&profile, "third").as_deref(),
+                Some("2nd in the merge queue for acme/app, after #7")
+            );
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            assert_eq!(f.calls("BossUpdateBranch").len(), 1);
+            // The next one goes on after it.
+            assert_eq!(queued(&profile), [9]);
+            assert_eq!(
+                place_of(&profile, "third").as_deref(),
+                Some("1st in the merge queue for acme/app")
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on()
+ {
+    with_fake_gh(
+        "an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            // GitHub refuses to merge main in for a conflict.
+            f.state["updateBranchConflict"] = json!(true);
+            let main = f.advance_main("from-main.txt", "New work on main");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            unqueue_others(&profile, &["first"]);
+            // It steps aside, and the next one goes on.
+            wait_for("the pull request to leave the queue", || {
+                queued(&profile) == [9]
+            })
+            .await;
+            assert_eq!(
+                f.calls("BossUpdateBranch"),
+                [json!({"head": f.signed, "base": main, "conflict": true})]
+            );
+            assert_eq!(
+                place_of(&profile, "third").as_deref(),
+                Some("1st in the merge queue for acme/app")
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            // The step's conflict round merges main in and pushes.
+            wait_for("the conflict round's merge", || f.head() != f.signed).await;
+            let merged = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &merged]),
+                format!("{} {main}", f.signed)
+            );
+            // Ready again: at the end of the queue, after the one that went on.
+            run.queue_says("2nd in the merge queue for acme/app, after #9")
+                .await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            unqueue_others(&profile, &["third"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": merged})]);
+            assert_eq!(f.calls("BossUpdateBranch").len(), 1);
+            assert!(queued(&profile).is_empty());
             f.shutdown().await;
         },
     );
@@ -3258,8 +3421,9 @@ fn a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_re
             assert_eq!(f.head(), f.signed);
             let attempts = push_attempts(gh);
             assert_eq!(attempts.len(), 2, "{attempts:?}");
+            // The wait it reports as 5 s, at 10 ms a second here.
             assert!(
-                Duration::from_nanos(attempts[1] - attempts[0]) >= Duration::from_secs(5),
+                Duration::from_nanos(attempts[1] - attempts[0]) >= Duration::from_millis(50),
                 "{attempts:?}"
             );
             let progress = f.finish(run, true).await;
@@ -3297,9 +3461,22 @@ fn an_exhausted_transient_push_is_reported_as_a_machine_stop() {
                 progress
                     .iter()
                     .filter(|p| p.text.contains("trying again in"))
-                    .count(),
-                3
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "GitHub refused the push (failed); trying again in 5 s",
+                    "GitHub refused the push (failed); trying again in 15 s",
+                    "GitHub refused the push (failed); trying again in 45 s",
+                ]
             );
+            // Growing waits, as reported, at 10 ms a second here.
+            let attempts = push_attempts(gh);
+            for (gap, secs) in attempts.windows(2).zip([5, 15, 45]) {
+                assert!(
+                    Duration::from_nanos(gap[1] - gap[0]) >= Duration::from_millis(10 * secs),
+                    "{attempts:?}"
+                );
+            }
             f.shutdown().await;
         },
     );

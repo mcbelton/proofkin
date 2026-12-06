@@ -660,6 +660,14 @@ impl Worktree {
         Ok((commit.to_owned(), PathBuf::from(prefix)))
     }
 
+    /// The branch the checkout at `dir` is on (`HEAD` when detached), and its commit.
+    pub(crate) async fn head_of(dir: &Path) -> Result<(String, String)> {
+        let hooks = Path::new(".no-hooks");
+        let branch = git(dir, hooks, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+        let commit = git(dir, hooks, &["rev-parse", "HEAD^{commit}"]).await?;
+        Ok((branch.trim().to_owned(), commit.trim().to_owned()))
+    }
+
     /// A clean checkout for one check, with no task files or saved build caches.
     pub(crate) async fn for_check(repo: &Path, root: &Path, base: &str) -> Result<Self> {
         Self::detached(repo, root, "check-baseline", base, false).await

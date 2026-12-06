@@ -20,7 +20,15 @@ file.
   python scripts/evidence.py --live    # also the live internet test (real Copilot, gh sign-in)
   python scripts/evidence.py --no-gates  # skip fmt/clippy, e.g. while iterating
   python scripts/evidence.py --ids-only  # only check the claim ids (--claims FILE: another file)
-  python scripts/evidence.py --no-gates --test-output FILE  # match saved `cargo test` output
+  python scripts/evidence.py --no-gates --test-output FILE  # match saved test output
+  python scripts/evidence.py --cargo-test  # run the tests with `cargo test` even with nextest
+
+It runs the tests with cargo-nextest (`cargo nextest run --profile evidence`, each test in a
+process of its own, in parallel) where it is installed, as on CI, and reads their results from
+nextest's JUnit file (.config/nextest.toml), with the same test ids as `cargo test` gives.
+Without nextest, as on workers, it runs `cargo test`. The report lists the slowest tests
+(nextest times each test). --test-output reads a saved `cargo test` output or nextest JUnit
+file. PROOFKIN_CARGO names another cargo program to run.
 
 With --live and PROOFKIN_LIVE_WORKIQ set (cli or hosted), it also runs the live Work IQ check
 (scripts/live_workiq.py) against your tenant. A claim's live entry is a check name (a trailing
@@ -36,12 +44,40 @@ import re
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ElementTree
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLAIMS = os.path.join(REPO, "evidence", "claims.json")
 CLAIMS_DIR = os.path.join(REPO, "evidence", "claims")
 OUT = os.path.join(REPO, "target", "evidence")
 LOGS = os.path.join(OUT, "logs")
+# The nextest profile in .config/nextest.toml that writes the JUnit file.
+NEXTEST_PROFILE = "evidence"
+SLOWEST = 10
+
+
+def cargo():
+    """The cargo program to run: PROOFKIN_CARGO when set (a test's stand-in), else cargo."""
+    return os.environ.get("PROOFKIN_CARGO") or "cargo"
+
+
+def nextest_version():
+    """cargo-nextest's version line when it is installed, else None."""
+    try:
+        out = subprocess.run([cargo(), "nextest", "--version"], cwd=REPO, capture_output=True, text=True)
+    except OSError:
+        return None
+    lines = (out.stdout or "").strip().splitlines()
+    return lines[0] if out.returncode == 0 and lines else None
+
+
+def junit_files(target_dir):
+    """Where nextest may write the evidence profile's JUnit file: under the target directory
+    (recent versions) or the repository's target/ (older ones), first found first."""
+    target_dir = target_dir if os.path.isabs(target_dir) else os.path.join(REPO, target_dir)
+    candidates = [os.path.join(target_dir, "nextest", NEXTEST_PROFILE, "junit.xml"),
+                  os.path.join(REPO, "target", "nextest", NEXTEST_PROFILE, "junit.xml")]
+    return list(dict.fromkeys(candidates))
 
 
 def run(name, cmd, env=None):
@@ -130,6 +166,61 @@ def failed_output(output):
         if current is not None:
             current.append(line)
     return sections
+
+
+def binary_target(binary_id):
+    """A test id's target from a nextest binary id, as `cargo test` names it: the library
+    (`proofkin`) is lib, a binary (`proofkin::bin/proofkin`) bin, a test file
+    (`proofkin::agents`) its stem."""
+    _, has_target, rest = binary_id.partition("::")
+    if not has_target:
+        return "lib"
+    kind, _, name = rest.partition("/")
+    if kind == "bin" and name:
+        return "bin"
+    return name or kind
+
+
+def parse_junit(text):
+    """({test id: 'ok' | 'FAILED' | 'ignored'}, {test id: its output lines} for each failed
+    test, {test id: seconds}) from nextest's JUnit file, with the ids of `parse_tests`."""
+    root = ElementTree.fromstring(text)
+    results, sections, seconds = {}, {}, {}
+    suites = [root] if root.tag == "testsuite" else root.iter("testsuite")
+    for suite in suites:
+        for case in suite.findall("testcase"):
+            name = case.get("name", "")
+            test_id = f"{binary_target(case.get('classname') or suite.get('name', ''))}::{short_name(name)}"
+            failure = case.find("failure")
+            if failure is None:
+                failure = case.find("error")
+            if failure is not None:
+                results[test_id] = "FAILED"
+                lines = [f"---- {name} stdout ----"]
+                lines += (failure.text or failure.get("message") or "").splitlines()
+                for stream in ("system-out", "system-err"):
+                    out = case.find(stream)
+                    if out is not None and out.text:
+                        lines += out.text.splitlines()
+                sections[test_id] = lines
+            else:
+                results[test_id] = "ignored" if case.find("skipped") is not None else "ok"
+            try:
+                seconds[test_id] = float(case.get("time", ""))
+            except ValueError:
+                pass
+    return results, sections, seconds
+
+
+def is_junit(text):
+    start = text.lstrip()[:200]
+    return start.startswith("<?xml") or start.startswith("<testsuites") or start.startswith("<testsuite")
+
+
+def slowest(seconds):
+    """The SLOWEST slowest tests, [{id, seconds}], slowest first."""
+    ranked = sorted(seconds.items(), key=lambda item: (-item[1], item[0]))[:SLOWEST]
+    return [{"id": test_id, "seconds": round(secs, 3)} for test_id, secs in ranked]
 
 
 def applies(evidence):
@@ -225,7 +316,10 @@ def main():
     parser.add_argument("--ids-only", action="store_true",
                         help="only check that every claim has an id of its own, without running anything")
     parser.add_argument("--test-output", metavar="FILE",
-                        help="match the claims against this saved `cargo test` output instead of running the tests")
+                        help="match the claims against this saved `cargo test` output or nextest JUnit file "
+                             "instead of running the tests")
+    parser.add_argument("--cargo-test", action="store_true",
+                        help="run the tests with `cargo test` even where cargo-nextest is installed")
     args = parser.parse_args()
     files = claims_files(args.claims)
     claims_name = ", ".join(files)
@@ -250,8 +344,8 @@ def main():
 
     gates = []
     if not args.no_gates:
-        gates.append(("fmt", *run("fmt", ["cargo", "fmt", "--check"])[:1]))
-        gates.append(("clippy", *run("clippy", ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"])[:1]))
+        gates.append(("fmt", *run("fmt", [cargo(), "fmt", "--check"])[:1]))
+        gates.append(("clippy", *run("clippy", [cargo(), "clippy", "--all-targets", "--locked", "--", "-D", "warnings"])[:1]))
     test_env = {}
     if os.name == "nt" and "CARGO_TARGET_DIR" not in os.environ:
         # A running debug agent can hold proofkin.exe open on Windows. Separate
@@ -264,25 +358,52 @@ def main():
     # Nor on the machine's resources: the run was admitted already, the build just used the
     # processors, and a CI runner's disk is small (see "Resource floors" in README.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
+    seconds, runner = {}, "cargo test"
     if args.test_output:
         with open(args.test_output, encoding="utf-8", errors="replace") as f:
             test_out = f.read()
+        if is_junit(test_out):
+            runner = "cargo-nextest (saved JUnit file)"
+            tests, sections, seconds = parse_junit(test_out)
+        else:
+            runner = "cargo test (saved output)"
+            tests, sections = parse_tests(test_out), failed_output(test_out)
+        tests_ok = not sections and all(s != "FAILED" for s in tests.values())
     else:
+        nextest = None if args.cargo_test else nextest_version()
         with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
             test_env["PROOFKIN_HOME"] = home
-            tests_ok, test_out = run("test", ["cargo", "test", "--locked", "--no-fail-fast", "--color", "never"],
-                                     env=test_env)
-    tests = parse_tests(test_out)
-    sections = failed_output(test_out)
-    if args.test_output:
-        tests_ok = not sections and all(s != "FAILED" for s in tests.values())
+            if nextest:
+                runner = nextest
+                target_dir = test_env.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_TARGET_DIR") or "target"
+                junits = junit_files(target_dir)
+                for junit in junits:
+                    if os.path.exists(junit):
+                        os.remove(junit)
+                tests_ok, test_out = run("test", [cargo(), "nextest", "run", "--locked", "--no-fail-fast",
+                                                  "--profile", NEXTEST_PROFILE, "--color", "never"],
+                                         env=test_env)
+                junit = next((path for path in junits if os.path.exists(path)), None)
+                tests, sections = {}, {}
+                if junit:
+                    with open(junit, encoding="utf-8", errors="replace") as f:
+                        try:
+                            tests, sections, seconds = parse_junit(f.read())
+                        except ElementTree.ParseError as e:
+                            print(f"   can't read {junit}: {e}", flush=True)
+                            tests_ok = False
+            else:
+                tests_ok, test_out = run("test", [cargo(), "test", "--locked", "--no-fail-fast", "--color", "never"],
+                                         env=test_env)
+                tests, sections = parse_tests(test_out), failed_output(test_out)
     gates.append(("tests", tests_ok))
     failed_tests = [{"id": t, "output": sections.get(t, [])}
                     for t in dict.fromkeys([*sections, *(t for t, s in tests.items() if s == "FAILED")])]
+    slowest_tests = slowest(seconds)
 
     live = None
     if args.live:
-        built, _ = run("build", ["cargo", "build", "--locked"])
+        built, _ = run("build", [cargo(), "build", "--locked"])
         gates.append(("build", built))
         results_file = os.path.join(OUT, "live_results.json")
         if os.path.exists(results_file):
@@ -349,13 +470,15 @@ def main():
         "rustc": tool_version(["rustc", "--version"]),
         "copilot_cli": tool_version(["copilot", "--version"]) if args.live else "not used",
         "live": "run" if args.live else "not run (python scripts/evidence.py --live)",
+        "test_runner": runner,
         "tests_run": len(tests),
         "tests_passed": sum(s == "ok" for s in tests.values()),
         "live_checks": len(live or {}),
         "live_passed": sum(bool(v) for v in (live or {}).values()),
     }
     report = {"meta": meta, "gates": [{"gate": g, "ok": o} for g, o in gates], "claims": report_claims,
-              "orphan_tests": orphan_tests, "orphan_live_checks": orphan_live, "failed_tests": failed_tests}
+              "orphan_tests": orphan_tests, "orphan_live_checks": orphan_live, "failed_tests": failed_tests,
+              "slowest_tests": slowest_tests}
     with open(os.path.join(OUT, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
     with open(os.path.join(OUT, "report.md"), "w", encoding="utf-8") as f:
@@ -369,9 +492,14 @@ def main():
         for line in failed["output"][:30]:
             print(f"    {line}")
     if not tests_ok and not failed_tests:
-        print("  TEST FAILED            cargo test did not run its tests; end of its log:")
+        print(f"  TEST FAILED            {runner} did not run its tests; end of its log:")
         for line in test_out.splitlines()[-40:]:
             print(f"    {line}")
+    if slowest_tests:
+        print(f"\n  The {len(slowest_tests)} slowest tests:")
+        for test in slowest_tests:
+            print(f"  {test['seconds']:>9.2f} s  {test['id']}")
+        print()
     for name in orphan_tests:
         print(f"  ORPHAN TEST            {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
     for name in orphan_live:
@@ -413,6 +541,12 @@ def render_markdown(report):
         lines += ["## Failed tests", ""]
         for failed in report["failed_tests"]:
             lines += [f"### `{failed['id']}`", "", "```", *failed["output"][:30], "```", ""]
+    lines += ["## Slowest tests", ""]
+    if report.get("slowest_tests"):
+        lines += ["| Test | Seconds |", "| --- | --- |",
+                  *[f"| `{t['id']}` | {t['seconds']:.2f} |" for t in report["slowest_tests"]], ""]
+    else:
+        lines += ["Not timed: `cargo test` doesn't time each test (cargo-nextest does).", ""]
     if report["orphan_tests"] or report["orphan_live_checks"]:
         lines += ["## Evidence not tied to a claim", ""]
         lines += [f"- test `{t}`" for t in report["orphan_tests"]]

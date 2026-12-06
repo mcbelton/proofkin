@@ -12,6 +12,7 @@ folder the worker shares. Use your own names.
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
+- [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [Slow work and overload](#slow-work-and-overload)
@@ -328,8 +329,10 @@ Run nothing else on the machine meanwhile, and note its processors and memory wi
 numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
 after it show how much came from the cache. Compare with the `Evidence (gates, tests, claims)`
 step of the pull request's `ci` run for Linux. For a Windows CI comparison, add the `windows`
-label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
-manually from Actions. It also runs on pushes to `main` and nightly at 03:00 UTC. The
+label to the pull request (ci then runs the Windows tests on each push, see
+[How long CI takes](#how-long-ci-takes)) or run the
+[`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
+pushes to `main` and nightly at 03:00 UTC. The
 **Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
 and lists their failing tests when an evidence report is available.
 
@@ -345,6 +348,62 @@ agents' work running too), Proofkin's `claims` check through the agent's checks 
 The tests take most of every run, and their time varies by up to a half with what else the
 machine runs (630 s to 1,000 s here), so measure more than once. Change a file's content to
 measure a warm build: setting its `LastWriteTime` alone rebuilt nothing here.
+
+## How long CI takes
+
+Every pull request, CI fix and merge waits for the slowest CI job, so CI is kept short. What
+each job does to stay short (issue #1120):
+
+- **A build cache.** Every job that installs Rust restores the compiled dependencies with
+  [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache), keyed by `Cargo.lock` and
+  the toolchain. Runs on `main` save it; pull requests only restore it, so the dependencies
+  compile once, not on every run. A change to `Cargo.lock` or a new stable Rust starts a new
+  cache. The release workflow, which runs only for tags, builds from scratch.
+- **Tests in parallel processes.** CI installs
+  [cargo-nextest](https://nexte.st/), and `scripts/evidence.py` runs the tests with it
+  (`cargo nextest run --profile evidence`, set in `.config/nextest.toml`): each test runs in a
+  process of its own, the test files in parallel, instead of one test file after another. The
+  gate reads each result and time from nextest's JUnit file with the same test ids as
+  `cargo test` gives, so the claims don't change. Where nextest isn't installed, as on
+  workers, it runs `cargo test` as before; `--cargo-test` does so anyway. Nextest doesn't run
+  doctests, and Proofkin has none.
+- **The slowest tests show.** The evidence report (the run's summary, `report.md` and
+  `report.json`'s `slowest_tests`) lists the 10 slowest tests under **Slowest tests**, so a
+  new slow test shows in its own pull request. A test that waits should wait on paused time
+  (`tokio::time::pause`) or a shorter wait the test injects, checking as much. The pull
+  request tests make a refused push wait 10 ms per second it reports
+  (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and 45 s, and the test of a worker run by
+  hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
+- **The image only when it can change.** The `image` job builds and smoke-tests the container
+  on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
+  `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
+  `ci.yml`; for other pull requests it shows as skipped. It builds with buildx and keeps its
+  layers in GitHub Actions' cache, and the Dockerfile builds the dependencies in a layer of
+  their own, so they compile again only when the manifest or lock file changes.
+- **One run per push.** Pull requests run the Windows tests inside the `ci` run, as its
+  `windows` job (a call of `windows.yml`), only when the pull request has the `windows`
+  label; without it the job shows as skipped. Adding the `windows` label starts a
+  **Windows tests: …** run at once; adding another label starts no Windows tests and cancels
+  none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its job
+  skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
+  also runs on `main`, nightly at 03:00 UTC and by hand.
+
+Before, measured on CI run 47608108023 for #1108 (2026-12-05), with no cache:
+
+| Job | Before | Target with a warm cache |
+| --- | --- | --- |
+| Linux `test` job | 11 min; its evidence step 660 s: `clippy` 2 min 29 s, the test build 4 min 10 s, 1,770 tests in 31 binaries one after another 4 min 12 s | under 6 min |
+| `image` job | 442 s, on every pull request | skipped for a change to Rust code alone; cached layers on the others |
+| Windows tests | 25 min or more | under 15 min |
+
+The slowest test binaries then: `pull_reviews` 77.5 s (49 tests; one test waited 65 s for a
+push's retries), `agents` 38.5 s, `ui` 32.3 s, `workers` 31.1 s (11 tests; one waited 31 s) and
+the library 26.3 s (1,001 tests).
+
+After: the numbers of this change's pull request run with a warm cache are in its
+description; the **Slowest tests** table of any run's evidence report shows where the test
+time goes now. To compare a run, open its `ci` run in Actions: each job's time is on the
+run's summary page.
 
 ## Commits the boss adds to a pull request
 
@@ -418,10 +477,12 @@ conflict. The plan card and `proofkin runs show <id> --profile boss` say where i
 | The card says | Why it waits | What to do |
 | --- | --- | --- |
 | **2nd in the merge queue for acme/app, after #1082** | The pull requests before it merge first, in the order they became ready | Nothing. Each takes one CI run, plus one more if main moved |
-| **1st in the merge queue for acme/app: main moved since its CI ran, so the boss asked for main to be merged in; it keeps its place** | Its passing CI ran on an older main. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again | Nothing, unless CI fails; the other pull requests wait meanwhile |
-| No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
+| **1st in the merge queue for acme/app: waiting for its agent to merge main in, and for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: main moved since its CI ran** | Its passing CI ran on an older main, so GitHub's **Ready to merge** doesn't say the merge still builds. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again. The line below says since when | Nothing, unless CI fails; the other pull requests wait meanwhile |
+| **1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it keeps its place …** | The folder's agent can't merge main in: it runs a release older than v0.53.0, isn't connected, or didn't push within 5 minutes. The boss merged main in through GitHub's **Update branch** (a merge commit) instead, and CI runs again | Nothing, unless CI fails or runs longer than an hour; then it leaves the queue |
+| No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), CI on its update ran longer than an hour, or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
+| No place, and the step runs a conflict update | Merging main in through GitHub hit a conflict: it left the queue so the next one goes on, while the step's conflict round resolves it | Nothing; once ready again it joins at the end of the queue |
 | **the boss left the merge to you: main moved since its CI ran, and this step doesn't merge main into its branch (update=off)** | The step may not update its branch | Merge main in yourself, or merge the pull request by hand |
-| **… the folder's agent didn't merge it in within 20 minutes** or **… isn't connected to merge it in** | The folder's agent was busy, offline or on an older version | Check the worker; merge main in or merge the pull request yourself |
+| **the boss left the merge to you: main moved since its CI ran, and GitHub didn't merge it in: …** | GitHub refused to update the branch for another reason than a conflict, such as the boss's token lacking write access | Fix what GitHub said; merge main in or merge the pull request yourself |
 
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,
@@ -450,6 +511,10 @@ The web UI's **Peers** list and `/peers` show the same.
   one. Set `PROOFKIN_CHECK_SLOTS` to the same number in each agent's environment. Checks
   whose last five runs took under 30 seconds skip the queue
   (`PROOFKIN_CHECK_SLOTS_QUICK_SECS`).
+- A `perf` check runs alone: it waits until every check slot is free, takes them all, and
+  the checks queued after it wait until it ends, so a busy machine can hold it back for a
+  while. Quick checks that skip the queue aren't held back
+  ([Performance tests](../README.md#performance-tests-perf)).
 - So two workers on one machine don't double its builds: a squad picks the least loaded
   machine, and `checks_waiting` shows checks held back.
 

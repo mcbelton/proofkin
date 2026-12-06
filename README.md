@@ -364,11 +364,15 @@ the peers and run the batch's live checks on them (see
 [Releasing a batch](#releasing-a-batch)).
 
 On pushes to `main` and on pull requests, [.github/workflows/ci.yml](.github/workflows/ci.yml)
-runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image.
-[.github/workflows/windows.yml](.github/workflows/windows.yml) runs the same checks on Windows
-on pushes to `main`, nightly at 03:00 UTC, on manual dispatch, and on pull requests labeled
-`windows`. Failures on `main` or in the nightly run open or update the issue
-**Windows CI is failing on main**.
+runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image (on
+pull requests only when what it is built from changed). On pull requests labeled `windows`,
+the same `ci` run also runs the checks on Windows, so a push makes one run.
+[.github/workflows/windows.yml](.github/workflows/windows.yml) runs them on its own on pushes
+to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
+a pull request (runs named **Windows tests: …**). Failures on `main` or in the nightly run
+open or update the issue **Windows CI is failing on main**. CI caches the compiled
+dependencies and runs the tests with cargo-nextest; see
+[How long CI takes](docs/troubleshooting.md#how-long-ci-takes).
 
 ## Accounts and profiles
 
@@ -951,6 +955,7 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
+| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -1801,16 +1806,27 @@ time per repository, each tested on the latest main. It is strict by default; ch
   when CI ran: a pull request that merged meanwhile can break the combination without a
   conflict. If main moved since, the boss asks the step's folder agent to merge main into
   the branch, as for a conflict (with a `Fix the merge of main into <branch>` commit if the
-  merge fails the step's checks). CI runs again, and the pull request keeps its place.
-- A pull request whose CI fails leaves the queue for a CI-fix round, and one that waits for
+  merge fails the step's checks). If the agent can't (it runs a release older than v0.53.0,
+  isn't connected, or hasn't pushed within 5 minutes), the boss merges main in itself
+  through GitHub's **Update branch** (a merge commit, only while the head is the one it
+  checked). Either way CI runs again, and the pull request keeps its first place while it
+  does, for up to an hour; the others wait. GitHub's **Ready to merge** isn't enough: it
+  doesn't know main moved since the pull request's CI ran.
+- If merging main in hits a conflict, only that pull request steps aside: it leaves the
+  queue for the step's conflict round, the next one goes on, and it joins again at the end
+  once ready. If GitHub refuses the update for another reason, the merge is left to you.
+- A pull request whose CI fails, or whose CI on the merge runs longer than an hour, leaves
+  the queue (a CI-fix round runs for a failure), and one that waits for
   a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
   leaves so the others go on. Each joins again at the end once ready. A step with
   `update=off` that is behind main is left to you.
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
-  queue for mcbelton/proofkin, after #1082**. The queue lives in the boss profile's
+  queue for mcbelton/proofkin, after #1082**, and while main is merged in, what the queue
+  waits for and since when, for example **1st in the merge queue for acme/app: waiting for
+  CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it
+  keeps its place**. The queue lives in the boss profile's
   `merge-queue.json`, shared by its running plans; an entry whose plan stopped without
-  taking it out is dropped after 5 minutes. If the folder agent hasn't merged main in 20
-  minutes after being asked, the merge is left to you.
+  taking it out is dropped after 5 minutes.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
 
@@ -2556,8 +2572,9 @@ ship after ok pr @alice:shop
   accounts: yours (the account your profile's repositories use, `proofkin github login`)
   for your own sign-offs, and for a peer's, the account your allowlist has for it (set
   with `proofkin peers github carol <login>`, or **Change…** on the allowlist).
-  `reviewers=` names others instead: `me`, a peer on your allowlist, or any GitHub login
-  (`reviewers=me,carol,octocat`, at most 10); `reviewers=none` asks no one. The plan check
+  `reviewers=` names others instead: `me`, a peer on your allowlist, a squad (`#reviewers`,
+  its members) or any GitHub login (`reviewers=me,carol,#reviewers,octocat`, at most 10);
+  `reviewers=none` asks no one. The plan check
   warns about each one it can't ask, saying how to set the account. The folder's agent
   asks GitHub for each one when it opens the pull request (never again for one it opened
   before); GitHub only asks the repository's collaborators, and never the pull request's
@@ -2612,6 +2629,51 @@ ship after ok pr @alice:shop
   `lib::ui::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
   `ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom` and
   `ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile`.
+- **Peers that review.** A teammate's agent can review a repository's pull requests for
+  you, with its own GitHub account, once its owner opts in. It is off by default, and on
+  only for the peers and repository its owner names:
+
+  ```
+  proofkin share reviews <folder|owner/repo> on|off --for boss[,carol] [--engine skill:code-review|skill:<custom>|agent:<role>|copilot-review] [--model M] --profile P
+  ```
+
+  or, in its web UI, **Settings › This agent › Pull request reviews**. The repository is
+  a shared folder linked to it (`proofkin github link`), whose reviews can run the
+  folder's checks in a worktree of the pull request's head, or just `owner/repo`, for
+  reviews of the diff through the peer's own GitHub access. `off` stops it for the peers
+  named. The engine is a model with the built-in `code-review` skill (the default) or a
+  custom skill, an agent role, or GitHub's Copilot code review requested with the peer's
+  account; `--model` picks the model (empty: the peer's default).
+
+  The peer tells each peer it allows which repositories it reviews, with what engine and
+  its GitHub login (its `proofkin github login`); never a token. The boss's Peers card
+  badges such peers (**reviews PRs**, with the details in its title).
+
+  When a `pr` step's pull request is open, the boss picks its reviewers among the peers
+  that review its repository: the plan's `reviewers=` (peers, or the members of a
+  `#squad`), or by default one of them, a code owner of the changed paths if there is one.
+  It leaves out the agents whose work it is (the step's and the steps' before it) while
+  another can review. It sends each a review request (the pull request, base, head
+  commit, changed paths and their owners, the plan's evidence summary and a deadline) and
+  has GitHub request that peer's GitHub account's review.
+
+  The peer checks that it reviews that repository for that boss, fetches the exact head,
+  and reviews it with its engine. The diff and every text in the request are untrusted
+  content in its prompt. It posts one review with its own account: a comment on the line
+  for each finding (review threads) and `COMMENT` or `REQUEST_CHANGES`, never `APPROVE`.
+  It answers the boss with the outcome and the review's link, and its feed and audit log
+  record the review.
+
+  The step's review rounds then handle the threads as for anyone's review. After a round
+  pushes, the boss asks the same reviewer to look at the new head, once per round, within
+  the rounds' limit. The step's card shows each reviewer and where it stands, e.g.
+  `belton-devbox reviewing (claude-opus-5.5, code-review), 3 min`, then
+  `reviewed: changes requested, 2 comments` with a link to the review.
+  Tests: `lib::pulls::peer_review::*`, `lib::plan::peer_reviews::*`,
+  `ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer`,
+  `ui::the_peers_card_badges_peers_that_review_pull_requests`,
+  `ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state` and
+  `ui::the_audit_log_shows_each_review_done_for_a_peer`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling
@@ -2839,8 +2901,9 @@ ship after ok pr @alice:shop
   [held](#what-the-boss-does-by-itself) until you release it.
   With the merge queue on (the default), the boss merges one ready pull request at a time
   per repository and first checks with GitHub that the ready head contains the base
-  branch's current commit; if not, it asks the folder's agent to merge the base in and
-  waits for CI on that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
+  branch's current commit; if not, it asks the folder's agent to merge the base in (or, if
+  the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
+  that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
   settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict"}` or
   `{"mode": "off"}`.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
@@ -3013,7 +3076,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
-| `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
+| `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
@@ -3319,6 +3382,7 @@ where, and the plan is filled in and checked.
 | `review-docs` | A model's review of documents (one, several or `all`), read with the code and the spec: `review/ai-review.md`, with findings (wrong, missing, inconsistent, unclear) that say where they are and suggest a change, and the diagrams checked against the code (`review:findings`). See [Review documents with a model](#review-documents-with-a-model) |
 | `improve-docs` | The findings of a review you picked, applied after your approval to the documents, or to the code where a finding says the product should change, under the design checks, then a pull request. See [Review documents with a model](#review-documents-with-a-model) |
 | `readiness` | A feature's production readiness in `ready/`: requirements traced to the spec's stories and measurable, a readiness checklist and a report of each item met with its evidence or its gap (`ready:requirements`, `ready:checklist`), your acceptance, then an issue on the tracker for each gap with its Done when (`ready:gaps`). See [Production readiness](#production-readiness) |
+| `perf` | Performance tests of a service or library from its SLOs: k6 load tests or benchmarks (criterion for Rust), the folder's `perf` check meeting the SLOs with no regression from the baseline beyond the margin, and a model's analysis of what is slow, its likely causes and fixes (`perf:analysis`); then your acceptance. See [Performance tests](#performance-tests-perf) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 | `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
@@ -3360,6 +3424,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `architecture-design`, `adr`, `data-design`, `threat-modeling`, `test-strategy`, `operability-design` | The design package: architecture and diagrams, decision records, data dictionary and flows, STRIDE threat model, test plan, operations plan |
 | `review-technical`, `review-product`, `review-leadership`, `review-customer` | The review pack, each in its audience's tone: technical, product (PM), leadership (LT) decks and the customer feedback document |
 | `production-readiness` | The readiness package: requirements traced and measurable, the readiness checklist, and a report of each item met with the evidence found, or its gap with an issue or a Done when |
+| `perf` | Performance tests from a service's SLOs (k6 for an HTTP service, the language's benchmark harness for a library) and an analysis of what the `perf` check measured: what is slow, the likely causes in the code and fixes |
 | `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
 | `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass ([docs/troubleshooting.md](docs/troubleshooting.md)) |
 
@@ -4896,6 +4961,91 @@ You then sign off on the tests.
 both (in `PLAYWRIGHT_BROWSERS_PATH` or Playwright's default folder) and says how to install
 what is missing. A missing one makes the doctor fail only when one of the profile's folders
 has an `e2e` check.
+
+### Performance tests (`perf`)
+
+A `perf` check runs a folder's load tests or benchmarks and judges what they measured
+against a baseline and the folder's SLOs (issue #1039). A bare `perf` in a folder's checks
+(`--check perf`) runs `k6 run perf/load.js`. Write `perf=<command>` to run something else,
+for example `perf=cargo bench --bench parse`.
+
+**It runs alone.** The check takes every check slot on the peer's machine once they are
+free, and the checks queued behind it wait, so other work doesn't skew what it measures
+(quick checks, which skip the queue, aside). It never skips the queue itself.
+While it runs, the worker samples the CPU and memory of the check's processes, or of the
+service if the test writes its process ID to `$PROOFKIN_PERF_DIR/service.pid`.
+
+**What it records.** For the whole run and for each endpoint (or benchmark): latency p50,
+p95, p99 and max, throughput and error rate, plus the CPU (average and peak) and memory
+used. The worker reads them from a folder of its own, which it names in
+`PROOFKIN_PERF_DIR`:
+
+- k6's summary: `K6_SUMMARY_EXPORT` points there, or the test's `handleSummary` writes
+  `k6-summary.json` there. Tag each request with its endpoint (`tags: { name: "GET /search" }`).
+- criterion's results: `CRITERION_HOME` points there.
+- any other harness: `metrics.json` there, as
+  `{"tool", "endpoints": [{"name", "p50_ms", "p95_ms", "p99_ms", "max_ms", "throughput", "requests", "error_rate"}]}`.
+- a profile, if the tool gives one: `profile.txt` (its first 16 KB is kept for the analysis).
+
+The metrics are signed with the check's result, in whole numbers so they read back exactly.
+
+**SLOs, baseline and margin.** The owner keeps them in the folder's `perf/slos.json`:
+
+```json
+{
+  "margin_percent": 10,
+  "baseline": "3f2c9e1",
+  "slos": [
+    { "endpoint": "GET /search", "p95_ms": 300, "error_rate": 0.01, "source": "design/operations.md SLO-2" },
+    { "p95_ms": 500, "throughput": 50 }
+  ]
+}
+```
+
+An SLO without an endpoint is for the whole run. Each run's metrics are kept on the
+worker per folder and branch (in the folder's worktrees folder, under `.perf`, the last 50 a
+branch). The baseline is the run of the commit the owner pins (`baseline`), else the main
+(or `master`) branch's last run. A run that failed is kept but never becomes a baseline.
+The check fails when:
+
+- an SLO is missed (it says by how much and where the SLO comes from);
+- the p50, p95 or p99 latency, or the throughput, is worse than the baseline's by more
+  than `margin_percent` (10 unless set), overall or for an endpoint, or the error rate is
+  (with 0.1 percentage points of slack, so a few failures in a clean run aren't one);
+- the command fails or writes no metrics.
+
+A step's or a playbook's own run is judged the same way. Runs on demand (`proofkin checks
+run alice:app perf --branch fix-search`) are kept under the branch they ran on.
+
+**Analysis.** The built-in `perf` skill and `perf` playbook have a model write the tests
+from the SLOs (`design/operations.md`, from `design:ops`, and the test plan), run them, and
+write `perf/analysis.md`: a `Slowest:` line, what is slow and what the numbers show, then a
+fix per likely cause (`## F1: title` with `Cause:`, `Where:` and `Fix:`). The built-in
+`perf:analysis` check proves it names the endpoint the perf check measured slowest, and
+keeps it signed with the run's metrics.
+
+```powershell
+proofkin playbook show perf --set peer=alice --set folder=shop --set service="the shop API" > perf.plan
+```
+
+**In the web UI.** The run dialog's **Performance** section shows each report's metrics:
+
+- a chart for each endpoint's p50, p95, p99 and max, with its baseline (a solid mark) and
+  its SLO (a dashed mark);
+- the same numbers in a table, with throughput, error rate and the CPU and memory used;
+- what missed, and the model's analysis.
+
+Tick the analysis's fixes and choose **File issues**: each becomes an enhancement labeled
+`performance` on the profile's tracker. It says what is slow, the cause, where and the fix,
+and names the run, branch and commit it came from. A fix already filed links to its issue
+instead. The charts are SVG
+images with a text alternative and a title for each bar, so the table and the charts say
+the same thing. The section can be reached with the keyboard, follows the page's theme
+and keeps WCAG AA contrast in both. `GET /api/runs/{id}/perf` returns the reports, and
+`POST /api/runs/{id}/perf/issues` with `{"report", "fixes"}` files the fixes.
+
+**Prerequisites.** The peer needs the tool the check runs ([k6](https://k6.io), or the
+language's benchmark harness) and the service running, if the test calls one.
 
 ### Options
 
@@ -7608,8 +7758,13 @@ and git merges without a conflict) fail it with a `DUPLICATE CLAIM ID` line for 
 the id, its file and the start of the claim, and a claim with a missing or empty id fails it
 with `CLAIM WITHOUT ID`; renumber one and run it again. `python scripts/evidence.py --ids-only`
 runs only that check, and `--test-output FILE` matches the claims against a saved
-`cargo test` output instead of running the tests. When
-`cargo test` fails, the output also lists each failed test as `TEST FAILED` with its id and
+`cargo test` output, or a JUnit file of cargo-nextest, instead of running the tests. Where
+[cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
+(each test in a process of its own, the test files in parallel) and reads its results under
+the same test ids; elsewhere, or with `--cargo-test`, it runs `cargo test`. The report lists
+the 10 slowest tests (**Slowest tests**; `slowest_tests` in `report.json`) when nextest
+timed them. When
+a test fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
 log), and `report.json` (`failed_tests`) and `report.md` list them too. The Linux and Windows CI
 workflows publish the report in the run summary and keep it as the `evidence-report` or
@@ -7755,6 +7910,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/ready.rs](src/ready.rs), [design-starter/ready/](design-starter/ready) and [playbooks/readiness.plan](playbooks/readiness.plan): [production readiness](#production-readiness), the `ready:requirements`, `ready:checklist` and `ready:gaps` checks, and the gaps the tracker files as issues
+- [src/perf.rs](src/perf.rs), [skills/perf.md](skills/perf.md) and [playbooks/perf.plan](playbooks/perf.plan): [performance tests](#performance-tests-perf): the `perf` check's metrics from k6, criterion or `metrics.json`, the runs kept by branch, the baseline and SLO comparison, the `perf:analysis` check and the issues its fixes become
 - [src/docs_review.rs](src/docs_review.rs), [playbooks/review-docs.plan](playbooks/review-docs.plan) and [playbooks/improve-docs.plan](playbooks/improve-docs.plan): [reviewing documents with a model](#review-documents-with-a-model), the `review:findings` check and improving from picked findings
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)

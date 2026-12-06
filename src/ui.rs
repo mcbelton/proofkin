@@ -905,9 +905,27 @@ impl Shared {
         let chat_workiq = self.agent.chat_workiq_peers();
         let check_runs = self.agent.check_run_peers();
         let upgrade_waits = self.agent.upgrade_waits();
+        let reviewing = self.agent.review_peers();
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
+                // The repositories whose pull requests it reviews for this agent (#1127).
+                let reviews: Vec<Value> = reviewing
+                    .iter()
+                    .filter(|(id, _, _)| *id == p.id)
+                    .flat_map(|(_, _, infos)| infos)
+                    .map(|info| {
+                        json!({
+                            "host": info.host,
+                            "repo": info.repo,
+                            "engine": info.engine_label(),
+                            "model": info.model,
+                            "login": info.login,
+                            "label": info.label(),
+                            "checks": info.checks,
+                        })
+                    })
+                    .collect();
                 // Its folders whose Rust toolchain will fail their Cargo checks, and why.
                 let toolchain_warnings: Vec<Value> = p
                     .shares
@@ -952,6 +970,7 @@ impl Shared {
                     // For a deployed factory agent: the release it runs (name@version).
                     "agent": p.agent,
                     "shares": p.shares,
+                    "reviews": reviews,
                     "toolchain_warnings": toolchain_warnings,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
@@ -1912,6 +1931,10 @@ async fn start_inner(
                 }
                 Event::ModelsChanged => pump.broadcast_me(),
                 Event::MachineNotice { text } => pump.system("info", text),
+                Event::PeerReview { warn, text } => {
+                    pump.system(if warn { "warn" } else { "info" }, text);
+                    pump.send(json!({ "type": "audit" }));
+                }
                 Event::PeerControl { warn, text } => {
                     pump.system(if warn { "warn" } else { "info" }, text);
                     pump.broadcast_me();
@@ -2151,6 +2174,8 @@ async fn start_inner(
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/runs/{id}/e2e", get(checks::run_e2e))
         .route("/api/runs/{id}/e2e/{sha}", get(checks::run_e2e_file))
+        .route("/api/runs/{id}/perf", get(checks::run_perf))
+        .route("/api/runs/{id}/perf/issues", post(checks::file_perf_issues))
         .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
@@ -2266,6 +2291,7 @@ async fn start_inner(
             "/api/shares/{name}/pull-requests",
             put(tools::set_pull_requests),
         )
+        .route("/api/reviews", get(tools::reviews).post(tools::set_reviews))
         .route("/api/squads", post(save_squad))
         .route("/api/squads/{name}", delete(remove_squad))
         .route("/api/workers", get(workers::list).post(workers::create))
@@ -8905,6 +8931,8 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "resume": run_resume_json(s, id),
         // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
         "e2e": run.e2e_reports().count(),
+        // Performance reports: GET /api/runs/{id}/perf shows them.
+        "perf": run.perf_reports().count(),
     }))
 }
 
@@ -9237,12 +9265,17 @@ async fn audit(
         .into_iter()
         .map(|record| {
             let text = match &record {
-                crate::audit::AuditRecord::Limits(limits) => Some(limits.describe()),
+                crate::audit::AuditRecord::Limits(limits) => {
+                    Some(("limits_text", limits.describe()))
+                }
+                crate::audit::AuditRecord::PeerReview(review) => {
+                    Some(("peer_review_text", review.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);
-            if let (Some(text), Some(object)) = (text, value.as_object_mut()) {
-                object.insert("limits_text".into(), text.into());
+            if let (Some((key, text)), Some(object)) = (text, value.as_object_mut()) {
+                object.insert(key.into(), text.into());
             }
             value
         })

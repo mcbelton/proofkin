@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-GITHUB-UPDATE-1164",
+      "area": "pull-requests",
+      "claim": "When the first pull request in the merge queue is behind main and the step's folder agent can't merge main in (it runs a release older than v0.53.0, isn't connected, or hasn't pushed within 5 minutes), the boss merges main in itself at once through GitHub's update-branch API with expected_head_sha, a merge commit of the head and main. The pull request keeps its first place while CI runs on the new head, the others wait, and the boss merges that head once its CI passed; the next one goes on after it. An agent that can merge main in still does, and GitHub isn't asked.",
+      "tests": [
+        "pull_reviews::a_pull_request_whose_agent_runs_an_older_release_gets_main_merged_in_through_github_and_keeps_its_place",
+        "pull_reviews::a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-UPDATE-CONFLICT-1164",
+      "area": "pull-requests",
+      "claim": "When GitHub refuses to merge main into the first queued pull request's branch for a conflict, only that pull request steps aside: it leaves the merge queue, the next one becomes first, and the step's conflict round merges main into the branch. Once ready again on the new head it joins the queue at the end and merges after the ones before it, without being left to its owner.",
+      "tests": [
+        "pull_reviews::an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on"
+      ]
+    },
+    {
+      "id": "UI-MERGE-QUEUE-WAITING-SINCE-1164",
+      "area": "ui",
+      "claim": "While main is merged into a queued pull request, its plan card says what the queue waits for (its agent's merge, GitHub's, or CI on the merge, and why the boss merged it in through GitHub, such as \"its agent runs v0.50.0\"), that it keeps its place, why GitHub's Ready to merge isn't enough (main moved since its CI ran), and since when it waits, shown through the page's time stamps.",
+      "tests": [
+        "ui::the_plan_card_shows_the_place_in_the_merge_queue",
+        "pull_reviews::a_pull_request_whose_agent_runs_an_older_release_gets_main_merged_in_through_github_and_keeps_its_place"
+      ]
+    }
+  ]
+}

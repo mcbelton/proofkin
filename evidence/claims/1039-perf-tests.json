@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "PERF-CHECK-1039",
+      "area": "checks",
+      "claim": "A perf check (a bare `perf` runs k6 on perf/load.js; any command can write criterion's results or perf/metrics.json's form instead) runs alone on its peer's machine, taking every check slot once they are free and holding back the checks behind it, so other work doesn't skew it. From the tool's output (k6's summary in either form, criterion's estimates, or Proofkin's metrics JSON) it records latency p50, p95, p99 and max, throughput and error rate, overall and for each endpoint or benchmark, and the CPU and memory the command and the service it names used.",
+      "tests": [
+        "lib::perf::k6_and_criterion_output_parse_into_latency_throughput_and_error_metrics",
+        "lib::check_slots::a_perf_check_takes_every_slot_once_free_and_holds_back_the_checks_behind_it",
+        "lib::shares::a_bare_perf_check_runs_the_folders_k6_load_test"
+      ]
+    },
+    {
+      "id": "PERF-BASELINE-1039",
+      "area": "checks",
+      "claim": "Each perf run's metrics are kept per folder and branch. A run is compared with the baseline (the commit the owner pins in perf/slos.json, else the main branch's last run that passed) and with the SLOs in perf/slos.json; it fails on a regression beyond the owner's margin (10% unless set) or a missed SLO, saying by how much and where the SLO comes from, and passes within the margin. A failed run is kept but never becomes a baseline.",
+      "tests": [
+        "lib::perf::a_regression_beyond_the_margin_fails_the_check_and_one_within_it_passes",
+        "lib::perf::an_slo_missed_fails_the_check_and_says_where_it_comes_from"
+      ]
+    },
+    {
+      "id": "PERF-ANALYSIS-1039",
+      "area": "checks",
+      "claim": "A model reads a perf run's metrics (and its profile, when the tool writes one) and writes perf/analysis.md: what is slow, the likely causes in the code and suggested fixes. The built-in perf:analysis check holds it to the run, so it must name the endpoint measured slowest, and keeps it signed with the run's metrics; each fix becomes an issue on the tracker on request, an enhancement labeled performance that says what is slow, the cause, where and the fix.",
+      "tests": [
+        "lib::perf::the_analysis_must_name_the_slowest_endpoint_measured",
+        "lib::tracker::a_perf_analysis_by_a_fake_model_names_the_slowest_endpoint_and_files_its_fixes_on_request"
+      ]
+    },
+    {
+      "id": "PERF-PLAYBOOK-1039",
+      "area": "playbooks",
+      "claim": "The built-in perf skill and perf playbook have a model write load tests (k6 for an HTTP service) or benchmarks (the language's harness, such as criterion, for a library) from the design's SLOs, with perf/slos.json and the command that runs them, then run them and write the analysis; the steps are verified by the perf and perf:analysis checks.",
+      "tests": [
+        "lib::playbooks::the_perf_playbook_writes_load_tests_and_an_analysis_under_the_perf_checks"
+      ]
+    },
+    {
+      "id": "PERF-UI-1039",
+      "area": "web-ui",
+      "claim": "A run's dialog shows each perf report's metrics as SVG charts (each endpoint's p50, p95, p99 and max, against its baseline and SLO) and as a table, with the CPU and memory used, what missed, and the model's analysis, whose fixes can be chosen and filed as issues; filing needs a linked tracker and only the analysis's own fixes, and refusals are shown in the server's words.",
+      "tests": [
+        "ui::a_perf_runs_metrics_and_analysis_are_shown_and_its_fixes_filed_on_request"
+      ]
+    }
+  ]
+}
