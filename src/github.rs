@@ -2035,6 +2035,8 @@ pub fn unlink(
     let repo = repos.get(name)?.clone();
     repos.repos.retain(|r| r.name != name);
     repos.save(&profile.repos_path())?;
+    // A skill drafted for it goes too; its saved skill goes with its share.
+    let _ = crate::repo_skill::remove_draft(&profile.dir, name);
     let mut shares = profile.shares()?;
     shares.remove(name)?;
     shares.save(&profile.shares_path())?;

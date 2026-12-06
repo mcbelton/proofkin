@@ -8522,6 +8522,8 @@ pub(crate) async fn run_plan_reporting(
                     task.issues = ctx.issues.get(&step.id).cloned().unwrap_or_default();
                     // The agent it acts as: a factory agent by its release (prepare() names it).
                     task.agent = step.agent.clone().filter(|_| !step.is_workiq());
+                    // With skills of its own, the worker leaves out its folder's.
+                    task.skills = step.skills.clone();
                     if let Some(share) = &step.share {
                         task = task.in_share(share.clone());
                     }

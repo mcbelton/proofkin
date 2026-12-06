@@ -26,6 +26,7 @@
   <script src="/develop.js?v={{version}}" defer></script>
   <script src="/docs.js?v={{version}}" defer></script>
   <script src="/idea.js?v={{version}}" defer></script>
+  <script src="/repo-skill.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -2358,6 +2359,42 @@
         <button type="button" class="btn primary" id="repo-new-develop">Open Develop</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="repo-skill-dialog" class="wide" aria-labelledby="repo-skill-h">
+    <form method="dialog" id="repo-skill-form" novalidate>
+      <h2 id="repo-skill-h">Learn this repository</h2>
+      <p class="muted small">Your model reads the repository read-only: its README, CONTRIBUTING, AGENTS.md, <span class="mono">.github/copilot-instructions.md</span>, its build and CI files and the names in its folder layout, nothing else. From them it drafts a skill: the layout, how to build and test, the conventions and what not to touch. Nothing uses a draft: once you save the skill, the model tasks in this folder follow it, unless their step names skills of its own (<span class="mono">skill=</span>).</p>
+      <p class="small" id="repo-skill-state"></p>
+      <p class="muted small repo-skill-files" id="repo-skill-files" hidden></p>
+      <div class="repo-skill-ask">
+        <button type="button" class="btn" id="repo-skill-draft">Draft a skill</button>
+        <span class="muted small" id="repo-skill-progress" role="status"></span>
+      </div>
+      <label class="field">
+        <span>Skill</span>
+        <textarea id="repo-skill-text" class="mono" rows="14" spellcheck="false" aria-describedby="repo-skill-hint"></textarea>
+        <span class="muted small" id="repo-skill-hint">Markdown, at most 64 KB. Each model task in this folder gets it in front of its task.</span>
+      </label>
+      <div class="repo-skill-changes" id="repo-skill-changes" hidden>
+        <h3>Changes from the saved skill</h3>
+        <div id="repo-skill-diff"></div>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="repo-skill-agents-md" aria-describedby="repo-skill-agents-md-hint">
+        <span>Also commit it as AGENTS.md on a new branch</span>
+      </label>
+      <p class="muted small repo-skill-sub" id="repo-skill-agents-md-hint">For a pull request: the branch shows with the repository's task branches. It replaces the AGENTS.md there, if there is one. The skill is kept with the folder either way.</p>
+      <div class="dialog-footer">
+        <p class="form-error" id="repo-skill-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn danger" id="repo-skill-remove">Stop using the skill</button>
+          <button type="button" class="btn danger" id="repo-skill-discard">Discard the draft</button>
+          <button type="button" class="btn" id="repo-skill-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="repo-skill-save">Save the skill</button>
+        </div>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">

@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "LEARN-REPO-1157-1",
+      "area": "github",
+      "claim": "Learn this repository drafts a skill for a linked repository from its instructions for agents, docs, build and CI files only: AGENTS.md, .github/copilot-instructions.md, its contributing guide, its README, the build files at its top and its CI files, in that order, plus the names in its layout (without .git, and without the content of build, dependency or hidden folders). Its code, settings, other docs, build output, git's own files, binary files and links are never read; secrets in what is read are redacted, and each file and the whole are kept within a size. The model drafts read-only in an empty folder, told not to run commands or change files, and the skill is read from its fenced block (asked again when the answer has none) and kept within 64 KB. Draft again starts from the skill saved before (issue #1157).",
+      "tests": [
+        "lib::repo_skill::drafting_reads_only_the_docs_build_and_ci_files_and_names_the_layout",
+        "lib::repo_skill::the_model_drafts_read_only_in_an_empty_folder_and_a_refresh_starts_from_the_saved_skill",
+        "lib::repo_skill::the_skill_is_read_from_its_fence_and_kept_within_its_size",
+        "ui::a_drafted_repository_skill_is_used_only_once_its_owner_saves_it"
+      ]
+    },
+    {
+      "id": "LEARN-REPO-1157-2",
+      "area": "github",
+      "claim": "The owner decides: a drafted skill is kept for its owner to review and is never used, so the folder's tasks get no skill until the owner saves it. The owner edits and saves it (the web UI's Learn this repository): it is kept with the folder's share (also when the folder is shared again at the same path), and can also be committed as AGENTS.md on a new branch for a pull request. An empty skill is refused in the server's words, Draft again starts from the saved skill and leaves it in use until the owner saves again, a draft can be discarded, and Stop using takes the skill off the folder's tasks (issue #1157).",
+      "tests": [
+        "ui::a_drafted_repository_skill_is_used_only_once_its_owner_saves_it",
+        "lib::shares::a_folder_skill_stays_when_its_folder_is_shared_again_at_the_same_path"
+      ]
+    },
+    {
+      "id": "LEARN-REPO-1157-3",
+      "area": "plans",
+      "claim": "A saved repository skill goes by default with the model tasks and plan steps in its folder, first among their instructions, and the worker's signed output names it by its SHA-256. A step whose `skill=` (or agent) names skills of its own follows those instead, and chat questions, lead turns and tasks in other folders get none (issue #1157).",
+      "tests": [
+        "lib::repo_skill::a_saved_skill_goes_with_model_tasks_unless_their_step_has_skills",
+        "agents::a_saved_folder_skill_goes_with_plan_steps_in_its_folder_and_skill_overrides_it",
+        "ui::a_drafted_repository_skill_is_used_only_once_its_owner_saves_it"
+      ]
+    }
+  ]
+}

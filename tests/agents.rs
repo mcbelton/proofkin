@@ -13754,6 +13754,81 @@ fn prepared(text: &str) -> Plan {
     Plan::parse(text).unwrap().prepare(&kb, &skills).unwrap()
 }
 
+/// The skill a folder's owner saved (Learn this repository) goes with the plan steps in that
+/// folder by default: first among their instructions, and named by its hash in their signed
+/// output. A step with `skill=` follows its own skill instead, and a step in another folder
+/// gets none.
+#[tokio::test]
+async fn a_saved_folder_skill_goes_with_plan_steps_in_its_folder_and_skill_overrides_it() {
+    let (app, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add("app", app.path(), Access::ReadOnly)
+        .unwrap();
+    worker
+        .shares
+        .add("other", other.path(), Access::ReadOnly)
+        .unwrap();
+    let skill =
+        proofkin::repo_skill::FolderSkill::new("Run `make test` before you finish.").unwrap();
+    worker.shares.set_skill("app", Some(skill.clone())).unwrap();
+    worker.grant("boss", Access::ReadOnly, &["data", "app", "other"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = prepared(
+        "plain @worker:app Tell me about it\n\
+         reviewed @worker:app skill=code-review Review it\n\
+         elsewhere @worker:other Tell me about that",
+    );
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    let plain = done_output(&states, "plain");
+    assert!(
+        plain.contains(
+            "copilot did: Follow these instructions:\n\n\
+             ### Skill: the repository's conventions (folder app)\n\
+             Run `make test` before you finish.\n\n---\nTell me about it"
+        ),
+        "{plain}"
+    );
+    assert!(
+        plain.contains(&format!(
+            "Tell me about it\n\n---\n{}",
+            skill.summary_line("app").trim_end()
+        )),
+        "{plain}"
+    );
+
+    let reviewed = done_output(&states, "reviewed");
+    assert!(
+        reviewed.contains("copilot did: Follow these instructions:")
+            && reviewed.contains("### Skill: code-review")
+            && reviewed.contains("Review it"),
+        "{reviewed}"
+    );
+    assert!(!reviewed.contains("make test"), "{reviewed}");
+    assert!(!reviewed.contains("(folder app)"), "{reviewed}");
+    assert!(!reviewed.contains("**Skill**"), "{reviewed}");
+
+    let elsewhere = done_output(&states, "elsewhere");
+    assert!(
+        elsewhere.contains("copilot did: Tell me about that"),
+        "{elsewhere}"
+    );
+    assert!(!elsewhere.contains("### Skill:"), "{elsewhere}");
+    assert!(!elsewhere.contains("**Skill**"), "{elsewhere}");
+}
+
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step
 /// reads them with the code and the spec under the design-doc and code-review skills, and
 /// passes only once review/ai-review.md has the findings' form (review:findings). The review

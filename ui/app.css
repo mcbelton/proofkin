@@ -1359,6 +1359,18 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .diff-add { background: var(--success-soft); }
 .diff-del { background: var(--danger-soft); }
 .diff-hunk { color: var(--muted); background: var(--accent-soft); }
+/* Learn this repository: what the draft read wraps anywhere, the ask sits with its progress, the
+   AGENTS.md hint under its checkbox; the two removals on the left, Cancel and Save on the right. */
+#repo-skill-form > p { margin: 0; }
+.repo-skill-files { overflow-wrap: anywhere; }
+.repo-skill-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.repo-skill-ask .btn { flex: none; }
+.repo-skill-changes[hidden] { display: none; }
+.repo-skill-changes h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+#repo-skill-form > .repo-skill-sub { margin: -8px 0 0 28px; }
+#repo-skill-dialog .dialog-actions { flex-wrap: wrap; }
+#repo-skill-dialog .dialog-actions .btn.danger:first-child { margin-right: 0; }
+#repo-skill-cancel { margin-left: auto; }
 .diff-meta, .diff-note { color: var(--muted); font-style: italic; }
 .issue-link { flex: none; min-width: 24px; padding: 0 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; line-height: 24px; text-align: center; text-decoration: none; white-space: nowrap; }
 .issue-link:hover { text-decoration: underline; }

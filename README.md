@@ -4008,7 +4008,10 @@ proofkin skill import .\skills\changelog --profile boss                         
 
 In the web UI, **Plugins & tools › Skills** adds a skill (pasted, or loaded from a
 `SKILL.md`) and lists yours, those of your plugins and the built-in ones. Skills also come
-in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together).
+in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together). A linked
+repository's folder can have a skill of its own, drafted from its docs and build files and
+reviewed by you, that its tasks follow unless their step names skills: see
+[Learn this repository](#learn-this-repository).
 
 #### Agents
 
@@ -4463,6 +4466,43 @@ proofkin repo create wishlist --starter python --worker builder --yes --profile 
 (default `workspace-write`), and `--yes` confirms without asking. The web UI's
 `POST /api/new-repo` takes the same fields: without `"confirm": true` it answers what it
 would make (`plan`) and makes nothing.
+
+#### Learn this repository
+
+A newly linked repository's tasks start without knowing how it is laid out, built and
+checked. **Learn this repository**, on each repository of the GitHub card (and offered
+right after **Link repo**), has your profile's model draft a **skill** for it, for you to
+review:
+
+- **What it reads.** Proofkin reads only `AGENTS.md`, `.github/copilot-instructions.md`, its
+  contributing guide (`CONTRIBUTING` at its top, in `.github/` or in `docs/`), its README,
+  the build files at its top (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, a
+  `Makefile`, …), its CI files (`.github/workflows/*.yml`, `.gitlab-ci.yml`, …) and the names
+  in its folder layout, three levels deep, and gives them to the model, which runs read-only
+  in an empty folder and is told to run nothing. No other file is opened, so not its code or
+  its other docs; the layout leaves out `.git` and names folders of builds, dependencies and
+  caches without their content. Links aren't followed, secrets in what it reads are
+  redacted, and it reads at most 24 KB of a file and 120 KB in all. The dialog lists the
+  files it read.
+- **What it drafts:** the layout, how to build and test, the conventions and what not to
+  touch, in Markdown (at most 64 KB).
+- **Nothing uses a draft.** You review and edit it, then **Save the skill**: it is kept
+  with the folder's share. **Also commit it as AGENTS.md on a new branch** commits it too,
+  on a `p2p/<profile>/agents-md-…` branch that shows with the task branches, for
+  **Open PR**. A draft waits in the profile (`repo-skills/<folder>.draft.json`) until you
+  save or discard it; the activity and the audit record each draft (its prompt's hash, not
+  its text).
+- **Used by default.** Once saved, every model task in the folder, plan steps included,
+  gets the skill first among its instructions
+  (`### Skill: the repository's conventions (folder shop)`), and the worker's signed
+  output names it by its hash (``**Skill** for folder `shop`, saved by its owner: SHA-256
+  `1a2b3c4d5e6f…` ``). A step that names skills of its own (`skill=`, or its `agent=`'s)
+  follows those instead; chat questions and lead turns don't get it.
+- **Draft again** drafts from the saved skill and the files as they are now. While you
+  review and edit, the dialog shows the changes from the saved skill as a diff, and the
+  saved skill stays in use until you save. **Discard the draft** drops a draft; **Stop
+  using the skill** takes the skill off the folder's tasks. Unlinking the repository removes
+  its folder's share, and the skill and the draft with it.
 
 #### When a task branch is done with
 
@@ -8612,6 +8652,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
+- [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
 - [src/workiq/](src/workiq): the Work IQ MCP client (streamable HTTP, JSON or SSE replies, session renewal, cached `tools/list`, typed `retrieve`, `ask`, `fetch`, `fetch_blob` and `list_agents` calls, classified `WorkIqError`s with a fix and the request ids, and safe retries: one token refresh on 401, throttling waited for, transient failures of read tools backed off, changes never sent again) behind a `Transport` trait, and the content policy (`content.rs`: only `allowed` results, label allowlist per audience, redaction, size cap, envelope), the gateway (`gateway.rs`: a task's own MCP address on 127.0.0.1 for `mcp=workiq`, with a bearer that ends with the task), and spec documents (`document.rs`: a Word, Markdown or text document on SharePoint or OneDrive by its link, for `spec import --from`); see [docs/work-iq.md](docs/work-iq.md)
@@ -8621,8 +8662,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [Dockerfile](Dockerfile), [deploy/](deploy): the container image, and the compose file with Caddy for TLS that runs it on a VPS ([docs/vps.md](docs/vps.md))
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
-- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill, saving) and its offer after linking
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
