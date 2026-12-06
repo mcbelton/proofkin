@@ -8541,11 +8541,13 @@ pub(crate) async fn run_plan_reporting(
                                     });
                                 task.title = Some(ask.title.clone());
                                 // People are asked for approvals after the peers that
-                                // approve for this boss, or never with approvers=none (#1128).
+                                // approve for this boss, or never with approvers=none (#1128);
+                                // a peer that only comments approves nothing (#1209).
                                 let modes: Vec<crate::pulls::peer_approve::ApproveMode> = agent
                                     .review_peers()
                                     .into_iter()
                                     .flat_map(|(_, _, infos)| infos)
+                                    .filter(|info| !info.comment_only)
                                     .map(|info| info.approve_mode())
                                     .collect();
                                 ask.people = peer_approvals::people_ask(step.approvers, &modes);

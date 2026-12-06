@@ -2887,7 +2887,9 @@ impl Agent {
     /// `profile.json`, or its owner's, changes, checking every `every`: e.g. `proofkin
     /// models allow` run while the agent runs, or the owner's Models dialog, take effect
     /// for peers right away. `executor` runs this agent's own tasks, if it isn't the
-    /// agent's. Also picks up changes to the profile's delegated sign-offs setting.
+    /// agent's. Also picks up changes to the profile's delegated sign-offs setting, and
+    /// while automatic approvals are forbidden (by these files or the enterprise's managed
+    /// settings files, also watched) turns `auto` approve settings into `ask` (#1209).
     pub fn watch_models(
         &self,
         profile: crate::profile::Profile,
@@ -2901,6 +2903,7 @@ impl Agent {
         {
             files.push(root.join(owner).join("profile.json"));
         }
+        files.extend(crate::pulls::peer_approve::managed_settings_paths());
         let modified = |files: &[PathBuf]| -> Vec<Option<std::time::SystemTime>> {
             files
                 .iter()
@@ -2929,6 +2932,9 @@ impl Agent {
                             executor.set_models(models.clone());
                         }
                         agent.set_models(models);
+                        if let Err(e) = agent.forbid_auto_approvals(&fresh) {
+                            eprintln!("could not turn automatic approvals into asking: {e:#}");
+                        }
                     }
                     // Tried again next time (a writer may hold the file for a moment).
                     Err(e) if reported.as_ref() != Some(&now) => {

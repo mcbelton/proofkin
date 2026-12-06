@@ -936,8 +936,10 @@ impl Shared {
                             "login": info.login,
                             "label": info.label(),
                             "checks": info.checks,
-                            // Whether it approves them for this agent too (#1128).
+                            // Whether it approves them for this agent too (#1128), or only
+                            // comments its automatic decisions (#1209).
                             "approve": info.approve_mode().as_str(),
+                            "comment_only": info.comment_only,
                         })
                     })
                     .collect();
