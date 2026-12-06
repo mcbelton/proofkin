@@ -11659,6 +11659,8 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
 
 /// The composer's Develop tab (ui/develop.js): after Plan in its radio group; a new session
 /// with This agent's providers (Codex not usable), Run task's models and the tracker's folder,
+/// or, under Runs on, a peer that serves the provider chosen (not on standby, as in Run task),
+/// with Run task's models for it and its folders linked to a repository,
 /// Ask me first or Act on its own; the running turn's live status and Cancel turn; approval
 /// cards that approve, reject with a note (an error inline, keeping it) or, for a plan, open
 /// the plan editor, whose Run approves it; what the session made; and Delete session
