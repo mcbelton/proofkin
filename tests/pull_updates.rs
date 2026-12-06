@@ -608,6 +608,11 @@ if "%~1"=="auth" (
   echo fake-token
   exit /b 0
 )
+set "ENDPOINT=%~4"
+if "%~1"=="api" if "%~2"=="--hostname" if "%ENDPOINT:~0,23%"=="repos/acme/app/compare/" (
+  echo {"behind_by":0}
+  exit /b 0
+)
 if "%~1"=="run" if "%~2"=="view" (
   if "%~6"=="--json" if "%~7"=="status" (
     echo {"status":"completed"}
@@ -679,6 +684,11 @@ case "$1" in
     exit 0 ;;
 esac
 cd "$(dirname "$0")" || exit 1
+if [ "$1" = api ] && [ "$2" = --hostname ]; then
+  case "$4" in
+    repos/acme/app/compare/*) echo '{"behind_by":0}'; exit 0 ;;
+  esac
+fi
 if [ "$1" = pr ] && [ "$2" = create ]; then
   [ "$GH_TOKEN" = fake-token ] && [ -f create-url.txt ] || exit 1
   echo "$8" >> created-branches.txt

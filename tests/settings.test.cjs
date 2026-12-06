@@ -161,6 +161,8 @@ answer("PUT /api/plans/auto-resume", (body) => body);
 answer("GET /api/plans/delegate", { enabled: false });
 answer("GET /api/plans/merge", { mode: "owner" });
 answer("PUT /api/plans/merge", (body) => body);
+answer("GET /api/plans/merge-queue", { mode: "strict" });
+answer("PUT /api/plans/merge-queue", (body) => body);
 answer("GET /api/plans/checks", { mode: "local" });
 answer("PUT /api/plans/checks", (body) => body);
 answer("GET /api/plans/upgrade-peers", { enabled: true });
@@ -245,7 +247,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadWorkiq, loadStandin, loadWorkers, loadConnect })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadWorkiq, loadStandin, loadWorkers, loadConnect })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -270,7 +272,7 @@ function confirmWith(yes) {
 
 async function loadAll() {
   S.renderMe();
-  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
+  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
     S.loadKeepAwake(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect()]);
   S.settingsRefresh();
 }
@@ -316,7 +318,7 @@ async function sectionsCases() {
     identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", "install-releases": "Off",
     "upgrade-peers": "On", "auto-resume": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
-    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off",
+    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", connect: "Off", "standin-retention": "30 days",
   };
@@ -402,6 +404,11 @@ async function sectionsCases() {
     [{ method: "PUT", path: "/api/plans/merge", body: { mode: "auto" } }]);
   S.settingsRefresh();
   assert.equal(nowValue("merge"), "On");
+  // The merge queue (#1093) saves through /api/plans/merge-queue.
+  assert.deepEqual(await writes(() => fire($("#plan-merge-queue"), "click")),
+    [{ method: "PUT", path: "/api/plans/merge-queue", body: { mode: "off" } }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("merge-queue"), "Off");
 
   // Work IQ and notices: Budget… opens the same dialog, which saves through /api/workiq/budget,
   // and focus goes back to Budget….
@@ -594,7 +601,7 @@ async function mainCases() {
   const moved = ["facts", "ticket", "copy-ticket", "trust-list", "add-peer-btn", "squad-list", "github", "link-repo-btn",
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
-    "plan-merge", "plan-upgrade-peers", "plan-install-releases", "plan-checks-control"];
+    "plan-merge", "plan-merge-queue", "plan-upgrade-peers", "plan-install-releases", "plan-checks-control"];
   for (const id of moved) {
     const node = document.getElementById(id);
     assert.ok(node, `#${id} is on the page`);

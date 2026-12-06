@@ -13,6 +13,7 @@ folder the worker shares. Use your own names.
 - [A worker that can't build](#a-worker-that-cant-build)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
+- [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [Slow work and overload](#slow-work-and-overload)
 - [Plan check messages](#plan-check-messages)
 - [After a deploy or upgrade](#after-a-deploy-or-upgrade)
@@ -336,8 +337,8 @@ as `proofkin <proofkin@localhost>`, with these subjects:
 | --- | --- |
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
-| `Merge <base> into <branch>` | A conflict update, or a CI fix or review round on a head behind its base |
-| `Fix the merge of <base> into <branch>` | A conflict update whose merge failed its checks: the fix on top of the merge |
+| `Merge <base> into <branch>` | A conflict update, a merge queue update (main moved since the pull request's CI ran), or a CI fix or review round on a head behind its base |
+| `Fix the merge of <base> into <branch>` | A conflict or merge queue update whose merge failed its checks: the fix on top of the merge |
 
 List them:
 
@@ -387,6 +388,30 @@ Also look for semantic conflicts, which merge without a textual conflict but bre
 - a function one side renamed or removed, still called by new code from the other.
 
 CI catches most of these; a review catches the rest.
+
+## Why is my pull request waiting in the merge queue?
+
+With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
+pull requests one at a time per repository, each tested on the latest main (the strict
+merge queue, the default). A pull request's CI tests its head merged with main as main was
+when CI ran; another pull request merging meanwhile can break that combination without a
+conflict. The plan card and `proofkin runs show <id> --profile boss` say where it is:
+
+| The card says | Why it waits | What to do |
+| --- | --- | --- |
+| **2nd in the merge queue for acme/app, after #1082** | The pull requests before it merge first, in the order they became ready | Nothing. Each takes one CI run, plus one more if main moved |
+| **1st in the merge queue for acme/app: main moved since its CI ran, so the boss asked for main to be merged in; it keeps its place** | Its passing CI ran on an older main. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again | Nothing, unless CI fails; the other pull requests wait meanwhile |
+| No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
+| **the boss left the merge to you: main moved since its CI ran, and this step doesn't merge main into its branch (update=off)** | The step may not update its branch | Merge main in yourself, or merge the pull request by hand |
+| **… the folder's agent didn't merge it in within 20 minutes** or **… isn't connected to merge it in** | The folder's agent was busy, offline or on an older version | Check the worker; merge main in or merge the pull request yourself |
+
+The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
+plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,
+its entries are dropped after 5 minutes without being marked seen.
+
+To merge each ready pull request as soon as its own CI passed, as before, turn the queue off
+with **Merge queue** in Settings (GitHub and the tracker) or with
+`proofkin plans merge-queue off --profile boss` (`strict` turns it back on).
 
 ## Slow work and overload
 

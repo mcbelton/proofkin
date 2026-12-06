@@ -1033,6 +1033,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
+| `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
@@ -1585,6 +1586,35 @@ sign-off in the plan is approved. It checks GitHub again and pins the merge to t
 head commit. If it can't merge, the step says why and waits for you. The boss tries each
 ready head once; a later commit can be tried when it is ready. It comments on automatic
 merges and records them in the feed and audit log.
+
+With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
+time per repository, each tested on the latest main. It is strict by default; change it with
+**Merge queue** in Settings (GitHub and the tracker) or with
+`proofkin plans merge-queue strict|off --profile boss`.
+
+- A ready pull request (its plan's sign-offs approved, its CI passed) joins its
+  repository's queue, in the order the pull requests became ready. The others wait while
+  the first one merges.
+- The first one merges only when its passing CI ran on a commit that contains the current
+  base branch (main). GitHub's pull request CI tests the head merged with main as main was
+  when CI ran: a pull request that merged meanwhile can break the combination without a
+  conflict. If main moved since, the boss asks the step's folder agent to merge main into
+  the branch, as for a conflict (with a `Fix the merge of main into <branch>` commit if the
+  merge fails the step's checks). CI runs again, and the pull request keeps its place.
+- A pull request whose CI fails leaves the queue for a CI-fix round, and one that waits for
+  a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
+  leaves so the others go on. Each joins again at the end once ready. A step with
+  `update=off` that is behind main is left to you.
+- The plan card and `proofkin runs show` show the place, for example **2nd in the merge
+  queue for mcbelton/proofkin, after #1082**. The queue lives in the boss profile's
+  `merge-queue.json`, shared by its running plans; an entry whose plan stopped without
+  taking it out is dropped after 5 minutes. If the folder agent hasn't merged main in 20
+  minutes after being asked, the merge is left to you.
+- `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
+  passed.
+
+Why a pull request waits: [Why is my pull request waiting in the merge
+queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)
 
 **Automatic peer upgrades** are off by default. Turn them on in the **Plans** card or
 with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss asks
@@ -2490,6 +2520,12 @@ ship after ok pr @alice:shop
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+  With the merge queue on (the default), the boss merges one ready pull request at a time
+  per repository and first checks with GitHub that the ready head contains the base
+  branch's current commit; if not, it asks the folder's agent to merge the base in and
+  waits for CI on that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
+  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict"}` or
+  `{"mode": "off"}`.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
   comments from people that the worker declined. It either replies with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
