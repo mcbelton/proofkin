@@ -5020,7 +5020,7 @@ async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
     assert_eq!(overlaps[0]["error"], false);
     let message = overlaps[0]["message"].as_str().unwrap();
     assert!(
-        message.starts_with(&format!("This plan touches ui/app.js, like plan {first} (")),
+        message.starts_with(&format!("This plan changes ui/app.js, like plan {first} (")),
         "{message}"
     );
     assert_eq!(overlaps[0]["fixes"][0]["label"], "Run after it");
@@ -5767,6 +5767,37 @@ fn the_plan_card_shows_its_waits_and_overlaps_with_run_after_it() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one case of tests/plan_card.test.cjs (#1171) in node.
+fn plan_card_case(case: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_card.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the plan card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1171: several overlaps show on a plan card as one warning line, files changed for
+/// sure first, saying both plans run; its Details say what Run after it does and list each
+/// overlap with its Run after it button.
+#[test]
+fn several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it() {
+    plan_card_case("overlaps");
+}
+
+/// Issue #1171: a plan card's Issue button names the plan's own issue (a step's `issue=`), and
+/// the issue the boss keeps its record in (`track:`) shows apart as Plan record #N.
+#[test]
+fn a_plan_card_names_its_own_issue_and_its_plan_record_apart() {
+    plan_card_case("issue");
 }
 
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a

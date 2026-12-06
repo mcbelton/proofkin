@@ -34,7 +34,7 @@
     {
       "id": "PLAN-OVERLAP-1094",
       "area": "plans",
-      "claim": "When a plan is checked or started, the boss lists the files its steps name (paths in the step text) and compares them with the steps of the plans running here and the open pull requests of the same repository. The plan check and the plan card list each overlap, such as \"This plan touches ui/app.js, like plan 175 (open pull request #1082)\", as a warning only, with Run after it, which adds the matching wait: line (wait: plan N, or wait: #N for a pull request of the plans' tracker repository); a plan that already waits for it isn't warned.",
+      "claim": "When a plan is checked or started, the boss lists the files its steps change (paths in the step text that it doesn't name only to read; see PLAN-OVERLAP-CHANGES-1171) and compares them with the steps of the plans running here and the open pull requests of the same repository. The plan check and the plan card list each overlap, such as \"This plan changes ui/app.js, like plan 175 (open pull request #1082)\", as a warning only, with Run after it, which adds the matching wait: line (wait: plan N, or wait: #N for a pull request of the plans' tracker repository); a plan that already waits for it isn't warned.",
       "tests": [
         "lib::plan::waits::the_files_a_step_names_are_paths_in_its_text",
         "lib::plan::waits::the_overlap_check_lists_the_shared_files_and_who_touches_them_with_run_after_it",
@@ -44,7 +44,7 @@
     {
       "id": "PLAN-WAIT-CARD-1094",
       "area": "web-ui",
-      "claim": "The plan card shows each wait (Waiting, or Waits for you when it waits for its owner) with Start without waiting, and lists the overlaps with Run after it, which asks the boss to hold the plan; the plan check's Run after it adds the wait: line to the plan text after its other header lines, once.",
+      "claim": "The plan card shows each wait (Waiting, or Waits for you when it waits for its owner) with Start without waiting, and its overlaps on one line whose Details list each with Run after it, which asks the boss to hold the plan; the plan check's Run after it adds the wait: line to the plan text after its other header lines, once.",
       "tests": [
         "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it"
       ]

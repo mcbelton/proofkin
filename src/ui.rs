@@ -3,7 +3,7 @@
 //! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -290,6 +290,10 @@ struct StepShape {
     checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// The step works on an issue its plan names (`issue=#N`): the plan's own issue, which
+    /// its card shows apart from the plan record kept from `track:` (#1171).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    named_issue: bool,
 }
 
 impl StepShape {
@@ -303,6 +307,7 @@ impl StepShape {
                 .model
                 .clone()
                 .or_else(|| plan_model.filter(|_| step.runs_model()).map(str::to_owned)),
+            named_issue: step.issue.is_some(),
         }
     }
 
@@ -719,7 +724,11 @@ struct PlanControl {
     resumes: Option<String>,
     title: String,
     repo: Option<String>,
-    files: BTreeSet<String>,
+    /// The files its steps changed, by step, once they have a commit (#1171): they replace
+    /// what the steps' text (in `written`, the plan as written) names in its overlap warnings
+    /// and other plans'.
+    changed: Arc<Mutex<crate::plan::waits::ChangedFiles>>,
+    written: Arc<Plan>,
     waits_for: Vec<u64>,
     /// The plans' tracker repository its `wait: #N` lines name issues of.
     wait_repo: Option<String>,
@@ -6041,7 +6050,16 @@ fn spawn_plan(
             resumes: progress.resumes.as_ref().map(|r| r.run.clone()),
             title: crate::plan::waits::plan_title(&plan),
             repo,
-            files: crate::plan::waits::plan_files(&plan),
+            changed: Arc::new(Mutex::new(
+                progress
+                    .finished
+                    .iter()
+                    .filter_map(|(step, state)| {
+                        Some((step.clone(), crate::plan::waits::step_changed_files(state)?))
+                    })
+                    .collect(),
+            )),
+            written: Arc::new(plan.clone()),
             waits_for: plan_waits_for(&plan.waits),
             wait_repo,
         },
@@ -6101,11 +6119,19 @@ fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running> {
     let mut running: Vec<_> = plans
         .into_iter()
         .map(|(plan, control)| {
-            let mut pulls: Vec<u64> = control
-                .steps
-                .values()
-                .filter_map(|id| Some(tasks.iter().find(|t| t.id == *id)?.pull.as_ref()?.number))
-                .collect();
+            let mut changed = control.changed.lock().unwrap().clone();
+            let mut pulls: Vec<u64> = Vec::new();
+            for (step, id) in &control.steps {
+                let pull = tasks
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .and_then(|t| t.pull.as_ref());
+                if let Some(pull) = pull {
+                    // Its pull request's diff stands for what the step changes.
+                    changed.entry(step.clone()).or_default();
+                    pulls.push(pull.number);
+                }
+            }
             pulls.sort_unstable();
             pulls.dedup();
             crate::plan::waits::Running {
@@ -6114,7 +6140,7 @@ fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running> {
                 resumes: control.resumes,
                 title: control.title,
                 repo: control.repo,
-                files: control.files,
+                files: crate::plan::waits::plan_files(&control.written, &changed),
                 pulls,
                 waits_for: control.waits_for,
             }
@@ -6238,17 +6264,25 @@ async fn issue_wait_status(
     waits::issue_status(issue, repo, seen)
 }
 
-/// The running plans (not plan `this`) and the open pull requests of its repository that
-/// touch the files `plan`'s steps name (#1094). The plan can wait for a pull request only in
-/// the plans' tracker repository, `tracker_repo`.
+/// The running plans (not plan `this`) and the open pull requests of its repository (not
+/// `this` plan's own) that change the files `plan`'s steps change (#1094, #1171): once
+/// running, its steps' commits and its open pull requests' diffs in place of what their text
+/// names. The plan can wait for a pull request only in the plans' tracker repository,
+/// `tracker_repo`.
 async fn plan_overlaps(
     shared: &Shared,
     plan: &Plan,
     this: Option<u64>,
     tracker_repo: Option<&str>,
 ) -> Vec<crate::plan::Overlap> {
-    let files = crate::plan::waits::plan_files(plan);
-    if files.is_empty() {
+    let all = running_plans(shared);
+    let mine = all.iter().find(|r| Some(r.plan) == this);
+    let mut files = match mine {
+        Some(mine) => mine.files.clone(),
+        None => crate::plan::waits::plan_files(plan, &Default::default()),
+    };
+    let own: Vec<u64> = mine.map(|m| m.pulls.clone()).unwrap_or_default();
+    if files.files.is_empty() && own.is_empty() {
         return Vec::new();
     }
     let work = {
@@ -6256,7 +6290,7 @@ async fn plan_overlaps(
         crate::plan::work_repo(plan, &shared.agent.peers(), &squads)
             .map(|(host, slug)| (host.to_owned(), slug.to_owned()))
     };
-    let running: Vec<_> = running_plans(shared)
+    let running: Vec<_> = all
         .into_iter()
         .filter(|r| {
             Some(r.plan) != this
@@ -6266,10 +6300,15 @@ async fn plan_overlaps(
                 }
         })
         .collect();
-    let pulls = match &work {
+    let mut pulls = match &work {
         Some((host, slug)) => open_pulls_of(shared, host, slug).await,
         None => Vec::new(),
     };
+    // Its own pull requests are what it changes, not an overlap.
+    for pull in pulls.iter().filter(|p| own.contains(&p.number)) {
+        files.add_sure(&pull.files);
+    }
+    pulls.retain(|p| !own.contains(&p.number));
     let waitable = matches!(
         (&work, tracker_repo),
         (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)
@@ -6655,11 +6694,25 @@ async fn run_plan_here(
         wait_repo.clone(),
         pauses.clone(),
     ));
+    // Checked again each time one of its steps commits (#1171): what it changed replaces
+    // what its text names.
+    let recheck = Arc::new(tokio::sync::Notify::new());
+    let changed_files = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan_id)
+        .map(|c| c.changed.clone());
     let overlaps = (!restarted && resuming.is_none()).then(|| {
         let (shared, plan, pauses) = (shared.clone(), plan.clone(), pauses.clone());
+        let recheck = recheck.clone();
         tokio::spawn(async move {
-            let found = plan_overlaps(&shared, &plan, Some(plan_id), wait_repo.as_deref()).await;
-            pauses.set_overlaps(found);
+            loop {
+                let found =
+                    plan_overlaps(&shared, &plan, Some(plan_id), wait_repo.as_deref()).await;
+                pauses.set_overlaps(found);
+                recheck.notified().await;
+            }
         })
     });
     let journal = {
@@ -6771,6 +6824,18 @@ async fn run_plan_here(
             }
             if let Some(t) = &tracking {
                 t.update(step, state);
+            }
+            if let (Some(changed), Some(files)) = (
+                &changed_files,
+                crate::plan::waits::step_changed_files(state),
+            ) {
+                let new = changed
+                    .lock()
+                    .unwrap()
+                    .insert(step.to_owned(), files.clone());
+                if new != Some(files) {
+                    recheck.notify_one();
+                }
             }
             {
                 let mut kept = progress.lock().unwrap();
@@ -10168,13 +10233,14 @@ mod tests {
             PlanControl {
                 pauses: pauses.clone(),
                 moves: crate::plan::RunMoves::new(Default::default()),
-                plan: Arc::new(plan),
+                plan: Arc::new(plan.clone()),
                 steps: HashMap::from([("ship".to_owned(), 77)]),
                 run: "run-5".to_owned(),
                 resumes: None,
                 title: "Ship it".to_owned(),
                 repo: None,
-                files: BTreeSet::new(),
+                changed: Default::default(),
+                written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
             },
@@ -10281,13 +10347,14 @@ mod tests {
             PlanControl {
                 pauses: crate::plan::RunPauses::new(Default::default()),
                 moves: crate::plan::RunMoves::new(Default::default()),
-                plan: Arc::new(plan),
+                plan: Arc::new(plan.clone()),
                 steps: HashMap::from([("ship".to_owned(), 77)]),
                 run: "run-5".to_owned(),
                 resumes: None,
                 title: "Ship it".to_owned(),
                 repo: None,
-                files: BTreeSet::new(),
+                changed: Default::default(),
+                written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
             },

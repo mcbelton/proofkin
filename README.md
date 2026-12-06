@@ -1708,13 +1708,22 @@ fix @alice:app verify=test Build the settings form on the new page
   plan still waits after the agent restarts. A run that resumes a stopped one doesn't
   wait again.
 
-**Plans that touch the same files are shown before they conflict.** When a plan is
-checked or started, the boss lists the files its steps name (paths such as
+**Plans that change the same files are shown before they conflict.** When a plan is
+checked or started, the boss lists the files its steps change (paths such as
 `ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
 plans running here and the open pull requests of the same repository (when the profile
-is signed in to its GitHub host). The plan check and the plan's card list each one, for
-example *This plan touches ui/app.js, like plan 175 (open pull request #1082)*, with
-**Run after it**:
+is signed in to its GitHub host). A path a step names only to read doesn't count: after
+*Read first*, *Follow*, *see* or *following*, between *as* and *does* (*as ui/plan.js
+does*), and the list under a `Read first:` line. Once a step has a commit, the files it
+changed replace the guess from its text, on both sides; a step with an open pull request,
+and an open pull request of the repository, count that pull request's diff. The plan
+drafter writes what a step changes apart from what it reads, so its plans count right.
+The plan check lists each overlap, for example *This plan changes ui/app.js, like plan
+175 (open pull request #1082)*, with **Run after it**. The plan's card shows them on one
+line marked *Warning*, files that both sides change for sure first, for example *Shares
+files with 2 plans: ui/app.css (plan 284, #1167), docs/ux-guidelines.md (plan 241). Both
+run: their pull requests may conflict.* Its **Details** list each overlap with **Run
+after it**:
 
 - In the plan check, **Run after it** adds the `wait:` line (`wait: plan 175`, or
   `wait: #1082` for a pull request of the plans' tracker repository).
@@ -1723,11 +1732,12 @@ example *This plan touches ui/app.js, like plan 175 (open pull request #1082)*, 
   with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
   or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
   it has already).
-- It is a warning only: plans that overlap may run side by side.
+- It is a warning only: plans that overlap both run side by side.
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
 `blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
-or `pull` it shares them with, its `message` and the `wait` that **Run after it** adds).
+or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, and
+`sure`: for each file both sides or one side change for sure, 2 or 1).
 
 <a id="plan-move"></a>
 
@@ -4182,7 +4192,10 @@ When a run is tracked:
   characters), before *What it must prove* and *Steps*, and its first line titles the
   issue unless `track:` gives a title. With `track: #N`, the text reaches that issue in the
   run's plan record (below);
-- the run's issue gets one **plan record** comment when the run starts. It is named for
+- the run's issue gets one **plan record** comment when the run starts. On the plan's
+  card in the web UI, **Issue #N** opens the plan's own issue (the one a step names with
+  `issue=`), and that run issue shows apart as **Plan record #N**; a plan without an issue
+  of its own shows its run issue as **Issue #N**. The comment is named for
   the plan's ID, the number the web UI gives the plan (its card's *Plan 136*), next to
   the run's ID:
 

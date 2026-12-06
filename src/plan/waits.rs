@@ -7,9 +7,11 @@
 //! not planned, the plan waits for its owner and says why.
 //!
 //! Plans that change the same files make conflicting pull requests: when a plan is checked or
-//! started, the files its steps name are compared with those of the running plans and the
+//! started, the files its steps change are compared with those of the running plans and the
 //! open pull requests of its repository, and each overlap is shown as a warning with a fix
-//! that adds the `wait:` line (see [`overlaps`]).
+//! that adds the `wait:` line (see [`overlaps`]). A step's text says what it changes (paths
+//! named as reading, after "Read first" or "Follow", don't count: see [`files_changed`]);
+//! once a step has a commit or a pull request, what they change replaces that guess (#1171).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -268,9 +270,9 @@ pub struct Running {
     /// The run it resumes, if it resumes one.
     pub resumes: Option<String>,
     pub title: String,
-    /// The repository it works in, and the files its steps name.
+    /// The repository it works in, and the files its steps change (see [`plan_files`]).
     pub repo: Option<String>,
-    pub files: BTreeSet<String>,
+    pub files: PlanFiles,
     /// Its open pull requests.
     pub pulls: Vec<u64>,
     /// The plans its `wait: plan N` lines wait for.
@@ -468,12 +470,155 @@ pub fn files_named(text: &str) -> BTreeSet<String> {
     files
 }
 
-/// The files the steps of `plan` name (see [`files_named`]).
-pub fn plan_files(plan: &Plan) -> BTreeSet<String> {
-    plan.steps
-        .iter()
-        .flat_map(|step| files_named(&step.prompt))
-        .collect()
+/// Words that start naming files to read rather than change: `Read first: docs/x.md`,
+/// `Follow docs/ux-guidelines.md`, `(see src/plan.rs)`.
+const READ_WORDS: &[&str] = &["read", "reads", "follow", "follows", "see"];
+
+/// Words that start naming files to change again after files to read.
+const CHANGE_WORDS: &[&str] = &[
+    "add", "change", "create", "delete", "document", "edit", "extend", "fix", "modify", "move",
+    "remove", "rename", "replace", "update", "write",
+];
+
+/// `word` without the marks around it, in lower case.
+fn bare_word(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// Whether `word` ends a sentence: a full stop (not an abbreviation such as `e.g.`), a
+/// question or exclamation mark, or a semicolon.
+fn ends_sentence(word: &str) -> bool {
+    let word = word.trim_end_matches(['"', '\'', '`', ')', ']', '*']);
+    if word.ends_with(['?', '!', ';']) {
+        return true;
+    }
+    let Some(before) = word.strip_suffix('.') else {
+        return false;
+    };
+    let abbreviation = before.contains('.') && !before.contains('/') && before.len() <= 4;
+    !before.is_empty() && !abbreviation
+}
+
+/// Whether a line is an item of a list: `- `, `* `, `+ ` or `1.`.
+fn list_item(line: &str) -> bool {
+    let line = line.trim_start();
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    line.starts_with(['-', '*', '+']) || (digits > 0 && line[digits..].starts_with(['.', ')']))
+}
+
+/// The files `text` names as files to change (see [`files_named`]), without those it names
+/// as reading (#1171): after "Read first", "Follow" or "see" (to the end of the sentence, of
+/// the parenthesis it opens, or a word such as "change" or "update"), in the list under a
+/// line such as "Read first:", and between "as" and "does" (`as src/x.rs does`).
+pub fn files_changed(text: &str) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    let mut list_reads = false;
+    for line in text.lines() {
+        let item = list_item(line);
+        let mut reading = list_reads && item;
+        let (mut depth, mut read_depth) = (0usize, 0usize);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut start = 0;
+        for (i, word) in words.iter().enumerate() {
+            depth += word.matches('(').count();
+            let bare = bare_word(word);
+            if READ_WORDS.contains(&bare.as_str())
+                || (bare == "following"
+                    && words.get(i + 1).is_some_and(|w| !files_named(w).is_empty()))
+            {
+                if !reading {
+                    reading = true;
+                    read_depth = depth;
+                }
+            } else if CHANGE_WORDS.contains(&bare.as_str()) {
+                reading = false;
+            }
+            if !reading {
+                let sentence = &words[start..];
+                let at = i - start;
+                let as_before = sentence[at.saturating_sub(3)..at]
+                    .iter()
+                    .any(|w| bare_word(w) == "as");
+                let does_after = sentence[at + 1..sentence.len().min(at + 4)]
+                    .iter()
+                    .any(|w| matches!(bare_word(w).as_str(), "does" | "do" | "did"));
+                if !(as_before && does_after) {
+                    files.extend(files_named(word));
+                }
+            }
+            depth = depth.saturating_sub(word.matches(')').count());
+            if reading && depth < read_depth {
+                reading = false;
+            }
+            if ends_sentence(word) {
+                reading = false;
+                depth = 0;
+                start = i + 1;
+            }
+        }
+        // `Read first:` names the files to read in the list under it.
+        list_reads = (reading && line.trim_end().ends_with(':')) || (list_reads && item);
+    }
+    files
+}
+
+/// The files a plan's steps change: for a step with a commit or a pull request, the files
+/// they change, else the files its text names as changes (see [`files_changed`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanFiles {
+    pub files: BTreeSet<String>,
+    /// Those a commit or a pull request's diff changes, not guessed from a step's text.
+    pub sure: BTreeSet<String>,
+}
+
+impl PlanFiles {
+    /// Files guessed from steps' text.
+    pub fn guessed<S: Into<String>>(files: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            files: files.into_iter().map(Into::into).collect(),
+            sure: BTreeSet::new(),
+        }
+    }
+
+    /// Adds files a commit or a pull request's diff changes.
+    pub fn add_sure<'a>(&mut self, files: impl IntoIterator<Item = &'a String>) {
+        for file in files {
+            self.files.insert(file.clone());
+            self.sure.insert(file.clone());
+        }
+    }
+}
+
+/// The files each step changes for sure, by step id: its commit's, or none yet for a step
+/// whose pull request's diff stands for them.
+pub type ChangedFiles = BTreeMap<String, BTreeSet<String>>;
+
+/// The files a step that ended as `state` changed, if it made a commit.
+pub fn step_changed_files(state: &StepState) -> Option<BTreeSet<String>> {
+    let StepState::Done {
+        evidence: Some(evidence),
+        ..
+    } = state
+    else {
+        return None;
+    };
+    let git = evidence.git.as_ref()?;
+    git.commit.as_ref()?;
+    Some(git.files.iter().cloned().collect())
+}
+
+/// The files the steps of `plan` change: `changed` (by step) in place of what a step's text
+/// names, once a step has a commit or a pull request (see [`files_changed`]).
+pub fn plan_files(plan: &Plan, changed: &ChangedFiles) -> PlanFiles {
+    let mut files = PlanFiles::default();
+    for step in &plan.steps {
+        match changed.get(&step.id) {
+            Some(real) => files.add_sure(real),
+            None => files.files.extend(files_changed(&step.prompt)),
+        }
+    }
+    files
 }
 
 /// Whether two file paths name the same file: the same path, or a bare name and a path that
@@ -530,8 +675,12 @@ pub async fn open_pulls(api: &dyn Api, repo: &str) -> Result<Vec<OpenPull>> {
 /// Files a plan shares with a running plan or an open pull request, and how to run after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overlap {
-    /// The files both touch.
+    /// The files both change: first those both change for sure, then those one side does.
     pub files: Vec<String>,
+    /// How many sides (1 or 2) change each of `files` for sure, as a commit or a pull
+    /// request's diff says; files guessed from step text on both sides aren't in it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sure: BTreeMap<String, u8>,
     /// The running plan that touches them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<u64>,
@@ -578,39 +727,42 @@ impl Overlap {
     }
 }
 
-/// Where the files of a plan (`files`, waiting for `waits`) overlap with those of the plans
-/// running beside it (`running`, not itself) and the open pull requests of its repository
-/// (`pulls`): one overlap for each, a running plan with its open pull requests.
-/// `pulls_waitable` says whether those pull requests are in the plans' tracker repository,
-/// so that the plan can wait for one.
+/// Where the files a plan changes (`files`, waiting for `waits`) overlap with those of the
+/// plans running beside it (`running`, not itself) and the open pull requests of its
+/// repository (`pulls`, not its own): one overlap for each, a running plan with its open pull
+/// requests, whose diffs stand for the files their steps change. Those changed for sure on
+/// more sides come first. `pulls_waitable` says whether those pull requests are in the plans'
+/// tracker repository, so that the plan can wait for one.
 pub fn overlaps(
-    files: &BTreeSet<String>,
+    files: &PlanFiles,
     waits: &[Wait],
     running: &[Running],
     pulls: &[OpenPull],
     pulls_waitable: bool,
 ) -> Vec<Overlap> {
-    let shared = |theirs: &BTreeSet<String>| -> Vec<String> {
-        files
-            .iter()
-            .filter_map(|mine| {
-                theirs
-                    .iter()
-                    .find(|theirs| same_file(mine, theirs))
-                    .map(|theirs| {
-                        if theirs.len() > mine.len() {
-                            theirs
-                        } else {
-                            mine
-                        }
-                    })
-                    .cloned()
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+    // The files both change, those changed for sure on more sides first, and how many sides
+    // change each for sure.
+    let shared = |theirs: &PlanFiles| -> (Vec<String>, BTreeMap<String, u8>) {
+        let mut both: BTreeMap<String, u8> = BTreeMap::new();
+        for mine in &files.files {
+            let Some(other) = theirs.files.iter().find(|t| same_file(mine, t)) else {
+                continue;
+            };
+            let name = if other.len() > mine.len() {
+                other
+            } else {
+                mine
+            };
+            let sure = u8::from(files.sure.contains(mine)) + u8::from(theirs.sure.contains(other));
+            let kept = both.entry(name.clone()).or_default();
+            *kept = (*kept).max(sure);
+        }
+        let mut names: Vec<String> = both.keys().cloned().collect();
+        names.sort_by_key(|name| std::cmp::Reverse(both[name]));
+        both.retain(|_, sure| *sure > 0);
+        (names, both)
     };
-    let touches = |files: &[String]| format!("This plan touches {}", files.join(", "));
+    let changes = |files: &[String]| format!("This plan changes {}", files.join(", "));
     let mut found = Vec::new();
     let mut theirs: BTreeSet<u64> = BTreeSet::new();
     for plan in running {
@@ -620,11 +772,11 @@ pub fn overlaps(
             .filter(|p| plan.pulls.contains(&p.number))
             .collect();
         for pull in &own {
-            touched.extend(pull.files.iter().cloned());
+            touched.add_sure(&pull.files);
             theirs.insert(pull.number);
         }
         let wait = Wait::Plan(plan.plan);
-        let both = shared(&touched);
+        let (both, sure) = shared(&touched);
         if both.is_empty() || waits.contains(&wait) {
             continue;
         }
@@ -633,31 +785,36 @@ pub fn overlaps(
             None => plan.title.clone(),
         };
         found.push(Overlap {
-            message: format!("{}, like plan {} ({what})", touches(&both), plan.plan),
+            message: format!("{}, like plan {} ({what})", changes(&both), plan.plan),
             files: both,
+            sure,
             plan: Some(plan.plan),
             pull: own.first().map(|p| p.number),
             wait: Some(wait),
         });
     }
     for pull in pulls.iter().filter(|p| !theirs.contains(&p.number)) {
-        let both = shared(&pull.files);
+        let mut touched = PlanFiles::default();
+        touched.add_sure(&pull.files);
+        let (both, sure) = shared(&touched);
         if both.is_empty() || waits.iter().any(|w| w.is_issue(pull.number)) {
             continue;
         }
         found.push(Overlap {
             message: format!(
                 "{}, like open pull request #{} ({})",
-                touches(&both),
+                changes(&both),
                 pull.number,
                 pull.title
             ),
             files: both,
+            sure,
             plan: None,
             pull: Some(pull.number),
             wait: pulls_waitable.then_some(Wait::Issue(NamedIssue::Local(pull.number))),
         });
     }
+    found.sort_by_key(|o| std::cmp::Reverse(o.sure.values().max().copied().unwrap_or(0)));
     found
 }
 
@@ -1041,25 +1198,25 @@ mod tests {
             "a @w:f Change ui/app.js and src/plan.rs\nb @w:f Then docs/x.md and plan.rs",
         )
         .unwrap();
-        let files = plan_files(&plan);
+        let files = plan_files(&plan, &ChangedFiles::new());
         let running = vec![
             Running {
                 plan: 175,
                 title: "Plan card".into(),
-                files: BTreeSet::from(["ui/index.html".to_owned()]),
+                files: PlanFiles::guessed(["ui/index.html"]),
                 pulls: vec![1082],
                 ..Running::default()
             },
             Running {
                 plan: 176,
                 title: "Parser".into(),
-                files: BTreeSet::from(["src/plan.rs".to_owned()]),
+                files: PlanFiles::guessed(["src/plan.rs"]),
                 ..Running::default()
             },
             Running {
                 plan: 177,
                 title: "Elsewhere".into(),
-                files: BTreeSet::from(["src/runs.rs".to_owned()]),
+                files: PlanFiles::guessed(["src/runs.rs"]),
                 ..Running::default()
             },
         ];
@@ -1080,13 +1237,16 @@ mod tests {
         assert_eq!(
             messages,
             [
-                "This plan touches ui/app.js, like plan 175 (open pull request #1082)",
-                "This plan touches src/plan.rs, like plan 176 (Parser)",
-                "This plan touches docs/x.md, like open pull request #1090 (Docs)",
+                "This plan changes ui/app.js, like plan 175 (open pull request #1082)",
+                "This plan changes docs/x.md, like open pull request #1090 (Docs)",
+                "This plan changes src/plan.rs, like plan 176 (Parser)",
             ]
         );
         assert_eq!(found[0].files, ["ui/app.js"]);
         assert_eq!((found[0].plan, found[0].pull), (Some(175), Some(1082)));
+        // The pull requests' diffs are sure on their side; the guess on this one isn't.
+        assert_eq!(found[0].sure, BTreeMap::from([("ui/app.js".to_owned(), 1)]));
+        assert!(found[2].sure.is_empty());
 
         // Run after it adds the wait: line for the plan, or the pull request.
         let fix = &found[0].problem().fixes[0];
@@ -1098,7 +1258,7 @@ mod tests {
                 value: "plan 175".into()
             }]
         );
-        let problem = found[2].problem();
+        let problem = found[1].problem();
         assert!(!problem.error);
         assert_eq!(problem.code, Some("plan_overlap"));
         assert_eq!(
@@ -1119,5 +1279,162 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].plan, Some(176));
         assert!(left[0].waited_by(&Wait::Plan(176)));
+    }
+
+    #[test]
+    fn a_path_named_after_read_first_follow_or_see_is_not_counted() {
+        let changed = |text: &str| files_changed(text).into_iter().collect::<Vec<_>>();
+        // Plan 290's step (#1168): only the CSS it fixes counts.
+        assert_eq!(
+            changed(
+                "Fix the outline on SVG text in ui/app.css. Read first: docs/ux-guidelines.md \
+                 (the icons), ui/plan-graph.js and tests/ui.rs. Follow docs/ux-guidelines.md."
+            ),
+            ["ui/app.css"]
+        );
+        assert_eq!(
+            changed(
+                "Change src/plan.rs (see src/runs.rs, src/ui.rs), then README.md; following \
+                 docs/style.md, update docs/x.md"
+            ),
+            ["README.md", "docs/x.md", "src/plan.rs"]
+        );
+        // "as ... does", and a list under "Read first:".
+        assert_eq!(
+            changed(
+                "Add a button to ui/app.js as ui/plan-text.js does, e.g. src/a.rs.\n\
+                 Read first:\n- src/plan/waits.rs\n- tests/plan_waits.test.cjs\n\
+                 Then change src/ui.rs."
+            ),
+            ["src/a.rs", "src/ui.rs", "ui/app.js"]
+        );
+        // "following" reads only a file named next; "the following files" are changes.
+        assert_eq!(
+            changed("Change the following files: src/a.rs and src/b.rs"),
+            ["src/a.rs", "src/b.rs"]
+        );
+        let plan = Plan::parse(
+            "a @w:f Change ui/app.css. Read first: docs/ux-guidelines.md\n\
+             b @w:f Follow docs/ux-guidelines.md and write docs/notes.md",
+        )
+        .unwrap();
+        assert_eq!(
+            plan_files(&plan, &ChangedFiles::new()),
+            PlanFiles::guessed(["docs/notes.md", "ui/app.css"])
+        );
+        // Another plan that only reads the guidelines doesn't overlap.
+        let running = [Running {
+            plan: 241,
+            title: "Guidelines".into(),
+            files: PlanFiles::guessed(["docs/ux-guidelines.md"]),
+            ..Running::default()
+        }];
+        let files = plan_files(&plan, &ChangedFiles::new());
+        assert!(overlaps(&files, &[], &running, &[], true).is_empty());
+    }
+
+    #[test]
+    fn a_steps_commit_replaces_its_guess_and_files_changed_on_both_sides_come_first() {
+        let plan =
+            Plan::parse("a @w:f Change ui/app.js and docs/x.md\nb after a @w:f Change ui/app.css")
+                .unwrap();
+        // A step's commit: what it changed, not what its text named.
+        let key = iroh::SecretKey::generate();
+        let mut evidence = crate::evidence::Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            "w",
+            key.public(),
+            key.public(),
+            7,
+        );
+        let commit = |commit: Option<&str>| crate::evidence::GitCommit {
+            branch: "p2p/boss/7-1".into(),
+            base: "abc".into(),
+            commit: commit.map(str::to_owned),
+            files: vec!["ui/app.js".into(), "ui/index.html".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        };
+        evidence.git = Some(commit(Some("def")));
+        let ended = |evidence: crate::evidence::Evidence| StepState::Done {
+            peer: "w".into(),
+            output: "Did it".into(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let real = step_changed_files(&ended(evidence.clone())).unwrap();
+        assert_eq!(
+            real,
+            BTreeSet::from(["ui/app.js".to_owned(), "ui/index.html".to_owned()])
+        );
+        // No commit, or a step still running: still the guess.
+        evidence.git = Some(commit(None));
+        assert_eq!(step_changed_files(&ended(evidence)), None);
+        assert_eq!(step_changed_files(&StepState::Waiting), None);
+
+        let changed = ChangedFiles::from([("a".to_owned(), real.clone())]);
+        let mine = plan_files(&plan, &changed);
+        assert_eq!(
+            mine.files,
+            BTreeSet::from([
+                "ui/app.css".to_owned(),
+                "ui/app.js".to_owned(),
+                "ui/index.html".to_owned()
+            ])
+        );
+        assert!(!mine.files.contains("docs/x.md"), "the guess is replaced");
+        assert_eq!(mine.sure, real);
+
+        // The other side: a running plan whose step committed ui/app.js, and one that names
+        // the CSS and docs; an open pull request's diff is used for its side.
+        let mut committed = PlanFiles::guessed(["docs/y.md"]);
+        committed.add_sure(&BTreeSet::from(["ui/app.js".to_owned()]));
+        let running = [
+            Running {
+                plan: 241,
+                title: "Docs".into(),
+                files: PlanFiles::guessed(["ui/app.css", "ui/index.html", "docs/x.md"]),
+                ..Running::default()
+            },
+            Running {
+                plan: 284,
+                title: "Card".into(),
+                files: committed,
+                ..Running::default()
+            },
+        ];
+        let pulls = [OpenPull {
+            number: 1167,
+            title: "Outline".into(),
+            files: BTreeSet::from(["ui/app.css".to_owned()]),
+        }];
+        let found = overlaps(&mine, &[], &running, &pulls, true);
+        let who: Vec<_> = found.iter().map(|o| (o.plan, o.pull)).collect();
+        assert_eq!(
+            who,
+            [(Some(284), None), (Some(241), None), (None, Some(1167))]
+        );
+        // Both sides changed ui/app.js for sure: it comes first.
+        assert_eq!(found[0].files, ["ui/app.js"]);
+        assert_eq!(found[0].sure, BTreeMap::from([("ui/app.js".to_owned(), 2)]));
+        // Plan 241's guess: ui/index.html is sure on this side only; docs/x.md isn't shared.
+        assert_eq!(found[1].files, ["ui/index.html", "ui/app.css"]);
+        assert_eq!(
+            found[1].sure,
+            BTreeMap::from([("ui/index.html".to_owned(), 1)])
+        );
+        assert_eq!(found[2].files, ["ui/app.css"]);
+        assert_eq!(
+            found[2].sure,
+            BTreeMap::from([("ui/app.css".to_owned(), 1)])
+        );
+        assert_eq!(
+            found[2].message,
+            "This plan changes ui/app.css, like open pull request #1167 (Outline)"
+        );
     }
 }
