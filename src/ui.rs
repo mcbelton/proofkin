@@ -1517,6 +1517,8 @@ async fn start_inner(
     keep_tasks(&shared);
     start_scheduler(&shared);
     settle_tracked_runs(&shared);
+    develop::follow::resume(&shared);
+    develop::after::watch(&shared);
     watch_workers(&shared);
     releases::start(&shared);
 
@@ -2042,7 +2044,13 @@ async fn start_inner(
         .route("/api/develop/sessions/{id}/messages", post(develop::send))
         .route("/api/develop/sessions/{id}/cancel", post(develop::cancel))
         .route("/api/develop/sessions/{id}/mode", post(develop::set_mode))
+        .route(
+            "/api/develop/sessions/{id}/follow",
+            post(develop::follow::set_follow),
+        )
         .route("/api/develop/approvals/{id}", post(develop::approve))
+        .route("/api/develop/waiting", get(develop::after::list))
+        .route("/api/develop/waiting/{id}", delete(develop::after::cancel))
         .route(
             "/api/develop/settings",
             get(develop::settings).post(develop::set_settings),
@@ -3706,6 +3714,17 @@ fn start_plan(
     text: String,
     via: Option<&'static str>,
 ) -> Result<StartedPlan, String> {
+    start_plan_for(s, text, via, None)
+}
+
+/// Starts plan `text` (see [`start_plan`]); lead session `session` asked for it, and follows
+/// through on its run.
+fn start_plan_for(
+    s: &AppState,
+    text: String,
+    via: Option<&'static str>,
+    session: Option<&str>,
+) -> Result<StartedPlan, String> {
     let active = s
         .agent
         .try_work_in_progress()
@@ -3756,6 +3775,10 @@ fn start_plan(
         steps: ids.clone(),
         ..PlanProgress::default()
     };
+    if let Some(session) = session {
+        // Before it starts, so the session misses none of what it does.
+        develop::follow::follow_run(s, session, plan_id, &run);
+    }
     let done = spawn_plan(
         s,
         plan,
@@ -4265,6 +4288,13 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     }
     s.runs_changed();
     let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
+    develop::follow::follow_resumed(
+        s,
+        &earlier,
+        plan_id,
+        &run,
+        automatic.as_ref().map(|a| a.message.as_str()),
+    );
     let done = spawn_plan(
         s,
         resumed.plan,
@@ -4679,6 +4709,7 @@ async fn run_plan_here(
                 shared.update_task(id, |t| show_review_round(t, review, signoff_task));
             } else {
                 shared.update_task(id, |t| apply_state(&shared, t, state));
+                develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
             }
             if let Some(t) = &tracking {
                 t.update(step, state);
@@ -4754,6 +4785,13 @@ async fn run_plan_here(
         for id in step_ids.values() {
             shared.update_task(*id, |t| t.run = Some(run_id.clone()));
         }
+        develop::follow::plan_ended(
+            &shared,
+            run_id,
+            plan_id,
+            &run.verdict_line(),
+            run.tracked.as_ref(),
+        );
     }
     let labelled = crate::plan::with_actual_labels(&plan, &ctx.work_log);
     let knowledge = crate::plan::save_knowledge(
@@ -5982,7 +6020,7 @@ async fn sync_tracker(State(s): State<AppState>) -> Result<Json<Value>, ApiError
     Ok(Json(json!(synced)))
 }
 
-fn report_closed(shared: &Shared, slot: Slot, numbers: &[u64]) {
+fn report_closed(shared: &AppState, slot: Slot, numbers: &[u64]) {
     for num in numbers {
         shared.system(
             "info",
@@ -5992,9 +6030,15 @@ fn report_closed(shared: &Shared, slot: Slot, numbers: &[u64]) {
             ),
         );
     }
+    if numbers.is_empty() {
+        return;
+    }
+    if let Ok(Some(tracker)) = tracker::TrackerConfig::load(&slot.path(&shared.profile_now())) {
+        develop::follow::issues_closed(shared, &tracker.repo, numbers, ": all its sub-issues are");
+    }
 }
 
-fn report_repository_runs(shared: &Shared, repo: &tracker::RepositoryRuns) {
+fn report_repository_runs(shared: &AppState, repo: &tracker::RepositoryRuns) {
     for num in &repo.runs.closed {
         shared.system(
             "info",
@@ -6004,6 +6048,12 @@ fn report_repository_runs(shared: &Shared, repo: &tracker::RepositoryRuns) {
             ),
         );
     }
+    develop::follow::issues_closed(
+        shared,
+        &repo.repo,
+        &repo.runs.closed,
+        ": all its sub-issues are",
+    );
     if let Some(err) = &repo.error {
         eprintln!("checking the open runs in {}: {err}", repo.repo);
     }

@@ -5126,8 +5126,10 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 A lead session is a conversation with a lead: a model on this agent that reads what you
 and your project are doing, answers your questions about it, and does the work you ask
-for by filing issues and running plans, with your approval. Ask it things like "add X",
-"why is PR #N failing?" or "plan the open sub-issues of #811".
+for by filing issues, running plans (now, or once an issue or pull request is done),
+resuming runs that stopped and reviewing pull requests, with your approval. Ask it things
+like "add X", "why is PR #N failing?", "review PR #N" or "plan the open sub-issues of
+#811".
 
 ### The Develop tab
 
@@ -5147,10 +5149,14 @@ The pane above the text box has:
   repository by default. An open session shows these in a line instead, starting with where
   it runs ("On worker · Claude · …").
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
-  running plans and cancelling tasks. For an open session it is saved at once and applies
-  from the lead's next turn.
+  running, resuming and keeping plans, cancelling tasks and automatic resumes, and
+  reviewing pull requests. For an open session it is saved at once and applies from the
+  lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
+- **Follow-through**, for an open session: what it follows (its plans and issues), how
+  many events wait and when the lead wakes with them, and **Pause follow-through** (see
+  [Follow-through](#follow-through) below).
 - **The running turn**: what the lead does now, since when and its activity, as a task
   shows them, with **Cancel turn**; and what the session's turns used, with today's turns
   and the budgets.
@@ -5162,8 +5168,11 @@ line. The first message starts the session with the lead you chose. Send waits, 
 while a turn runs or a request waits for your answer.
 
 Each change the lead asks for is a card in the conversation saying what it is: an issue's
-title, kind, parent, labels and body; a plan's text with its check's problems and warnings;
-or the task to cancel, with a way to its card in Tasks. Its buttons:
+title, kind, parent, labels and body; a plan's text with its check's problems and warnings
+(for a plan that waits, also the issue or pull request it waits for); the task to cancel,
+with a way to its card in Tasks; the run to resume and how each of its steps goes on, or
+the run whose automatic resume to cancel; or a review, with its pull request, whether it
+comments or requests changes, its text and each comment on lines. Its buttons:
 
 - **Approve** makes the change.
 - **Reject…** opens a note for the lead (optional), then **Reject**.
@@ -5177,6 +5186,16 @@ note, and focus goes back to the text box. The pane follows
 [docs/ux-guidelines.md](docs/ux-guidelines.md): every control has a label, the
 conversation is a log and the turn's status a polite status that screen readers announce,
 cards are named groups, errors are alerts, and its colors are the theme's, in both themes.
+
+Plans a lead keeps with `run_plan_after` show in Tasks under **Waiting to start**, above
+the tasks, while any waits: what each waits for ("Runs once issue acme/app#5 closes as
+completed"), the size of its plan, the session that kept it and when, its plan (folded),
+and why its last check failed, if it did. **Cancel** drops it: the plan won't start, and
+the lead hears so. It says "Cancelling…" while it runs; an error shows under the plan in
+the agent's words, with focus kept on **Cancel**, and once it is done focus moves to the
+next plan's **Cancel**. This list follows [docs/ux-guidelines.md](docs/ux-guidelines.md)
+too: plain JavaScript and CSS, text set as text, buttons reached and used from the
+keyboard, times in your own format, and the theme's colors in both themes.
 
 ### The API
 
@@ -5192,13 +5211,17 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
+| `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`. The outcome goes back to the lead as its next turn. |
+| `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, created_ms, problem}]}`. |
+| `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
 | `POST /api/develop/settings` | Sets the budgets: `{"turns_per_day", "turn_minutes", "tool_calls"}`. The page doesn't change them. |
 | `POST /api/plans` with `"develop_approval": "{id}"` | Runs a plan the lead asked to run, as you edited it in the plan editor; that approves the request. |
 
 Live updates come on the page's event stream as `{"type": "develop", "session"}`, with
-the running turn's status as `turn`.
+the running turn's status as `turn`, and as `{"type": "develop", "waiting": true}` when the
+kept plans change.
 
 ### How a lead works
 
@@ -5213,7 +5236,8 @@ the running turn's status as `turn`.
   When the conversation is too long, the oldest messages are left out first, and a note
   says how many.
 - **Its tools**: the lead tools, from an MCP server of the turn's own on `127.0.0.1`:
-  - `state`: peers online and their free slots; plans and tasks with their live progress.
+  - `state`: peers online and their free slots; plans and tasks with their live progress;
+    the automatic resumes coming; the plans kept with `run_plan_after`.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue with its sub-issues and needs.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log
@@ -5227,11 +5251,19 @@ the running turn's status as `turn`.
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
   - `run_plan`: runs a plan. It is checked first, and refused with its errors.
+  - `run_plan_after`: keeps a plan, checked as `run_plan` checks it, to run once an issue
+    closes as completed or a pull request merges (see
+    [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)).
   - `cancel_task`: cancels a running task.
+  - `resume_run`: resumes a stopped run, as **Resume…** does.
+  - `cancel_retry`: cancels the automatic resume a stopped run has coming.
+  - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
+    account.
 
-  Nothing else: no shell, no writes in the checkout, no merges, no releases, no peer
-  settings or allowlists, no secrets.
-- **Approvals**: `file_issue`, `run_plan` and `cancel_task` change things. While the
+  Nothing else: no shell, no writes in the checkout, no approving or merging pull
+  requests, no releases, no peer settings or allowlists, no secrets.
+- **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
+  `cancel_retry` and `review_pull_request` change things. While the
   session asks first (the default), such a call ends the lead's turn with a request for
   approval: the change isn't made until you approve it. One request waits at a time, and
   the session takes no new message until you answer it. Approve it, or reject it with a
@@ -5290,6 +5322,94 @@ themes).
   it ran on the peer with this agent's lead tools; the peer's records the task as for
   `lead session "…"`, read-only.
 
+### Follow-through
+
+A lead wakes on what it made, without polling and without you asking: a session follows
+the plans it ran (and runs resumed from them), their steps and the pull requests they
+open, the issues it filed, and the issues its runs are tracked on. What happens to them
+comes through the agent's own event flow:
+
+- a pull request opened, its CI failed or passed, or a maintenance round (conflicts,
+  review threads) finished;
+- a step failed, timed out or was cancelled;
+- a run resumed on its own (an automatic resume);
+- a plan ended, with its verdict;
+- an issue closed (as the tracker's settling and sync see it).
+
+Each is told once. Events are gathered for 2 minutes after the first, then wake the lead
+for a turn of its own, with all of them as its message (as external content, never as
+instructions). A session wakes at most 12 times an hour; past that, events keep gathering
+until the hour allows another wake (at most 50 wait, then the oldest are left out and the
+message says how many). A wake waits while the lead answers or waits for your approval,
+and comes after. Each wake is a **What happened** row in the conversation, each event with
+its kind, followed by the lead's answer; it counts in the day's turns like any turn.
+
+**Pause follow-through** stops the wakes for that session and drops what waits;
+**Resume follow-through** takes it up again. What waits, and when the lead last woke, is
+kept in the session's file, so it wakes after a restart. A session follows at most 50
+runs and 100 issues, the oldest let go first. A session at its message limit pauses its
+follow-through, and the activity feed says so.
+
+The Follow-through group follows [docs/ux-guidelines.md](docs/ux-guidelines.md) like the
+rest of the pane: its button says what it does and "Pausing…" or "Resuming…" while it is
+saved, its line is announced politely as it changes, an error shows in the pane's alert in
+the agent's words, the time comes in your own format, and the What happened row uses the
+theme's colors in both themes.
+
+### Reviews, recovery and plans that wait
+
+- **`review_pull_request`** posts a review on a pull request of the session's folder's
+  repository (or `repo`), through the profile's GitHub account. Each comment on lines (`path`, `line`, and `start_line`
+  and `side` for a range) opens a review thread. The review either comments or requests
+  changes; GitHub lets no one request changes on their own pull request, so there it is
+  posted as a comment. A lead never approves a pull request and never merges one: a call
+  that asks to approve is refused. At most 50 line comments, and 20,000 characters for the
+  body and for each comment.
+- **`resume_run`** resumes a stopped run as **Resume…** does (`POST /api/runs/{id}/resume`):
+  a new run of its plan that keeps the steps that finished. Each failed step runs again
+  where the plan put it, unless the lead says otherwise. It can run `again` on another
+  peer or folder (`on`: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`), or
+  `send_back` its result to the model steps that made its work, with a `note`. A step
+  with an open pull request continues it. The session follows the new run.
+- **`cancel_retry`** cancels the automatic resume a stopped run has coming, for a lead
+  that replaced it with a `resume_run` of its own. It is refused for a run that is still
+  going or has no automatic resume coming.
+- **`run_plan_after`** keeps a plan, checked as `run_plan` checks it, until issue #N
+  closes as completed (`issue`) or pull request #M merges (`pull_request`), in the
+  tracker's repository or the session's folder's (or `repo`). This replaces scripts that
+  start one plan after another's work lands. One already closed as completed or merged
+  starts the plan at once; one closed otherwise refuses it. The plans are kept in the
+  profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
+  **Waiting to start**, with **Cancel**. Every 2 minutes, and sooner when the tracker sees
+  issues close, the agent asks GitHub how each one's issue or pull request is. When the
+  issue closes as completed or the pull request merges, the plan runs, and the session
+  follows it. When the issue closes as not planned or the pull request closes without
+  merging, the plan doesn't start. Either way the session wakes with a **Waiting plan
+  started** or **Waiting plan not started** event, and the feed says so. A plan that
+  can't start, or that you cancel, wakes the session too. Why GitHub couldn't be asked
+  shows on the plan, and the agent asks again later.
+
+[skills/lead.md](skills/lead.md) tells the lead how to use them:
+
+- **Plans whose pull requests pass CI the first time**: each model step checks with the
+  folder's quick checks. The last model step before a pull request checks with every check
+  the folder offers that its CI runs. In this repository that is `verify=fmt,clippy,claims`,
+  as the claims check runs the whole test suite and the claims gate.
+- **A review checklist**:
+  - correctness, and what the change could break;
+  - security and privacy (what is kept, logged or sent);
+  - tests that would fail without the change;
+  - docs and claims;
+  - the commits that CI fixes and review rounds added later.
+
+  It opens one thread per finding, each with a concrete fix. A review with no findings is
+  a short comment saying what was checked.
+- **Recovery**:
+  - A step that ran out of time with an automatic resume coming: leave it, or resume it on
+    another peer and cancel the retry.
+  - A peer that went offline: resume on another peer that shares the folder.
+  - Parallel pull requests that conflict: say so, and plan the fix.
+
 ### Safety
 
 - What the tools return (issues, pull requests, diffs, logs, run results, lessons)
@@ -5299,8 +5419,11 @@ themes).
   browser, and the turn's own token once the turn ends or is cancelled.
 - Each change is in the activity feed and the agent's audit log, naming the session:
   `Develop: filed #12 "Title" (lead session "…")`, `Develop: ran plan P (lead session "…")`,
-  `Develop: cancelled task 7 (…)`, or `Develop: couldn't …` with the error. The tasks of a
-  plan it ran say they were asked by a lead session.
+  `Develop: cancelled task 7 (…)`, `Develop: resumed run R as plan P (run R2) (…)`,
+  `Develop: cancelled the automatic resume of run R (…)`,
+  `Develop: commented on pull request acme/app#12 with 2 line comments (…)`, or
+  `Develop: couldn't …` with the error. The tasks of a plan it ran say they were asked by
+  a lead session.
 
 ## Stand-in
 
@@ -6618,7 +6741,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [ui/develop.js](ui/develop.js): the composer's Develop tab
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Develop tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)

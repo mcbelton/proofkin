@@ -100,6 +100,7 @@ mount(index, "div", 'class="feed develop-feed" id="develop-feed"');
 mount(index, "label", 'for="develop-input"');
 mount(index, "textarea", 'id="develop-input"');
 mount(index, "dialog", 'id="confirm-dialog"');
+mount(index, "section", 'id="develop-after"');
 const editor = new Element("dialog");
 editor.id = "plan-editor";
 for (const [tag, id, text] of [["textarea", "plan-editor-text"], ["button", "plan-editor-run", "Run plan"],
@@ -558,6 +559,84 @@ async function planCases() {
   assert.equal($("#develop-made-list").children.at(-1).textContent, "Plan 9cleared from Tasks");
 }
 
+async function followCases() {
+  // A session from before follow-through shows none; the open session shows what it follows.
+  const base = D.developState.open.messages;
+  D.developShow(view({ mode: "ask_first", messages: base }));
+  assert.ok($("#develop-follow").hidden);
+  const follow = { paused: false, plans: 1, issues: 2, pending: 0, wake_ms: null, held: false };
+  D.developShow(view({ mode: "ask_first", messages: base, follow }));
+  assert.ok(!$("#develop-follow").hidden);
+  assert.equal($("#develop-follow-toggle").textContent, "Pause follow-through");
+  assert.equal($("#develop-follow-toggle").getAttribute("aria-describedby"), "develop-follow-hint");
+  assert.equal($("#develop-follow-now").textContent, "Following 1 plan and 2 issues.");
+  D.developShow(view({ mode: "ask_first", messages: base, follow: { ...follow, pending: 3, wake_ms: 900, held: true } }));
+  assert.equal($("#develop-follow-now").textContent,
+    "Following 1 plan and 2 issues. 3 events wait: the lead wakes with them at T900 (it woke 12 times in the last hour).");
+  D.developShow(view({ mode: "ask_first", messages: base, follow: { ...follow, pending: 1, wake_ms: 900 }, turn: { id: 2, status: "Thinking", started_ms: 800 } }));
+  assert.equal($("#develop-follow-now").textContent,
+    "Following 1 plan and 2 issues. 1 event waits: the lead wakes with them after its current turn.");
+
+  // What happened shows as its own row, each event with its kind; the lead's answer follows.
+  const woke = {
+    role: "event", at_ms: 600,
+    text: "- Plan 9's step a was cancelled by the owner.\n- Plan 9 ended: cancelled.\n- (2 earlier events were left out)",
+    events: [
+      { kind: "step_cancelled", text: "Plan 9's step a was cancelled by the owner.", at_ms: 590 },
+      { kind: "plan_done", text: "Plan 9 ended: cancelled.", at_ms: 595 },
+    ],
+  };
+  D.developShow(view({ mode: "ask_first", messages: [...base, woke, lead("Plan 9 was cancelled.", 610)], follow }));
+  const row = feed.querySelector(".develop-event");
+  assert.ok(row, "an event row");
+  assert.doesNotMatch(row.className, /\bself\b/);
+  assert.equal(row.querySelector(".meta").textContent, "What happened · T600");
+  assert.deepEqual(row.querySelectorAll("li").map((li) => li.textContent), [
+    "Step cancelled: Plan 9's step a was cancelled by the owner.", "Plan ended: Plan 9 ended: cancelled.",
+    "(2 earlier events were left out)",
+  ]);
+  assert.equal(feed.children.at(-1).querySelector(".md").textContent, "Plan 9 was cancelled.");
+
+  // Pause follow-through says so while it is saved; a refusal shows in the agent's words.
+  routes = { "POST /api/develop/sessions/s1/follow": () => ({ status: 404, body: { error: "no such session" } }) };
+  await fire($("#develop-follow-toggle"), "click");
+  assert.equal($("#develop-error").textContent, "no such session");
+  assert.equal($("#develop-follow-toggle").textContent, "Pause follow-through");
+  assert.ok(!$("#develop-follow-toggle").disabled);
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  const messages = D.developState.open.messages;
+  routes = {
+    "POST /api/develop/sessions/s1/follow": (r) => {
+      assert.deepEqual(r.body, { paused: true });
+      return { body: view({ mode: "ask_first", messages, follow: { ...follow, paused: true } }) };
+    },
+  };
+  const pausing = fire($("#develop-follow-toggle"), "click");
+  await tick();
+  assert.equal($("#develop-follow-toggle").textContent, "Pausing…");
+  assert.ok($("#develop-follow-toggle").disabled);
+  open();
+  await pausing;
+  gate = Promise.resolve();
+  assert.equal($("#develop-error").textContent, "");
+  assert.equal($("#develop-follow-toggle").textContent, "Resume follow-through");
+  assert.ok(!$("#develop-follow-toggle").disabled);
+  assert.match($("#develop-follow-now").textContent, /^Paused: /);
+  assert.equal(toasts.at(-1), "Follow-through paused");
+
+  // Resume takes it up again.
+  routes = {
+    "POST /api/develop/sessions/s1/follow": (r) => {
+      assert.deepEqual(r.body, { paused: false });
+      return { body: view({ mode: "ask_first", messages, follow }) };
+    },
+  };
+  await fire($("#develop-follow-toggle"), "click");
+  assert.equal($("#develop-follow-toggle").textContent, "Pause follow-through");
+  assert.equal(toasts.at(-1), "Follow-through resumed");
+}
+
 async function cancelTaskAndDeleteCases() {
   // A request to cancel a task names it, with a way to its card in Tasks.
   const task = new Element("li");
@@ -608,6 +687,122 @@ async function cancelTaskAndDeleteCases() {
   assert.equal($("#develop-session").value, "", "the open (new) session stays open");
 }
 
+async function newToolCases() {
+  // Each change of #969 shows on its card what it would do.
+  const ask = (id, tool, args) => ({ id, tool, state: "waiting", summary: tool, arguments: args });
+  const show = (request) => D.developShow(view({ mode: "ask_first", messages: [lead("Asking.", 700, { approval: request })], waiting: request }));
+  const card = () => cards().at(-1);
+  routes = { "POST /api/plans/check": () => ({ body: { ok: true, problems: [] } }) };
+  show(ask("a1", "run_plan_after", { plan: "work @api Add X\n", pull_request: 12, repo: "acme/lib" }));
+  await tick();
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Run a plan after an issue or pull request");
+  assert.equal(card().querySelector("p").textContent, "Starts once pull request acme/lib#12 merges.");
+  assert.equal(card().querySelector(".develop-plan").textContent, "work @api Add X\n");
+  assert.equal(card().querySelector(".plan-problems").textContent, "✓ Its check found no problems.");
+  assert.equal(button(card(), "Edit plan"), undefined, "only run_plan's plan opens in the plan editor");
+  show(ask("a2", "run_plan_after", { plan: "work @api Add X\n", issue: 5 }));
+  await tick();
+  assert.equal(card().querySelector("p").textContent, "Starts once issue #5 closes as completed.");
+
+  show(ask("a3", "resume_run", { run: "r7", steps: { build: { how: "again", on: "@zed" }, test: { how: "send_back" }, lint: { how: "again" } }, note: "Use the new fixture" }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Resume a run");
+  assert.deepEqual(card().querySelectorAll(".develop-resume-steps li").map((li) => li.textContent), [
+    "build: run again on @zed",
+    "test: its result goes back to the model steps that made its work, then it runs again",
+    "lint: run again where the plan put it",
+  ]);
+  assert.match(card().textContent, /Its note for the work sent back: Use the new fixture/);
+
+  show(ask("a4", "cancel_retry", { run: "r7" }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Cancel an automatic resume");
+  assert.match(card().textContent, /Cancel the automatic resume of run r7: it won't be resumed on its own\./);
+
+  show(ask("a5", "review_pull_request", {
+    number: 12, repo: "acme/api", event: "request_changes", body: "Two findings.",
+    comments: [{ path: "src/a.rs", line: 9, body: "Check the length first." }, { path: "src/b.rs", start_line: 3, line: 5, body: "This logs the token." }],
+  }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Review a pull request");
+  assert.deepEqual(card().querySelectorAll(".develop-facts dd").map((d) => d.textContent), ["acme/api#12", "Request changes", "2 comments"]);
+  assert.equal(card().querySelector(".develop-issue-body").textContent, "Two findings.");
+  assert.deepEqual(card().querySelectorAll(".develop-review-comments li").map((li) => li.textContent),
+    ["src/a.rs:9Check the length first.", "src/b.rs:3-5This logs the token."]);
+  assert.match(card().textContent, /never approves or merges/);
+  assert.ok(button(card(), "Approve") && button(card(), "Reject…"));
+  show(ask("a6", "review_pull_request", { number: 4, event: "comment", body: "Checked X and Y: no findings." }));
+  assert.deepEqual(card().querySelectorAll(".develop-facts dd").map((d) => d.textContent), ["#4", "Comment", "0 comments"]);
+  assert.equal(card().querySelector(".develop-review-comments"), null);
+
+  // What happened says when a kept plan started, or won't.
+  const woke = { role: "event", at_ms: 800, text: "", events: [
+    { kind: "plan_started", text: "The plan you kept with run_plan_after started as plan 9 (run r9).", at_ms: 790 },
+    { kind: "plan_not_started", text: "The plan you kept to run once pull request acme/api#12 merges won't start.", at_ms: 795 },
+  ] };
+  D.developShow(view({ mode: "ask_first", messages: [woke] }));
+  assert.deepEqual(feed.querySelector(".develop-event").querySelectorAll("li").map((li) => li.textContent), [
+    "Waiting plan started: The plan you kept with run_plan_after started as plan 9 (run r9).",
+    "Waiting plan not started: The plan you kept to run once pull request acme/api#12 merges won't start.",
+  ]);
+}
+
+async function waitingCases() {
+  const kept = (id, more = {}) => ({
+    id, session: "s1", session_title: "Plan the open sub-issues of #811", folder: "api", summary: "run a plan of 1 step",
+    plan: "work @api Add X\n", after: { kind: "issue", number: 5 }, waits_for: "issue acme/api#5 closes as completed",
+    created_ms: 300, problem: null, ...more,
+  });
+  const items = () => $("#develop-after-list").querySelectorAll(".develop-waiting");
+  routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [] } }) };
+  await vm.runInContext("loadDevelopAfter()", sandbox);
+  assert.ok($("#develop-after").hidden, "nothing waits: Tasks shows no Waiting to start");
+
+  // A live update about kept plans reloads them, and only them.
+  routes = {
+    "GET /api/develop/waiting": () => ({ body: { waiting: [
+      kept("w1"), kept("w2", { waits_for: "pull request acme/lib#12 merges", problem: "GitHub answered 502" }),
+    ] } }),
+  };
+  requests.length = 0;
+  D.onDevelopEvent({ type: "develop", waiting: true });
+  await tick();
+  assert.deepEqual(requests.map((r) => `${r.method} ${r.path}`), ["GET /api/develop/waiting"]);
+  assert.ok(!$("#develop-after").hidden);
+  assert.equal($("#develop-after h2").textContent, "Waiting to start");
+  assert.equal($("#develop-after-count").textContent, "2");
+  assert.equal(items()[0].querySelector(".task-title").textContent, "Runs once issue acme/api#5 closes as completed");
+  assert.equal(items()[0].querySelector(".task-meta").textContent,
+    "run a plan of 1 step · kept by the lead session “Plan the open sub-issues of #811” · T300");
+  assert.equal(items()[0].querySelector(".develop-plan").textContent, "work @api Add X\n");
+  assert.equal(items()[0].querySelector(".warn-text"), null);
+  assert.equal(items()[1].querySelector(".warn-text").textContent, "Its last check failed: GitHub answered 502");
+
+  // Cancel: a refusal shows by the plan in the agent's words, focus staying on Cancel.
+  routes = { "DELETE /api/develop/waiting/w1": () => ({ status: 404, body: { error: "there is no such waiting plan" } }) };
+  await fire(button(items()[0], "Cancel"), "click");
+  assert.equal($("#develop-after-w1-error").textContent, "there is no such waiting plan");
+  assert.equal($("#develop-after-w1-error").getAttribute("role"), "alert");
+  assert.equal(document.activeElement, $("#develop-after-w1-cancel"));
+  assert.equal(items().length, 2);
+
+  // It says so while it runs, even when redrawn; then the plan is gone and focus goes on.
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  routes = { "DELETE /api/develop/waiting/w1": () => ({ body: { cancelled: "w1" } }) };
+  const cancelling = fire(button(items()[0], "Cancel"), "click");
+  await tick();
+  assert.equal($("#develop-after-w1-cancel").textContent, "Cancelling…");
+  assert.ok($("#develop-after-w1-cancel").disabled);
+  assert.equal($("#develop-after-w1-error").textContent, "");
+  vm.runInContext("renderDevelopAfter()", sandbox);
+  assert.equal($("#develop-after-w1-cancel").textContent, "Cancelling…", "a redraw while it runs still says so");
+  open();
+  await cancelling;
+  gate = Promise.resolve();
+  assert.deepEqual(items().map((li) => li.id), ["develop-after-w2"]);
+  assert.equal($("#develop-after-count").textContent, "1");
+  assert.equal(toasts.at(-1), "The waiting plan is cancelled: it won't start");
+  assert.equal(document.activeElement, $("#develop-after-w2-cancel"));
+}
+
 function wiringCases() {
   // app.js shows the pane with the tab, sends through it, and hands it live updates and the
   // plan editor's Run while it edits a lead's plan.
@@ -616,6 +811,7 @@ function wiringCases() {
   assert.match(take("submitComposer"), /else if \(developing\) \{\s*await developSend\(text\);/);
   assert.match(app, /msg\.type === "develop" && typeof onDevelopEvent === "function"\) onDevelopEvent\(msg\)/);
   assert.match(take("loadState"), /loadDevelop\(\)/);
+  assert.match(take("loadState"), /loadDevelopAfter\(\)/, "Tasks shows the kept plans from the start");
   assert.match(app, /if \(developState\.editing\) \{\s*developRunEdited\(\);\s*return;\s*\}/);
   assert.match(app, /guardDialog\(\$\(id\)\);\r?\n\s+initDevelop\(\);/, "after app.js's own editor close listener");
   for (const id of ["develop-error", "plan-editor-develop-error"]) {
@@ -712,10 +908,13 @@ async function peerCases() {
   await newSessionCases();
   await approvalCases();
   await planCases();
+  await followCases();
   await cancelTaskAndDeleteCases();
   await peerCases();
+  await newToolCases();
+  await waitingCases();
   wiringCases();
-  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing and what it made");
+  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards and the plans waiting to start");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

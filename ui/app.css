@@ -526,6 +526,9 @@ textarea { resize: vertical; }
 .develop-group > .muted { margin-top: 6px; }
 .develop-changes { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .develop-changes > p { flex-basis: 100%; }
+.develop-follow { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.develop-follow > p { flex-basis: 100%; }
+#develop-follow-now:empty { display: none; }
 .develop-summary { color: var(--muted); overflow-wrap: anywhere; }
 .develop-made[hidden] { display: none; }
 .develop-made h3 { margin: 0 0 4px; font-size: 13px; }
@@ -542,6 +545,12 @@ textarea { resize: vertical; }
 .develop-msg .meta { margin-bottom: 0; }
 .develop-msg.self .develop-approval, .develop-msg.self .develop-tools { align-self: stretch; }
 .develop-tools { font-size: 12.5px; }
+.develop-events {
+  margin: 0; padding: 8px 12px; padding-inline-start: 1.75rem; display: flex; flex-direction: column; gap: 4px; color: var(--text);
+  border: 1px solid var(--border); border-inline-start: 4px solid var(--info); border-radius: var(--radius-sm);
+  background: var(--surface); overflow-wrap: anywhere; font-size: 13.5px;
+}
+.develop-event-kind { font-weight: 600; }
 .develop-tools summary { cursor: pointer; color: var(--muted); }
 .develop-tools ol { margin: 4px 0 0; padding-inline-start: 1.5rem; display: flex; flex-direction: column; gap: 6px; }
 .develop-args, .develop-result, .develop-plan {
@@ -561,6 +570,10 @@ textarea { resize: vertical; }
 .develop-facts dt { font-weight: 600; color: var(--muted); }
 .develop-facts dd { margin: 0; overflow-wrap: anywhere; }
 .develop-issue-body { max-height: 16rem; overflow: auto; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.develop-resume-steps, .develop-review-comments {
+  display: flex; flex-direction: column; gap: 4px; margin: 0; padding-inline-start: 1.5rem; font-size: 13px; overflow-wrap: anywhere;
+}
+.develop-review-comments .develop-issue-body { margin-top: 2px; max-height: 10rem; }
 .develop-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .develop-reject { display: flex; flex-direction: column; gap: 4px; }
 .develop-reject[hidden] { display: none; }
@@ -865,6 +878,11 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .task-top .badge, .task-top .status { flex: none; white-space: nowrap; }
 .approvals-panel { border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; background: var(--warn-soft); }
 .approvals-panel > p, .approvals-panel > .card-body > p { margin: 0 0 8px; }
+/* Plans a lead kept with run_plan_after (develop.js), above Tasks while any waits. */
+.develop-after-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
+.develop-after-panel > p, .develop-after-panel > .card-body > p { margin: 0 0 8px; }
+.develop-waiting details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.develop-waiting .form-error:empty { display: none; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 .task.approval .md-box { margin-top: 8px; }
 /* Write / Preview (md-preview.js): Write | Preview at the top left of a Markdown text box, the

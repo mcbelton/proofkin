@@ -7616,7 +7616,8 @@ async function loadState() {
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
-    typeof loadDevelop === "function" ? loadDevelop() : null]);
+    typeof loadDevelop === "function" ? loadDevelop() : null,
+    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null]);
 }
 
 let events = null;
