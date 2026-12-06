@@ -58,9 +58,76 @@ pub struct CheckResult {
     pub output: String,
 }
 
+/// Why a failed check doesn't count against the change.
+const FAILS_WITHOUT_CHANGE: &str = "it fails on this worker without the change too";
+/// Who decides instead, when the check didn't block its step.
+const CI_DECIDES: &str = ", so the pull request's CI decides";
+
 impl CheckResult {
     pub(crate) fn blocks(&self, defer_to_ci: bool) -> bool {
         !(self.passed || defer_to_ci && self.fails_without_change)
+    }
+
+    /// A failed check that fails without the change too: a warning, not a failure the change
+    /// caused.
+    pub fn fails_anyway(&self) -> bool {
+        !self.passed && self.fails_without_change
+    }
+
+    /// ✅ passed, ⚠️ failed without the change too, ❌ failed because of the change.
+    pub fn mark(&self) -> &'static str {
+        if self.passed {
+            "✅"
+        } else if self.fails_without_change {
+            "⚠️"
+        } else {
+            "❌"
+        }
+    }
+
+    /// [`CheckResult::mark`] for one-line lists: ✓, ⚠ or ✗.
+    pub fn short_mark(&self) -> &'static str {
+        if self.passed {
+            "✓"
+        } else if self.fails_without_change {
+            "⚠"
+        } else {
+            "✗"
+        }
+    }
+
+    /// "exit 1 in 1230.3s".
+    pub fn outcome(&self) -> String {
+        format!(
+            "{} in {:.1}s",
+            self.exit_code
+                .map(|code| format!("exit {code}"))
+                .unwrap_or_else(|| "no exit code".into()),
+            self.millis as f64 / 1000.0
+        )
+    }
+
+    /// Why a check shows as a warning: it fails without the change too, and when it didn't
+    /// block its step (`deferred`), the pull request's CI decides. None for other checks.
+    pub fn warning(&self, deferred: bool) -> Option<String> {
+        let ci = if deferred { CI_DECIDES } else { "" };
+        self.fails_anyway()
+            .then(|| format!("{FAILS_WITHOUT_CHANGE}{ci}"))
+    }
+
+    /// "⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker without the change too, so
+    /// the pull request's CI decides": the check as the Proof, the run report and the step's
+    /// result show it.
+    pub fn line(&self, deferred: bool) -> String {
+        format!(
+            "{} `{}`: {}{}",
+            self.mark(),
+            self.name.replace('`', "'"),
+            self.outcome(),
+            self.warning(deferred)
+                .map(|why| format!("; {why}"))
+                .unwrap_or_default()
+        )
     }
 
     /// A check the machine couldn't finish, not a check that found a problem in the work.
@@ -420,6 +487,12 @@ impl Evidence {
 
     /// Markdown summary appended to a task's output.
     pub fn summary(&self) -> String {
+        self.summary_deferring(false)
+    }
+
+    /// [`Evidence::summary`], for a task whose checks that fail without the change too
+    /// leave the decision to its pull request's CI (`defer_to_ci`).
+    pub fn summary_deferring(&self, defer_to_ci: bool) -> String {
         let mut text = String::new();
         if !self.checks.is_empty() {
             text += &format!(
@@ -430,14 +503,23 @@ impl Evidence {
             );
             for c in &self.checks {
                 text += &format!(
-                    "- {} `{}`: {} ({}, {:.1}s)\n",
-                    if c.passed { "✅" } else { "❌" },
+                    "- {} `{}`: {} ({}, {:.1}s){}\n",
+                    c.mark(),
                     c.name,
-                    if c.passed { "passed" } else { "FAILED" },
+                    if c.passed {
+                        "passed"
+                    } else if c.fails_without_change {
+                        "failed"
+                    } else {
+                        "FAILED"
+                    },
                     c.exit_code
                         .map(|code| format!("exit {code}"))
                         .unwrap_or_else(|| "no exit code".into()),
-                    c.millis as f64 / 1000.0
+                    c.millis as f64 / 1000.0,
+                    c.warning(defer_to_ci)
+                        .map(|why| format!("; {why}"))
+                        .unwrap_or_default()
                 );
             }
         }

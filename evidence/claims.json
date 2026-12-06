@@ -4446,6 +4446,17 @@
       "claim": "docs/troubleshooting.md, linked from its contents and from the README, says how to set up a Windows worker for faster builds: a Microsoft Defender exclusion for the worktrees, repositories and caches folders (Add-MpPreference -ExclusionPath); sccache through RUSTC_WRAPPER, shared by the machine's worktrees, checked with sccache --show-stats; the rust-lld linker for the MSVC toolchain, set as the linker rather than through RUSTFLAGS, which would replace the repository's own flags; and how to time a folder's check cold and warm, for Proofkin's repository its claims check (python scripts/evidence.py --no-gates) (issue #1052).",
       "tests": [
         "build_profiles::the_troubleshooting_guide_sets_up_a_faster_windows_worker_and_says_how_to_measure"
+              ]
+            },
+            {
+      "id": "CHECK-FAILS-ANYWAY-1",
+      "area": "evidence",
+      "claim": "A worker check that failed but also fails on the worker without the change shows as ⚠️ with its reason wherever a step's checks are shown: the pull request's Proof ('⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker without the change too, so the pull request's CI decides'), the run report (report.md and proofkin runs show), the step's result on the plan card, in the same words; a check that passed keeps ✅ and a failure caused by the change keeps ❌, and a step that such a check blocked says it fails without the change too without saying CI decides. Once the pull request step sees the pull request merged, its result (in the run's record) says which of the merged head's CI checks decided for those checks and whether they passed or failed (issue #1060).",
+      "tests": [
+        "lib::github::the_proof_warns_about_a_check_that_fails_without_the_change_and_says_ci_decides",
+        "lib::runs::the_run_report_and_the_card_warn_about_a_check_that_fails_without_the_change_alike",
+        "lib::pulls::a_merged_pull_request_says_which_ci_checks_decided_for_checks_that_fail_anyway",
+        "pull_updates::a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it"
       ]
     }
   ]

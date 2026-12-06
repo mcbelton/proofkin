@@ -374,6 +374,56 @@ fn own_status(name: &str) -> bool {
     name.eq_ignore_ascii_case(STATUS_CONTEXT)
 }
 
+/// What a pull request step says once its pull request merged, when its work's checks
+/// `deferred` failed on the worker without the change too: which of the merged head's CI
+/// checks decided instead (the required ones, or all when none are), and their verdict.
+pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> String {
+    let clean = |text: &str| text.replace(char::is_control, " ").replace('`', "'");
+    let names = deferred
+        .iter()
+        .map(|name| format!("`{}`", clean(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let any_required = pull.checks.iter().any(|check| check.required);
+    let deciding = pull
+        .checks
+        .iter()
+        .filter(|check| !own_status(&check.name) && (check.required || !any_required))
+        .map(|check| {
+            format!(
+                "`{}`{}: {}",
+                clean(check.name.trim()),
+                if check.required { " (required)" } else { "" },
+                clean(check.result.trim())
+            )
+        })
+        .collect::<Vec<_>>();
+    let verdict = match checks_verdict(&pull.checks) {
+        ChecksVerdict::Passed => "passed",
+        ChecksVerdict::Failed(_) => "failed",
+        ChecksVerdict::Pending => "hadn't finished",
+        ChecksVerdict::NotStarted => "didn't run",
+    };
+    let short: String = pull.head.chars().take(12).collect();
+    let (checks, fail) = if deferred.len() == 1 {
+        ("check", "fails")
+    } else {
+        ("checks", "fail")
+    };
+    let decided = if deciding.is_empty() {
+        format!("GitHub reported no CI check on its merged head `{short}`")
+    } else {
+        format!(
+            "it {verdict} on its merged head `{short}`: {}",
+            deciding.join(", ")
+        )
+    };
+    format!(
+        "The worker's {checks} {names} {fail} on the worker without the change too, so the pull \
+         request's CI decided: {decided}."
+    )
+}
+
 /// Whether a check's result (see [`PullRequestCheck::result`]) means it hasn't finished.
 fn check_pending(result: &str) -> bool {
     matches!(
@@ -505,7 +555,7 @@ pub trait PullRequests: Send + Sync {
     /// State and mergeability of pull request `number` of folder `share`'s repository.
     async fn status(&self, share: &str, number: u64) -> Result<Status>;
 
-    /// Confirms the merged pull request's head and reads its passing checks, if any.
+    /// Confirms the merged pull request's head and reads its checks, passing or not.
     async fn merged_evidence(
         &self,
         _share: &str,
@@ -956,7 +1006,9 @@ impl PullRequests for ProfilePulls {
     ) -> Result<Option<MergedPullRequest>> {
         let (repo, creds) = self.linked(share)?;
         let api = crate::tracker::GhApi::new(creds);
-        ci::merged_evidence(&api, &repo.slug, number, branch).await
+        ci::merged_checks(&api, &repo.slug, number, branch)
+            .await
+            .map(Some)
     }
 
     async fn review_threads(
@@ -1392,6 +1444,44 @@ mod tests {
         assert!(!merged(&[]).has_passing_checks());
         assert!(!merged(&own).has_passing_checks());
         assert!(merged(&passed).has_passing_checks());
+    }
+
+    #[test]
+    fn a_merged_pull_request_says_which_ci_checks_decided_for_checks_that_fail_anyway() {
+        let check = |name: &str, required: bool, result: &str| PullRequestCheck {
+            name: name.into(),
+            required,
+            result: result.into(),
+        };
+        let pull = |checks| MergedPullRequest {
+            number: 7,
+            head: "0123456789abcdef".into(),
+            checks,
+        };
+        let passed = pull(vec![
+            check("build", true, "SUCCESS"),
+            check("lint", false, "FAILURE"),
+            check("proofkin", true, "SUCCESS"),
+        ]);
+        assert_eq!(
+            ci_decided(&["claims".into()], &passed),
+            "The worker's check `claims` fails on the worker without the change too, so the \
+             pull request's CI decided: it passed on its merged head `0123456789ab`: `build` \
+             (required): SUCCESS."
+        );
+        let failed = pull(vec![
+            check("test", false, "FAILURE"),
+            check("docs", false, "SUCCESS"),
+        ]);
+        assert_eq!(
+            ci_decided(&["claims".into(), "te`st".into()], &failed),
+            "The worker's checks `claims`, `te'st` fail on the worker without the change too, \
+             so the pull request's CI decided: it failed on its merged head `0123456789ab`: \
+             `test`: FAILURE, `docs`: SUCCESS."
+        );
+        let none = ci_decided(&["claims".into()], &pull(Vec::new()));
+        let decided = "CI decided: GitHub reported no CI check on its merged head `0123456789ab`.";
+        assert!(none.ends_with(decided), "{none}");
     }
 
     #[test]
