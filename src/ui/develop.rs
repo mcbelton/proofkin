@@ -15,12 +15,24 @@
 //! peer gets the results only (its tools have a bearer of its own; this agent opens none), and
 //! signs the turn's answer as it does a task's. Both agents' audits name the session.
 //!
-//! The change tools (file an issue, run a plan, cancel a task) ask the owner first: the call
-//! ends the turn with a request the owner approves or rejects (`POST
+//! The change tools (file an issue, run a plan now or once an issue or pull request closes,
+//! cancel a task, resume a run, cancel an automatic resume, review a pull request) ask the
+//! owner first: the call ends the turn with a request the owner approves or rejects (`POST
 //! /api/develop/approvals/{id}`), and the outcome is the lead's next turn. A session may let
-//! the lead act on its own instead. Each change is in the activity and the audit, naming the
-//! session. The lead's turns are limited a day, in time and in tool calls (see
-//! [`Settings`]).
+//! the lead act on its own instead. The release tools (see [`release`]: the notes since the
+//! last release, the version bump's plan, publishing the release, upgrading peers with the
+//! batch's live checks) always ask first, even then. Each change is in the activity and the
+//! audit, naming the session. The lead's turns are limited a day, in time and in tool calls
+//! (see [`Settings`]). A review never approves a pull request, and no tool merges one.
+//!
+//! A session follows through on what it made (see [`follow`]): what happens to its plans,
+//! their pull requests and its issues gives its lead a turn of its own. Plans waiting for an
+//! issue or a pull request, and a release's live checks waiting for its peers to upgrade, are
+//! kept and started by [`after`].
+
+pub(super) mod after;
+pub(super) mod follow;
+mod release;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -36,7 +48,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OnceCell};
 use tokio::task::AbortHandle;
@@ -45,7 +57,7 @@ use super::{ApiError, AppState, Shared, TaskView, bad_request, internal, now_ms}
 use crate::agent::{Delivered, LeadCall, PeerGone, PeerInfo};
 use crate::audit::{AuditEntry, AuditLog};
 use crate::develop::{
-    self, Approval, Decision, Ended, Message, Mode, NewSession, Session, Sessions, Settings,
+    self, Approval, Decision, Ended, Message, Mode, NewSession, Role, Session, Sessions, Settings,
     ToolCall,
 };
 use crate::llm::{
@@ -60,8 +72,9 @@ use crate::worktree::Worktree;
 
 /// The name a turn's model knows the lead tools by.
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
-/// The lead tools: those that read, then those that plan, then those that change.
-const TOOLS: [&str; 11] = [
+/// The lead tools: those that read, then those that plan, then those that change, then the
+/// release tools.
+const TOOLS: [&str; 19] = [
     "state",
     "board_items",
     "read_issue",
@@ -72,11 +85,31 @@ const TOOLS: [&str; 11] = [
     "draft_plan",
     "file_issue",
     "run_plan",
+    "run_plan_after",
     "cancel_task",
+    "resume_run",
+    "cancel_retry",
+    "review_pull_request",
+    "release_notes",
+    "release_bump",
+    "release_publish",
+    "upgrade_peers",
 ];
 /// The lead tools that change something: they ask the owner first, unless the session lets
-/// the lead act on its own.
-const CHANGE_TOOLS: [&str; 3] = ["file_issue", "run_plan", "cancel_task"];
+/// the lead act on its own (the release tools ask first even then).
+const CHANGE_TOOLS: [&str; 11] = [
+    "file_issue",
+    "run_plan",
+    "run_plan_after",
+    "cancel_task",
+    "resume_run",
+    "cancel_retry",
+    "review_pull_request",
+    "release_notes",
+    "release_bump",
+    "release_publish",
+    "upgrade_peers",
+];
 /// How tasks and plans the lead started say who asked for them.
 pub(super) const VIA: &str = "Develop";
 const MAX_TITLE_CHARS: usize = 256;
@@ -110,6 +143,12 @@ pub(super) struct Leads {
     /// How long a turn may run, instead of [`Settings::turn_minutes`] (tests set a short
     /// one).
     turn_limit: OnceLock<Duration>,
+    /// What the sessions follow through on, and when their leads wake.
+    follow: follow::Follow,
+    /// How the plans waiting for an issue or pull request are checked.
+    after: after::After,
+    /// The releases the lead's `release_publish` is publishing.
+    release: release::Releases,
 }
 
 struct Turn {
@@ -141,8 +180,10 @@ struct ToolSession {
 }
 
 /// The session a change was made for, as the activity and the audit name it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Origin {
+    /// The session's id: it follows through on what the change makes.
+    session: String,
     title: String,
     folder: String,
     provider: Provider,
@@ -152,6 +193,7 @@ struct Origin {
 impl Origin {
     fn of(session: &Session) -> Self {
         Self {
+            session: session.id.clone(),
             title: session.title.clone(),
             folder: session.folder.clone(),
             provider: session.provider,
@@ -395,6 +437,7 @@ fn view(s: &Shared, session: &Session) -> Value {
     view["turn"] = s.develop.turn_view(&session.id).unwrap_or(Value::Null);
     view["usage"] = json!(session.usage());
     view["waiting"] = json!(session.waiting());
+    view["follow"] = follow::view(session);
     view
 }
 
@@ -517,6 +560,7 @@ pub(super) async fn delete(
     {
         return Err(not_found());
     }
+    follow::forget(&s, &id);
     s.send(json!({ "type": "develop", "session": id, "deleted": true }));
     Ok(Json(json!({ "deleted": id })))
 }
@@ -556,6 +600,7 @@ pub(super) async fn cancel(
         .map_err(internal)?
         .map_or(session, |(session, ())| session);
     s.send(json!({ "type": "develop", "session": id }));
+    follow::after_turn(&s, &id);
     Ok(Json(view(&s, &session)))
 }
 
@@ -705,6 +750,7 @@ pub(super) async fn decide(s: &AppState, id: &str, answer: Answer) -> Result<Val
         Err((_, Json(error))) => {
             reply["session"] = view(s, &session);
             reply["next_turn"] = error["error"].clone();
+            follow::after_turn(s, &session.id);
         }
     }
     Ok(reply)
@@ -798,9 +844,9 @@ pub(super) async fn send(
     Ok(Json(view(&s, &session)))
 }
 
-/// Starts session `id`'s next turn: for the owner's message `text`, or (with none) for their
-/// answer to the lead's request, the session's last message. It counts in the lead's turns
-/// today.
+/// Starts session `id`'s next turn: for the owner's message `text`, or (with none) for the
+/// session's last message, their answer to the lead's request or what happened to what the
+/// session made (see [`follow`]). It counts in the lead's turns today.
 fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiError> {
     let session = find(s, id)?;
     if text.is_some() && session.waiting().is_some() {
@@ -864,7 +910,13 @@ fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiEr
             }
             Err(e) => return Err(refused(format!("{e:#}"))),
         },
-        None if session.messages.last().is_some_and(|m| m.answers.is_some()) => session,
+        None if session
+            .messages
+            .last()
+            .is_some_and(|m| m.answers.is_some() || m.role == Role::Event) =>
+        {
+            session
+        }
         None => {
             return Err(refused(format!(
                 "this session keeps at most {} messages, so the lead can't answer: start a \
@@ -1226,7 +1278,7 @@ async fn checkout_base(
 /// Saves turn `turn`'s answer (or its request for approval, or why it gave none) in session
 /// `session`, unless it was cancelled.
 fn finish(
-    s: &Shared,
+    s: &AppState,
     session: &str,
     turn: &str,
     end: TurnEnd,
@@ -1281,6 +1333,7 @@ fn finish(
     }
     s.develop.forget(session, turn);
     s.send(json!({ "type": "develop", "session": session }));
+    follow::after_turn(s, session);
 }
 
 /// Opens turn `turn`'s lead tools: the MCP server its model gets, with a bearer of its own,
@@ -1464,8 +1517,10 @@ fn tools_list() -> Vec<Value> {
     vec![
         json!({
             "name": "state",
-            "description": "The agents online with their free slots, and the latest plans and \
-                            tasks with their status and live progress.",
+            "description": "The agents online with their free slots, the latest plans and \
+                            tasks with their status and live progress, the automatic resumes \
+                            coming (each stopped run's, with when it is due) and the plans \
+                            kept with run_plan_after.",
             "inputSchema": none,
         }),
         json!({
@@ -1579,6 +1634,38 @@ fn tools_list() -> Vec<Value> {
             },
         }),
         json!({
+            "name": "run_plan_after",
+            "description": "Keep a plan (checked first, as run_plan does) that starts once an \
+                            issue closes as completed or a pull request merges; give issue or \
+                            pull_request. The agent keeps it across restarts and Tasks shows it \
+                            waiting. If the issue closes otherwise or the pull request closes \
+                            unmerged, it doesn't start and you hear so. One closed already as \
+                            completed or merged starts at once. It is a change: unless this \
+                            session lets you act on your own, it asks the owner first and ends \
+                            your turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan": text("The plan text."),
+                    "issue": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The issue whose closing as completed starts it.",
+                    },
+                    "pull_request": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The pull request whose merge starts it.",
+                    },
+                    "repo": text(
+                        "Its repository as owner/name; leave it out for the tracker's (an \
+                         issue) or this session's folder's (a pull request).",
+                    ),
+                },
+                "required": ["plan"],
+            },
+        }),
+        json!({
             "name": "cancel_task",
             "description": "Cancel a running task or plan (its id, as state shows it). It is a \
                             change: unless this session lets you act on your own, it asks the \
@@ -1595,7 +1682,114 @@ fn tools_list() -> Vec<Value> {
                 "required": ["task_id"],
             },
         }),
+        json!({
+            "name": "resume_run",
+            "description": "Resume a plan run that stopped, as Resume… does: a new run of its \
+                            plan that keeps the steps that finished and runs the others. Each \
+                            failed step runs again where the plan put it, unless steps says \
+                            otherwise: again on another peer or folder (on), or send_back its \
+                            work to the steps that made it, with the note. A step with an open \
+                            pull request continues it. It is a change: unless this session lets \
+                            you act on your own, it asks the owner first and ends your turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run": text("The stopped run's id (state and get_run show it)."),
+                    "steps": {
+                        "type": "object",
+                        "description": "How failed steps go on, by step name.",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "how": { "type": "string", "enum": ["again", "send_back"] },
+                                "on": text(
+                                    "For again: @peer:folder, @peer, #squad:folder or \
+                                     #squad; a peer that shares the folder.",
+                                ),
+                            },
+                            "required": ["how"],
+                        },
+                    },
+                    "note": text("For send_back: what the steps that redo the work are told."),
+                },
+                "required": ["run"],
+            },
+        }),
+        json!({
+            "name": "cancel_retry",
+            "description": "Cancel the automatic resume coming for a run that stopped (state \
+                            shows it), once you have replaced it by hand: a resume on another \
+                            peer or a new plan. It is a change: unless this session lets you \
+                            act on your own, it asks the owner first and ends your turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "run": text("The stopped run's id.") },
+                "required": ["run"],
+            },
+        }),
+        json!({
+            "name": "review_pull_request",
+            "description": "Post a review on a pull request through this agent's GitHub \
+                            account: a comment for each finding on its line (a review thread \
+                            each) and a body, as a plain comment or a request for changes. It \
+                            never approves a pull request and never merges one. It is a \
+                            change: unless this session lets you act on your own, it asks the \
+                            owner first and ends your turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The pull request's number.",
+                    },
+                    "repo": text(
+                        "The pull request's repository as owner/name (a linked one); leave it \
+                         out for this session's folder.",
+                    ),
+                    "event": {
+                        "type": "string",
+                        "enum": ["comment", "request_changes"],
+                        "description": "A plain comment (the default) or a request for \
+                                        changes.",
+                    },
+                    "body": text(
+                        "The review's text: what you checked, and the findings in short.",
+                    ),
+                    "comments": {
+                        "type": "array",
+                        "description": "One per finding, on the line it is about, with a \
+                                        concrete fix.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": text("The file's path in the repository."),
+                                "line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "The line in the diff's new file (or \
+                                                    old, with side LEFT).",
+                                },
+                                "start_line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "The first line, for a comment on \
+                                                    several lines.",
+                                },
+                                "side": { "type": "string", "enum": ["RIGHT", "LEFT"] },
+                                "body": text("The finding and its fix."),
+                            },
+                            "required": ["path", "line", "body"],
+                        },
+                    },
+                },
+                "required": ["number", "body"],
+            },
+        }),
     ]
+    .into_iter()
+    .chain(release::tools())
+    .collect()
 }
 
 fn tool_result(text: String, error: bool) -> Value {
@@ -1681,8 +1875,15 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("draft_plan", _) => "Drafting a plan".to_owned(),
         ("file_issue", _) => "Filing an issue".to_owned(),
         ("run_plan", _) => "Running a plan".to_owned(),
+        ("run_plan_after", _) => "Keeping a plan to run later".to_owned(),
         ("cancel_task", _) => "Cancelling a task".to_owned(),
-        _ => format!("Calling {name}"),
+        ("resume_run", _) => "Resuming a run".to_owned(),
+        ("cancel_retry", _) => "Cancelling an automatic resume".to_owned(),
+        ("review_pull_request", Some(n)) => format!("Reviewing pull request #{n}"),
+        (name, _) => match release::doing(name) {
+            Some(doing) => doing.to_owned(),
+            None => format!("Calling {name}"),
+        },
     }
 }
 
@@ -1710,7 +1911,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
             Ok(super::plan_check(s, &plan).await)
         }
         "draft_plan" => draft(s, tools, args).await,
-        "file_issue" | "run_plan" | "cancel_task" => {
+        name if CHANGE_TOOLS.contains(&name) => {
             let change = Change::parse(name, args)?;
             change_or_ask(s, tools, change, args).await
         }
@@ -1756,7 +1957,124 @@ fn text_arg(args: &Value, name: &str) -> Result<String> {
 enum Change {
     FileIssue(IssueToFile),
     RunPlan(String),
+    /// A plan kept until an issue or pull request closes (see [`after`]).
+    RunPlanAfter(String, after::Trigger),
     CancelTask(u64),
+    /// A stopped run resumed as Resume… does.
+    ResumeRun {
+        run: String,
+        ask: crate::resume::Ask,
+    },
+    /// A stopped run's automatic resume cancelled.
+    CancelRetry(String),
+    ReviewPullRequest {
+        repo: Option<String>,
+        review: Review,
+    },
+    /// A release tool's change: it always asks the owner first.
+    Release(release::Release),
+}
+
+/// The most line comments a review may carry.
+const MAX_REVIEW_COMMENTS: usize = 50;
+/// The most characters of a review's body, and of each of its line comments.
+const MAX_REVIEW_CHARS: usize = 20_000;
+
+/// A review the lead posts on a pull request; it never approves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Review {
+    pub(super) number: u64,
+    /// A request for changes, else a plain comment.
+    pub(super) changes: bool,
+    pub(super) body: String,
+    /// One review thread each.
+    pub(super) comments: Vec<LineComment>,
+}
+
+/// A review's comment on lines of the pull request's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct LineComment {
+    pub(super) path: String,
+    pub(super) line: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) start_line: Option<u64>,
+    /// RIGHT (the new file, the default) or LEFT.
+    pub(super) side: String,
+    pub(super) body: String,
+}
+
+impl Review {
+    fn parse(args: &Value) -> Result<Self> {
+        let number = number_arg(args)?;
+        let changes = match args.get("event").and_then(Value::as_str).map(str::trim) {
+            None | Some("") | Some("comment") => false,
+            Some("request_changes") => true,
+            Some("approve") => bail!(
+                "a lead never approves (nor merges) a pull request: post a comment or \
+                 request_changes, and leave approving to the owner"
+            ),
+            Some(other) => bail!("give the event as comment or request_changes, not {other:?}"),
+        };
+        let body = text_arg(args, "body")?;
+        if body.chars().count() > MAX_REVIEW_CHARS {
+            bail!("the body has more than {MAX_REVIEW_CHARS} characters: make it shorter");
+        }
+        let comments = match args.get("comments") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(comments)) => comments
+                .iter()
+                .enumerate()
+                .map(|(i, c)| LineComment::parse(c).with_context(|| format!("comment {}", i + 1)))
+                .collect::<Result<_>>()?,
+            Some(_) => bail!("give the comments as a list"),
+        };
+        if comments.len() > MAX_REVIEW_COMMENTS {
+            bail!("give at most {MAX_REVIEW_COMMENTS} comments: one for each finding");
+        }
+        Ok(Self {
+            number,
+            changes,
+            body,
+            comments,
+        })
+    }
+}
+
+impl LineComment {
+    fn parse(comment: &Value) -> Result<Self> {
+        let path = text_arg(comment, "path")?;
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            bail!("give the path relative to the repository's root, not {path:?}");
+        }
+        let line = comment
+            .get("line")
+            .and_then(number_value)
+            .context("give the line, as a number from 1")?;
+        let start_line = match comment.get("start_line") {
+            None | Some(Value::Null) => None,
+            Some(n) => Some(
+                number_value(n)
+                    .filter(|start| *start < line)
+                    .context("give the start_line as a number below line")?,
+            ),
+        };
+        let side = match comment.get("side").and_then(Value::as_str).map(str::trim) {
+            None | Some("") | Some("RIGHT") => "RIGHT",
+            Some("LEFT") => "LEFT",
+            Some(other) => bail!("give the side as RIGHT or LEFT, not {other:?}"),
+        };
+        let body = text_arg(comment, "body")?;
+        if body.chars().count() > MAX_REVIEW_CHARS {
+            bail!("the comment has more than {MAX_REVIEW_CHARS} characters: make it shorter");
+        }
+        Ok(Self {
+            path,
+            line,
+            start_line,
+            side: side.to_owned(),
+            body,
+        })
+    }
 }
 
 impl Change {
@@ -1812,11 +2130,72 @@ impl Change {
                 Plan::parse(&text).map_err(|e| anyhow!("the plan doesn't parse: {e:#}"))?;
                 Ok(Self::RunPlan(text))
             }
+            "run_plan_after" => {
+                let text = text_arg(args, "plan")?;
+                Plan::parse(&text).map_err(|e| anyhow!("the plan doesn't parse: {e:#}"))?;
+                let given = |name| args.get(name).filter(|v| !v.is_null());
+                let (kind, number) = match (given("issue"), given("pull_request")) {
+                    (Some(n), None) => (after::ItemKind::Issue, n),
+                    (None, Some(n)) => (after::ItemKind::PullRequest, n),
+                    _ => bail!(
+                        "give either issue or pull_request: the one whose closing starts the plan"
+                    ),
+                };
+                let number = number_value(number).context("give its number, as in 12")?;
+                let repo = repo_arg(args)?.map(str::to_owned);
+                Ok(Self::RunPlanAfter(
+                    text,
+                    after::Trigger { kind, repo, number },
+                ))
+            }
             "cancel_task" => args
                 .get("task_id")
                 .and_then(number_value)
                 .map(Self::CancelTask)
                 .context("give the task's id, as in {\"task_id\": 12}"),
+            "resume_run" => {
+                let run = run_arg(args)?;
+                let steps = args
+                    .get("steps")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let note = args
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty());
+                let ask: crate::resume::Ask = serde_json::from_value(
+                    json!({ "steps": steps, "note": note }),
+                )
+                .map_err(|e| {
+                    anyhow!(
+                        "give steps as {{\"step\": {{\"how\": \"again\", \"on\": \
+                                 \"@peer:folder\"}}}} or {{\"step\": {{\"how\": \
+                                 \"send_back\"}}}}: {e}"
+                    )
+                })?;
+                for (step, go_on) in &ask.steps {
+                    if let crate::resume::GoOn::Again { on: Some(on) } = go_on {
+                        crate::resume::parse_on(on).with_context(|| format!("step {step}"))?;
+                    }
+                }
+                if note.is_some_and(|n| n.chars().count() > crate::resume::MAX_NOTE) {
+                    bail!(
+                        "the note has more than {} characters: make it shorter",
+                        crate::resume::MAX_NOTE
+                    );
+                }
+                Ok(Self::ResumeRun { run, ask })
+            }
+            "cancel_retry" => Ok(Self::CancelRetry(run_arg(args)?)),
+            "review_pull_request" => Ok(Self::ReviewPullRequest {
+                repo: repo_arg(args)?.map(str::to_owned),
+                review: Review::parse(args)?,
+            }),
+            name if release::TOOLS.contains(&name) => {
+                release::Release::parse(name, args).map(Self::Release)
+            }
             other => bail!("{other} makes no change"),
         }
     }
@@ -1838,39 +2217,100 @@ impl Change {
                     .unwrap_or_default();
                 format!("file {kind} issue \"{}\"{parent}", issue.title)
             }
-            Self::RunPlan(text) => {
-                let plan = Plan::parse(text).ok();
-                let steps = plan.as_ref().map_or(0, |p| p.steps.len());
-                let about = plan
-                    .and_then(|p| p.about)
-                    .and_then(|a| a.lines().next().map(|l| l.trim().to_owned()))
-                    .filter(|a| !a.is_empty())
-                    .map(|a| format!(" ({a})"))
-                    .unwrap_or_default();
-                format!(
-                    "run a plan of {steps} step{}{about}",
-                    if steps == 1 { "" } else { "s" }
-                )
+            Self::RunPlan(text) => plan_summary(text),
+            Self::RunPlanAfter(text, trigger) => {
+                format!("{} once {}", plan_summary(text), trigger.describe())
             }
             Self::CancelTask(id) => format!("cancel task {id}"),
+            Self::ResumeRun { run, ask } => {
+                let mut how: Vec<String> = ask
+                    .steps
+                    .iter()
+                    .map(|(step, go_on)| match go_on {
+                        crate::resume::GoOn::Again { on: Some(on) } => {
+                            format!("step {step} again on {on}")
+                        }
+                        crate::resume::GoOn::Again { on: None } => format!("step {step} again"),
+                        crate::resume::GoOn::SendBack => {
+                            format!("step {step} sending its work back")
+                        }
+                    })
+                    .collect();
+                if ask.note.is_some() {
+                    how.push("with a note".to_owned());
+                }
+                if how.is_empty() {
+                    format!("resume run {run}")
+                } else {
+                    format!("resume run {run} ({})", how.join(", "))
+                }
+            }
+            Self::CancelRetry(run) => format!("cancel the automatic resume of run {run}"),
+            Self::ReviewPullRequest { repo, review } => {
+                let what = if review.changes {
+                    "a review requesting changes"
+                } else {
+                    "a review comment"
+                };
+                let n = review.comments.len();
+                format!(
+                    "post {what} on pull request {}#{} with {n} line comment{}",
+                    repo.as_deref().unwrap_or(""),
+                    review.number,
+                    if n == 1 { "" } else { "s" }
+                )
+            }
+            Self::Release(release) => release.summary(),
         }
     }
 }
 
+/// A plan, in plain words after "I'd like to".
+fn plan_summary(text: &str) -> String {
+    let plan = Plan::parse(text).ok();
+    let steps = plan.as_ref().map_or(0, |p| p.steps.len());
+    let about = plan
+        .and_then(|p| p.about)
+        .and_then(|a| a.lines().next().map(|l| l.trim().to_owned()))
+        .filter(|a| !a.is_empty())
+        .map(|a| format!(" ({a})"))
+        .unwrap_or_default();
+    format!(
+        "run a plan of {steps} step{}{about}",
+        if steps == 1 { "" } else { "s" }
+    )
+}
+
+/// The `run` argument: a run's id.
+fn run_arg(args: &Value) -> Result<String> {
+    let run = text_arg(args, "run")?;
+    crate::profile::validate_name(&run).map_err(|_| anyhow!("there is no run {run:?}"))?;
+    Ok(run)
+}
+
 /// A change tool's call: a plan is checked first (refused with its errors). Then it is made
-/// at once when the session lets the lead act on its own; else the owner is asked, which
-/// ends the turn.
+/// at once when the session lets the lead act on its own (never a release tool's: those
+/// always ask); else the owner is asked, which ends the turn.
 async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
     change: Change,
     args: &Value,
 ) -> Result<Value> {
-    if let Change::RunPlan(text) = &change {
+    let plan = match &change {
+        Change::RunPlan(text) | Change::RunPlanAfter(text, _) => Some(text.as_str()),
+        Change::Release(release) => release.plan(),
+        _ => None,
+    };
+    if let Some(text) = plan {
         s.agent.settle_peers().await;
         refuse_errors(&super::plan_check(s, text).await)?;
     }
-    if tools.mode == Mode::OnItsOwn {
+    if let Change::Release(release) = &change {
+        release.check(s)?;
+    }
+    let releases = matches!(change, Change::Release(_));
+    if tools.mode == Mode::OnItsOwn && !releases {
         let done = carry_out(s, &tools.origin, &change, args).await?;
         return Ok(json!({ "done": done.text, "result": done.result }));
     }
@@ -1892,9 +2332,14 @@ async fn change_or_ask(
         outcome: None,
         decided_ms: None,
     });
+    let always = if releases && tools.mode == Mode::OnItsOwn {
+        " A release tool always asks first, even when you act on your own."
+    } else {
+        ""
+    };
     Ok(Value::String(format!(
-        "The owner is asked to approve this: {summary}. Your turn ends now; their answer will \
-         be your next message."
+        "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
+         answer will be your next message."
     )))
 }
 
@@ -1902,7 +2347,12 @@ fn tool_of(change: &Change) -> &'static str {
     match change {
         Change::FileIssue(_) => "file_issue",
         Change::RunPlan(_) => "run_plan",
+        Change::RunPlanAfter(..) => "run_plan_after",
         Change::CancelTask(_) => "cancel_task",
+        Change::ResumeRun { .. } => "resume_run",
+        Change::CancelRetry(_) => "cancel_retry",
+        Change::ReviewPullRequest { .. } => "review_pull_request",
+        Change::Release(release) => release.tool(),
     }
 }
 
@@ -1925,7 +2375,7 @@ fn refuse_errors(checked: &Value) -> Result<()> {
         })
         .collect();
     bail!(
-        "the plan has errors; fix them and call run_plan again:\n{}",
+        "the plan has errors; fix them and call the tool again:\n{}",
         errors.join("\n")
     )
 }
@@ -1949,6 +2399,9 @@ async fn carry_out(
         Change::FileIssue(issue) => {
             let profile = s.profile_now();
             let filed = s.develop.github().file_issue(&profile, issue).await;
+            if let Ok(filed) = &filed {
+                follow::follow_issue(s, &origin.session, &filed.repo, filed.number);
+            }
             let outcome = filed.map(|filed| {
                 let mut text = format!("filed #{} \"{}\"", filed.number, filed.title);
                 if !filed.problems.is_empty() {
@@ -1963,7 +2416,7 @@ async fn carry_out(
         }
         Change::RunPlan(text) => {
             s.agent.settle_peers().await;
-            match super::start_plan(s, text.clone(), Some(VIA)) {
+            match super::start_plan_for(s, text.clone(), Some(VIA), Some(&origin.session)) {
                 Ok(started) => {
                     let done = Done {
                         text: format!("ran plan {}", started.plan),
@@ -1989,9 +2442,79 @@ async fn carry_out(
             };
             (Some(*id), outcome)
         }
+        Change::RunPlanAfter(text, trigger) => match after::keep(s, origin, text, trigger).await {
+            Ok((plan, done)) => (plan, Ok(done)),
+            Err(e) => (None, Err(e)),
+        },
+        Change::ResumeRun { run, ask } => {
+            let resumed =
+                super::resume_run(State(s.clone()), Path(run.clone()), Json(ask.clone())).await;
+            match resumed {
+                Ok(Json(started)) => {
+                    let plan = started["plan"].as_u64().unwrap_or_default();
+                    let new_run = started["run"].as_str().unwrap_or_default().to_owned();
+                    follow::follow_run(s, &origin.session, plan, &new_run);
+                    let done = Done {
+                        text: format!("resumed run {run} as plan {plan} (run {new_run})"),
+                        result: started,
+                    };
+                    (Some(plan), Ok(done))
+                }
+                Err((_, Json(body))) => {
+                    let error = body["error"].as_str().unwrap_or("resuming the run failed");
+                    (None, Err(anyhow!("{error}")))
+                }
+            }
+        }
+        Change::CancelRetry(run) => (None, cancel_retry(s, run)),
+        Change::ReviewPullRequest { repo, review } => {
+            let profile = s.profile_now();
+            let posted = s
+                .develop
+                .github()
+                .review_pull_request(&profile, &origin.folder, repo.as_deref(), review)
+                .await;
+            let outcome = posted.map(|posted| {
+                let what = if posted.changes {
+                    "requested changes on"
+                } else {
+                    "commented on"
+                };
+                let n = review.comments.len();
+                Done {
+                    text: format!(
+                        "{what} pull request {}#{} with {n} line comment{}",
+                        posted.repo,
+                        review.number,
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    result: json!(posted),
+                }
+            });
+            (None, outcome)
+        }
+        Change::Release(release) => release::carry_out(s, origin, release, arguments).await,
     };
     record(s, origin, change, arguments, task_id, &outcome);
     outcome
+}
+
+/// Cancels the automatic resume coming for run `run` (see [`crate::resume::automatic`]).
+fn cancel_retry(s: &Shared, run: &str) -> Result<Done> {
+    let profile = s.profile_now();
+    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), run) {
+        bail!("{why}: cancel the plan that resumes it instead");
+    }
+    if !crate::resume::automatic::pending(&profile, run) {
+        bail!("run {run} has no automatic resume coming");
+    }
+    crate::resume::automatic::clear(&profile, run)
+        .with_context(|| format!("couldn't cancel the automatic resume of run {run}"))?;
+    s.runs_changed();
+    Ok(Done {
+        text: format!("cancelled the automatic resume of run {run}"),
+        result: json!({ "cancelled_retry": run }),
+    })
 }
 
 /// Records a change in the activity feed and in the agent's audit, naming the session.
@@ -2053,9 +2576,12 @@ fn repo_arg(args: &Value) -> Result<Option<&str>> {
     }
 }
 
-/// The `state` tool: the agents online with their free slots, and the latest plans and
-/// tasks with their status and live progress.
+/// The `state` tool: the agents online with their free slots, the latest plans and tasks
+/// with their status and live progress, the automatic resumes coming and the plans waiting
+/// to start.
 fn state(s: &Shared) -> Value {
+    let (_, automatic_resumes) = s.run_lists(&s.profile_now());
+    let waiting_plans = after::summaries(s);
     let peers: Vec<Value> = s
         .agent
         .peers()
@@ -2108,6 +2634,8 @@ fn state(s: &Shared) -> Value {
         "peers": peers,
         "plans": plans,
         "tasks": alone,
+        "automatic_resumes": automatic_resumes,
+        "waiting_plans": waiting_plans,
     })
 }
 
@@ -2172,6 +2700,63 @@ pub(super) trait LeadGithub: Send + Sync {
     ) -> Result<Value>;
     /// Files `issue` in the tracker's repository (see [`crate::tracker::Tracker::file_issue`]).
     async fn file_issue(&self, profile: &Profile, issue: &IssueToFile) -> Result<Filed>;
+    /// Posts `review` on its pull request of `repo`, a linked repository (none: `folder`'s),
+    /// through the profile's GitHub account. It never approves.
+    async fn review_pull_request(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        repo: Option<&str>,
+        review: &Review,
+    ) -> Result<Posted>;
+    /// Whether issue or pull request `number` of `repo` is open or how it closed, with its
+    /// repository. An issue's `repo` defaults to the tracker's; a pull request's must be a
+    /// linked repository (none: `folder`'s).
+    async fn item_state(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        kind: after::ItemKind,
+        repo: Option<&str>,
+        number: u64,
+    ) -> Result<(String, after::ItemState)>;
+    /// GitHub's APIs as releases of `repo` (none: the tracker's) are read and published, with
+    /// the repository's `owner/name` (see [`crate::release_notes::signed_in`]).
+    fn releases(
+        &self,
+        profile: &Profile,
+        repo: Option<&str>,
+    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)>;
+}
+
+/// A review posted.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Posted {
+    pub(super) repo: String,
+    pub(super) url: String,
+    /// Whether it requests changes (GitHub lets no one request changes on their own pull
+    /// request: such a review is posted as a comment).
+    pub(super) changes: bool,
+}
+
+/// Linked repository `repo` (none: `folder`'s), with the profile's GitHub account.
+fn linked_repo(
+    profile: &Profile,
+    folder: &str,
+    repo: Option<&str>,
+) -> Result<(crate::github::Repo, crate::github::GithubCredentials)> {
+    let creds = profile.github()?;
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+    let repo = match repo {
+        Some(slug) => repos
+            .repos
+            .iter()
+            .find(|r| r.slug.eq_ignore_ascii_case(slug))
+            .with_context(|| format!("{slug} isn't a repository this agent links"))?,
+        None => repos.get(folder)?,
+    }
+    .clone();
+    Ok((repo, creds))
 }
 
 /// [`LeadGithub`] with the profile's tracker, linked repositories and GitHub account.
@@ -2184,6 +2769,15 @@ const PULL_REQUEST: &str = "query LeadPullRequest($owner: String!, $name: String
 
 #[async_trait]
 impl LeadGithub for LiveGithub {
+    fn releases(
+        &self,
+        profile: &Profile,
+        repo: Option<&str>,
+    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
+        let (api, slug) = crate::release_notes::signed_in(profile, repo)?;
+        Ok((Arc::new(api), slug))
+    }
+
     async fn file_issue(&self, profile: &Profile, issue: &IssueToFile) -> Result<Filed> {
         crate::tracker::open_for(profile, issue.kind)
             .await?
@@ -2235,17 +2829,7 @@ impl LeadGithub for LiveGithub {
     ) -> Result<Value> {
         use crate::tracker::Api as _;
 
-        let creds = profile.github()?;
-        let repos = crate::github::RepoStore::load(&profile.repos_path())?;
-        let repo = match repo {
-            Some(slug) => repos
-                .repos
-                .iter()
-                .find(|r| r.slug.eq_ignore_ascii_case(slug))
-                .with_context(|| format!("{slug} isn't a repository this agent links"))?,
-            None => repos.get(folder)?,
-        }
-        .clone();
+        let (repo, creds) = linked_repo(profile, folder, repo)?;
         let (owner, name) = repo.slug.split_once('/').unwrap_or_default();
         let api = crate::tracker::GhApi::new(creds.clone());
         let data = crate::pulls::reviews::confirmed(
@@ -2310,6 +2894,120 @@ impl LeadGithub for LiveGithub {
             "notes": notes,
         }))
     }
+
+    async fn review_pull_request(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        repo: Option<&str>,
+        review: &Review,
+    ) -> Result<Posted> {
+        let (repo, creds) = linked_repo(profile, folder, repo)?;
+        let api = crate::tracker::GhApi::new(creds);
+        let endpoint = format!("repos/{}/pulls/{}/reviews", repo.slug, review.number);
+        let comments: Vec<Value> = review
+            .comments
+            .iter()
+            .map(|c| {
+                let mut comment = json!({
+                    "path": c.path,
+                    "line": c.line,
+                    "side": c.side,
+                    "body": c.body,
+                });
+                if let Some(start) = c.start_line {
+                    comment["start_line"] = json!(start);
+                    comment["start_side"] = json!(c.side);
+                }
+                comment
+            })
+            .collect();
+        let body =
+            |event: &str, text: &str| json!({ "event": event, "body": text, "comments": comments });
+        let event = if review.changes {
+            "REQUEST_CHANGES"
+        } else {
+            "COMMENT"
+        };
+        let (posted, changes) = match api
+            .rest("POST", &endpoint, Some(&body(event, &review.body)))
+            .await
+        {
+            Ok(posted) => (posted, review.changes),
+            // GitHub lets no one request changes on their own pull request, as on the ones
+            // this agent's plans open.
+            Err(e) if review.changes && format!("{e:#}").contains("own pull request") => {
+                let text = format!("**Changes requested.**\n\n{}", review.body);
+                (
+                    api.rest("POST", &endpoint, Some(&body("COMMENT", &text)))
+                        .await?,
+                    false,
+                )
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Posted {
+            repo: repo.slug,
+            url: posted["html_url"].as_str().unwrap_or_default().to_owned(),
+            changes,
+        })
+    }
+
+    async fn item_state(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        kind: after::ItemKind,
+        repo: Option<&str>,
+        number: u64,
+    ) -> Result<(String, after::ItemState)> {
+        use after::{ItemKind, ItemState};
+
+        let (slug, creds) = match (kind, repo) {
+            (ItemKind::PullRequest, repo) => {
+                let (repo, creds) = linked_repo(profile, folder, repo)?;
+                (repo.slug, creds)
+            }
+            (ItemKind::Issue, Some(repo)) => (repo.to_owned(), profile.github()?),
+            (ItemKind::Issue, None) => {
+                let path = crate::tracker::Slot::Main.path(profile);
+                let config = crate::tracker::TrackerConfig::load(&path)?.context(
+                    "this agent has no tracker: give the issue's repository as owner/name",
+                )?;
+                (config.repo, profile.github()?)
+            }
+        };
+        let api = crate::tracker::GhApi::new(creds);
+        let state = match kind {
+            ItemKind::Issue => {
+                let issue = api
+                    .rest("GET", &format!("repos/{slug}/issues/{number}"), None)
+                    .await?;
+                if issue.get("pull_request").is_some_and(|p| !p.is_null()) {
+                    bail!("{slug}#{number} is a pull request: give it as pull_request");
+                }
+                match (issue["state"].as_str(), issue["state_reason"].as_str()) {
+                    (Some("closed"), Some("not_planned" | "duplicate")) => ItemState::NotPlanned,
+                    // An issue closed before GitHub kept reasons has none.
+                    (Some("closed"), _) => ItemState::Completed,
+                    _ => ItemState::Open,
+                }
+            }
+            ItemKind::PullRequest => {
+                let pull = api
+                    .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
+                    .await?;
+                let merged =
+                    pull["merged"].as_bool() == Some(true) || pull["merged_at"].as_str().is_some();
+                match (pull["state"].as_str(), merged) {
+                    (_, true) => ItemState::Merged,
+                    (Some("closed"), false) => ItemState::ClosedUnmerged,
+                    _ => ItemState::Open,
+                }
+            }
+        };
+        Ok((slug, state))
+    }
 }
 
 /// Pull request `number`'s diff, as `gh pr diff` gives it.
@@ -2351,14 +3049,208 @@ mod tests {
         format!("ghp_{}", "a1B2".repeat(9))
     }
 
-    /// GitHub as the lead tools read it, with the issues they filed.
+    /// GitHub as the lead tools read it, with the issues they filed, the reviews they posted
+    /// and how its issues and pull requests are (open, unless set).
     #[derive(Default)]
     struct FakeGithub {
         filed: Mutex<Vec<IssueToFile>>,
+        reviews: Mutex<Vec<(Option<String>, Review)>>,
+        items: Mutex<HashMap<(after::ItemKind, u64), after::ItemState>>,
+        release: Arc<FakeReleases>,
+    }
+
+    /// The commit at the head of acme/app's main.
+    const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    /// The release asset its release workflow builds.
+    const BUILD: &[u8] = b"the linux build";
+
+    /// GitHub as the release tools read it: acme/app, whose last release is v1.2.0, with one
+    /// pull request merged since; tagging main's head (green, unless `ci_failing`) starts a
+    /// release workflow that passes and drafts release v1.3.0 with an asset and its
+    /// SHA256SUMS. It keeps the calls it was asked, with their bodies.
+    #[derive(Default)]
+    struct FakeReleases {
+        calls: Mutex<Vec<(String, Value)>>,
+        ci_failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeReleases {
+        fn calls(&self) -> Vec<String> {
+            let calls = self.calls.lock().unwrap();
+            calls.iter().map(|(call, _)| call.clone()).collect()
+        }
+
+        fn body(&self, call: &str) -> Value {
+            let calls = self.calls.lock().unwrap();
+            let found = calls.iter().find(|(c, _)| c == call);
+            found.map(|(_, body)| body.clone()).unwrap_or_default()
+        }
+    }
+
+    fn runs_call() -> String {
+        format!("GET repos/acme/app/actions/runs?event=push&head_sha={HEAD}&per_page=100")
+    }
+
+    #[async_trait]
+    impl crate::tracker::Api for FakeReleases {
+        async fn graphql(&self, query: &str, _: Value) -> Result<crate::tracker::Reply> {
+            let name = query.split(['(', ' ']).nth(1).unwrap_or("");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("GRAPHQL {name}"), Value::Null));
+            let state = if self.ci_failing.load(Ordering::SeqCst) {
+                "FAILURE"
+            } else {
+                "SUCCESS"
+            };
+            let answer = match name {
+                "ReleaseRepo" => json!({ "data": { "repository": {
+                    "nameWithOwner": "acme/app",
+                    "defaultBranchRef": { "name": "main" },
+                    "latestRelease": {
+                        "tagName": "v1.2.0",
+                        "tagCommit": {
+                            "oid": "0123456789",
+                            "committedDate": "2025-01-01T00:00:00Z",
+                        },
+                    },
+                } } }),
+                "MergedPulls" => json!({ "data": { "repository": { "pullRequests": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "number": 20,
+                        "title": "Export orders as CSV",
+                        "url": "https://github.com/acme/app/pull/20",
+                        "mergedAt": "2025-02-01T00:00:00Z",
+                        "updatedAt": "2025-02-01T00:00:00Z",
+                        "author": { "login": "alice" },
+                        "mergeCommit": { "oid": HEAD },
+                        "closingIssuesReferences": { "nodes": [{
+                            "number": 11,
+                            "title": "CSV export",
+                            "url": "https://github.com/acme/app/issues/11",
+                            "repository": { "nameWithOwner": "acme/app" },
+                            "labels": { "nodes": [{ "name": "feature" }] },
+                        }] },
+                    }],
+                } } } }),
+                "ReleaseTarget" => json!({ "data": { "repository": {
+                    "name": "app",
+                    "nameWithOwner": "acme/app",
+                    "defaultBranchRef": { "name": "main", "target": { "oid": HEAD } },
+                    "ref": null,
+                } } }),
+                "ReleaseCommit" => json!({ "data": { "repository": { "object": {
+                    "oid": HEAD,
+                    "statusCheckRollup": {
+                        "state": state,
+                        "contexts": { "nodes": [{
+                            "name": "test",
+                            "status": "COMPLETED",
+                            "conclusion": state,
+                        }] },
+                    },
+                } } } }),
+                other => bail!("the fake GitHub has no query {other}"),
+            };
+            Ok(crate::tracker::Reply::from_value(answer))
+        }
+    }
+
+    #[async_trait]
+    impl crate::release_publish::GitHub for FakeReleases {
+        async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value> {
+            let call = format!("{method} {endpoint}");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call.clone(), body.unwrap_or_default()));
+            let asset = |name: &str, id: u64| json!({ "name": name, "id": id });
+            Ok(match call.as_str() {
+                "POST repos/acme/app/git/tags" => json!({ "sha": "tagobject" }),
+                "POST repos/acme/app/git/refs" => json!({}),
+                runs if runs == runs_call() => json!({ "workflow_runs": [{
+                    "name": "release",
+                    "head_branch": "v1.3.0",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/acme/app/actions/runs/5",
+                }] }),
+                "GET repos/acme/app/releases?per_page=30" => json!([{
+                    "id": 7,
+                    "tag_name": "v1.3.0",
+                    "draft": true,
+                    "assets": [asset("SHA256SUMS", 1), asset("app-linux.tar.gz", 2)],
+                }]),
+                "PATCH repos/acme/app/releases/7" => {
+                    json!({ "html_url": "https://github.com/acme/app/releases/tag/v1.3.0" })
+                }
+                "GET repos/acme/app/releases/latest" => json!({ "tag_name": "v1.3.0" }),
+                other => bail!("the fake GitHub has no {other}"),
+            })
+        }
+
+        async fn download(&self, endpoint: &str) -> Result<Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("DOWNLOAD {endpoint}"), Value::Null));
+            let sums = format!("{}  app-linux.tar.gz\n", crate::evidence::sha256_hex(BUILD));
+            match endpoint {
+                "repos/acme/app/releases/assets/1" => Ok(sums.into_bytes()),
+                "repos/acme/app/releases/assets/2" => Ok(BUILD.to_vec()),
+                other => bail!("the fake GitHub has no {other}"),
+            }
+        }
     }
 
     #[async_trait]
     impl LeadGithub for FakeGithub {
+        fn releases(
+            &self,
+            _: &Profile,
+            repo: Option<&str>,
+        ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
+            if let Some(repo) = repo.filter(|repo| *repo != "acme/app") {
+                bail!("this agent isn't signed in to GitHub for {repo}");
+            }
+            Ok((self.release.clone(), "acme/app".to_owned()))
+        }
+
+        async fn review_pull_request(
+            &self,
+            _: &Profile,
+            _: &str,
+            repo: Option<&str>,
+            review: &Review,
+        ) -> Result<Posted> {
+            self.reviews
+                .lock()
+                .unwrap()
+                .push((repo.map(str::to_owned), review.clone()));
+            let repo = repo.unwrap_or("acme/app").to_owned();
+            Ok(Posted {
+                url: format!("https://github.com/{repo}/pull/{}#review-1", review.number),
+                repo,
+                changes: review.changes,
+            })
+        }
+
+        async fn item_state(
+            &self,
+            _: &Profile,
+            _: &str,
+            kind: after::ItemKind,
+            repo: Option<&str>,
+            number: u64,
+        ) -> Result<(String, after::ItemState)> {
+            let state = self.items.lock().unwrap().get(&(kind, number)).copied();
+            Ok((
+                repo.unwrap_or("acme/app").to_owned(),
+                state.unwrap_or(after::ItemState::Open),
+            ))
+        }
         async fn file_issue(&self, _: &Profile, issue: &IssueToFile) -> Result<Filed> {
             self.filed.lock().unwrap().push(issue.clone());
             Ok(Filed {
@@ -2551,6 +3443,8 @@ mod tests {
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
+        // The machine's own line-ending settings (core.safecrlf refuses LF files with
+        // core.autocrlf) don't apply to these repositories.
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -2637,13 +3531,25 @@ mod tests {
     }
 
     async fn fixture_with(hang: bool, configure: impl FnOnce(&mut AgentConfig)) -> Fixture {
-        let root = tempfile::tempdir().unwrap();
+        fixture_in(tempfile::tempdir().unwrap(), hang, Vec::new(), configure).await
+    }
+
+    /// An agent on `root` (made by an earlier fixture, or new), its lead's turns making the
+    /// tool calls of `script` (see [`Fixture::script`]), its config changed by `configure`.
+    async fn fixture_in(
+        root: tempfile::TempDir,
+        hang: bool,
+        script: Vec<Vec<(&'static str, Value)>>,
+        configure: impl FnOnce(&mut AgentConfig),
+    ) -> Fixture {
         let share = root.path().join("app");
-        std::fs::create_dir(&share).unwrap();
-        std::fs::write(share.join("README.md"), "# App\n").unwrap();
-        git(&share, &["init", "-q"]);
-        git(&share, &["add", "-A"]);
-        git(&share, &["commit", "-q", "-m", "first"]);
+        if !share.exists() {
+            std::fs::create_dir(&share).unwrap();
+            std::fs::write(share.join("README.md"), "# App\n").unwrap();
+            git(&share, &["init", "-q"]);
+            git(&share, &["add", "-A"]);
+            git(&share, &["commit", "-q", "-m", "first"]);
+        }
         let profile = Profile::open_in(root.path(), "boss").unwrap();
         let mut config = AgentConfig::new("boss", profile.identity().unwrap());
         config.network = Network::Local;
@@ -2651,7 +3557,10 @@ mod tests {
         config.shares.add("app", &share, Access::ReadOnly).unwrap();
         configure(&mut config);
         let (agent, events) = Agent::bind(config).await.unwrap();
-        let lead = Arc::new(FakeLead::new(hang, &share));
+        let lead = Arc::new(FakeLead {
+            script: Mutex::new(script.into()),
+            ..FakeLead::new(hang, &share)
+        });
         let server = start(
             agent.clone(),
             events,
@@ -3178,7 +4087,7 @@ mod tests {
         assert_eq!(tools[0]["error"], true);
         let refused = tools[0]["result"].as_str().unwrap();
         assert!(
-            refused.contains("fix them and call run_plan again"),
+            refused.contains("fix them and call the tool again"),
             "{refused}"
         );
         assert!(
@@ -3763,6 +4672,1250 @@ mod tests {
             "{error}"
         );
         w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    /// The kinds of the events message `message` (as the page gets it) tells.
+    fn kinds(message: &Value) -> Vec<String> {
+        message["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn running(progress: crate::protocol::Progress) -> crate::plan::StepState {
+        crate::plan::StepState::Running {
+            peer: "zed".to_owned(),
+            progress: Some(progress),
+        }
+    }
+
+    fn pull() -> crate::pulls::retry::PullRef {
+        crate::pulls::retry::PullRef {
+            number: 12,
+            url: "https://github.com/acme/app/pull/12".to_owned(),
+        }
+    }
+
+    fn gather_for(f: &Fixture, batch: Duration) {
+        f.server.shared.develop.follow.batch.set(batch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lead_wakes_on_its_own_when_the_plan_it_ran_is_cancelled_and_ends() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(2));
+        let id = f.session_in(Mode::OnItsOwn).await;
+        f.script(vec![
+            vec![(
+                "run_plan",
+                json!({ "plan": "ok approve @me Approve the release" }),
+            )],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Run the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["follow"]["plans"], 1, "{session}");
+        assert_eq!(session["follow"]["pending"], 0);
+        let (step, plan) = f
+            .server
+            .shared
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.via == Some(VIA))
+            .and_then(|t| t.plan.map(|plan| (t.id, plan)))
+            .unwrap();
+        // Once its step waits for the sign-off, so the cancel finds the plan running.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let cancelled = crate::ui::cancel_running(&f.shared(), step, "the owner").await;
+        assert_eq!(cancelled, Ok(true));
+
+        let session = f.messages(&id, 4).await;
+        let woke = &session["messages"][2];
+        assert_eq!(woke["role"], "event", "{session}");
+        assert_eq!(kinds(woke), ["step_cancelled", "plan_done"], "{woke}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "- Plan {plan}, step ok was cancelled by the owner\n- Plan {plan} (run "
+            )),
+            "{text}"
+        );
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        assert_eq!(session["follow"]["pending"], 0);
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains("## What happened to what you made\n\nThe owner sent no message"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("<external_content source=\"what happened to what you made\">"),
+            "{prompt}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn each_kind_of_event_on_what_a_session_made_wakes_its_lead_once_with_all_of_them() {
+        use crate::plan::StepState;
+        use crate::protocol::{Progress, ReadyPullRequest};
+        use crate::retro::PullRound;
+
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(2));
+        let s = f.shared();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        f.script(vec![
+            vec![(
+                "file_issue",
+                json!({
+                    "title": "The sign-in page fails",
+                    "body": "Signing in shows an error.\n\nDone when: signing in works.",
+                    "kind": "bug",
+                }),
+            )],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "File the sign-in bug").await.unwrap();
+        f.messages(&id, 2).await;
+
+        follow::follow_run(&s, &id, 5, "run-1");
+        // Runs the session didn't make tell it nothing.
+        let broke = StepState::failed(None, "it broke".to_owned());
+        follow::step_changed(&s, "run-0", 4, "build", &broke);
+        let opened = running(Progress {
+            pull: Some(pull()),
+            ..Default::default()
+        });
+        follow::step_changed(&s, "run-1", 5, "build", &opened);
+        follow::step_changed(&s, "run-1", 5, "build", &opened);
+        let round = |round| {
+            running(Progress {
+                pull: Some(pull()),
+                pull_round: Some(round),
+                ..Default::default()
+            })
+        };
+        follow::step_changed(
+            &s,
+            "run-1",
+            5,
+            "build",
+            &round(PullRound::ci("tests", true)),
+        );
+        follow::step_changed(&s, "run-1", 5, "build", &round(PullRound::review(false)));
+        let ready = running(Progress {
+            pull: Some(pull()),
+            ready_pull_request: Some(ReadyPullRequest {
+                url: pull().url,
+                number: 12,
+                head: "0123456789abcdef".to_owned(),
+            }),
+            ..Default::default()
+        });
+        follow::step_changed(&s, "run-1", 5, "build", &ready);
+        follow::step_changed(&s, "run-1", 5, "build", &ready);
+        let timed_out = StepState::failed(
+            Some("zed".to_owned()),
+            "the step timed out after 60 minutes".to_owned(),
+        );
+        follow::step_changed(&s, "run-1", 5, "check", &timed_out);
+        let gave_up = StepState::failed(Some("zed".to_owned()), "the model gave up".to_owned());
+        follow::step_changed(&s, "run-1", 5, "docs", &gave_up);
+        follow::follow_resumed(&s, "run-1", 6, "run-2", Some("zed went offline"));
+        let cancelled = StepState::Cancelled {
+            peer: None,
+            by: "the owner".to_owned(),
+        };
+        follow::step_changed(&s, "run-2", 6, "check", &cancelled);
+        let tracked = crate::tracker::TrackedRun {
+            issue: Some(crate::tracker::IssueRef {
+                number: 50,
+                url: "https://github.com/acme/app/issues/50".to_owned(),
+            }),
+            ..Default::default()
+        };
+        follow::plan_ended(&s, "run-2", 6, "passed", Some(&tracked));
+        let why = ": all its sub-issues are";
+        // 42 is the issue the lead filed, 50 the one its run is tracked on.
+        follow::issues_closed(&s, "ACME/app", &[42, 50, 51], why);
+        follow::issues_closed(&s, "acme/app", &[42], why);
+
+        let session = f.messages(&id, 4).await;
+        let woke = &session["messages"][2];
+        assert_eq!(
+            kinds(woke),
+            [
+                "pull_opened",
+                "ci_failed",
+                "round_finished",
+                "ci_passed",
+                "step_timed_out",
+                "step_failed",
+                "auto_resumed",
+                "step_cancelled",
+                "plan_done",
+                "issue_closed",
+                "issue_closed",
+            ],
+            "{woke}"
+        );
+        assert_eq!(
+            woke["text"],
+            [
+                "- Plan 5, step build opened pull request #12 \
+                 (https://github.com/acme/app/pull/12)",
+                "- Plan 5, step build: CI failed on pull request #12 (tests); the step pushed a \
+                 change",
+                "- Plan 5, step build: a maintenance round on pull request #12 (addressing \
+                 review comments) finished; it left the work for a person",
+                "- Plan 5, step build: pull request #12 passed its checks and is ready to merge \
+                 (head 0123456789ab)",
+                "- Plan 5, step check timed out: the step timed out after 60 minutes",
+                "- Plan 5, step docs failed: the model gave up",
+                "- Run run-1 stopped and resumed on its own as plan 6 (run run-2): zed went \
+                 offline",
+                "- Plan 6, step check was cancelled by the owner",
+                "- Plan 6 (run run-2) ended: passed",
+                "- Issue ACME/app#42 is closed: all its sub-issues are",
+                "- Issue ACME/app#50 is closed: all its sub-issues are",
+            ]
+            .join("\n")
+        );
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        let follows = &session["follow"];
+        assert_eq!(
+            (&follows["plans"], &follows["issues"], &follows["pending"]),
+            (&json!(2), &json!(2), &json!(0)),
+            "{follows}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_woken_twelve_times_in_the_last_hour_waits_for_the_hour_to_pass() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_millis(200));
+        let s = f.shared();
+        let id = f.session().await;
+        let first = now() - 50 * 60 * 1000;
+        let wakes: Vec<u64> = (0..12).map(|n| first + n * 60 * 1000).collect();
+        Sessions::of(&s.info.profile)
+            .update(&id, |session| {
+                session.follow.wakes = wakes;
+                Ok(())
+            })
+            .unwrap();
+        follow::follow_run(&s, &id, 5, "run-1");
+        let broke = crate::plan::StepState::failed(None, "it broke".to_owned());
+        follow::step_changed(&s, "run-1", 5, "build", &broke);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Json(session) = get(State(s.clone()), Path(id.clone())).await.unwrap();
+        assert!(
+            session["messages"].as_array().unwrap().is_empty(),
+            "{session}"
+        );
+        assert_eq!(session["follow"]["pending"], 1);
+        assert_eq!(session["follow"]["held"], true);
+        assert_eq!(session["follow"]["wake_ms"], first + 60 * 60 * 1000);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_session_keeps_nothing_and_wakes_again_once_resumed() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_millis(200));
+        let s = f.shared();
+        let id = f.session().await;
+        follow::follow_run(&s, &id, 5, "run-1");
+        let set = |id: &str, paused| {
+            follow::set_follow(
+                State(f.shared()),
+                Path(id.to_owned()),
+                Json(follow::FollowBody { paused }),
+            )
+        };
+        let Json(paused) = set(&id, true).await.unwrap();
+        assert_eq!(paused["follow"]["paused"], true);
+        let broke = crate::plan::StepState::failed(None, "it broke".to_owned());
+        follow::step_changed(&s, "run-1", 5, "build", &broke);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let Json(session) = get(State(s.clone()), Path(id.clone())).await.unwrap();
+        assert!(
+            session["messages"].as_array().unwrap().is_empty(),
+            "{session}"
+        );
+        assert_eq!(session["follow"]["pending"], 0);
+        assert!(session["follow"]["wake_ms"].is_null());
+
+        let Json(resumed) = set(&id, false).await.unwrap();
+        assert_eq!(resumed["follow"]["paused"], false);
+        f.script(vec![vec![]]);
+        let cancelled = crate::plan::StepState::Cancelled {
+            peer: None,
+            by: "the owner".to_owned(),
+        };
+        follow::step_changed(&s, "run-1", 5, "check", &cancelled);
+        let session = f.messages(&id, 2).await;
+        assert_eq!(kinds(&session["messages"][0]), ["step_cancelled"]);
+        assert_eq!(session["messages"][1]["text"], "Done.");
+        let (status, _) = set(&develop::new_id(), true).await.unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn what_happened_before_a_restart_wakes_the_lead_after_it_and_is_told_once() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(2));
+        let s = f.shared();
+        let id = f.session().await;
+        follow::follow_run(&s, &id, 5, "run-1");
+        let opened = running(crate::protocol::Progress {
+            pull: Some(pull()),
+            ..Default::default()
+        });
+        follow::step_changed(&s, "run-1", 5, "build", &opened);
+        // The agent stops before the wake is due.
+        s.develop.follow.stop();
+        drop(s);
+        let Fixture {
+            _root: root,
+            agent,
+            server,
+            ..
+        } = f;
+        agent.shutdown().await;
+        drop(server);
+
+        let f = fixture_in(root, false, vec![vec![]], |_| {}).await;
+        follow::step_changed(&f.shared(), "run-1", 5, "build", &opened);
+        let session = f.messages(&id, 2).await;
+        assert_eq!(kinds(&session["messages"][0]), ["pull_opened"], "{session}");
+        assert_eq!(session["messages"][1]["text"], "Done.");
+        assert_eq!(session["follow"]["plans"], 1);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_review_is_posted_with_line_threads_once_approved_and_never_approves() {
+        let f = fixture(false).await;
+        let id = f.session().await;
+        let finding = "This drops the error: return it with `?`.";
+        f.script(vec![
+            vec![
+                (
+                    "review_pull_request",
+                    json!({ "number": 12, "event": "approve", "body": "Looks good." }),
+                ),
+                (
+                    "review_pull_request",
+                    json!({
+                        "number": 12,
+                        "body": "One finding.",
+                        "comments": [{ "path": "../secrets", "line": 1, "body": "No." }],
+                    }),
+                ),
+                (
+                    "review_pull_request",
+                    json!({
+                        "number": 12,
+                        "body": "One finding.",
+                        "comments": [{ "path": "src/lib.rs", "line": 3, "start_line": 5,
+                                       "body": "No." }],
+                    }),
+                ),
+                (
+                    "review_pull_request",
+                    json!({
+                        "number": 12,
+                        "event": "request_changes",
+                        "body": "Checked correctness, security, tests, docs and claims: one \
+                                 finding.",
+                        "comments": [{
+                            "path": "src/lib.rs",
+                            "line": 40,
+                            "start_line": 38,
+                            "body": finding,
+                        }],
+                    }),
+                ),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Review pull request 12").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        let tools = asking["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4, "{asking}");
+        let refused = |i: usize, why: &str| {
+            assert_eq!(tools[i]["error"], true, "{}", tools[i]);
+            let result = tools[i]["result"].as_str().unwrap();
+            assert!(result.contains(why), "{result}");
+        };
+        refused(0, "never approves (nor merges) a pull request");
+        refused(
+            1,
+            "comment 1: give the path relative to the repository's root",
+        );
+        refused(2, "comment 1: give the start_line as a number below line");
+        let summary = "post a review requesting changes on pull request #12 with 1 line comment";
+        assert_eq!(asking["approval"]["tool"], "review_pull_request");
+        assert_eq!(asking["approval"]["summary"], summary);
+        assert!(
+            f.github.reviews.lock().unwrap().is_empty(),
+            "nothing is posted before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: requested changes on pull request \
+                 acme/app#12 with 1 line comment."
+            )
+        );
+        assert_eq!(reply["result"]["changes"], true);
+        {
+            let reviews = f.github.reviews.lock().unwrap();
+            assert_eq!(reviews.len(), 1);
+            let (repo, review) = &reviews[0];
+            assert_eq!(*repo, None, "the session's folder's repository");
+            assert!(review.changes);
+            assert_eq!(
+                review.comments,
+                [LineComment {
+                    path: "src/lib.rs".to_owned(),
+                    line: 40,
+                    start_line: Some(38),
+                    side: "RIGHT".to_owned(),
+                    body: finding.to_owned(),
+                }]
+            );
+        }
+        let session = f.messages(&id, 4).await;
+        let title = session["title"].as_str().unwrap();
+        assert_eq!(
+            f.feed(),
+            [format!(
+                "Develop: requested changes on pull request acme/app#12 with 1 line comment \
+                 (lead session \"{title}\")"
+            )]
+        );
+        assert_eq!(f.audit().len(), 1);
+        f.agent.shutdown().await;
+    }
+
+    /// Starts plan `text` as the owner does, and cancels it at its sign-off; the run saved.
+    async fn stopped_run(s: &AppState, text: &str) -> String {
+        let Json(plan) = crate::ui::create_plan(
+            State(s.clone()),
+            Json(crate::ui::PlanBody {
+                text: text.to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let task = plan["steps"]["ok"].as_u64().unwrap();
+        let Json(cancelled) = crate::ui::cancel_task(State(s.clone()), Path(task))
+            .await
+            .unwrap();
+        let run = cancelled["run"].as_str().unwrap().to_owned();
+        let saved = s.info.profile.runs_dir().join(&run).join("run.json");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !saved.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stopped run is saved");
+        run
+    }
+
+    #[tokio::test]
+    async fn a_lead_cancels_an_automatic_resume_and_resumes_the_run_as_resume_does() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let run = stopped_run(&s, "retro: off\nok approve @me Approve the release").await;
+        let ticket = s
+            .info
+            .profile
+            .runs_dir()
+            .join(&run)
+            .join("auto-resume.pending");
+        std::fs::write(&ticket, b"").unwrap();
+        f.script(vec![
+            vec![
+                ("cancel_retry", json!({ "run": run })),
+                ("cancel_retry", json!({ "run": run })),
+                ("cancel_retry", json!({ "run": "../runs" })),
+                (
+                    "resume_run",
+                    json!({ "run": run, "steps": { "ok": { "how": "again", "on": "zed" } } }),
+                ),
+                (
+                    "resume_run",
+                    json!({ "run": run, "steps": { "ok": { "how": "again", "on": "@zed" } } }),
+                ),
+                ("resume_run", json!({ "run": run })),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Run it again here").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let tools = session["messages"][1]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6, "{session}");
+        let result = |i: usize| tools[i]["result"].as_str().unwrap().to_owned();
+        assert_eq!(tools[0]["error"], false, "{}", tools[0]);
+        assert!(!ticket.exists(), "the automatic resume is cancelled");
+        assert_eq!(tools[1]["error"], true);
+        assert!(
+            result(1).contains(&format!("run {run} has no automatic resume coming")),
+            "{}",
+            result(1)
+        );
+        assert_eq!(tools[2]["error"], true);
+        assert!(result(2).contains("there is no run"), "{}", result(2));
+        assert_eq!(tools[3]["error"], true);
+        assert!(
+            result(3).contains("step ok: \"zed\" isn't a peer or squad"),
+            "{}",
+            result(3)
+        );
+        assert_eq!(tools[4]["error"], true, "{}", tools[4]);
+        assert_eq!(tools[5]["error"], false, "{}", tools[5]);
+        let resumed: Value = serde_json::from_str(&result(5)).unwrap();
+        let plan = resumed["result"]["plan"].as_u64().unwrap();
+        let new_run = resumed["result"]["run"].as_str().unwrap();
+        assert_eq!(
+            resumed["done"],
+            format!("resumed run {run} as plan {plan} (run {new_run})")
+        );
+        assert!(
+            s.tasks.lock().unwrap().iter().any(|t| t.plan == Some(plan)),
+            "the resumed run's steps are tasks"
+        );
+        assert_eq!(
+            session["follow"]["plans"], 1,
+            "the session follows the new run"
+        );
+
+        let title = session["title"].as_str().unwrap();
+        let feed = f.feed();
+        assert_eq!(feed.len(), 4, "{feed:?}");
+        assert_eq!(
+            feed[0],
+            format!(
+                "Develop: cancelled the automatic resume of run {run} (lead session \"{title}\")"
+            )
+        );
+        assert!(
+            feed[1].starts_with(&format!(
+                "Develop: couldn't cancel the automatic resume of run {run}"
+            )),
+            "{feed:?}"
+        );
+        assert!(
+            feed[2].starts_with(&format!(
+                "Develop: couldn't resume run {run} (step ok again on @zed)"
+            )),
+            "{feed:?}"
+        );
+        assert_eq!(
+            feed[3],
+            format!(
+                "Develop: resumed run {run} as plan {plan} (run {new_run}) (lead session \
+                 \"{title}\")"
+            )
+        );
+        f.agent.shutdown().await;
+    }
+
+    async fn waiting(f: &Fixture) -> Vec<Value> {
+        let Json(listed) = after::list(State(f.shared())).await.unwrap();
+        listed["waiting"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_plan_kept_for_an_issue_starts_when_it_closes_as_completed_even_after_a_restart() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        let id = f.session().await;
+        let plan = "ok approve @me Approve the release";
+        f.script(vec![
+            vec![
+                (
+                    "run_plan_after",
+                    json!({ "plan": plan, "issue": 5, "pull_request": 6 }),
+                ),
+                ("run_plan_after", json!({ "plan": plan, "issue": 5 })),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Release once #5 is done").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        assert_eq!(asking["tools"][0]["error"], true);
+        let refused = asking["tools"][0]["result"].as_str().unwrap();
+        assert!(
+            refused.contains("give either issue or pull_request"),
+            "{refused}"
+        );
+        let summary = "run a plan of 1 step once issue #5 closes as completed";
+        assert_eq!(asking["approval"]["tool"], "run_plan_after");
+        assert_eq!(asking["approval"]["summary"], summary);
+        assert!(
+            waiting(&f).await.is_empty(),
+            "nothing is kept before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: will run a plan of 1 step once issue \
+                 acme/app#5 closes as completed."
+            )
+        );
+        let kept = reply["result"]["waiting"].as_str().unwrap().to_owned();
+        let _ = f.messages(&id, 4).await;
+        // Still open: it waits.
+        after::check(&f.shared()).await;
+        let listed = waiting(&f).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], kept.as_str());
+        assert_eq!(listed[0]["session"], id.as_str());
+        assert_eq!(
+            listed[0]["waits_for"],
+            "issue acme/app#5 closes as completed"
+        );
+        assert_eq!(listed[0]["plan"], plan);
+        assert!(f.server.shared.tasks.lock().unwrap().is_empty());
+
+        f.server.shared.develop.follow.stop();
+        let Fixture {
+            _root: root,
+            agent,
+            server,
+            ..
+        } = f;
+        agent.shutdown().await;
+        drop(server);
+
+        let f = fixture_in(root, false, vec![vec![]], |_| {}).await;
+        gather_for(&f, Duration::from_secs(1));
+        assert_eq!(waiting(&f).await.len(), 1, "kept across the restart");
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::Issue, 5), after::ItemState::Completed);
+        after::check(&f.shared()).await;
+        assert!(waiting(&f).await.is_empty());
+        let started = f
+            .server
+            .shared
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.via == Some(VIA))
+            .and_then(|t| t.plan)
+            .expect("the kept plan started");
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["plan_started"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "The plan you kept with run_plan_after started as plan {started} (run "
+            )),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("issue acme/app#5 closed as completed."),
+            "{text}"
+        );
+        assert_eq!(session["messages"][5]["text"], "Done.");
+        assert_eq!(session["follow"]["plans"], 1, "it follows the plan's run");
+        let title = session["title"].as_str().unwrap();
+        assert_eq!(
+            f.feed(),
+            [format!(
+                "Develop: ran plan {started}, as issue acme/app#5 closed as completed (kept with \
+                 run_plan_after) (lead session \"{title}\")"
+            )]
+        );
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_kept_plan_whose_item_closes_otherwise_or_is_cancelled_doesnt_start_and_says_so() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(2));
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = "ok approve @me Approve the release";
+        {
+            let mut items = f.github.items.lock().unwrap();
+            items.insert((after::ItemKind::Issue, 7), after::ItemState::NotPlanned);
+            items.insert((after::ItemKind::Issue, 8), after::ItemState::Completed);
+        }
+        f.script(vec![
+            vec![
+                ("run_plan_after", json!({ "plan": plan, "issue": 7 })),
+                (
+                    "run_plan_after",
+                    json!({ "plan": plan, "pull_request": 12 }),
+                ),
+                (
+                    "run_plan_after",
+                    json!({ "plan": plan, "pull_request": 13, "repo": "acme/lib" }),
+                ),
+                ("run_plan_after", json!({ "plan": plan, "issue": 8 })),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Release after the fixes").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let tools = session["messages"][1]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4, "{session}");
+        assert_eq!(tools[0]["error"], true);
+        let refused = tools[0]["result"].as_str().unwrap();
+        assert!(
+            refused.contains("issue acme/app#7 closed as not planned already: the plan wouldn't"),
+            "{refused}"
+        );
+        for kept in &tools[1..3] {
+            assert_eq!(kept["error"], false, "{kept}");
+        }
+        let started = tools[3]["result"].as_str().unwrap();
+        assert!(
+            started.contains("as issue acme/app#8 closed as completed already"),
+            "{started}"
+        );
+        let listed = waiting(&f).await;
+        let waits: Vec<_> = listed.iter().map(|w| w["waits_for"].clone()).collect();
+        assert_eq!(
+            waits,
+            [
+                "pull request acme/app#12 merges",
+                "pull request acme/lib#13 merges"
+            ]
+        );
+
+        f.github.items.lock().unwrap().insert(
+            (after::ItemKind::PullRequest, 12),
+            after::ItemState::ClosedUnmerged,
+        );
+        after::check(&f.shared()).await;
+        let listed = waiting(&f).await;
+        assert_eq!(listed.len(), 1);
+        let other = listed[0]["id"].as_str().unwrap().to_owned();
+        let Json(cancelled) = after::cancel(State(f.shared()), Path(other.clone()))
+            .await
+            .unwrap();
+        assert_eq!(cancelled["cancelled"], other.as_str());
+        let (status, _) = after::cancel(State(f.shared()), Path(other))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(waiting(&f).await.is_empty());
+
+        let session = f.messages(&id, 4).await;
+        let woke = &session["messages"][2];
+        assert_eq!(
+            kinds(woke),
+            ["plan_not_started", "plan_not_started"],
+            "{session}"
+        );
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "once pull request acme/app#12 merges won't start: pull request acme/app#12 \
+                 closed without merging."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "once pull request acme/lib#13 merges won't start: the owner cancelled it."
+            ),
+            "{text}"
+        );
+        let feed = f.feed();
+        assert!(
+            feed.iter()
+                .any(|line| line.starts_with(
+                    "Develop: couldn't run a plan of 1 step once pull request acme/app#12 merges"
+                ) && line.ends_with("pull request acme/app#12 closed without merging")),
+            "{feed:?}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// A batch's live checks: what its issues promise, as claims, and the steps proving them.
+    const LIVE_CHECKS: &str = "claim: LIVE-1 Orders export as CSV\n\
+                               ok approve @me claims=LIVE-1 Confirm the export";
+
+    #[tokio::test]
+    async fn the_release_tools_always_ask_the_owner_even_on_its_own() {
+        let f = fixture(false).await;
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let version = f.agent.version().to_owned();
+        let upgrade = |version: &str, checks: &str| {
+            let peers = ["zed"];
+            json!({ "version": version, "peers": peers, "checks": checks })
+        };
+        f.script(vec![
+            vec![
+                ("release_bump", json!({ "peer": "zed", "folder": "app" })),
+                (
+                    "upgrade_peers",
+                    upgrade(&version, "ok approve @me Confirm the export"),
+                ),
+                ("upgrade_peers", upgrade("9.9.9", LIVE_CHECKS)),
+                ("upgrade_peers", upgrade(&version, LIVE_CHECKS)),
+                ("release_notes", json!({})),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Release the batch").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        let tools = asking["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5, "{asking}");
+        let said = |i: usize| tools[i]["result"].as_str().unwrap().to_owned();
+        for (i, refused) in [
+            (0, "step notes: zed is not connected"),
+            (1, "the live checks prove no claims"),
+            (2, "upgrade it to v9.9.9 first (proofkin --upgrade)"),
+            (3, "zed isn't on this agent's allowlist"),
+        ] {
+            assert_eq!(tools[i]["error"], true, "{asking}");
+            assert!(said(i).contains(refused), "{}", said(i));
+        }
+        assert_eq!(tools[4]["error"], false, "{asking}");
+        assert!(
+            said(4).contains("A release tool always asks first, even when you act on your own."),
+            "{}",
+            said(4)
+        );
+        assert_eq!(asking["approval"]["tool"], "release_notes");
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains(
+                "The release tools (release_notes, release_bump, release_publish, \
+                 upgrade_peers) always ask the owner to approve first"
+            ),
+            "{prompt}"
+        );
+
+        let note = "Not before the batch's last pull request merged.";
+        let reply = f.answer(&request, false, Some(note)).await.unwrap();
+        assert!(reply["result"].is_null());
+        let _ = f.messages(&id, 4).await;
+        let profile = f.server.shared.profile_now();
+        let saved = profile
+            .knowledge()
+            .read_if_exists("release-changes")
+            .unwrap();
+        assert!(
+            saved.is_none(),
+            "nothing is saved when the owner rejects it"
+        );
+        assert!(f.github.release.calls().is_empty(), "GitHub isn't asked");
+        assert!(f.feed().is_empty());
+        assert!(f.audit().is_empty());
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn release_notes_saves_the_changes_since_the_last_release_once_approved() {
+        let f = fixture(false).await;
+        let id = f.session().await;
+        f.script(vec![
+            vec![
+                ("release_notes", json!({ "repo": "acme/lib" })),
+                ("release_notes", json!({})),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Gather the release's changes").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        assert_eq!(asking["tools"][0]["error"], true);
+        let refused = asking["tools"][0]["result"].as_str().unwrap();
+        assert!(
+            refused.contains("isn't signed in to GitHub for acme/lib"),
+            "{refused}"
+        );
+        let summary = "save the changes merged into the tracker's repository since the last \
+                       release as knowledge release-changes, for the release notes";
+        assert_eq!(asking["approval"]["summary"], summary);
+        assert!(f.github.release.calls().is_empty());
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: saved the 1 pull request merged into \
+                 acme/app since v1.2.0 as knowledge release-changes."
+            )
+        );
+        assert_eq!(reply["result"]["pull_requests"], 1);
+        assert_eq!(
+            f.github.release.calls(),
+            ["GRAPHQL ReleaseRepo", "GRAPHQL MergedPulls"]
+        );
+        let profile = f.server.shared.profile_now();
+        let saved = profile.knowledge().read("release-changes").unwrap();
+        for line in [
+            "<!-- source: Develop: the changes merged into acme/app since v1.2.0 -->\n",
+            "# Release notes for acme/app since v1.2.0\n",
+            "## Features\n\n- Export orders as CSV (#20) by @alice\n  - closes #11: CSV export \
+             (feature)\n",
+        ] {
+            assert!(saved.contains(line), "{line:?} in:\n{saved}");
+        }
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        let title = session["title"].as_str().unwrap();
+        assert_eq!(
+            f.feed(),
+            [format!(
+                "Develop: saved the 1 pull request merged into acme/app since v1.2.0 as \
+                 knowledge release-changes (lead session \"{title}\")"
+            )]
+        );
+        assert_eq!(f.audit().len(), 1);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn release_publish_tags_waits_for_the_workflow_and_publishes_then_wakes_the_lead() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        let release = &f.server.shared.develop.release;
+        release.poll.set(Duration::ZERO).unwrap();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let notes = "## Features\n\n- Export orders as CSV (#20)";
+        f.script(vec![
+            vec![(
+                "release_publish",
+                json!({ "version": "1.3.0", "notes": notes }),
+            )],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Publish the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let summary = "publish release v1.3.0 of the tracker's repository: tag the default \
+                       branch's head, wait for its release workflow and publish the notes as \
+                       the latest release";
+        assert_eq!(session["messages"][1]["approval"]["summary"], summary);
+        assert!(
+            f.github.release.calls().is_empty(),
+            "nothing is tagged before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: began publishing v1.3.0 of acme/app: \
+                 it tags the commit, waits for its release workflow and publishes the notes as \
+                 the latest release; you'll hear how it went."
+            )
+        );
+        assert_eq!(reply["result"]["publishing"], true);
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["release_published"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "Release v1.3.0 of acme/app is published as the latest release: \
+                 https://github.com/acme/app/releases/tag/v1.3.0 (commit abcdef0, 1 asset \
+                 matching SHA256SUMS). Upgrade the peers next with upgrade_peers"
+            ),
+            "{text}"
+        );
+        assert_eq!(session["messages"][5]["text"], "Done.");
+        let runs = runs_call();
+        assert_eq!(
+            f.github.release.calls(),
+            [
+                "GRAPHQL ReleaseTarget",
+                "GRAPHQL ReleaseCommit",
+                "POST repos/acme/app/git/tags",
+                "POST repos/acme/app/git/refs",
+                runs.as_str(),
+                "GET repos/acme/app/releases?per_page=30",
+                "DOWNLOAD repos/acme/app/releases/assets/1",
+                "DOWNLOAD repos/acme/app/releases/assets/2",
+                "PATCH repos/acme/app/releases/7",
+                "GET repos/acme/app/releases/latest",
+            ]
+        );
+        let tag = f.github.release.body("POST repos/acme/app/git/tags");
+        assert_eq!(tag["tag"], "v1.3.0");
+        assert_eq!(tag["object"], HEAD);
+        let published = f.github.release.body("PATCH repos/acme/app/releases/7");
+        assert_eq!(published["body"], notes);
+        assert_eq!(published["draft"], false);
+        assert_eq!(published["make_latest"], "true");
+        let title = session["title"].as_str().unwrap();
+        let feed = f.feed();
+        for line in [
+            "Develop: release v1.3.0 of acme/app: tagged commit abcdef0 of main as v1.3.0"
+                .to_owned(),
+            format!(
+                "Develop: published App v1.3.0 as the latest release of acme/app: \
+                 https://github.com/acme/app/releases/tag/v1.3.0 (1 asset matching SHA256SUMS) \
+                 (lead session \"{title}\")"
+            ),
+        ] {
+            assert!(feed.contains(&line), "{line:?} in {feed:?}");
+        }
+        assert_eq!(f.audit().len(), 2, "began publishing, then published");
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_release_publish_whose_ci_isnt_green_tags_nothing_and_tells_the_lead() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        f.github.release.ci_failing.store(true, Ordering::SeqCst);
+        let id = f.session().await;
+        f.script(vec![
+            vec![(
+                "release_publish",
+                json!({ "version": "v1.3.0", "notes": "Notes" }),
+            )],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Publish the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["result"]["publishing"], true, "{reply}");
+
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["release_not_published"], "{session}");
+        let why = "main's CI isn't green on commit abcdef0: its checks failed (test: failure). \
+                   Nothing was tagged";
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "Release v1.3.0 of acme/app wasn't published: {why}"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            f.github.release.calls(),
+            ["GRAPHQL ReleaseTarget", "GRAPHQL ReleaseCommit"],
+            "nothing was tagged"
+        );
+        let feed = f.feed();
+        assert!(
+            feed.iter().any(|line| line.starts_with(
+                "Develop: couldn't publish release v1.3.0 of the tracker's repository"
+            ) && line.ends_with(why)),
+            "{feed:?}"
+        );
+        let audit = f.audit();
+        assert_eq!(audit.len(), 2, "began publishing, then failed");
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry.outcome != crate::audit::Outcome::Done),
+            "{audit:?}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// Connects peer `name`, with key `key`, which runs release `version` and lets this agent
+    /// upgrade it when `can_upgrade`.
+    async fn release_peer(
+        f: &Fixture,
+        name: &str,
+        key: &iroh::SecretKey,
+        version: &str,
+        can_upgrade: bool,
+    ) -> (
+        Agent,
+        tokio::sync::mpsc::UnboundedReceiver<crate::agent::Event>,
+    ) {
+        let mut config = AgentConfig::new(name, key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.version = version.to_owned();
+        config.trust.allow(TrustedPeer {
+            can_upgrade,
+            ..trusted("boss", f.agent.id(), Vec::new())
+        });
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        f.agent.allow(trusted(name, agent.id(), Vec::new()));
+        f.agent.connect(agent.addr()).await.unwrap();
+        let id = agent.id();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let runs = f
+                    .agent
+                    .peers()
+                    .iter()
+                    .any(|peer| peer.name == name && peer.version.as_deref() == Some(version));
+                if runs && f.agent.peer_can_upgrade(id) == can_upgrade {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the peer connects and says which release it runs");
+        (agent, events)
+    }
+
+    #[tokio::test]
+    async fn upgrade_peers_asks_peers_that_allow_it_and_runs_the_live_checks_once_they_upgrade() {
+        let f = fixture_with(false, |config| config.version = "0.99.0".to_owned()).await;
+        gather_for(&f, Duration::from_secs(1));
+        let key = iroh::SecretKey::generate();
+        let (worker, _events) = release_peer(&f, "worker", &key, "0.50.0", true).await;
+        let other = iroh::SecretKey::generate();
+        let (tester, _tester_events) = release_peer(&f, "tester", &other, "0.50.0", false).await;
+        let id = f.session().await;
+        let upgrade =
+            |peers: Value| json!({ "version": "0.99.0", "peers": peers, "checks": LIVE_CHECKS });
+        f.script(vec![
+            vec![
+                ("upgrade_peers", upgrade(json!(["worker", "tester"]))),
+                ("upgrade_peers", upgrade(json!(["worker"]))),
+            ],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Upgrade the peers").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        assert_eq!(asking["tools"][0]["error"], true);
+        let refused = asking["tools"][0]["result"].as_str().unwrap();
+        assert!(
+            refused.contains(
+                "- tester doesn't let this agent upgrade it: on tester, run `proofkin peers \
+                 upgrades boss on`"
+            ),
+            "{refused}"
+        );
+        assert!(!refused.contains("worker"), "{refused}");
+        let summary = "ask worker to upgrade to v0.99.0, then run a plan of 1 step as the \
+                       release's live checks";
+        assert_eq!(asking["approval"]["summary"], summary);
+        assert_eq!(asking["approval"]["arguments"]["checks"], LIVE_CHECKS);
+        assert!(
+            f.agent.upgrade_activity().is_empty(),
+            "no peer is asked before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: asked worker to upgrade to v0.99.0, and \
+                 kept the live checks to run once worker runs v0.99.0."
+            )
+        );
+        assert_eq!(reply["result"]["asked"], json!(["worker"]));
+        let asked: Vec<String> = f
+            .agent
+            .upgrade_activity()
+            .into_iter()
+            .map(|activity| activity.text)
+            .collect();
+        assert!(
+            asked.contains(&"Asked worker to upgrade to v0.99.0".to_owned()),
+            "{asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|text| text.contains("tester")),
+            "{asked:?}"
+        );
+        let _ = f.messages(&id, 4).await;
+        after::check(&f.shared()).await;
+        let listed = waiting(&f).await;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["live_checks"], true);
+        assert_eq!(listed[0]["waits_for"], "worker runs v0.99.0");
+        assert_eq!(listed[0]["plan"], LIVE_CHECKS);
+        assert_eq!(listed[0]["problem"], "waiting for worker to run v0.99.0");
+        let started = || {
+            let tasks = f.server.shared.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .find(|t| t.via == Some(VIA))
+                .and_then(|t| t.plan)
+        };
+        assert_eq!(
+            started(),
+            None,
+            "they wait for the worker to run the release"
+        );
+
+        // The worker installs the release and restarts.
+        worker.shutdown().await;
+        let (worker, _events) = release_peer(&f, "worker", &key, "0.99.0", true).await;
+        after::check(&f.shared()).await;
+        assert!(waiting(&f).await.is_empty());
+        let plan = started().expect("the live checks started");
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["plan_started"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "The live checks of v0.99.0 started as plan {plan} (run "
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("worker runs v0.99.0. Their run's evidence is the release's proof."),
+            "{text}"
+        );
+        let title = session["title"].as_str().unwrap();
+        let line = format!(
+            "Develop: ran the live checks of v0.99.0 as plan {plan}, as worker runs v0.99.0 \
+             (lead session \"{title}\")"
+        );
+        let feed = f.feed();
+        assert!(feed.contains(&line), "{line:?} in {feed:?}");
+        worker.shutdown().await;
+        tester.shutdown().await;
         f.agent.shutdown().await;
     }
 }

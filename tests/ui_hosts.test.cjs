@@ -1,5 +1,5 @@
-// The web UI's "This agent" card says how the UI is protected and, while the profile allows
-// other host names (proofkin ui hosts add), shows each with Remove (ui/app.js renderMe).
+// Settings › Remote access (Web UI hosts) says how the UI is protected and, while the profile
+// allows other host names (proofkin ui hosts add), shows each with Remove (ui/app.js renderMe).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -48,13 +48,13 @@ const nodes = (node, found = []) => {
   }
   return found;
 };
-const removeButton = () => nodes($("#facts")).find((n) => n.tag === "button"
+const removeButton = () => nodes($("#facts-access")).find((n) => n.tag === "button"
   && n.attrs["aria-label"] === `Remove host ${tunnel}`);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // Without other hosts: this computer only, nothing to remove.
 renderMe();
-assert.match(text($("#facts")), /Web UI Only on this computer \(127\.0\.0\.1\); each tab needs this agent's link/);
+assert.match(text($("#facts-access")), /Web UI Only on this computer \(127\.0\.0\.1\); each tab needs this agent's link/);
 assert.equal(removeButton(), undefined);
 
 // An allowed host shows where the card says how the UI is protected, with Remove, and how a tab
@@ -62,16 +62,16 @@ assert.equal(removeButton(), undefined);
 state.me.ui_hosts = [tunnel];
 state.me.ui_github_app = true;
 renderMe();
-const facts = text($("#facts"));
+const facts = text($("#facts-access"));
 assert.match(facts, /also at these host names, where a tab signs in with GitHub as an account this profile allows/);
 assert(facts.includes(`${tunnel} needs a GitHub sign-in Remove`), facts);
 assert.match(facts, /Keep a tunnel to it private, and remove its host when you're done/);
 state.me.ui_github_app = false;
 renderMe();
-assert(text($("#facts")).includes(`${tunnel} needs a GitHub sign-in, but no GitHub app is set, so nothing opens it yet (proofkin ui github-app)`));
+assert(text($("#facts-access")).includes(`${tunnel} needs a GitHub sign-in, but no GitHub app is set, so nothing opens it yet (proofkin ui github-app)`));
 state.me.ui_hosts_link_only = [tunnel];
 renderMe();
-assert(text($("#facts")).includes(`${tunnel} the agent's link alone, no GitHub sign-in`));
+assert(text($("#facts-access")).includes(`${tunnel} the agent's link alone, no GitHub sign-in`));
 state.me.ui_hosts_link_only = [];
 state.me.ui_github_app = true;
 renderMe();
@@ -114,8 +114,8 @@ assert.deepEqual(button.children, ["Remove"]);
   assert.deepEqual(state.me.ui_hosts, []);
   assert.equal(calls.toasts.at(-1).text, `The web UI no longer answers at ${tunnel}`);
   assert.equal(removeButton(), undefined);
-  assert.match(text($("#facts")), /Only on this computer \(127\.0\.0\.1\)/);
-  console.log("ok: This agent shows the host names the web UI answers, each with Remove");
+  assert.match(text($("#facts-access")), /Only on this computer \(127\.0\.0\.1\)/);
+  console.log("ok: Remote access shows the host names the web UI answers, each with Remove");
 })().catch((error) => {
   console.error(error);
   process.exit(1);

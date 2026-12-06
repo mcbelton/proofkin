@@ -242,10 +242,15 @@ function renderWorkerFolders() {
         el("span", { class: "mono", text: ` ${f.path}` }))))
     : [el("span", { class: "muted small" }, "You share no folders besides your data folder. Share one with ",
       el("span", { class: "mono", text: `proofkin share add NAME PATH --profile ${workerState.profile}` }),
-      ", or link a repository under GitHub.")]));
+      ", or link a repository under Settings › GitHub and the tracker.")]));
 }
 
-async function openWorkerDialog() {
+// The button that opened the dialog, to focus again once it closes: New worker in Settings, or
+// the main page's first steps.
+let workerOpener = null;
+
+async function openWorkerDialog(e) {
+  workerOpener = e?.currentTarget ?? null;
   $("#worker-form").reset();
   $("#worker-error").textContent = "";
   $("#worker-providers").replaceChildren();
@@ -306,5 +311,7 @@ async function submitWorker(e) {
 
 $("#add-worker-btn").addEventListener("click", openWorkerDialog);
 $("#worker-cancel").addEventListener("click", () => $("#worker-dialog").close());
-$("#worker-dialog").addEventListener("close", () => $("#add-worker-btn").focus());
+$("#worker-dialog").addEventListener("close", () => {
+  (workerOpener?.isConnected ? workerOpener : $("#add-worker-btn")).focus();
+});
 $("#worker-form").addEventListener("submit", submitWorker);

@@ -1,30 +1,40 @@
 //! The boss's side of pull request steps: review declines and merge ready work.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, SystemTime};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::merge_queue::{self, Entry};
 use super::{Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
 use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
-use crate::github::{GithubCredentials, UnattendedPull};
+use crate::github::{GithubCredentials, PlanMergeCheck, UnattendedPull};
 use crate::llm::{Access, LlmTask};
-use crate::profile::{GithubAuth, PlanMerge, Profile};
+use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
 use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
 use crate::pulls::{ChecksWait, CommitStatus, set_maintenance_status};
 use crate::resume::ContinuedPull;
+use crate::retro::RoundKind;
 use crate::tracker::GhApi;
+
+/// How long a queued pull request waits for its folder's agent to merge the base in.
+const UPDATE_WAIT: Duration = Duration::from_secs(20 * 60);
+/// How often a plan marks its queued pull requests seen (see [`merge_queue::STALE`]).
+const SEEN_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Merges {
     pulls: HashMap<String, Pull>,
     pub(super) jobs: JoinSet<Attempt>,
+    queue: Queue,
 }
 
 struct Pull {
@@ -32,6 +42,104 @@ struct Pull {
     stopped: RunCancellation,
     checking: bool,
     review_note: Option<(PullRef, String)>,
+    /// While its ready pull request is in its repository's merge queue.
+    queued: Option<Queued>,
+}
+
+#[derive(Default)]
+struct Queued {
+    /// Its place in words, as the plan card shows it.
+    shown: Option<String>,
+    /// The head the boss asked the folder's agent to merge the base into, the base, and when.
+    updating: Option<(String, String, Instant)>,
+}
+
+/// This plan's view of the profile's merge queues (see [`merge_queue`]).
+#[derive(Default)]
+struct Queue {
+    path: Option<PathBuf>,
+    /// The run's key in the queues: its ID, or a token of this plan's own.
+    run: String,
+    entries: Vec<Entry>,
+    read_at: Option<Instant>,
+    seen_at: Option<Instant>,
+}
+
+impl Queue {
+    fn open(&mut self, ctx: &RunContext, profile: &Profile) {
+        if self.path.is_some() {
+            return;
+        }
+        static PLANS: AtomicU64 = AtomicU64::new(0);
+        self.path = Some(profile.merge_queue_path());
+        self.run = ctx.run_id.clone().unwrap_or_else(|| {
+            format!(
+                "plan-{}-{}-{}",
+                std::process::id(),
+                merge_queue::now_ms(),
+                PLANS.fetch_add(1, Ordering::Relaxed)
+            )
+        });
+    }
+
+    /// Reads the queues again, at most every [`merge_queue::POLL`], and marks `steps` seen
+    /// every [`SEEN_EVERY`].
+    fn refresh(&mut self, steps: &[&str]) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if !steps.is_empty() && self.seen_at.is_none_or(|at| at.elapsed() >= SEEN_EVERY) {
+            self.seen_at = Some(Instant::now());
+            self.read_at = Some(Instant::now());
+            match merge_queue::mark_seen(path, &self.run, steps) {
+                Ok(entries) => self.entries = entries,
+                Err(error) => eprintln!("could not update the merge queue: {error:#}"),
+            }
+        } else if self
+            .read_at
+            .is_none_or(|at| at.elapsed() >= merge_queue::POLL)
+        {
+            self.read_at = Some(Instant::now());
+            self.entries = merge_queue::read(path);
+        }
+    }
+
+    fn contains(&self, step: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.run == self.run && entry.step == step)
+    }
+
+    fn join(&mut self, entry: Entry) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        match merge_queue::join(path, entry) {
+            Ok(entries) => self.entries = entries,
+            Err(error) => eprintln!("could not join the merge queue: {error:#}"),
+        }
+    }
+
+    fn leave(&mut self, steps: &[&str]) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if steps.is_empty() {
+            return;
+        }
+        match merge_queue::leave(path, &self.run, steps) {
+            Ok(entries) => self.entries = entries,
+            Err(error) => eprintln!("could not leave the merge queue: {error:#}"),
+        }
+    }
+
+    fn is_first(&self, step: &str) -> bool {
+        merge_queue::is_first(&self.entries, &self.run, step)
+    }
+
+    fn place(&self, step: &str) -> Option<String> {
+        merge_queue::place(&self.entries, &self.run, step)
+    }
 }
 
 pub(super) struct Attempt {
@@ -44,6 +152,17 @@ pub(super) struct Attempt {
 enum AttemptKind {
     Merge(String),
     Review(PullRef),
+    /// The head's CI passed, but it doesn't contain its base branch's current commit.
+    Behind {
+        head: String,
+        base: String,
+    },
+}
+
+/// What [`try_merge`] did.
+enum MergeOutcome {
+    Merged,
+    Behind { base: String },
 }
 
 struct ReviewBatch {
@@ -62,6 +181,7 @@ impl Merges {
                     stopped: RunCancellation::default(),
                     checking: false,
                     review_note: None,
+                    queued: None,
                 },
             );
         }
@@ -70,10 +190,21 @@ impl Merges {
     pub(super) fn stop(&mut self, step: &str) {
         if let Some(pull) = self.pulls.remove(step) {
             pull.stopped.request("the pull request step ended");
+            if pull.queued.is_some() {
+                self.queue.leave(&[step]);
+            }
         }
     }
 
     pub(super) async fn finish(&mut self) {
+        let queued: Vec<String> = self
+            .pulls
+            .iter()
+            .filter(|(_, pull)| pull.queued.is_some())
+            .map(|(step, _)| step.clone())
+            .collect();
+        self.queue
+            .leave(&queued.iter().map(String::as_str).collect::<Vec<_>>());
         for (_, pull) in self.pulls.drain() {
             pull.stopped.request("the plan ended");
         }
@@ -81,21 +212,86 @@ impl Merges {
         while self.jobs.join_next().await.is_some() {}
     }
 
+    /// Whether a ready pull request of this plan waits in a merge queue: the plan then
+    /// looks at the queues every [`merge_queue::POLL`].
+    pub(super) fn queued(&self) -> bool {
+        self.pulls.values().any(|pull| pull.queued.is_some())
+    }
+
+    /// Takes a queued pull request out of its queue when its step's progress shows it no
+    /// longer waits only for its turn: it waits for a person, or a round changes its head
+    /// (a CI fix, review changes, or a conflict update the boss didn't ask for). It joins
+    /// again at the end once ready.
+    pub(super) fn observe(&mut self, step: &str, progress: &Progress) {
+        let Some(pull) = self.pulls.get_mut(step) else {
+            return;
+        };
+        let Some(queued) = &mut pull.queued else {
+            return;
+        };
+        let updating = queued.updating.is_some();
+        let fix_round = progress
+            .pull_round
+            .as_ref()
+            .is_some_and(|round| matches!(round.kind, RoundKind::Ci | RoundKind::Review));
+        let leaves = progress.waiting == Some(Waiting::Person)
+            || fix_round
+            || (!updating
+                && matches!(
+                    progress.phase,
+                    Phase::Running | Phase::Checking | Phase::Committing
+                ));
+        if leaves {
+            pull.queued = None;
+            self.queue.leave(&[step]);
+            return;
+        }
+        if let Some((head, ..)) = &queued.updating
+            && ready(progress).is_some_and(|ready| ready.head != *head)
+        {
+            // The update's new head: CI ran on it, so the boss checks it again.
+            queued.updating = None;
+        }
+    }
+
+    /// Starts the boss's work on ready pull requests: delegated reviews of declines, and
+    /// merges. Returns the steps whose place in a merge queue, or merge note, changed.
     pub(super) fn start_ready(
         &mut self,
         agent: &Agent,
         ctx: &RunContext,
         plan: &Plan,
         states: &BTreeMap<String, StepState>,
-    ) {
+    ) -> Vec<String> {
+        let mut changed = Vec::new();
         let Some(profile) = &ctx.owner_profile else {
-            return;
+            return changed;
         };
         if self.pulls.is_empty() || ctx.cancellation.requested() {
-            return;
+            return changed;
         }
+        self.queue.open(ctx, profile);
+        let queued: Vec<&str> = self
+            .pulls
+            .iter()
+            .filter(|(_, pull)| pull.queued.is_some())
+            .map(|(step, _)| step.as_str())
+            .collect();
+        self.queue.refresh(&queued);
         let approved = all_approved(plan, states);
         for step in &plan.steps {
+            // A paused pull request step isn't reviewed or merged until resumed (#1035). It
+            // waits for a person, so it leaves its merge queue and joins again once resumed.
+            if ctx.pauses.holds(&step.id) {
+                if let Some(pull) = self.pulls.get_mut(&step.id)
+                    && !pull.checking
+                    && pull.queued.take().is_some()
+                {
+                    self.queue.leave(&[step.id.as_str()]);
+                    changed.push(step.id.clone());
+                }
+                continue;
+            }
             let Some(pull) = self.pulls.get_mut(&step.id).filter(|p| !p.checking) else {
                 continue;
             };
@@ -159,11 +355,49 @@ impl Merges {
                 continue;
             }
             let profile = profile.reload();
-            if profile
+            let owner = profile
                 .as_ref()
-                .is_ok_and(|p| p.config.plan_merge == PlanMerge::Owner)
-            {
+                .is_ok_and(|p| p.config.plan_merge == PlanMerge::Owner);
+            let strict = !owner
+                && profile
+                    .as_ref()
+                    .is_ok_and(|p| p.config.plan_merge_queue == PlanMergeQueue::Strict);
+            if !strict && pull.queued.take().is_some() {
+                self.queue.leave(&[step.id.as_str()]);
+                changed.push(step.id.clone());
+            }
+            if owner {
                 continue;
+            }
+            let entry = queue_entry(agent, &pull.sent, ready, &self.queue.run, &step.id);
+            if strict && (entry.is_some() || self.queue.contains(&step.id)) {
+                let queued = pull.queued.get_or_insert_with(Queued::default);
+                if let Some(entry) = entry.filter(|_| !self.queue.contains(&step.id)) {
+                    self.queue.join(entry);
+                }
+                if let Some((head, base, asked)) = &queued.updating {
+                    if *head == ready.head {
+                        if asked.elapsed() < UPDATE_WAIT {
+                            continue;
+                        }
+                        let note = format!(
+                            "the boss left the merge to you: {base} moved since its CI ran, and \
+                             the folder's agent didn't merge it in within {}",
+                            crate::pulls::duration_words(UPDATE_WAIT)
+                        );
+                        pull.sent.merge_attempts.insert(ready.head.clone(), note);
+                        keep(ctx, &step.id, &pull.sent);
+                        pull.queued = None;
+                        self.queue.leave(&[step.id.as_str()]);
+                        changed.push(step.id.clone());
+                        continue;
+                    }
+                    queued.updating = None;
+                }
+                // The others wait meanwhile.
+                if !self.queue.is_first(&step.id) {
+                    continue;
+                }
             }
             let agent = agent.clone();
             let (step, ready) = (step.id.clone(), ready.clone());
@@ -187,31 +421,66 @@ impl Merges {
                     &sent,
                     &ready,
                     wait,
+                    strict,
                     stopped,
                     cancelled,
                 )
                 .await;
-                let note = result.err().map_or_else(String::new, |error| {
-                    let why = crate::redact::redact(&format!("{error:#}")).0;
-                    format!(
-                        "the boss left the merge to you: {}",
-                        super::cut_text(&crate::runs::one_line(&why), 500)
-                    )
-                });
+                let (kind, note) = match result {
+                    Ok(MergeOutcome::Merged) => (AttemptKind::Merge(ready.head), String::new()),
+                    Ok(MergeOutcome::Behind { base }) => (
+                        AttemptKind::Behind {
+                            head: ready.head,
+                            base,
+                        },
+                        String::new(),
+                    ),
+                    Err(error) => {
+                        let why = crate::redact::redact(&format!("{error:#}")).0;
+                        (
+                            AttemptKind::Merge(ready.head),
+                            format!(
+                                "the boss left the merge to you: {}",
+                                super::cut_text(&crate::runs::one_line(&why), 500)
+                            ),
+                        )
+                    }
+                };
                 Attempt {
                     step,
                     task: sent.task_id,
-                    kind: AttemptKind::Merge(ready.head),
+                    kind,
                     note,
                 }
             });
         }
+        for (id, pull) in &mut self.pulls {
+            let Some(queued) = &mut pull.queued else {
+                continue;
+            };
+            let mut shown = self.queue.place(id);
+            if let (Some(text), Some((_, base, _))) = (&mut shown, &queued.updating) {
+                text.push_str(&format!(
+                    ": {base} moved since its CI ran, so the boss asked for {base} to be merged \
+                     in; it keeps its place"
+                ));
+            }
+            if queued.shown != shown {
+                queued.shown = shown;
+                changed.push(id.clone());
+            }
+        }
+        changed.sort();
+        changed.dedup();
+        changed
     }
 
     pub(super) fn show_note(&self, step: &str, progress: &mut Progress) {
         let Some(pull) = self.pulls.get(step) else {
             return;
         };
+        // The boss's own word on the queue, whatever the folder's agent sent.
+        progress.merge_queue = pull.queued.as_ref().and_then(|q| q.shown.clone());
         let merge_note = ready(progress)
             .filter(|_| !pull.checking)
             .and_then(|ready| pull.sent.merge_attempts.get(&ready.head));
@@ -229,6 +498,7 @@ impl Merges {
 
     pub(super) fn complete(
         &mut self,
+        agent: &Agent,
         ctx: &RunContext,
         states: &mut BTreeMap<String, StepState>,
         attempt: Attempt,
@@ -250,6 +520,10 @@ impl Merges {
                     && ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
                 pull.sent.merge_attempts.insert(head, note);
                 keep(ctx, &step, &pull.sent);
+                // Merged, or left to the owner: either way its turn is over.
+                if pull.queued.take().is_some() {
+                    self.queue.leave(&[step.as_str()]);
+                }
                 applies
             }
             AttemptKind::Review(pr) => {
@@ -257,6 +531,50 @@ impl Merges {
                 if applies {
                     pull.review_note = Some((pr, note));
                 }
+                applies
+            }
+            AttemptKind::Behind { head, base } => {
+                // Not a merge attempt: the head may merge once it contains the base.
+                pull.sent.merge_attempts.remove(&head);
+                let update_off = match &pull.sent.work {
+                    SentWork::Task { task, .. } => task
+                        .pull_request
+                        .as_deref()
+                        .is_none_or(|ask| ask.update_off),
+                    _ => true,
+                };
+                let left = if pull.queued.is_none() {
+                    // It left the queue meanwhile, and joins again once ready.
+                    None
+                } else if update_off {
+                    Some(format!(
+                        "the boss left the merge to you: {base} moved since its CI ran, and this \
+                         step doesn't merge {base} into its branch (update=off)"
+                    ))
+                } else if !pull
+                    .sent
+                    .peer_id
+                    .as_deref()
+                    .is_some_and(|peer| agent.ask_pull_update(peer, task))
+                {
+                    Some(format!(
+                        "the boss left the merge to you: {base} moved since its CI ran, and the \
+                         folder's agent isn't connected to merge it in"
+                    ))
+                } else {
+                    if let Some(queued) = &mut pull.queued {
+                        queued.updating = Some((head.clone(), base, Instant::now()));
+                    }
+                    None
+                };
+                let applies = left.is_some()
+                    && ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                if let Some(note) = left {
+                    pull.sent.merge_attempts.insert(head, note);
+                    pull.queued = None;
+                    self.queue.leave(&[step.as_str()]);
+                }
+                keep(ctx, &step, &pull.sent);
                 applies
             }
         };
@@ -321,6 +639,29 @@ fn keep(ctx: &RunContext, step: &str, sent: &SentStep) {
     if let Some(journal) = &ctx.journal {
         (journal.0)(step, sent);
     }
+}
+
+/// The step's entry in its repository's merge queue, if its folder's agent names the
+/// repository.
+fn queue_entry(
+    agent: &Agent,
+    sent: &SentStep,
+    ready: &ReadyPullRequest,
+    run: &str,
+    step: &str,
+) -> Option<Entry> {
+    let SentWork::Task { task, .. } = &sent.work else {
+        return None;
+    };
+    let (host, slug) = repository(agent, sent, task).ok()?;
+    Some(Entry::new(
+        &host,
+        &slug,
+        ready.number,
+        &ready.url,
+        run,
+        step,
+    ))
 }
 
 fn ready_in(state: &StepState) -> Option<&ReadyPullRequest> {
@@ -507,9 +848,10 @@ async fn try_merge(
     sent: &SentStep,
     ready: &ReadyPullRequest,
     wait: ChecksWait,
+    strict: bool,
     stopped: RunCancellation,
     cancelled: RunCancellation,
-) -> Result<()> {
+) -> Result<MergeOutcome> {
     let profile = profile?;
     let started = SystemTime::now();
     let SentWork::Task { task, .. } = &sent.work else {
@@ -532,11 +874,15 @@ async fn try_merge(
         bail!("the folder's agent no longer shares the repository of the adopted pull request");
     }
     // Waits while the ready head's checks haven't started or finished.
-    let id = tokio::select! {
+    let checked = tokio::select! {
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the step ended before the boss could merge"),
-        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait) => checked?,
+        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait, strict) => checked?,
+    };
+    let id = match checked {
+        PlanMergeCheck::Ready(id) => id,
+        PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
     };
     merge_for_owner(
         agent,
@@ -553,7 +899,8 @@ async fn try_merge(
         Some(&stopped),
         started,
     )
-    .await
+    .await?;
+    Ok(MergeOutcome::Merged)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,6 +1049,7 @@ pub(super) async fn watch_without_peer(
             last = text;
         }
     };
+    let mut pause_changes = ctx.pauses.subscribe();
     let (merged, by_boss, creds) = loop {
         let started = SystemTime::now();
         let checked = async {
@@ -719,7 +1067,12 @@ pub(super) async fn watch_without_peer(
             Ok((_, UnattendedPull::Waiting(why), _)) => waiting(why.into(), Waiting::Github),
             Ok((creds, UnattendedPull::Ready { id, ready }, mode)) => {
                 let approved = *approved.borrow();
-                if step.merge_owner || mode == PlanMerge::Owner {
+                if ctx.pauses.holds(&step.id) {
+                    waiting(
+                        "ready to merge; paused by the plan's owner until it is resumed".into(),
+                        Waiting::Person,
+                    );
+                } else if step.merge_owner || mode == PlanMerge::Owner {
                     waiting("ready for you to merge".into(), Waiting::Merge);
                 } else if !approved {
                     waiting(
@@ -770,7 +1123,10 @@ pub(super) async fn watch_without_peer(
                 Waiting::Person,
             ),
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            Ok(()) = pause_changes.changed() => {}
+        }
     };
     let mut output = if by_boss {
         format!(

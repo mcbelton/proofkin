@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-SETTINGS-PAGE-1037",
+      "area": "ui",
+      "claim": "The web UI's configuration is on a Settings page (issue #1037), opened from the gear in the header or at #settings, with deep links to each section (#settings/agent, peers, folders, models, github, workiq, standin, workers, access, tools, data): This agent; Peers and allowlist; Shared folders and checks, with pull request checks and where CI's checks run; Models and providers; GitHub and the tracker; Work IQ and notices; Stand-in; Digital workers and the factory; Remote access; Tools and MCP servers; Data and retention. Each setting shows its name, what it does and its value now, and its controls are the ones the main page's cards and dialogs had, saving through the same API. A search box filters the settings by name and words, says how many match, and Escape clears it; a section's link or heading gets the focus, and closing the page returns it to the gear. The main page keeps the peers, the feed, the composer and the tasks, with no configuration cards, and links such as Set up GitHub open the section they need.",
+      "tests": [
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api",
+        "ui::settings_deep_links_open_their_section_and_search_finds_a_setting",
+        "ui::the_main_page_has_no_configuration_cards_and_its_links_open_their_settings"
+      ]
+    }
+  ]
+}

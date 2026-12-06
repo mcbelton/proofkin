@@ -357,7 +357,16 @@ them to localhost, and the web UI refuses its tabs (fix an existing port with de
 update <tunnel> -p 7420 --host-header unchanged --origin-header unchanged).
 Keep the tunnel private, so only your Microsoft or GitHub account can open it: never
 --allow-anonymous. A GitHub sign-in lasts until its tab closes, 12 hours at most;
-proofkin open --sign-out signs out every tab. Remove the host when you're done.")]
+proofkin open --sign-out signs out every tab. Remove the host when you're done.
+If the page says \"Live updates delayed: refreshing every 10 s\", the tunnel isn't passing the
+page's live stream on, and the page reads the state every 10 seconds instead. A tunnel port
+can wedge so: in the tab's developer tools (Network), GET https://HOST/api/state answers, but
+GET https://HOST/api/events never gets response headers. Make a new tunnel (or port), add its
+host with proofkin ui hosts add, then
+remove the old one with proofkin ui hosts remove. Each open tab uses about 5 to 7 KB/s of the
+tunnel's monthly allowance (5 GB a month per user): close tabs you don't use. The agent ends
+each live stream after 10 minutes and the page opens it again, so a tab that's gone stops
+using the tunnel within that time.")]
     Add {
         /// The host name, with a port only if requests name one (abc123-7420.usw2.devtunnels.ms).
         host: String,
@@ -2110,6 +2119,15 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// With automatic merges: merge ready plan pull requests one at a time per repository,
+    /// each once its CI ran on the latest base (strict, the default), or each as soon as
+    /// its CI passed (off).
+    MergeQueue {
+        #[arg(value_enum)]
+        setting: proofkin::profile::PlanMergeQueue,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Where the checks a folder's pull request CI also runs go (`share checks --ci`): on
     /// the worker (local), left to the pull request's CI (ci), or whichever typically
     /// finished faster (auto). A plan's `checks:` line overrides it.
@@ -2166,6 +2184,30 @@ examples:
   proofkin plan draft --issue 42 --using claude --profile boss --out issue-42.plan
   proofkin plan draft --from csv.plan --note \"add a review by #qa before the sign-off\" --profile boss --out csv.plan")]
     Draft(Box<PlanDraftArgs>),
+    /// Pause a running plan (no step that hasn't started starts; steps already running
+    /// finish; pull request steps make no round and don't merge), or with --step one of its
+    /// steps (a waiting step is held, a running one stopped, a pull request step makes no
+    /// round), in the profile's running web UI. Nothing but `plan resume` resumes it.
+    Pause {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to pause, not the whole plan.
+        #[arg(long)]
+        step: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Resume a plan paused with `plan pause` where it left off, or with --step a paused
+    /// step (a stopped step starts again alone, reusing the plan's finished work).
+    Resume {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to resume, not the whole plan.
+        #[arg(long)]
+        step: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(ClapArgs)]
@@ -6015,8 +6057,40 @@ fn run_connect(profile: &str, new: bool, off: bool) -> Result<()> {
     Ok(())
 }
 
+/// `proofkin plan pause|resume`: asks the profile's running web UI, which runs the plan.
+async fn pause_plan_command(
+    profile: &str,
+    plan: u64,
+    step: Option<&str>,
+    resume: bool,
+) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    let Some(message) =
+        proofkin::ui::pause_plan_in_running_ui(&profile, plan, step, resume).await?
+    else {
+        anyhow::bail!(
+            "the web UI of '{}' isn't running: its plans run there (start the agent with \
+             `--ui --profile {}`)",
+            profile.name,
+            profile.name
+        );
+    };
+    println!("{message}");
+    Ok(())
+}
+
 async fn run_plan_command(command: PlanCommand) -> Result<()> {
     match command {
+        PlanCommand::Pause {
+            plan,
+            step,
+            profile,
+        } => pause_plan_command(&profile.name, plan, step.as_deref(), false).await?,
+        PlanCommand::Resume {
+            plan,
+            step,
+            profile,
+        } => pause_plan_command(&profile.name, plan, step.as_deref(), true).await?,
         PlanCommand::Retro { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
@@ -6043,6 +6117,20 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             };
             println!(
                 "Plan pull requests for '{}' are merged by {who}.",
+                profile.name
+            );
+        }
+        PlanCommand::MergeQueue { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            profile.set_plan_merge_queue(setting)?;
+            let how = match setting {
+                proofkin::profile::PlanMergeQueue::Strict => {
+                    "one at a time per repository, each once its CI ran on the latest base"
+                }
+                proofkin::profile::PlanMergeQueue::Off => "each as soon as its CI passed",
+            };
+            println!(
+                "The boss's automatic merges for '{}' go {how}.",
                 profile.name
             );
         }
@@ -6783,10 +6871,20 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
         }
         RunsCommand::Show { id, profile } => {
             let profile = Profile::open(&profile.name)?;
-            print!(
-                "{}",
-                RunRecord::load(&profile.runs_dir(), &id)?.render_markdown()
-            );
+            // A running run's ready pull requests waiting for their turn to merge.
+            let places =
+                proofkin::plan::merge_queue::places_for_run(&profile.merge_queue_path(), &id);
+            match RunRecord::load(&profile.runs_dir(), &id) {
+                Ok(run) => print!("{}", run.render_markdown()),
+                Err(error) if places.is_empty() => return Err(error),
+                Err(_) => println!("Run {id} is still running."),
+            }
+            if !places.is_empty() {
+                println!("\nMerge queue:");
+                for (step, place) in places {
+                    println!("- step {step}: {place}");
+                }
+            }
         }
         RunsCommand::Verify {
             id,

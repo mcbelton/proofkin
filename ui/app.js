@@ -195,6 +195,8 @@ function showAuthError() {
   token = "";
   events?.close();
   clearTimeout(eventsRetry);
+  clearTimeout(streamWatch);
+  clearInterval(delayedRefresh);
   clearInterval(opsRefresh);
   clearInterval(elapsedTicker);
   clearTimeout(ghFlowTimer);
@@ -393,6 +395,7 @@ async function api(path, options = {}) {
   if (!res.ok) {
     const err = new Error(body.error || `${res.status} ${res.statusText}`);
     err.body = body;
+    err.status = res.status;
     throw err;
   }
   return body;
@@ -566,18 +569,25 @@ function renderMe() {
   $("#ticket").textContent = me.ticket;
 
   const pill = $("#net-status");
-  const online = me.network === "local" || !!me.relay;
-  pill.dataset.state = online ? "online" : "offline";
-  pill.querySelector(".label").textContent =
-    me.network === "local" ? "Local network" : me.relay ? "Online" : "Offline";
-  pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
+  // While live updates are held back, the pill says so (see showStreamDelayed).
+  if (pill.dataset.state !== "delayed") {
+    const online = me.network === "local" || !!me.relay;
+    pill.dataset.state = online ? "online" : "offline";
+    pill.querySelector(".label").textContent =
+      me.network === "local" ? "Local network" : me.relay ? "Online" : "Offline";
+    pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
+  }
 
-  const facts = $("#facts");
-  facts.replaceChildren();
-  const fact = (k, v) => facts.append(el("dt", { text: k }), el("dd", {}, v));
+  // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
+  const list = (id) => {
+    const dl = $(id);
+    dl.replaceChildren();
+    return (k, v) => dl.append(el("dt", { text: k }), el("dd", {}, v));
+  };
+  const fact = list("#facts");
   fact("Profile", me.profile);
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
-  fact("Web UI", webUiAccess(me));
+  list("#facts-access")("Web UI", webUiAccess(me));
   const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
   fact("Start at sign-in", me.service
     ? "The sign-in service runs this agent and restarts it after a failure."
@@ -595,12 +605,14 @@ function renderMe() {
       title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
       onclick: changeAgentPause,
     }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
+  const model = list("#facts-models");
+  const shared = list("#facts-shares");
   if (me.providers.length) {
-    fact("Providers", me.providers.map(providerLabel).join(", "));
-    for (const a of me.accounts) fact(providerLabel(a.provider), a.account);
+    model("Providers", me.providers.map(providerLabel).join(", "));
+    for (const a of me.accounts) model(providerLabel(a.provider), a.account);
     // The model and reasoning effort each provider's tasks run at unless they ask for
     // others, and what peers may ask for.
-    fact("Models", el("div", { class: "facts-models" },
+    model("Models", el("div", { class: "facts-models" },
       el("ul", { class: "share-list" }, ...me.providers.map((p) =>
         el("li", { text: `${providerLabel(p)}: ${modelsSummary(me.models?.[p])}` }))),
       el("button", {
@@ -609,14 +621,15 @@ function renderMe() {
           : "Choose the models and reasoning levels your tasks here run with",
         onclick: (e) => openModelsDialog(null, e.currentTarget),
       }, "Models…")));
-    fact("Serves peers", me.serving ? "Yes" : "No");
-    fact("Your own tasks", el("span", {}, `${ACCESS_SHORT[me.access] ?? me.access} in `,
+    model("Your own tasks", el("span", {}, `${ACCESS_SHORT[me.access] ?? me.access} in `,
       el("span", { class: "mono", text: me.workspace })));
+    shared("Serves peers", me.serving ? "Yes" : "No: start this agent with --serve to run peers' tasks in shared folders.");
     if (me.serving) {
-      fact("Shared folders", el("ul", { class: "share-list" },
+      shared("Shared folders", el("ul", { class: "share-list" },
         ...me.shares.map((s) => el("li", {},
           el("strong", { text: s.name }), ` · at most ${ACCESS_SHORT[s.max_access] ?? s.max_access}`,
           el("div", { class: "mono small", text: s.path }),
+          shareChecksLine(s),
           (s.mcp ?? []).length ? el("div", { class: "small muted" }, "MCP servers: ",
             ...s.mcp.flatMap((m, i) => [i ? ", " : "", el("span", {
               class: "mono",
@@ -646,10 +659,10 @@ function renderMe() {
           s.worktrees && ["workspace-write", "full"].includes(s.max_access) ? el("div", { class: "share-team" }, pullRequestsToggle(s)) : null))));
     }
   } else {
-    fact("Providers", "None (delegates only)");
+    model("Providers", "None (delegates only)");
     // Its settings are its digital workers' (they run on its accounts) unless they set their own.
     const set = Object.entries(me.models ?? {}).map(([p, m]) => `${providerLabel(p)}: ${modelsSummary(m)}`);
-    fact("Digital workers run", el("div", { class: "facts-models" },
+    model("Digital workers run", el("div", { class: "facts-models" },
       set.length ? el("ul", { class: "share-list" }, ...set.map((t) => el("li", { text: t })))
         : el("span", { class: "muted", text: "Each provider's defaults" }),
       el("button", {
@@ -657,7 +670,20 @@ function renderMe() {
         title: "Choose the models and reasoning levels your digital workers use, unless they have their own",
         onclick: (e) => openModelsDialog(null, e.currentTarget),
       }, "Models…")));
+    shared("Serves peers", "No: without a provider of its own, this agent runs no peers' tasks.");
   }
+}
+
+/** A shared folder's checks (each named, its command in its tooltip) and, if it takes pull
+ * request steps, the ones every round on its open pull requests runs too (#1018). */
+function shareChecksLine(s) {
+  const names = Object.keys(s.checks ?? {});
+  const named = (list) => list.flatMap((name, i) => [i ? ", " : "",
+    el("span", { class: "mono", title: s.checks?.[name] ?? "", text: name })]);
+  return el("div", { class: "small muted share-checks" },
+    names.length ? el("div", {}, "Checks: ", ...named(names)) : el("div", { text: "Checks: only the built-in ones" }),
+    s.pull_requests ? el("div", {}, "Pull request rounds also run: ",
+      ...(s.pull_request_checks?.length ? named(s.pull_request_checks) : ["only their step's checks"])) : null);
 }
 
 // The host whose Remove runs now, or null.
@@ -709,7 +735,7 @@ async function removeUiHost(host) {
   } finally {
     removingUiHost = null;
     renderMe();
-    if (focusLost()) ($(".ui-hosts button") ?? $("#pause-agent"))?.focus();
+    if (focusLost()) ($(".ui-hosts button") ?? $("#settings-access-h"))?.focus();
   }
 }
 
@@ -997,7 +1023,7 @@ function renderPeers() {
     list.append(el("li", { class: "empty" },
       state.trusted.length
         ? "Waiting for allowlisted peers to come online…"
-        : el("span", {}, "No peers yet. ", el("strong", { text: "Add a peer" }), " to the allowlist and share your ticket.")));
+        : el("span", {}, "No peers yet. ", el("a", { href: "#settings/peers", text: "Add a peer" }), " to the allowlist and share your ticket.")));
   }
   // This boss's name, once the page's state has it.
   const boss = state.me?.name;
@@ -1794,7 +1820,7 @@ function renderChatAsk() {
   if (opening) renderWorkiqConversation();
   const hint = $("#chat-workiq-hint");
   const how = workiq?.not_used ?? (workiq
-    ? `To ask Microsoft 365, sign in on the Work IQ card or run ${workiq.hint} --cli.`
+    ? `To ask Microsoft 365, sign in under Settings › Work IQ and notices or run ${workiq.hint} --cli.`
     : "Checking Work IQ sign-in…");
   const status = chat.m365.account ? chat.m365.error ?? "" : how;
   if (hint.textContent !== status) hint.textContent = status;
@@ -1979,6 +2005,12 @@ function connectPrivateChat() {
     catchUp();
   };
   source.addEventListener("refresh", catchUp);
+  // The agent ends each stream after a while: open a new one at once, which catches up.
+  source.addEventListener("reopen", () => {
+    if (chat.source !== source) return;
+    source.close();
+    connectPrivateChat();
+  });
   source.onmessage = (update) => rememberPrivate([JSON.parse(update.data)], true);
 }
 
@@ -2001,7 +2033,10 @@ function getStartedNode() {
       step(1, copied, "Share your ticket", "Teammates add it to their allowlist to work with you.",
         el("button", { type: "button", class: "btn small", onclick: copyTicket }, copied ? "Copy again" : "Copy ticket")),
       step(2, false, "Add a teammate's ticket", "Only peers on your allowlist connect and take your tasks.",
-        el("button", { type: "button", class: "btn small primary", onclick: openAddDialog }, "Add peer")),
+        el("button", { type: "button", class: "btn small primary", onclick: (e) => {
+          openAddDialog();
+          grantOpener = e.currentTarget;
+        } }, "Add peer")),
       canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
         el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
@@ -2355,6 +2390,10 @@ function taskNode(t, planGoing = false) {
     }
   }
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
+  // A ready pull request's turn in the boss's merge queue for its repository.
+  if (t.status === "running" && t.progress?.merge_queue) {
+    node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+  }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
   if (paused && t.plan && !t.for_peer) {
@@ -2363,6 +2402,21 @@ function taskNode(t, planGoing = false) {
       onclick: (event) => resumeWaitingStep(t, event.currentTarget),
     }, "Resume…"));
   }
+  // Its owner holds, stops or pauses a step of a running plan, and resumes it (#1035).
+  const stepPause = t.paused?.step;
+  const pullRounds = t.pull_request && t.status === "running";
+  if (stepPause) {
+    node.append(pausedLine(stepPause, pullRounds
+      ? "It makes no review, conflict or CI round and doesn't merge until you resume it."
+      : "It doesn't start until you resume it; the steps after it wait."));
+  }
+  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms ? null
+    : stepPause ? { pause: false, label: "Resume step", busy: "Resuming…", title: pullRounds ? "Go on with its rounds" : "Start it again, alone, once the steps before it are done" }
+    : pullRounds ? { pause: true, label: "Pause step", busy: "Pausing…", title: "No review, conflict or CI round and no merge until you resume it" }
+    : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
+    : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
+    : null;
+  if (pauseOffer) node.append(el("div", { class: "task-actions" }, pauseButton(t.plan, t.step, pauseOffer)));
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
@@ -2525,12 +2579,15 @@ function planNode(planId, steps, plans = null) {
         const resumedIn = statusOf(s) === "resumed" ? fam.children.at(-1) : null;
         const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
-        const chipText = s.approval_wait ? [status, review].filter(Boolean).join(" · ") : review;
+        const stepPause = s.paused?.step;
+        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, review]
+          .filter(Boolean).join(" · ");
         const target = s.approval_wait ? "" : ` on ${s.target}`;
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
-        const detail = [review, redo?.note, s.status === "running" ? s.progress?.text : null].filter(Boolean).join(" · ");
+        const detail = [stepPause ? `paused by ${stepPause.by}` : null, review, redo?.note, s.status === "running" ? s.progress?.text : null]
+          .filter(Boolean).join(" · ");
         return el("button", {
-          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}`,
+          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
           "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
@@ -2540,6 +2597,8 @@ function planNode(planId, steps, plans = null) {
         chipText ? el("span", { class: "chip-review", text: chipText }) : null);
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
+  // Its owner paused it (#1035): every step's card carries who and when.
+  const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
   const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
@@ -2559,6 +2618,9 @@ function planNode(planId, steps, plans = null) {
         onclick: (e) => openPlanGraph(planId, e.currentTarget),
       }, "View graph"),
       ...resumeParts.actions,
+      active && !lead ? pauseButton(planId, null, planPause
+        ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
+        : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
@@ -2576,7 +2638,61 @@ function planNode(planId, steps, plans = null) {
     tabindex: "-1",
   },
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+}
+
+/** Who paused a plan or a step and when, with what that means. */
+function pausedLine(pause, means) {
+  return el("p", { class: "task-meta plan-paused" },
+    el("span", { class: "badge paused", text: "Paused" }),
+    ` by ${pause.by} · ${stamp(pause.at_ms)}. ${means}`);
+}
+
+/** Pause and resume requests under way, by plan and step (`7:` for the plan itself): their
+ * button stays disabled and says so while the cards are drawn again. */
+const pauseRequests = new Map();
+
+/** The button that pauses or resumes plan `planId`, or its step `step`: `label` is what it
+ * says, `title` what it does. */
+function pauseButton(planId, step, { pause, label, busy, title, stop = false }) {
+  const key = `${planId}:${step ?? ""}`;
+  const going = pauseRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-pause": key, title,
+    "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
+    disabled: going ? true : undefined,
+    onclick: () => setPause(planId, step, { pause, busy, stop }),
+  }, stop ? icon(ICONS.stop) : null, going ?? label);
+}
+
+/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first). */
+async function setPause(planId, step, { pause, busy, stop }) {
+  const key = `${planId}:${step ?? ""}`;
+  if (pauseRequests.has(key)) return;
+  if (stop && !(await confirmDialog({
+    title: `Stop step ${step}?`,
+    body: `Its peer stops the step now; what it did so far is dropped. The rest of the plan goes on, and the steps after it wait. Resume step starts it again, reusing the plan's finished steps.`,
+    confirm: "Stop step",
+    danger: true,
+  }))) return;
+  const refocus = () => document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
+  pauseRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const path = step == null
+      ? `/api/plans/${planId}/${pause ? "pause" : "resume"}`
+      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${pause ? "pause" : "resume"}`;
+    const result = await api(path, { method: "POST" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    pauseRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 function renderTasks() {
@@ -2778,7 +2894,7 @@ function teamStepCount(plan) {
 let taskLimitFolder = null;
 
 function focusShareTasks(name) {
-  [...$("#facts").querySelectorAll("button[aria-label]")]
+  [...$("#facts-shares").querySelectorAll("button[aria-label]")]
     .find((b) => b.getAttribute("aria-label") === `Editing task limit for ${name}`)?.focus();
 }
 
@@ -3361,6 +3477,45 @@ async function changeMergeSetting() {
   }
 }
 
+// With automatic merges: whether ready pull requests take turns per repository.
+let mergeQueueMode;
+let savingMergeQueue = false;
+
+function renderMergeQueueSetting() {
+  const button = $("#plan-merge-queue");
+  button.disabled = savingMergeQueue || mergeQueueMode === undefined;
+  button.textContent = savingMergeQueue ? "Saving…" : mergeQueueMode === undefined ? "Loading…"
+    : mergeQueueMode === "strict" ? "Turn off the merge queue" : "Turn on the merge queue";
+}
+
+async function loadMergeQueueSetting() {
+  try {
+    const { mode } = await api("/api/plans/merge-queue");
+    if (!savingMergeQueue) mergeQueueMode = mode;
+    $("#plan-merge-queue-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-queue-error").textContent = err.message;
+  }
+  renderMergeQueueSetting();
+}
+
+async function changeMergeQueueSetting() {
+  savingMergeQueue = true;
+  $("#plan-merge-queue-error").textContent = "";
+  renderMergeQueueSetting();
+  try {
+    const { mode } = await api("/api/plans/merge-queue", {
+      method: "PUT", body: JSON.stringify({ mode: mergeQueueMode === "strict" ? "off" : "strict" }),
+    });
+    mergeQueueMode = mode;
+  } catch (err) {
+    $("#plan-merge-queue-error").textContent = err.message;
+  } finally {
+    savingMergeQueue = false;
+    renderMergeQueueSetting();
+  }
+}
+
 // Where the checks a folder's pull request CI also runs go (proofkin plan checks).
 const CHECKS_PLACES = [
   { mode: "local", text: "On the worker", short: "on the worker",
@@ -3376,8 +3531,8 @@ let savingChecks = false;
 function renderChecksSetting() {
   const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
   const label = savingChecks ? "Saving…" : place ? `CI's checks: ${place.short}` : "Loading…";
-  $("#task-checks-control").replaceChildren(menuButton({
-    id: "task-checks", label,
+  $("#plan-checks-control").replaceChildren(menuButton({
+    id: "plan-checks", label,
     ariaLabel: `${label}. Where steps run the checks a folder's pull request CI also runs`,
     title: "Where steps run the checks a folder's pull request CI also runs",
     disabled: savingChecks || !place,
@@ -3392,27 +3547,27 @@ async function loadChecksSetting() {
   try {
     const { mode } = await api("/api/plans/checks");
     if (!savingChecks) checksMode = mode;
-    $("#task-checks-error").textContent = "";
+    $("#plan-checks-error").textContent = "";
   } catch (err) {
-    $("#task-checks-error").textContent = err.message;
+    $("#plan-checks-error").textContent = err.message;
   }
   renderChecksSetting();
 }
 
 async function changeChecksSetting(mode) {
   savingChecks = true;
-  $("#task-checks-error").textContent = "";
+  $("#plan-checks-error").textContent = "";
   renderChecksSetting();
   try {
     ({ mode: checksMode } = await api("/api/plans/checks", {
       method: "PUT", body: JSON.stringify({ mode }),
     }));
   } catch (err) {
-    $("#task-checks-error").textContent = err.message;
+    $("#plan-checks-error").textContent = err.message;
   } finally {
     savingChecks = false;
     renderChecksSetting();
-    $("#task-checks")?.focus();
+    $("#plan-checks")?.focus();
   }
 }
 
@@ -3429,6 +3584,7 @@ function upgradeToggle(name, label) {
   }
 
   return {
+    enabled: () => enabled,
     async load() {
       try {
         const setting = await api(path);
@@ -4113,12 +4269,12 @@ function renderPlanExplain() {
     return;
   }
   const p = playbooks.find((x) => x.name === state.playbook);
-  const text = p ? playbookText(p) : !$("#composer-input").value.trim() ? PLAN_INTRO : null;
+  const text = p?.outline ? playbookText(p) : !$("#composer-input").value.trim() ? PLAN_INTRO : null;
   box.hidden = !text;
   if (text) {
     // Collapsed unless its owner opened it (remembered): the plan box stays in view.
     const details = el("details", { open: localStorage.getItem(EXPLAIN_KEY) === "open" },
-      el("summary", { text: p ? `From the ${p.name} playbook: what it does` : "What is a plan?" }), renderMarkdown(text));
+      el("summary", { text: p?.outline ? `From the ${p.name} playbook: what it does` : "What is a plan?" }), renderMarkdown(text));
     details.addEventListener("toggle", () => localStorage.setItem(EXPLAIN_KEY, details.open ? "open" : "closed"));
     box.replaceChildren(details);
   }
@@ -4180,26 +4336,54 @@ function showPlaybookDetail(name) {
   if (!p) return;
   playbookPicker.name = name;
   const o = p.outline;
+  const remove = p.saved ? el("button", { type: "button", class: "btn small danger", text: "Remove playbook", "aria-label": `Remove the saved playbook ${p.name}` }) : null;
+  remove?.addEventListener("click", () => removePlaybook(p.name));
   $("#playbook-detail").replaceChildren(
     el("h3", { text: p.name }),
+    p.saved ? el("p", { class: "muted small", text: "Saved from a plan in this profile (Graph view › Save as a playbook…)." }) : null,
     el("p", { class: "muted", text: p.description }),
-    el("h4", { text: "What it does" }),
-    el("ol", {}, ...o.steps.map((s) => el("li", {}, inlineMd(s)))),
-    el("h4", { text: "What it proves" }),
-    el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
-    el("h4", { text: "What you need" }),
-    el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
-    p.text ? el("p", {}, el("button", {
+    ...(o ? [
+      el("h4", { text: "What it does" }),
+      el("ol", {}, ...o.steps.map((s) => el("li", {}, inlineMd(s)))),
+      el("h4", { text: "What it proves" }),
+      el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
+      el("h4", { text: "What you need" }),
+      el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
+    ] : [el("p", { class: "form-error", text: "Its plan no longer reads as a plan: save it again from the plan editor, or remove it." })]),
+    p.text || remove ? el("p", { class: "pb-detail-actions" }, p.text ? el("button", {
       type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
       onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
-    }, "View graph")) : null);
+    }, "View graph") : null, remove) : null);
+}
+
+/// Removes saved playbook `name`, once its owner confirms; the built-in ones stay.
+async function removePlaybook(name) {
+  const ok = await confirmDialog({
+    title: `Remove the playbook ${name}?`,
+    body: "It is no longer offered when you start a plan. Plans you started from it, and their runs, stay.",
+    confirm: "Remove playbook",
+    danger: true,
+    focusFallback: () => $("#playbook-choices input:checked"),
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/playbooks/${encodeURIComponent(name)}`, { method: "DELETE" });
+    await loadPlaybooks();
+    if ($("#playbook-dialog").open) {
+      if (playbooks.length) openPlaybookPicker();
+      else $("#playbook-dialog").close();
+    }
+    toast(`Removed the playbook ${name}`);
+  } catch (err) {
+    $("#playbook-error").textContent = err.message;
+  }
 }
 
 /// Playbook `p`'s plan with each {{var}} as its default, else its name: who and where are
 /// asked next.
 function playbookPlanText(p) {
   const value = (name) => p.vars?.find((v) => v.name === name)?.default || name;
-  return p.text.replace(/\{\{(\w+)\}\}/g, (_, name) => value(name));
+  return p.text.replace(/\{\{([A-Za-z0-9_-]+)\}\}/g, (_, name) => value(name));
 }
 
 /// Opens the playbook picker: every playbook with what it is for, and the details of
@@ -4216,9 +4400,9 @@ function openPlaybookPicker() {
     radio.addEventListener("change", () => showPlaybookDetail(p.name));
     return el("label", { class: "pick-card" }, radio,
       el("span", { class: "pick-body" },
-        el("span", { class: "pick-name", text: p.name }),
+        el("span", { class: "pick-name" }, p.name, p.saved ? el("span", { class: "badge neutral pick-saved", text: "Saved" }) : null),
         el("span", { class: "pick-desc", text: p.description }),
-        el("span", { class: "pick-meta", text: `${nOf(p.outline.steps.length, "step")} · proves ${nOf(p.outline.claims.length, "claim")}` })));
+        el("span", { class: "pick-meta", text: p.outline ? `${nOf(p.outline.steps.length, "step")} · proves ${nOf(p.outline.claims.length, "claim")}` : "Its plan no longer reads as a plan" })));
   }));
   showPlaybookDetail(want);
   setPlaybookStep("pick");
@@ -4299,7 +4483,7 @@ function renderPlaybookVars(name) {
   refreshFolder();
 }
 
-const NO_WORKER = "None of your connected peers runs tasks yet. Add one under Allowlist (Add peer); its agent needs Copilot, Claude or Codex signed in.";
+const NO_WORKER = "None of your connected peers runs tasks yet. Add one under Settings › Peers and allowlist (Add peer); its agent needs Copilot, Claude or Codex signed in.";
 
 /// Flags the fill step's empty required values; shows what to do and focuses the
 /// first. True if every required value is there.
@@ -7607,16 +7791,18 @@ async function loadState() {
     runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
   });
   renderMe();
+  if (delayedRefresh) showStreamDelayed();
   renderPlanDraftModels();
   renderPeers();
   renderFeed();
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
-    typeof loadDevelop === "function" ? loadDevelop() : null]);
+    typeof loadDevelop === "function" ? loadDevelop() : null,
+    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null]);
 }
 
 let events = null;
@@ -7647,26 +7833,113 @@ function connectEvents() {
   if (authLost) return;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
+  watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
   source.onopen = () => {
+    watchStream(source, STREAM_SILENCE);
+    endStreamDelay();
     // A reconnect can be to a restarted agent whose sequence starts over.
     heldEvents = [];
     snapshotSeq = undefined;
     if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
     loadState().catch((err) => toast(err.message, "error"));
   };
-  source.onmessage = (e) => receiveEvent(JSON.parse(e.data));
+  source.onmessage = (e) => {
+    watchStream(source, STREAM_SILENCE);
+    receiveEvent(JSON.parse(e.data));
+  };
+  source.addEventListener("keepalive", () => watchStream(source, STREAM_SILENCE));
+  // The agent ends each stream after a while (a relay may never say a tab went away): open
+  // a new one at once; it reloads the state as it opens, so no change is missed.
+  source.addEventListener("reopen", () => {
+    if (events !== source) return;
+    source.close();
+    connectEvents();
+  });
   source.onerror = () => {
-    if (authLost) return;
-    const pill = $("#net-status");
-    pill.dataset.state = "offline";
-    pill.querySelector(".label").textContent = "Reconnecting…";
+    if (authLost || events !== source) return;
+    watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_RETRY_WAIT + STREAM_OPEN_WAIT);
+    if (!delayedRefresh) {
+      const pill = $("#net-status");
+      pill.dataset.state = "offline";
+      pill.querySelector(".label").textContent = "Reconnecting…";
+    }
     // EventSource can't see status codes; probe once to tell "agent down" from "token rejected".
     fetch("/api/state", { cache: "no-store", headers: { Authorization: `Bearer ${token}` } })
       .then((res) => { if (res.status === 401) showAuthError(); })
       .catch(() => {});
     // Some browsers stop retrying if no server answers. Reopen until it comes back.
-    if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, 3000);
+    if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, STREAM_RETRY_WAIT);
   };
+}
+
+// A relay can hold a stream back without failing it, such as a wedged Dev Tunnel port (#1080).
+// If the stream hasn't opened within 5 s, or sends nothing, not even its keepalive (every
+// 15 s), for two keepalive periods, the page reads its state every 10 s while the tab is
+// shown, and tries a new stream every 30 s until one opens.
+const STREAM_RETRY_WAIT = 3000;
+const STREAM_OPEN_WAIT = 5000;
+const STREAM_SILENCE = 30000;
+const DELAYED_REFRESH = 10000;
+let streamWatch = null;
+let delayedRefresh = null;
+let watchingVisibility = false;
+
+function watchStream(source, wait) {
+  clearTimeout(streamWatch);
+  streamWatch = setTimeout(() => {
+    if (authLost || events !== source) return;
+    startStreamDelay();
+    source.close();
+    clearTimeout(eventsRetry);
+    if (chat.source && chat.source.readyState !== EventSource.OPEN) {
+      chat.source.close();
+      connectPrivateChat();
+    }
+    connectEvents();
+  }, wait);
+}
+
+function startStreamDelay() {
+  showStreamDelayed();
+  if (delayedRefresh) return;
+  delayedRefresh = setInterval(refreshWhileDelayed, DELAYED_REFRESH);
+  if (!watchingVisibility) {
+    watchingVisibility = true;
+    document.addEventListener("visibilitychange", () => { if (delayedRefresh) refreshWhileDelayed(); });
+  }
+  refreshWhileDelayed();
+}
+
+function endStreamDelay() {
+  if (!delayedRefresh) return;
+  clearInterval(delayedRefresh);
+  delayedRefresh = null;
+  const pill = $("#net-status");
+  pill.dataset.state = "online";
+  pill.title = "";
+  if (state.me) renderMe();
+  else pill.querySelector(".label").textContent = "Online";
+}
+
+function showStreamDelayed() {
+  const pill = $("#net-status");
+  pill.dataset.state = "delayed";
+  pill.querySelector(".label").textContent = "Live updates delayed: refreshing every 10 s";
+  pill.title = "Live updates aren't getting through. The page reads the latest state every 10 seconds while it's shown, and keeps trying live updates.";
+}
+
+/** While the stream is held back: the state again, unless the tab is hidden. */
+function refreshWhileDelayed() {
+  if (authLost || document.visibilityState === "hidden") return;
+  loadState().catch(() => {
+    if (authLost || !delayedRefresh) return;
+    const pill = $("#net-status");
+    pill.dataset.state = "offline";
+    pill.querySelector(".label").textContent = "Reconnecting…";
+  });
+  if (chat.source && chat.source.readyState !== EventSource.OPEN) {
+    api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
+  }
 }
 
 function applyEvent(msg) {
@@ -7686,6 +7959,7 @@ function applyEvent(msg) {
     loadRuns().catch((err) => toast(err.message, "error"));
     loadDelegateSetting();
     loadMergeSetting();
+    loadMergeQueueSetting();
     loadChecksSetting();
     loadUpgradeSettings();
   }
@@ -7767,6 +8041,8 @@ async function startSession() {
   // A load the sign-in's end stopped adds no toast: the banner says so, once.
   const loadFailed = (err) => { if (!authLost) toast(err.message, "error"); };
   for (const load of [loadPlaybooks, loadSkills, loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
+  // The state loads now, not only once the stream opens: a relay may never pass it on (#1080).
+  loadState().catch(loadFailed);
   connectEvents();
   connectPrivateChat();
 }
@@ -7965,6 +8241,7 @@ function init() {
   });
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
+  $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);

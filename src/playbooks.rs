@@ -21,11 +21,20 @@
 //! - `release`: a release of a repository the boss tracks: notes drafted from the list
 //!   `proofkin release notes` makes (saved as knowledge), the owner's sign-off on them and
 //!   the version, then the pull request bumping the version, merged once its CI passes;
-//!   `proofkin release publish` then tags and publishes the release.
+//!   `proofkin release publish` then tags and publishes the release;
+//! - `develop-sdlc`: the flow Proofkin is developed with: a change's issue, model steps on
+//!   chosen agents under the quick checks, the last one under all of CI's checks, the
+//!   owner's acceptance, the pull request (review, conflict and CI rounds), then a release
+//!   once a batch is in.
+//!
+//! A profile also keeps playbooks of its own ([`Saved`], saved from the web UI's graph view):
+//! plans with `{{var}}` placeholders and a description, offered with the built-in ones.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 const PLAYBOOKS: &[(&str, &str, &str)] = &[
     (
@@ -88,6 +97,11 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         "A release of a tracked repository: notes from what was merged since the last release, your sign-off on them and the version, then the version bump's pull request, merged once its CI passes",
         include_str!("../playbooks/release.plan"),
     ),
+    (
+        "develop-sdlc",
+        "The flow Proofkin is developed with: an issue built on chosen agents under the quick checks, finished under all of CI's checks, accepted, its pull request through review, conflict and CI rounds, then a release once a batch is in",
+        include_str!("../playbooks/develop-sdlc.plan"),
+    ),
 ];
 
 /// Names and descriptions of the playbooks.
@@ -131,6 +145,8 @@ fn default(playbook: &str, var: &str) -> Option<&'static str> {
         "licenses" => "licenses",
         "secrets" => "secrets",
         "list" => RELEASE_LIST,
+        "quick" if playbook == "develop-sdlc" => "fmt,clippy",
+        "ci" if playbook == "develop-sdlc" => "fmt,clippy,test,claims",
         _ => return None,
     })
 }
@@ -147,6 +163,8 @@ pub struct Outline {
 const PICKED_PEER: &str = "PICKED-PEER";
 const PICKED_FOLDER: &str = "PICKED-FOLDER";
 const PICKED_SPEC: &str = "PICKED-SPEC";
+/// The issue an outline fills in before one is named; outlines never show a step's issue.
+const PICKED_ISSUE: &str = "#1";
 /// The playbook that imports a Spec Kit or OpenSpec spec, or a spec document on SharePoint
 /// or OneDrive (see [`crate::spec_import`]).
 pub const SPEC_IMPORT: &str = "implement-speckit";
@@ -161,9 +179,16 @@ pub fn outline(name: &str) -> Result<Outline> {
 /// Describes playbook `name` step by step, with the values `given` filled in (as
 /// `playbook show --set` takes them) and the others still to pick.
 pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outline> {
+    outline_of(name, template(name)?, given)
+}
+
+/// Describes the playbook `name` whose plan is `text` (a built-in one, or one a profile
+/// saved) step by step, with the values `given` filled in and the others still to pick: a
+/// value with no default stands for itself (`{{reviewer}}` is `reviewer`).
+pub fn outline_of(name: &str, text: &str, given: &BTreeMap<String, String>) -> Result<Outline> {
     use crate::plan::{ANY_SQUAD, Plan, Target};
     let mut vars = given.clone();
-    for (var, _) in variables(name)? {
+    for (var, default) in variables_in(name, text) {
         if vars.contains_key(&var) {
             continue;
         }
@@ -171,16 +196,23 @@ pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outl
             "peer" => PICKED_PEER.to_owned(),
             "folder" => PICKED_FOLDER.to_owned(),
             "spec" => PICKED_SPEC.to_owned(),
+            "issue" => PICKED_ISSUE.to_owned(),
             "change" => "the change you describe".to_owned(),
             "change_id" if name == "agent-factory" => "AGENT".to_owned(),
             "project" => "your project".to_owned(),
             "subject" => "the subject you describe".to_owned(),
             "audience" => "the audience you name".to_owned(),
-            _ => continue,
+            _ if default.is_some() => continue,
+            _ => var.clone(),
         };
         vars.insert(var, value);
     }
-    let plan = Plan::parse(&render(name, &vars)?)?;
+    let rendered = if is_built_in(name) {
+        render(name, &vars)?
+    } else {
+        render_text(name, text, &vars)?
+    };
+    let plan = Plan::parse(&rendered)?;
     let who = |target: &Target| match target {
         Target::Peer(p) if p == PICKED_PEER => "the peer you pick".to_owned(),
         Target::Peer(p) if p == "me" => "you".to_owned(),
@@ -390,7 +422,12 @@ pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outl
 
 /// The `{{name}}` placeholders of a playbook, with their defaults (None: required).
 pub fn variables(name: &str) -> Result<Vec<(String, Option<&'static str>)>> {
-    let text = template(name)?;
+    Ok(variables_in(name, template(name)?))
+}
+
+/// The `{{name}}` placeholders of playbook `name`'s plan `text`, in order, with their
+/// defaults (None: required).
+pub fn variables_in(name: &str, text: &str) -> Vec<(String, Option<&'static str>)> {
     let mut vars: Vec<(String, Option<&'static str>)> = Vec::new();
     for part in text.split("{{").skip(1) {
         if let Some((var, _)) = part.split_once("}}")
@@ -399,7 +436,11 @@ pub fn variables(name: &str) -> Result<Vec<(String, Option<&'static str>)>> {
             vars.push((var.to_owned(), default(name, var)));
         }
     }
-    Ok(vars)
+    vars
+}
+
+fn is_built_in(name: &str) -> bool {
+    PLAYBOOKS.iter().any(|(n, _, _)| *n == name)
 }
 
 /// A filled-in playbook: the plan, and the knowledge to save in the profile before it
@@ -426,9 +467,18 @@ impl Rendered {
 /// `vars` checked, with defaults for those not given. Values may not contain line
 /// breaks; ids (peers, folders, checks, topics) must be single words.
 fn values(name: &str, vars: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    values_in(name, template(name)?, vars)
+}
+
+/// [`values`] for playbook `name`'s plan `text`.
+fn values_in(
+    name: &str,
+    text: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     let mut missing = Vec::new();
-    for (var, default) in variables(name)? {
+    for (var, default) in variables_in(name, text) {
         let value = match (vars.get(&var), default) {
             (Some(v), _) => v.trim().to_owned(),
             (None, Some(d)) => d.to_owned(),
@@ -479,16 +529,27 @@ pub fn render_full(name: &str, vars: &BTreeMap<String, String>) -> Result<Render
         let source = format!("{} {}", import.kind.label(), import.dir.display());
         return rendered(&import, &values, source);
     }
-    let mut text = template(name)?.to_owned();
-    for (var, value) in &values {
-        text = text.replace(&format!("{{{{{var}}}}}"), value);
-    }
-    crate::plan::Plan::parse(&text)?;
     Ok(Rendered {
-        text,
+        text: filled(template(name)?, &values)?,
         knowledge: Vec::new(),
         notes: Vec::new(),
     })
+}
+
+/// Plan `text` with each `{{var}}` replaced by its value, checked as a plan.
+fn filled(text: &str, values: &BTreeMap<String, String>) -> Result<String> {
+    let mut text = text.to_owned();
+    for (var, value) in values {
+        text = text.replace(&format!("{{{{{var}}}}}"), value);
+    }
+    crate::plan::Plan::parse(&text)?;
+    Ok(text)
+}
+
+/// Playbook `name`'s plan `text` (such as a saved one, see [`Saved`]) with `vars` (and
+/// defaults) filled in, checked as a plan.
+pub fn render_text(name: &str, text: &str, vars: &BTreeMap<String, String>) -> Result<String> {
+    filled(text, &values_in(name, text, vars)?)
 }
 
 /// Whether filling in playbook `name` with `vars` reads a document through Work IQ
@@ -552,6 +613,169 @@ pub fn render(name: &str, vars: &BTreeMap<String, String>) -> Result<String> {
     Ok(rendered.text)
 }
 
+/// A playbook a profile saved: a plan with `{{var}}` placeholders (see [`variables_in`];
+/// the built-in defaults apply, such as `folder` = `app` and `approver` = `me`), offered
+/// with the built-in playbooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub name: String,
+    pub description: String,
+    pub text: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SavedFile {
+    #[serde(default)]
+    playbooks: Vec<Saved>,
+}
+
+/// The longest saved playbook's plan, in bytes.
+const MAX_SAVED_TEXT: usize = 64 * 1024;
+/// The longest saved playbook's name and description, in characters.
+const MAX_SAVED_NAME: usize = 48;
+const MAX_SAVED_DESCRIPTION: usize = 200;
+/// The most playbooks a profile saves.
+const MAX_SAVED: usize = 200;
+
+/// Saving a playbook under a name the profile already uses, without replacing it.
+#[derive(Debug)]
+pub struct AlreadySaved(pub String);
+
+impl std::fmt::Display for AlreadySaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "there is already a playbook '{}'; replace it, or choose another name",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AlreadySaved {}
+
+/// The playbooks saved in the file at `path` (`playbooks.json` in a profile), in the order
+/// they were first saved.
+pub fn saved(path: &Path) -> Result<Vec<Saved>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str::<SavedFile>(&text)
+            .with_context(|| format!("parsing {}", path.display()))?
+            .playbooks),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The playbook saved as `name` at `path`, if there is one.
+pub fn find_saved(path: &Path, name: &str) -> Result<Option<Saved>> {
+    Ok(saved(path)?.into_iter().find(|p| p.name == name))
+}
+
+/// Why `playbook` can't be saved, if it can't: its name (lowercase letters, digits and `-`,
+/// not a built-in one's), a one-line description, and a plan that reads as a plan once each
+/// `{{var}}` (letters, digits, `_` and `-`) has its default or its own name.
+pub fn check_saved(playbook: &Saved) -> Result<()> {
+    let name = &playbook.name;
+    if name.is_empty()
+        || name.chars().count() > MAX_SAVED_NAME
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        || name.starts_with('-')
+    {
+        bail!(
+            "a playbook's name is 1 to {MAX_SAVED_NAME} lowercase letters, digits and dashes, \
+             got {name:?}"
+        );
+    }
+    if is_built_in(name) {
+        bail!("'{name}' is a built-in playbook; choose another name");
+    }
+    let description = playbook.description.trim();
+    if description.is_empty()
+        || description.contains(['\n', '\r'])
+        || description.chars().count() > MAX_SAVED_DESCRIPTION
+    {
+        bail!("a playbook's description is one line of 1 to {MAX_SAVED_DESCRIPTION} characters");
+    }
+    let text = &playbook.text;
+    if text.trim().is_empty() {
+        bail!("the playbook has no plan");
+    }
+    if text.len() > MAX_SAVED_TEXT {
+        bail!("the playbook's plan is over {} KiB", MAX_SAVED_TEXT / 1024);
+    }
+    let mut values = BTreeMap::new();
+    for (var, default) in variables_in(name, text) {
+        let mut chars = var.chars();
+        if !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            bail!(
+                "{{{{{var}}}}} isn't a variable: name variables with letters, digits, _ and -, \
+                 such as {{{{change}}}}"
+            );
+        }
+        let value = default.map(str::to_owned).unwrap_or_else(|| var.clone());
+        values.insert(var, value);
+    }
+    let mut example = text.clone();
+    for (var, value) in &values {
+        example = example.replace(&format!("{{{{{var}}}}}"), value);
+    }
+    if example.contains("{{") || example.contains("}}") {
+        bail!("the playbook's plan has an unclosed {{{{ or }}}}: write variables as {{{{name}}}}");
+    }
+    crate::plan::Plan::parse(&example)
+        .map_err(|e| anyhow::anyhow!("the plan doesn't read as a plan: {e:#}"))?;
+    Ok(())
+}
+
+/// Saves `playbook` in the file at `path` once [`check_saved`] passes, under its lock.
+/// A name already saved is an [`AlreadySaved`] error unless `replace`; returns whether it
+/// replaced one.
+pub fn save(path: &Path, mut playbook: Saved, replace: bool) -> Result<bool> {
+    playbook.description = playbook.description.trim().to_owned();
+    check_saved(&playbook)?;
+    let _lock = crate::store::FileLock::acquire(path)?;
+    let mut file = SavedFile {
+        playbooks: saved(path)?,
+    };
+    let replaced = match file.playbooks.iter_mut().find(|p| p.name == playbook.name) {
+        Some(_) if !replace => return Err(AlreadySaved(playbook.name).into()),
+        Some(existing) => {
+            *existing = playbook;
+            true
+        }
+        None => {
+            if file.playbooks.len() >= MAX_SAVED {
+                bail!("a profile keeps up to {MAX_SAVED} playbooks; remove one first");
+            }
+            file.playbooks.push(playbook);
+            false
+        }
+    };
+    crate::store::write_atomic_private(path, &serde_json::to_vec_pretty(&file)?)?;
+    Ok(replaced)
+}
+
+/// Removes the playbook saved as `name` from the file at `path`, under its lock; returns
+/// whether there was one.
+pub fn remove_saved(path: &Path, name: &str) -> Result<bool> {
+    let _lock = crate::store::FileLock::acquire(path)?;
+    let mut file = SavedFile {
+        playbooks: saved(path)?,
+    };
+    let before = file.playbooks.len();
+    file.playbooks.retain(|p| p.name != name);
+    if file.playbooks.len() == before {
+        return Ok(false);
+    }
+    crate::store::write_atomic_private(path, &serde_json::to_vec_pretty(&file)?)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +797,7 @@ mod tests {
             ("spec", PICKED_SPEC),
             ("subject", "Q4 priorities and risks"),
             ("audience", "the leadership team"),
+            ("issue", "#7"),
         ]);
         for (name, _) in list() {
             let text = render(name, &all).unwrap_or_else(|e| panic!("{name}: {e:#}"));
@@ -1026,5 +1251,196 @@ mod tests {
             "{:?}",
             outline.needs
         );
+    }
+
+    fn peer_sharing(name: &str, checks: &[&str]) -> crate::agent::PeerInfo {
+        use crate::llm::{Access, Provider};
+        crate::agent::PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![
+                crate::shares::ShareInfo {
+                    name: crate::shares::DATA_SHARE.into(),
+                    access: Access::WorkspaceWrite,
+                    ..Default::default()
+                },
+                crate::shares::ShareInfo {
+                    name: "app".into(),
+                    access: Access::Full,
+                    checks: checks.iter().map(|c| (*c).to_owned()).collect(),
+                    worktrees: true,
+                    pull_requests: true,
+                    ..Default::default()
+                },
+            ],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        }
+    }
+
+    /// The built-in develop-sdlc playbook: the change's issue on a model step under the
+    /// quick checks, a squad's review, the last model step under all of CI's checks, the
+    /// owner's acceptance, the pull request the boss merges once its CI passes, then the
+    /// release's sign-off. Filled in, it passes the plan check against peers sharing the
+    /// folder with those checks, and its issue has a repository to go to.
+    #[test]
+    fn the_develop_sdlc_playbook_passes_the_plan_check() {
+        use crate::plan::{NamedIssue, Target};
+        assert!(list().iter().any(|(name, _)| *name == "develop-sdlc"));
+        let needed: Vec<String> = variables("develop-sdlc")
+            .unwrap()
+            .into_iter()
+            .filter(|(_, default)| default.is_none())
+            .map(|(var, _)| var)
+            .collect();
+        assert_eq!(needed, ["peer", "issue"]);
+        let text = render("develop-sdlc", &vars(&[("peer", "alice"), ("issue", "#7")])).unwrap();
+        let plan = Plan::parse(&text).unwrap();
+        let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["build", "review", "finish", "accept", "pull", "release"]
+        );
+        let models: Vec<_> = plan.steps.iter().filter(|s| s.runs_model()).collect();
+        assert_eq!(models[0].issue, Some(NamedIssue::Local(7)));
+        for step in &models[..models.len() - 1] {
+            assert_eq!(
+                step.checks,
+                ["fmt", "clippy"],
+                "{}: the quick checks",
+                step.id
+            );
+        }
+        let last = models.last().unwrap();
+        assert_eq!(
+            (last.id.as_str(), last.checks.clone()),
+            (
+                "finish",
+                vec![
+                    "fmt".into(),
+                    "clippy".into(),
+                    "test".into(),
+                    "claims".into()
+                ]
+            )
+        );
+        assert_eq!(plan.steps[1].target, Target::Squad("qa".into()));
+        let pull = &plan.steps[4];
+        assert!(
+            pull.pr && !pull.merge_owner,
+            "the boss merges once CI passes"
+        );
+        assert_eq!(crate::plan::pr_branch_sources(&plan, pull)[0].id, "finish");
+        assert!(plan.steps[3].approve && plan.steps[5].approve);
+        assert_eq!(plan.steps[5].after, ["pull"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let skills = crate::skills::Skills::new(dir.path().join("skills"));
+        let kb = crate::knowledge::KnowledgeBase::new(dir.path().join("kb"));
+        let mut squads = crate::plan::SquadStore::default();
+        squads.set("qa", vec!["bob".into()]).unwrap();
+        let ci = ["fmt", "clippy", "test", "claims"];
+        let peers = [peer_sharing("alice", &ci), peer_sharing("bob", &ci)];
+        let problems = crate::plan::preflight(
+            &plan,
+            &peers,
+            &squads,
+            &kb,
+            &skills,
+            &crate::plan::Recipients::default(),
+        );
+        assert!(problems.iter().all(|p| !p.error), "{problems:?}");
+        crate::tracker::check_issue_destination(&plan, Some("owner/repo")).unwrap();
+
+        let outline = outline("develop-sdlc").unwrap();
+        assert!(
+            outline.steps[0].starts_with(
+                "**build**: the peer you pick in the folder you pick, following the \
+                 implement-change skill: Make the change its issue asks for, with tests."
+            ),
+            "{:?}",
+            outline.steps
+        );
+    }
+
+    /// A saved playbook is a plan with `{{var}}` placeholders under a new name and a
+    /// description: it is listed, filled in like a built-in one, replaced only when asked,
+    /// and removed; a built-in name, a bad variable or a plan that doesn't parse is refused.
+    #[test]
+    fn a_saved_playbook_is_checked_kept_and_filled_in_like_a_built_in_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playbooks.json");
+        let book = |name: &str, text: &str| Saved {
+            name: name.into(),
+            description: " Fix a bug and sign it off ".into(),
+            text: text.into(),
+        };
+        let text = "fix @{{peer}}:{{folder}} skill=implement-change Fix: {{change}}.\n\
+                    ok after fix approve @{{approver}} Ship it?";
+        assert!(!save(&path, book("fix-bug", text), false).unwrap());
+        let all = saved(&path).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].description, "Fix a bug and sign it off");
+        assert_eq!(
+            variables_in("fix-bug", &all[0].text),
+            [
+                ("peer".into(), None),
+                ("folder".into(), Some("app")),
+                ("change".into(), None),
+                ("approver".into(), Some("me")),
+            ]
+        );
+        let plan = render_text(
+            "fix-bug",
+            text,
+            &vars(&[("peer", "bob"), ("change", "the login bug")]),
+        )
+        .unwrap();
+        assert!(plan.starts_with("fix @bob:app skill=implement-change Fix: the login bug."));
+        let err = render_text("fix-bug", text, &vars(&[("peer", "bob")])).unwrap_err();
+        assert!(err.to_string().contains("needs: change"), "{err}");
+        let outline = outline_of("fix-bug", text, &BTreeMap::new()).unwrap();
+        assert!(
+            outline.steps[0].contains("the peer you pick"),
+            "{:?}",
+            outline
+        );
+
+        let err = save(&path, book("fix-bug", "x @bob:app Other"), false).unwrap_err();
+        assert!(err.downcast_ref::<AlreadySaved>().is_some(), "{err}");
+        assert!(save(&path, book("fix-bug", "x @bob:app Other"), true).unwrap());
+        assert_eq!(
+            find_saved(&path, "fix-bug").unwrap().unwrap().text,
+            "x @bob:app Other"
+        );
+        for (name, text, says) in [
+            ("sdlc", text, "built-in"),
+            ("Fix Bug", text, "lowercase"),
+            ("other", "fix @{{a b}}:app Fix", "isn't a variable"),
+            ("other", "fix @{{peer}:app Fix", "unclosed"),
+            (
+                "other",
+                "fix after nothing @bob:app Fix",
+                "doesn't read as a plan",
+            ),
+        ] {
+            let err = save(&path, book(name, text), false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(says), "{name}: {err}");
+        }
+        assert!(remove_saved(&path, "fix-bug").unwrap());
+        assert!(!remove_saved(&path, "fix-bug").unwrap());
+        assert!(saved(&path).unwrap().is_empty());
     }
 }

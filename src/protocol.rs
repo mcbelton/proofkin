@@ -173,6 +173,17 @@ pub enum Message {
     PullRetry {
         task_id: u64,
     },
+    /// Pause this pull request step (no review, conflict or CI round, no merge) or resume
+    /// it (#1035). Older peers ignore it.
+    PullPause {
+        task_id: u64,
+        paused: bool,
+    },
+    /// Ask this pull request step to merge its base branch in now, though GitHub reports no
+    /// conflict: the boss's merge queue merges a head only once it contains the latest base.
+    PullUpdate {
+        task_id: u64,
+    },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
         shares: Vec<ShareInfo>,
@@ -895,6 +906,10 @@ pub struct Progress {
     /// retrospective. Sent with the round's progress only, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_round: Option<crate::retro::PullRound>,
+    /// For a ready pull request step: its place in the boss's merge queue for its
+    /// repository, e.g. "2nd in the merge queue for acme/app, after #5". Set by the boss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

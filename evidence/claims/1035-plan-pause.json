@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PAUSE-RESUME-1035",
+      "area": "plans",
+      "claim": "A running plan, and each of its steps, can be paused and resumed (issue #1035) from its card, with proofkin plan pause|resume <plan> [--step S], or POST /api/plans/ID/pause|resume and /api/plans/ID/steps/STEP/pause|resume (404 for a plan not running here or an unknown step, 409 for one already so). While a plan is paused no step that hasn't started starts and the steps already running finish; each card says Paused, by whom and since when, with Resume; resuming goes on where it left off. A paused waiting step is held: the rest of the plan goes on and only the steps after it wait. A paused running step is stopped and waits; resuming sends it again alone. A paused pull request step makes no review, conflict or CI round and its boss doesn't merge it until it is resumed. Pauses are kept with the run, so they survive a restart; they never time out and nothing resumes them but their owner.",
+      "tests": [
+        "ui::a_paused_plan_starts_no_new_step_its_running_step_finishes_and_resume_starts_the_next",
+        "ui::a_held_step_blocks_only_the_steps_after_it_and_a_stopped_step_resumes",
+        "ui::pauses_survive_a_restart",
+        "pull_updates::a_paused_pull_request_step_makes_no_round_and_does_not_merge_until_resumed"
+      ]
+    }
+  ]
+}

@@ -56,7 +56,24 @@ enum PullTask<'a> {
     /// The failed check it fixes, and its job's log.
     Ci(&'a FailedCheck, &'a str),
     Conflicts(&'a PendingMerge),
+    /// A fix commit after the merge of the named base, whose resolution failed its checks.
+    Fix(&'a str, &'a UnverifiedMerge),
     Reviews(&'a [&'a ReviewThread]),
+}
+
+/// A merge whose conflicts were resolved, but whose result needs a fix commit: its checks
+/// failed, or the model changed files outside the conflicts, which the merge commit leaves out.
+struct UnverifiedMerge {
+    checks: Vec<CheckResult>,
+    outside: Vec<String>,
+}
+
+/// What a pull request task's model changed, staged for its commit.
+struct Staged {
+    changed: bool,
+    markers: Vec<crate::worktree::Markers>,
+    /// Files a merge resolution changed outside its conflicts, left out of the merge commit.
+    outside: Vec<String>,
 }
 
 impl PullTask<'_> {
@@ -64,16 +81,30 @@ impl PullTask<'_> {
         self,
         wt: &Worktree,
         workspace: &crate::llm::policy::Workspace,
-    ) -> Result<(bool, Vec<crate::worktree::Markers>)> {
-        match self {
-            Self::Conflicts(merge) => Ok((false, wt.stage_resolution(merge).await?)),
-            Self::Ci(..) | Self::Reviews(_) => wt.stage_pull_changes(workspace).await,
-        }
+    ) -> Result<Staged> {
+        let (changed, markers, outside) = match self {
+            Self::Conflicts(merge) => {
+                let (markers, outside) = wt.stage_resolution(merge).await?;
+                (false, markers, outside)
+            }
+            Self::Ci(..) | Self::Fix(..) | Self::Reviews(_) => {
+                let (changed, markers) = wt.stage_pull_changes(workspace).await?;
+                (changed, markers, Vec::new())
+            }
+        };
+        Ok(Staged {
+            changed,
+            markers,
+            outside,
+        })
     }
 
     fn answers(self, output: &str, changed: bool) -> Result<Vec<ReviewAnswer>> {
         if matches!(self, Self::Ci(..)) && !changed {
             bail!("the model didn't change any files to fix CI");
+        }
+        if matches!(self, Self::Fix(..)) && !changed {
+            bail!("the model didn't change any files to fix the merge");
         }
         let Self::Reviews(threads) = self else {
             return Ok(Vec::new());
@@ -93,6 +124,8 @@ struct VerifiedPullTask {
     details: String,
     ci_reason: Option<String>,
     answers: Vec<ReviewAnswer>,
+    /// A merge resolution that needs a fix commit: `tree` is the merge commit's.
+    unverified: Option<UnverifiedMerge>,
 }
 
 struct CheckBaseline<'a> {
@@ -1200,8 +1233,11 @@ impl ServedTask {
 struct ServedTasks {
     running: HashMap<TaskKey, ServedTask>,
     recent: HashMap<TaskKey, RecentResult>,
-    // Only the requester of a currently open pull request step can wake it.
-    pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>)>,
+    // Only the requester of a currently open pull request step can wake it, or ask it to
+    // merge its base in (the flag).
+    pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>, Arc<AtomicBool>)>,
+    // Whether the requester paused a pull request step it runs here (#1035).
+    paused_pulls: HashMap<TaskKey, watch::Sender<bool>>,
 }
 
 struct TaskRun {
@@ -1325,18 +1361,26 @@ impl CancelOnDrop {
     }
 
     fn send_pull_retry(&self) -> bool {
+        self.send_to_peer(Message::PullRetry {
+            task_id: self.task_id,
+        })
+    }
+
+    /// Tells the peer whether this pull request step is paused (#1035).
+    fn send_pull_pause(&self, paused: bool) -> bool {
+        self.send_to_peer(Message::PullPause {
+            task_id: self.task_id,
+            paused,
+        })
+    }
+
+    fn send_to_peer(&self, message: Message) -> bool {
         self.inner
             .peers
             .lock()
             .unwrap()
             .get(&self.peer)
-            .is_some_and(|peer| {
-                peer.tx
-                    .send(Message::PullRetry {
-                        task_id: self.task_id,
-                    })
-                    .is_ok()
-            })
+            .is_some_and(|peer| peer.tx.send(message).is_ok())
     }
 }
 
@@ -1370,12 +1414,25 @@ pub struct Delegation {
     guard: CancelOnDrop,
     reply: oneshot::Receiver<Result<Delivered, String>>,
     progress: mpsc::UnboundedReceiver<Progress>,
+    pause: Option<watch::Receiver<bool>>,
 }
+
+/// How often a paused pull request step tells its peer again that it is paused (or, once
+/// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
+const PULL_PAUSE_RESEND: Duration = Duration::from_secs(10);
 
 impl Delegation {
     /// The task's id on the wire (what the peer's log calls it).
     pub fn task_id(&self) -> u64 {
         self.guard.task_id
+    }
+
+    /// A pull request step whose peer makes no review, conflict or CI round, and doesn't
+    /// merge, while `paused` is true (#1035).
+    #[must_use]
+    pub fn pause_with(mut self, paused: watch::Receiver<bool>) -> Self {
+        self.pause = Some(paused);
+        self
     }
 
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
@@ -1403,6 +1460,9 @@ impl Delegation {
         };
         let mut watch: Option<crate::pulls::retry::Watching> = None;
         let mut retry = tokio::time::interval(Duration::from_secs(1));
+        let mut pause = self.pause.take();
+        let mut paused_ever = false;
+        let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
@@ -1413,6 +1473,25 @@ impl Delegation {
                 _ = retry.tick(), if watch.is_some() => {
                     if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
                         watch.clear();
+                    }
+                }
+                changed = async { pause.as_mut().unwrap().changed().await },
+                    if pause.is_some() => {
+                    if changed.is_err() {
+                        pause = None;
+                        continue;
+                    }
+                    let paused = *pause.as_mut().unwrap().borrow_and_update();
+                    paused_ever |= paused;
+                    if paused_ever {
+                        self.guard.send_pull_pause(paused);
+                    }
+                }
+                _ = resend.tick(), if pause.is_some() => {
+                    let paused = *pause.as_ref().unwrap().borrow();
+                    paused_ever |= paused;
+                    if paused_ever {
+                        self.guard.send_pull_pause(paused);
                     }
                 }
             }
@@ -2909,6 +2988,7 @@ impl Agent {
             },
             reply: rx,
             progress,
+            pause: None,
         })
     }
 
@@ -3212,6 +3292,7 @@ impl Agent {
             },
             reply: rx,
             progress,
+            pause: None,
         };
         let work = match self.try_work_in_progress() {
             Ok(work) => work,
@@ -3316,6 +3397,20 @@ impl Agent {
 
     pub(crate) fn report_automatic_merge(&self, text: String) {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
+    }
+
+    /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the
+    /// pull request of the step it runs as task `task_id`; false if it isn't connected.
+    pub(crate) fn ask_pull_update(&self, peer: &str, task_id: u64) -> bool {
+        let Ok(id) = peer.parse::<EndpointId>() else {
+            return false;
+        };
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|handle| handle.tx.send(Message::PullUpdate { task_id }).is_ok())
     }
 
     /// Approves or rejects request `id`; the answer is signed with this agent's key.
@@ -4588,6 +4683,7 @@ impl Inner {
             },
         );
         served.pulls.remove(&key);
+        served.paused_pulls.remove(&key);
         self.served_finished.notify_waiters();
     }
 
@@ -4699,7 +4795,7 @@ impl Inner {
                 .unwrap()
                 .pulls
                 .get(&(*peer, task_id))
-                .map(|(pull, _)| pull.clone());
+                .map(|(pull, ..)| pull.clone());
         }
         if progress.retro.is_none() {
             // A round is reported once: a reconnect mustn't count it again.
@@ -5803,11 +5899,16 @@ impl Inner {
             return opened.state.clone();
         }
         let retry_signal = Arc::new(Notify::new());
-        self.served
-            .lock()
-            .unwrap()
-            .pulls
-            .insert((*id, task_id), (opened.into(), Arc::clone(&retry_signal)));
+        // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict.
+        let update_asked = Arc::new(AtomicBool::new(false));
+        self.served.lock().unwrap().pulls.insert(
+            (*id, task_id),
+            (
+                opened.into(),
+                Arc::clone(&retry_signal),
+                Arc::clone(&update_asked),
+            ),
+        );
         self.send_progress(
             id,
             task_id,
@@ -5876,10 +5977,20 @@ impl Inner {
         };
         let mut poll_after = pulls.poll();
         let mut retry_requested = false;
+        // Its requester pauses it (#1035): no round and no merge until it resumes.
+        let mut paused = self
+            .served
+            .lock()
+            .unwrap()
+            .paused_pulls
+            .entry((*id, task_id))
+            .or_insert_with(|| watch::Sender::new(false))
+            .subscribe();
         loop {
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,
+                Ok(()) = paused.changed() => false,
             };
             poll_after = pulls.poll();
             let now = match pulls.status(&share.name, opened.number).await {
@@ -5895,6 +6006,15 @@ impl Inner {
             };
             if matches!(now.state.as_str(), "MERGED" | "CLOSED") {
                 return now.state;
+            }
+            if *paused.borrow_and_update() {
+                report(
+                    &mut last_wait,
+                    "paused by the plan's owner: no review, conflict or CI round until it is \
+                     resumed",
+                    Waiting::Person,
+                );
+                continue;
             }
             let Some(tip) = now.head.as_ref().filter(|tip| tip.branch == ask.branch) else {
                 report(
@@ -6030,9 +6150,26 @@ impl Inner {
             let mut pushed = None;
             let mut waiting: Vec<(String, Waiting)> = Vec::new();
             let mut can_retry = false;
+            // The boss's merge queue asks for the base merged in, though nothing conflicts.
+            let requested =
+                (!ask.update_off && now.conflict.is_none() && update_asked.load(Ordering::SeqCst))
+                    .then(|| {
+                        now.base.as_ref().map(|base| Conflict {
+                            id: tip.id.clone(),
+                            base: base.clone(),
+                            base_commit: String::new(),
+                            branch: tip.branch.clone(),
+                            head_commit: tip.commit.clone(),
+                        })
+                    })
+                    .flatten();
+            let conflict = now
+                .conflict
+                .as_ref()
+                .filter(|conflict| conflict.head_commit == head)
+                .or(requested.as_ref());
             if !ask.update_off
-                && let Some(conflict) = &now.conflict
-                && conflict.head_commit == head
+                && let Some(conflict) = conflict
             {
                 // GitHub's baseRefOid need not follow the base branch's head.
                 match self
@@ -6062,6 +6199,7 @@ impl Inner {
                                     share,
                                     opened,
                                     conflict,
+                                    requested.is_some(),
                                     base,
                                     &ask.commit,
                                     signed,
@@ -6078,6 +6216,9 @@ impl Inner {
                                 report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
                                 continue;
                             }
+                        }
+                        if requested.is_some() {
+                            update_asked.store(false, Ordering::SeqCst);
                         }
                         can_retry = retry.needs_person;
                     }
@@ -6846,12 +6987,16 @@ impl Inner {
             )
             .await;
         let result = async {
-            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
-            let (access, active) = self.pull_update_access(id, share)?;
+            self.pull_update_access(id, share)?;
             let (repo, creds) = pulls.merge_repository(&share.name).await?;
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
+            // Read the log before taking a model slot: it can wait up to 10 minutes for it.
+            let log = check.log(&repo, &creds).await?;
+            report(&format!("{round}: {} for failed check `{job}`", log.source));
+            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
@@ -6861,7 +7006,6 @@ impl Inner {
             .await?;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
-            let log = check.log(&repo, &creds).await?;
             let fixed = self
                 .run_pull_task(
                     id,
@@ -6869,7 +7013,7 @@ impl Inner {
                     access,
                     &active,
                     &wt,
-                    PullTask::Ci(check, &log),
+                    PullTask::Ci(check, &log.text),
                     round,
                     signed,
                     retry,
@@ -6903,7 +7047,9 @@ impl Inner {
                 || "The model gave no reason.".to_owned(),
                 |reason| format!("Reason: {reason}"),
             );
-            let mut details = fixed.details;
+            let mut source = log.source;
+            source[..1].make_ascii_uppercase();
+            let mut details = format!("{source}. {}", fixed.details);
             if let Some(merge) = &merged {
                 details += &merged_base_note(base, merge);
             }
@@ -7131,6 +7277,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         conflict: &Conflict,
+        requested: bool,
         fetched: FetchedPullBranch,
         original: &str,
         signed: &Evidence,
@@ -7149,9 +7296,15 @@ impl Inner {
         let target = format!("{base} at `{fetched}`");
         let branch = &conflict.branch;
         let short: String = fetched.chars().take(7).collect();
-        let round = format!("conflict update with {base} at `{short}`");
+        // A requested update brings the base in for the boss's merge queue, without a conflict.
+        let kind = if requested {
+            "update"
+        } else {
+            "conflict update"
+        };
+        let round = format!("{kind} with {base} at `{short}`");
         retry.done = true;
-        progress(&format!("conflict update: merging {target} into {branch}"));
+        progress(&format!("{kind}: merging {target} into {branch}"));
         statuses
             .set(
                 &conflict.head_commit,
@@ -7160,10 +7313,12 @@ impl Inner {
             )
             .await;
         let mut files = String::new();
+        // A round whose merge needs a fix commit: the resolution's failed attempts.
+        let mut merge_failures: Vec<String> = Vec::new();
         let result = async {
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
             let (access, active) = self.pull_update_access(id, share)?;
-            let wt = Worktree::for_pull_request(
+            let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
                 branch,
@@ -7171,22 +7326,64 @@ impl Inner {
             )
             .await?;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
-            let Some(merge) = wt.merge_base(&fetched).await? else {
+            let Some(mut merge) = wt.merge_base(&fetched).await? else {
                 return Ok(None);
             };
+            let message = wt.commit_message(original).await.unwrap_or_default();
+            let stem = crate::pulls::claims::file_stem(&message, opened.number);
+            let moved = wt.settle_claims(&mut merge, &fetched, &stem).await?;
+            let moved_note = moved.as_ref().map(|moved| moved.summary(base));
             files = conflicts_named(&merge.conflicts);
             let subject = format!("Merge {base} into {branch}");
-            let (tree, note, finished) = if merge.conflicts.is_empty() {
-                if !wt.stage_resolution(&merge).await?.is_empty() {
+            let checks = pull_round_checks(signed, &active, access, None).join(", ");
+            // The merge commit a fix commit was made on, when the merge needed one.
+            let mut fixed_merge = None;
+            let resolved;
+            let (tree, note, finished, unverified) = if merge.conflicts.is_empty() {
+                let (markers, outside) = wt.stage_resolution(&merge).await?;
+                if !markers.is_empty() {
                     bail!("the merge adds conflict markers");
                 }
-                (
-                    wt.resolution_tree().await?,
-                    format!("Merged {target} into {branch} cleanly and pushed."),
-                    format!("Merged {base} cleanly"),
-                )
+                if !outside.is_empty() {
+                    bail!(
+                        "the merge changed files other than the conflicts: {}",
+                        conflicts_named(&outside)
+                    );
+                }
+                let tree = wt.resolution_tree().await?;
+                // The merge queue merges what CI tests next: check that it still builds.
+                let unverified = if requested {
+                    self.check_clean_merge(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                resolved = format!("Merged {target} into {branch} cleanly and pushed.");
+                if moved.is_some() {
+                    (
+                        tree,
+                        format!("Merged {target} into {branch} and pushed."),
+                        format!("Merged {base}; claims moved to a file of their own"),
+                        unverified,
+                    )
+                } else {
+                    (
+                        tree,
+                        resolved.clone(),
+                        format!("Merged {base} cleanly"),
+                        unverified,
+                    )
+                }
             } else {
-                let checks = pull_round_checks(signed, &active, access, None).join(", ");
                 let paths = merge.conflicts.join(", ");
                 let mut pending = format!("Merging {base}: resolving conflicts in {paths}");
                 if !checks.is_empty() {
@@ -7209,34 +7406,148 @@ impl Inner {
                         pulls.maintenance_check_timeout(),
                     )
                     .await?;
+                resolved =
+                    format!("Merged {target} into {branch} and pushed after resolving {files}.");
                 (
                     resolution.tree,
-                    format!(
-                        "Merged {target} into {branch} and pushed after resolving {files}. {}",
-                        resolution.details
-                    ),
+                    format!("{resolved} {}", resolution.details),
                     if checks.is_empty() {
                         format!("Merged {base}; conflicts resolved")
                     } else {
                         format!("Merged {base}; {checks} passed")
                     },
+                    resolution.unverified,
                 )
             };
-            // Recheck that the same branches and head still conflict. The push lease
-            // only protects the head, not a closed or retargeted pull request.
+            let (tree, mut note, finished) = match unverified {
+                None => (tree, note, finished),
+                Some(unverified) => {
+                    // The merge commit keeps only the resolution; a fix commit on it may
+                    // change any file, as a CI fix does.
+                    let merge_commit = wt.commit_merge(&tree, &fetched, &subject).await?;
+                    wt.continue_from(&merge_commit).await?;
+                    merge_failures = std::mem::take(&mut retry.failures);
+                    let fix = self
+                        .run_pull_task(
+                            id,
+                            task_id,
+                            access,
+                            &active,
+                            &wt,
+                            PullTask::Fix(base, &unverified),
+                            &round,
+                            signed,
+                            retry,
+                            pulls.maintenance_check_timeout(),
+                        )
+                        .await;
+                    let fixed = match fix {
+                        Ok(fixed) => fixed,
+                        Err(error) if error.is::<MachineStop>() => return Err(error),
+                        Err(error) => {
+                            let outside: Vec<String> = wt
+                                .staged_changes()
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|path| !merge.conflicts.contains(path))
+                                .collect();
+                            let changed = if outside.is_empty() {
+                                "no files".to_owned()
+                            } else {
+                                conflicts_named(&outside)
+                            };
+                            let where_ = if merge.conflicts.is_empty() {
+                                ""
+                            } else {
+                                " outside the conflicts"
+                            };
+                            bail!(
+                                "the fix after the merge changed {changed}{where_}, and {error:#}"
+                            );
+                        }
+                    };
+                    let commit = wt
+                        .commit_pull_changes(
+                            &fixed.tree,
+                            &format!("Fix the merge of {base} into {branch}"),
+                        )
+                        .await?;
+                    let paths = wt
+                        .pull_changed_files(&commit)
+                        .await
+                        .context("listing the files changed by the merge's fix commit")?;
+                    const MAX_FILES: usize = 30;
+                    let listed = paths.len().min(MAX_FILES);
+                    let mut changed = conflicts_named(&paths[..listed]);
+                    if paths.len() > listed {
+                        changed += &format!(", and {} more", paths.len() - listed);
+                    }
+                    let why = merge_failures
+                        .last()
+                        .and_then(|why| why.lines().next())
+                        .unwrap_or("its checks failed")
+                        .trim()
+                        .to_owned();
+                    let reason = fixed.ci_reason.map_or_else(
+                        || "The model gave no reason.".to_owned(),
+                        |reason| format!("Reason: {reason}"),
+                    );
+                    let short: String = commit.chars().take(7).collect();
+                    fixed_merge = Some(merge_commit);
+                    (
+                        commit,
+                        format!(
+                            "{resolved} The merge alone didn't pass ({why}), so a fix commit \
+                             follows it.\n\nFix commit `{short}` changed: {changed}. \
+                             {reason}\n\n{}",
+                            fixed.details
+                        ),
+                        format!("Merged {base}; {checks} passed after a fix commit"),
+                    )
+                }
+            };
+            if let Some(moved) = moved_note {
+                note += &format!("\n\n{moved}");
+            }
+            // Recheck that the same branches and head still conflict, or for a requested
+            // update that the head and base are still the same. The push lease only protects
+            // the head, not a closed or retargeted pull request.
             let current = pulls.status(&share.name, opened.number).await?;
-            if !current.conflict.is_some_and(|now| {
-                now.id == conflict.id
-                    && now.base == conflict.base
-                    && now.branch == conflict.branch
-                    && now.head_commit == conflict.head_commit
-            }) {
+            let current_ok = if requested {
+                current.state == "OPEN"
+                    && current.base.as_deref() == Some(conflict.base.as_str())
+                    && current.head.is_some_and(|now| {
+                        now.id == conflict.id
+                            && now.branch == conflict.branch
+                            && now.commit == conflict.head_commit
+                    })
+            } else {
+                current.conflict.is_some_and(|now| {
+                    now.id == conflict.id
+                        && now.base == conflict.base
+                        && now.branch == conflict.branch
+                        && now.head_commit == conflict.head_commit
+                })
+            };
+            if !current_ok {
                 return Ok(None);
             }
-            let commit = wt.commit_merge(&tree, &fetched, &subject).await?;
+            // After a fix commit, `tree` is that commit, made on the merge commit.
+            let commit = if fixed_merge.is_some() {
+                tree
+            } else {
+                wt.commit_merge(&tree, &fetched, &subject).await?
+            };
             self.pull_update_access(id, share)?;
             creds
-                .push_pr_commit(&repo, branch, &conflict.head_commit, None, &commit)
+                .push_pr_commit(
+                    &repo,
+                    branch,
+                    &conflict.head_commit,
+                    fixed_merge.as_deref(),
+                    &commit,
+                )
                 .await?;
             let local = Self::record_pull_update(&wt, opened.number, original, &commit)
                 .await
@@ -7251,6 +7562,10 @@ impl Inner {
             .as_ref()
             .is_err_and(|error| retry.defer(error, pulls))
         {
+            // The next try starts again from the merge, after the resolution's attempts.
+            if !merge_failures.is_empty() {
+                retry.failures = merge_failures;
+            }
             return None;
         }
         let failures = std::mem::take(&mut retry.failures);
@@ -7261,6 +7576,19 @@ impl Inner {
                     None => note.clone(),
                 };
                 (Some(commit), note, report)
+            }
+            Ok(None) if requested => {
+                self.pull_wait(
+                    id,
+                    task_id,
+                    opened,
+                    &format!(
+                        "the branch already contains {target}, or its head moved; waiting for \
+                         GitHub"
+                    ),
+                    Waiting::Github,
+                );
+                return None;
             }
             Ok(None) => {
                 statuses
@@ -7287,20 +7615,38 @@ impl Inner {
                 } else {
                     format!(" in {files}")
                 };
+                let what = if files.is_empty() && requested {
+                    format!("merging {base}")
+                } else {
+                    format!("conflicts with {base}{where_}")
+                };
                 statuses
                     .set(
                         &conflict.head_commit,
                         CommitStatus::Failure,
-                        &format!("Merge needs a person: conflicts with {base}{where_}. {error:#}"),
+                        &format!("Merge needs a person: {what}. {error:#}"),
                     )
                     .await;
-                let note = format!("conflicts with {target}{where_}: they need resolving by hand");
+                let note = if files.is_empty() && requested {
+                    format!("merging {target} needs a person")
+                } else {
+                    format!("conflicts with {target}{where_}: they need resolving by hand")
+                };
                 let mut comment = note.clone();
+                let fix_failures = !merge_failures.is_empty();
+                for (index, failure) in merge_failures.iter().enumerate() {
+                    comment += &format!("\n\nAttempt {}: {failure}.", index + 1);
+                }
+                let label = if fix_failures {
+                    "Fix attempt"
+                } else {
+                    "Attempt"
+                };
                 for (index, failure) in failures.into_iter().enumerate() {
                     comment += &format!(
                         "
 
-Attempt {}: {failure}.",
+{label} {}: {failure}.",
                         index + 1
                     );
                 }
@@ -7353,6 +7699,66 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let round = crate::retro::PullRound::conflict(head.is_some());
         self.pull_round_ended(id, task_id, opened, &wait, kind, &posted, round);
         head
+    }
+
+    /// Runs a pull request round's checks on a merge of the base without conflicts, which the
+    /// boss's merge queue asked for: what CI tests next must still build. Returns the failed
+    /// checks for a fix commit, as a resolution whose checks failed does.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_clean_merge(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        access: Access,
+        share: &Share,
+        wt: &Worktree,
+        signed: &Evidence,
+        retry: &mut RetryRound,
+        timeout: Duration,
+    ) -> Result<Option<UnverifiedMerge>> {
+        let names: Vec<String> = pull_round_checks(signed, share, access, None)
+            .into_iter()
+            .filter(|name| name != crate::spec::DEPS)
+            .collect();
+        let mut checks = Vec::new();
+        for name in &names {
+            if crate::spec::is_built_in(name) {
+                checks.push((name, None));
+            } else if access >= Access::Full
+                && let Some(command) = share.checks.get(name)
+            {
+                checks.push((name, Some(command)));
+            }
+        }
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        let ctx = TaskContext::new(access, &wt.path);
+        let (results, notes) = self
+            .run_task_checks(
+                id,
+                task_id,
+                &ctx.workspace,
+                &checks,
+                (1, 1),
+                timeout,
+                None,
+                None,
+            )
+            .await;
+        if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+            return Err(MachineStop(why).into());
+        }
+        if !results.iter().any(|result| result.blocks(false)) {
+            return Ok(None);
+        }
+        retry
+            .failures
+            .push(with_task_notes(failed_checks(&results, false), &notes));
+        Ok(Some(UnverifiedMerge {
+            checks: results,
+            outside: Vec::new(),
+        }))
     }
 
     fn pull_update_access(&self, id: &EndpointId, share: &Share) -> Result<(Access, Share)> {
@@ -7455,7 +7861,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             PullTask::Conflicts(merge) => {
                 let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
                 let prompt = crate::evidence::merge_prompt(
-                    "Resolve each of these conflicts, keeping both sides' intent. Change nothing else. Do not commit or push.",
+                    "Resolve each of these conflicts, keeping both sides' intent. Change nothing else. If the merge breaks files without conflicts, leave them: a separate fix commit after the merge can change those. Do not commit or push.",
                     &named,
                 );
                 (
@@ -7464,6 +7870,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     "merge resolution",
                 )
             }
+            PullTask::Fix(base, merge) => (
+                crate::pulls::maintenance::merge_fix_prompt(
+                    base,
+                    &merge.checks,
+                    &merge.outside,
+                    &guidance,
+                ),
+                "fixing what the merge broke",
+                "merge fix",
+            ),
             PullTask::Ci(check, log) => {
                 failed_check = format!("fixing failed check `{}`", check.name);
                 (
@@ -7502,7 +7918,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         // A CI fix starts from a failing head, so the baseline only helps explain the failure.
         let defer_to_ci = matches!(work, PullTask::Reviews(_));
-        let first = 1 + u32::try_from(retry.failures.len()).expect("at most two attempts");
+        let first = (1 + u32::try_from(retry.failures.len()).unwrap_or(attempts)).min(attempts);
         if let Some(failure) = retry.failures.last() {
             task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
         }
@@ -7578,9 +7994,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(error);
                     }
                 };
-                let (changed, markers) = work.stage(wt, &workspace).await?;
-                if !markers.is_empty() {
-                    let named = markers_named(&markers);
+                let staged = work.stage(wt, &workspace).await?;
+                let changed = staged.changed;
+                if !staged.markers.is_empty() {
+                    let named = markers_named(&staged.markers);
                     let why = format!("conflict markers are left in {named}");
                     retry.failures.push(why.clone());
                     if used == attempts {
@@ -7588,6 +8005,29 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     }
                     task.prompt = crate::evidence::markers_prompt(&asked, &named, false);
                     continue;
+                }
+                // The merge commit holds only the conflicts' resolution. Other changes wait
+                // for a fix commit after it, which only checks can call for.
+                if !staged.outside.is_empty() {
+                    let named = conflicts_named(&staged.outside);
+                    let why = format!(
+                        "the merge resolution changed files other than the conflicts: {named}"
+                    );
+                    if checks.is_empty() {
+                        retry.failures.push(why.clone());
+                        bail!("{why}");
+                    }
+                    retry.failures.push(why);
+                    return Ok(VerifiedPullTask {
+                        tree: wt.resolution_tree().await?,
+                        details: String::new(),
+                        ci_reason: None,
+                        answers: Vec::new(),
+                        unverified: Some(UnverifiedMerge {
+                            checks: Vec::new(),
+                            outside: staged.outside,
+                        }),
+                    });
                 }
                 let answers = match work.answers(&ran.output, changed) {
                     Ok(answers) => answers,
@@ -7625,9 +8065,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         )
                         .await;
                     if results[0].passed {
-                        let (_, markers) = work.stage(wt, &workspace).await?;
+                        let staged = work.stage(wt, &workspace).await?;
                         let updated = wt.resolution_tree().await?;
-                        if !markers.is_empty()
+                        if !staged.markers.is_empty()
+                            || !staged.outside.is_empty()
                             || wt.changed_outside_cargo_lock(&tree, &updated).await?
                         {
                             bail!("the deps check made changes other than updating Cargo.lock");
@@ -7638,12 +8079,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
                     return Err(MachineStop(why).into());
                 }
-                let baseline = (!matches!(work, PullTask::Conflicts(_))).then_some(CheckBaseline {
-                    share,
-                    start: Some((&wt.base, Path::new(""))),
-                    defer_to_ci,
-                    comparisons: &mut retry.check_comparisons,
-                });
+                let baseline = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_)).then_some(
+                    CheckBaseline {
+                        share,
+                        start: Some((&wt.base, Path::new(""))),
+                        defer_to_ci,
+                        comparisons: &mut retry.check_comparisons,
+                    },
+                );
                 let (checked, notes) = self
                     .run_task_checks(
                         id,
@@ -7667,13 +8110,34 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if results.iter().any(|r| r.blocks(defer_to_ci)) {
                     let why = with_task_notes(failed_checks(&results, defer_to_ci), &notes);
                     retry.failures.push(why.clone());
+                    // Retrying the resolution can't fix a file outside the conflicts that the
+                    // merge broke; a fix commit after the merge, which may change any file, can.
+                    if matches!(work, PullTask::Conflicts(_)) {
+                        if !work.stage(wt, &workspace).await?.outside.is_empty()
+                            || wt.resolution_tree().await? != tree
+                        {
+                            bail!("the checks changed the {label}");
+                        }
+                        return Ok(VerifiedPullTask {
+                            tree,
+                            details: String::new(),
+                            ci_reason: None,
+                            answers: Vec::new(),
+                            unverified: Some(UnverifiedMerge {
+                                checks: results,
+                                outside: Vec::new(),
+                            }),
+                        });
+                    }
                     if used == attempts {
                         bail!("{why}");
                     }
                     task.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
                     continue;
                 }
-                if !work.stage(wt, &workspace).await?.1.is_empty()
+                let staged = work.stage(wt, &workspace).await?;
+                if !staged.markers.is_empty()
+                    || !staged.outside.is_empty()
                     || wt.resolution_tree().await? != tree
                 {
                     bail!("the checks changed the {label}");
@@ -7705,7 +8169,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     );
                 }
                 let ci_reason = match work {
-                    PullTask::Ci(..) => FailedCheck::fix_reason(&ran.output),
+                    PullTask::Ci(..) | PullTask::Fix(..) => FailedCheck::fix_reason(&ran.output),
                     _ => None,
                 };
                 return Ok(VerifiedPullTask {
@@ -7713,6 +8177,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     details: with_task_notes(details, &notes),
                     ci_reason,
                     answers,
+                    unverified: None,
                 });
             }
             unreachable!("both attempts return or retry")
@@ -9845,9 +10310,28 @@ async fn run_connection(
                     }
                 }
                 Message::PullRetry { task_id } => {
-                    if let Some((_, signal)) =
+                    if let Some((_, signal, _)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
                     {
+                        signal.notify_one();
+                    }
+                }
+                Message::PullPause { task_id, paused } => {
+                    let key = (peer_id, task_id);
+                    let mut served = inner.served.lock().unwrap();
+                    if served.running.contains_key(&key) {
+                        served
+                            .paused_pulls
+                            .entry(key)
+                            .or_insert_with(|| watch::Sender::new(false))
+                            .send_replace(paused);
+                    }
+                }
+                Message::PullUpdate { task_id } => {
+                    if let Some((_, signal, update)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        update.store(true, Ordering::SeqCst);
                         signal.notify_one();
                     }
                 }

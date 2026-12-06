@@ -1,0 +1,421 @@
+// Proofkin web UI: the Settings page (#settings, #settings/<section>). Every setting of the
+// page is here, in sections; the main page keeps the peers, the conversation and the tasks,
+// and links to the settings they need. The controls themselves are the ones app.js and the
+// other scripts drive (same element ids, same API calls); this file opens the page and its
+// sections from the address, filters the settings by name, and shows each setting's current
+// value and what it does, read from the page's state. Uses app.js's el.
+"use strict";
+
+const SETTINGS_SECTIONS = [
+  { id: "agent", name: "This agent" },
+  { id: "peers", name: "Peers and allowlist" },
+  { id: "folders", name: "Shared folders and checks" },
+  { id: "models", name: "Models and providers" },
+  { id: "github", name: "GitHub and the tracker" },
+  { id: "workiq", name: "Work IQ and notices" },
+  { id: "standin", name: "Stand-in" },
+  { id: "workers", name: "Digital workers and the factory" },
+  { id: "access", name: "Remote access" },
+  { id: "tools", name: "Tools and MCP servers" },
+  { id: "data", name: "Data and retention" },
+];
+
+/// Each setting: its section, its name (its heading on the page), what it does, more words
+/// a search finds it by, and its current value in words, from settingsSnapshot().
+const SETTINGS = [
+  {
+    id: "identity", section: "agent", name: "Name and identity",
+    what: "This agent's name, profile and network, whether it starts at sign-in, and whether it takes new work from peers.",
+    words: "profile network endpoint id pause resume service start sign-in online offline",
+    value: ({ me }) => me && `${me.name} · profile ${me.profile} · ${me.network === "local" ? "local network" : "internet"}${me.standby ? " · offline" : me.paused ? " · paused" : ""}`,
+  },
+  {
+    id: "ticket", section: "agent", name: "Your ticket",
+    what: "What peers paste to add this agent to their allowlist.",
+    words: "copy share invite",
+    value: ({ me }) => me && `${me.ticket.slice(0, 16)}…`,
+  },
+  {
+    id: "keep-awake", section: "agent", name: "Keep this machine awake",
+    what: "Prevents idle sleep during plans and tasks for peers, without keeping the display on.",
+    words: "sleep battery power plugged",
+    value: ({ keepAwake }) => keepAwake && (SETTINGS_KEEP_AWAKE[keepAwake.mode] ?? keepAwake.mode),
+  },
+  {
+    id: "install-releases", section: "agent", name: "Install new releases",
+    what: "Checks GitHub for newer Proofkin releases, then installs one and restarts only when this agent is idle. Off by default.",
+    words: "upgrade update version restart",
+    value: ({ installReleases }) => settingsOnOff(installReleases),
+  },
+  {
+    id: "upgrade-peers", section: "agent", name: "Upgrade older peers",
+    what: "Asks older peers that allow upgrades to install this agent's version and restart when idle.",
+    words: "upgrade update version",
+    value: ({ upgradePeers }) => settingsOnOff(upgradePeers),
+  },
+  {
+    id: "auto-resume", section: "agent", name: "Resume runs after failures",
+    what: "Resumes runs that stopped because a machine or service failed, not because of problems in the work.",
+    words: "plans automatic resume",
+    value: ({ autoResume }) => settingsOnOff(autoResume),
+  },
+  {
+    id: "delegate", section: "agent", name: "Delegated sign-offs",
+    what: "Lets the boss's model review and answer your plan sign-offs. You can still answer first; Microsoft 365 changes always need you.",
+    words: "plans approve approval boss",
+    value: ({ delegate }) => settingsOnOff(delegate),
+  },
+  {
+    id: "allowlist", section: "peers", name: "Allowlist",
+    what: "The peers that may connect and chat, what each may do on this agent's accounts, and invites for your machines.",
+    words: "add peer trust ticket invite machine grant access",
+    value: ({ trusted }) => trusted && settingsCount(trusted.length, "peer", "No peers yet"),
+  },
+  {
+    id: "squads", section: "peers", name: "Squads",
+    what: "Groups of peers you give a plan's steps to, besides the built-in #any.",
+    words: "group team",
+    value: ({ squads }) => squads && settingsCount(squads.filter((s) => !s.built_in).length, "squad of your own", "None of your own", "squads of your own"),
+  },
+  {
+    id: "shared-folders", section: "folders", name: "Shared folders",
+    what: "The folders peers' tasks may work in, each with its checks, task limit, team plan and pull request steps.",
+    words: "share folder checks task limit team plan pull request preview mcp",
+    value: ({ me }) => me && (!me.serving ? "This agent doesn't run peers' tasks (start it with --serve)"
+      : me.shares.length ? me.shares.map((s) => s.name).join(", ") : "None"),
+  },
+  {
+    id: "pull-request-checks", section: "folders", name: "Pull request checks",
+    what: "The folder's checks every review, conflict and CI-fix round on an open pull request runs, besides the ones its step ran.",
+    words: "pull request pr ci review round checks fmt clippy claims 1018",
+    value: ({ me }) => {
+      if (!me) return null;
+      const folders = (me.shares ?? []).filter((s) => s.pull_requests);
+      if (!folders.length) return "No folder takes pull request steps";
+      return folders.map((s) => `${s.name}: ${s.pull_request_checks?.length ? s.pull_request_checks.join(", ") : "only its step's checks"}`).join(" · ");
+    },
+  },
+  {
+    id: "ci-checks", section: "folders", name: "Where CI's checks run",
+    what: "Where steps whose work goes to a pull request run the checks the folder's pull request CI also runs: on the worker, left to that CI, or whichever finished them faster.",
+    words: "ci checks pull request pr local auto faster worker plan checks 1049",
+    value: ({ checks }) => checks && (CHECKS_PLACES.find((p) => p.mode === checks)?.text ?? checks),
+  },
+  {
+    id: "models", section: "models", name: "Models",
+    what: "The providers this agent runs tasks with, their accounts, and the models and reasoning levels your tasks use and peers may ask for.",
+    words: "provider copilot claude codex model reasoning effort account",
+    value: ({ me }) => me && (me.providers.length ? me.providers.map(settingsProvider).join(", ") : "None (delegates only)"),
+  },
+  {
+    id: "github", section: "github", name: "GitHub",
+    what: "The GitHub account agents clone, push and open pull requests with, your linked repositories, and Copilot reviews.",
+    words: "sign in account repository repo link copilot review token scopes",
+    value: ({ github }) => {
+      if (!github) return null;
+      const a = github.account ?? {};
+      if (a.user) return `Signed in as ${a.user}@${a.host} · ${settingsCount(github.repos?.length ?? 0, "linked repository", "no linked repositories", "linked repositories")}`;
+      return a.owner ? `Uses ${a.owner}'s account` : "Not signed in";
+    },
+  },
+  {
+    id: "tracker", section: "github", name: "Tracker",
+    what: "The repository whose issues track your plans' runs, with a sub-issue per step.",
+    words: "issues project board github",
+    value: ({ tracker }) => tracker && (tracker.linked ? `Issues in ${tracker.tracker?.repo}` : "Not linked"),
+  },
+  {
+    id: "merge", section: "github", name: "Automatic merges",
+    what: "Lets the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.",
+    words: "merge pull request pr",
+    value: ({ merge }) => (merge === undefined ? null : merge === "auto" ? "On" : "Off"),
+  },
+  {
+    id: "merge-queue", section: "github", name: "Merge queue",
+    what: "With automatic merges, merges ready pull requests one at a time per repository, in the order they became ready, each only once its CI ran on the latest main.",
+    words: "merge queue strict order main ci pull request pr 1093",
+    value: ({ mergeQueue }) => (mergeQueue === undefined ? null : mergeQueue === "strict" ? "Strict" : "Off"),
+  },
+  {
+    id: "workiq", section: "workiq", name: "Work IQ",
+    what: "The Microsoft 365 account for answers in chat and work context for plans, its daily budget, changes and where sign-off notices go.",
+    words: "microsoft 365 m365 budget notices mail teams sign-off changes",
+    value: ({ workiq }) => {
+      if (!workiq) return null;
+      if (workiq.not_used) return "Not used";
+      const who = workiq.own ? "" : ` (${workiq.holder}'s account)`;
+      const notices = workiq.notices_line ? `notices ${workiq.notices_line}` : "notices off";
+      return `${workiq.signed_in ? "Signed in" : "Not signed in"}${who} · ${notices}`;
+    },
+  },
+  {
+    id: "standin", section: "standin", name: "Stand-in",
+    what: "Answers questions from Teams and peers while you are away, from the topics you choose, and keeps what it can't answer for you.",
+    words: "away teams answer topics queue digest log label",
+    value: ({ standin }) => standin && settingsOnOff(standin.enabled),
+  },
+  {
+    id: "workers", section: "workers", name: "Digital workers",
+    what: "Agents of yours that run on your sign-ins and take your tasks.",
+    words: "worker new agent",
+    value: ({ workers }) => (workers?.loaded ? settingsCount(workers.list.length, "worker", "None yet") : null),
+  },
+  {
+    id: "factory", section: "workers", name: "Agent factory",
+    what: "Agents you build, evaluate and release to your workers, and ones your peers publish.",
+    words: "factory agent release evaluate catalog lessons",
+    value: ({ factory }) => (factory?.loaded ? settingsCount(factory.agents.length, "agent", "None yet") : null),
+  },
+  {
+    id: "ui-hosts", section: "access", name: "Web UI hosts",
+    what: "Where the web UI answers besides this computer, such as a private tunnel, and how a tab signs in there.",
+    words: "remote host tunnel dev tunnel access link",
+    value: ({ me }) => me && (me.ui_hosts?.length ? me.ui_hosts.join(", ") : "Only this computer"),
+  },
+  {
+    id: "github-signin", section: "access", name: "GitHub sign-in at other hosts",
+    what: "The GitHub app tabs at other hosts sign in with, as an account this profile allows.",
+    words: "remote github app oauth client sign in users",
+    value: ({ me }) => me && (me.ui_github_app === true ? "Set" : me.ui_github_app === false ? "Not set" : "Unknown"),
+  },
+  {
+    id: "tools", section: "tools", name: "Plugins & tools",
+    what: "Plugins, the MCP servers your shared folders offer, and the skills and agents for your tasks and your peers'.",
+    words: "plugin mcp server skill agent import",
+    value: ({ tools }) => {
+      if (!tools?.loaded) return null;
+      return `${settingsCount(tools.plugins, "plugin", "no plugins")} · ${settingsCount(tools.servers, "MCP server", "no MCP servers")} offered · ${settingsCount(tools.skills, "skill", "no skills")}`;
+    },
+  },
+  {
+    id: "connect", section: "tools", name: "Connect other agents",
+    what: "Lets agents on this computer (VS Code, Claude Code, any MCP or A2A client) hand work to your peers, with a token of their own.",
+    words: "mcp a2a vs code claude token integration",
+    value: ({ connect }) => connect && (connect.worker ? "Not for digital workers" : settingsOnOff(connect.on)),
+  },
+  {
+    id: "data-folder", section: "data", name: "Profile and data folder",
+    what: "Where this profile keeps its data, shared with peers as the folder data, and where your own tasks work.",
+    words: "data folder workspace profile delete",
+    value: ({ me }) => {
+      if (!me) return null;
+      const data = me.shares?.find((s) => s.name === "data");
+      return `Profile ${me.profile}${data ? ` · data in ${data.path}` : ""} · your tasks in ${me.workspace}`;
+    },
+  },
+  {
+    id: "standin-retention", section: "data", name: "Stand-in log retention",
+    what: "How long the stand-in's log keeps a question. A taken message stays in the queue until you mark it done.",
+    words: "retention log keep days delete",
+    value: ({ standin }) => standin?.retention && settingsCount(standin.retention.days, "day"),
+  },
+];
+
+const SETTINGS_KEEP_AWAKE = { "plugged-in": "Only when plugged in", always: "Even on battery", off: "Off" };
+
+function settingsOnOff(on) {
+  return on === undefined || on === null ? null : on ? "On" : "Off";
+}
+
+function settingsCount(n, one, none = null, many = `${one}s`) {
+  if (n === 0 && none) return none;
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function settingsProvider(p) {
+  return typeof providerLabel === "function" ? providerLabel(p) : p;
+}
+
+/// What the address asks for: the Settings page (open) and its section, or the main page.
+/// `#settings` opens the first section; an unknown section opens the first one too.
+function settingsRoute(hash) {
+  const m = /^#?settings(?:\/([\w-]*))?$/.exec(hash ?? "");
+  if (!m) return { open: false, section: null };
+  const known = SETTINGS_SECTIONS.some((s) => s.id === m[1]);
+  return { open: true, section: known ? m[1] : SETTINGS_SECTIONS[0].id };
+}
+
+/// The ids of the settings `query` finds: each of its words appears in the setting's name,
+/// what it does, its other words or its section's name. An empty query finds them all.
+function settingsFind(query) {
+  const words = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  return SETTINGS.filter((s) => {
+    const section = SETTINGS_SECTIONS.find((x) => x.id === s.section).name;
+    const text = `${s.name} ${s.what} ${s.words} ${section}`.toLowerCase();
+    return words.every((w) => text.includes(w));
+  }).map((s) => s.id);
+}
+
+/// What the page's scripts know now, for the settings' values; each part is undefined until
+/// it has loaded (or if its script isn't on the page).
+function settingsSnapshot() {
+  const read = (f) => {
+    try {
+      return f();
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    me: read(() => state.me),
+    trusted: read(() => state.trusted),
+    squads: read(() => state.squads),
+    keepAwake: read(() => keepAwake),
+    installReleases: read(() => installReleasesSetting.enabled()),
+    upgradePeers: read(() => upgradePeersSetting.enabled()),
+    autoResume: read(() => autoResumeEnabled),
+    delegate: read(() => delegateSetting),
+    merge: read(() => mergeMode),
+    mergeQueue: read(() => mergeQueueMode),
+    checks: read(() => checksMode),
+    github: read(() => github),
+    tracker: read(() => tracker),
+    workiq: read(() => workiq),
+    standin: read(() => standinState.info),
+    workers: read(() => workerState),
+    factory: read(() => factoryState),
+    tools: read(() => (tools.loaded ? {
+      loaded: true,
+      plugins: tools.plugins.length,
+      servers: tools.mcp.shares.reduce((n, s) => n + s.mcp.length, 0),
+      skills: tools.skills.length,
+    } : null)),
+    connect: read(() => connectState.info),
+  };
+}
+
+/// Setting `id`'s current value in words, from `snapshot`; "Loading…" until it is known.
+function settingsValue(id, snapshot) {
+  const setting = SETTINGS.find((s) => s.id === id);
+  let value = null;
+  try {
+    value = setting.value(snapshot);
+  } catch {
+    value = null;
+  }
+  return value === null || value === undefined || value === "" ? "Loading…" : String(value);
+}
+
+const settingsPage = { route: { open: false, section: null }, timer: null, win: null };
+
+/// Shows each setting's current value, changing only the ones that changed.
+function settingsRefresh() {
+  const snapshot = settingsSnapshot();
+  for (const setting of SETTINGS) {
+    const value = document.getElementById(`setting-${setting.id}-value`);
+    if (!value) continue;
+    const text = settingsValue(setting.id, snapshot);
+    const shown = value.querySelector(".setting-now-value");
+    if (shown && shown.textContent !== text) shown.textContent = text;
+  }
+}
+
+/// Fills in each setting's line of what it does (unless its control's hint, .setting-what,
+/// already says it) and its current value.
+function settingsDecorate() {
+  for (const setting of SETTINGS) {
+    const box = document.querySelector(`[data-setting="${setting.id}"]`);
+    const about = box?.querySelector(".setting-about");
+    if (!about) continue;
+    const hinted = box.querySelector(".setting-what");
+    about.replaceChildren(...[
+      hinted ? null : el("p", { class: "setting-what muted small", id: `setting-${setting.id}-what`, text: setting.what }),
+      el("p", { class: "setting-value small", id: `setting-${setting.id}-value` },
+        el("span", { class: "setting-now", text: "Now: " }),
+        el("span", { class: "setting-now-value", text: "Loading…" })),
+    ].filter(Boolean));
+  }
+  settingsRefresh();
+}
+
+/// Shows the sections (and their settings) for the page's route and search.
+function settingsShow() {
+  const query = document.getElementById("settings-search").value.trim();
+  const found = new Set(settingsFind(query));
+  const searching = query !== "";
+  for (const setting of SETTINGS) {
+    const box = document.querySelector(`[data-setting="${setting.id}"]`);
+    if (box) box.hidden = searching && !found.has(setting.id);
+  }
+  for (const section of SETTINGS_SECTIONS) {
+    const node = document.getElementById(`settings-${section.id}`);
+    const any = SETTINGS.some((s) => s.section === section.id && found.has(s.id));
+    node.hidden = searching ? !any : section.id !== settingsPage.route.section;
+  }
+  for (const link of document.querySelectorAll("#settings-nav a")) {
+    if (!searching && link.dataset.section === settingsPage.route.section) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  const status = document.getElementById("settings-search-status");
+  const n = found.size;
+  status.textContent = !searching ? ""
+    : n ? `${n} ${n === 1 ? "setting matches" : "settings match"} “${query}”`
+      : `No setting matches “${query}”. Try another word, or clear the search.`;
+}
+
+/// Opens or closes the page as the address says, and moves focus to the section shown (or
+/// back to the Settings link once it closes).
+function settingsApply(hash, focus = true) {
+  const before = settingsPage.route;
+  const route = settingsRoute(hash);
+  settingsPage.route = route;
+  const page = document.getElementById("settings");
+  const main = document.querySelector(".layout");
+  const opener = document.getElementById("settings-open");
+  page.hidden = !route.open;
+  if (main) main.hidden = route.open;
+  if (route.open) opener?.setAttribute("aria-current", "page");
+  else opener?.removeAttribute("aria-current");
+  const win = settingsPage.win;
+  if (route.open && settingsPage.timer === null && win?.setInterval) {
+    settingsPage.timer = win.setInterval(settingsRefresh, 2000);
+  } else if (!route.open && settingsPage.timer !== null) {
+    win?.clearInterval?.(settingsPage.timer);
+    settingsPage.timer = null;
+  }
+  if (!route.open) {
+    if (before.open && focus && (page.contains(document.activeElement) || document.activeElement === document.body)) opener?.focus();
+    return route;
+  }
+  const search = document.getElementById("settings-search");
+  if (before.section !== route.section && search.value) search.value = "";
+  settingsShow();
+  settingsRefresh();
+  if (focus) document.getElementById(`settings-${route.section}-h`)?.focus();
+  return route;
+}
+
+/// Wires the page: its sections' links, the search box, and the address (`win`: the window,
+/// or a stand-in for it in tests).
+function initSettings(win) {
+  settingsPage.win = win;
+  const nav = document.getElementById("settings-nav");
+  nav.replaceChildren(...SETTINGS_SECTIONS.map((s) => el("li", {},
+    el("a", { href: `#settings/${s.id}`, "data-section": s.id, text: s.name }))));
+  // A section's link clears the search, even for the section already shown.
+  nav.addEventListener("click", (e) => {
+    const link = e.target.closest?.("a[data-section]");
+    if (!link) return;
+    const search = document.getElementById("settings-search");
+    if (!search.value || settingsPage.route.section !== link.dataset.section) return;
+    search.value = "";
+    settingsShow();
+    document.getElementById(`settings-${link.dataset.section}-h`)?.focus();
+  });
+  const search = document.getElementById("settings-search");
+  search.addEventListener("input", () => {
+    settingsShow();
+    settingsRefresh();
+  });
+  search.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !search.value) return;
+    e.preventDefault();
+    search.value = "";
+    settingsShow();
+  });
+  settingsDecorate();
+  win.addEventListener("hashchange", () => settingsApply(win.location.hash));
+  settingsApply(win.location.hash, false);
+}
+
+if (typeof window !== "undefined" && document.getElementById("settings")) initSettings(window);

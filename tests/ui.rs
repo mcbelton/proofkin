@@ -195,6 +195,9 @@ async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool)
             // SSE data is a JSON line; HTTP chunk lengths and keepalives are not.
             if let Some(data) = line.strip_prefix("data: ") {
                 let event: Value = serde_json::from_str(data).unwrap();
+                if event["type"] == "keepalive" {
+                    continue;
+                }
                 if !public {
                     return event;
                 }
@@ -4431,6 +4434,460 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+/// A worker running [`Gated`] tasks, and a boss with the web UI that sends it plans, for the
+/// pause tests (#1035). The boss can stop and start again on the same profile.
+struct PauseRig {
+    home: tempfile::TempDir,
+    boss_key: SecretKey,
+    worker_key: SecretKey,
+    worker: Agent,
+    _worker_events: tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>,
+    worked: Arc<Gated>,
+}
+
+/// A running boss of a [`PauseRig`].
+struct PauseBoss {
+    agent: Agent,
+    port: u16,
+    host: String,
+    token: String,
+}
+
+fn pause_trust(name: &str, key: &SecretKey, delegate: bool) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate: delegate,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 100,
+        access: Access::ReadOnly,
+        shares: vec!["data".into()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+impl PauseRig {
+    /// The worker holds the tasks whose prompt is one of `gated` until their gate opens.
+    async fn new(gated: &[&str]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+        let worked = Arc::new(Gated {
+            gates: gated
+                .iter()
+                .map(|prompt| ((*prompt).to_owned(), Arc::new(Semaphore::new(0))))
+                .collect(),
+            started: Default::default(),
+            ended: Default::default(),
+        });
+        let mut worker = AgentConfig::new("worker", worker_key.clone());
+        worker.network = Network::Local;
+        worker.bind = Some("127.0.0.1:0".parse().unwrap());
+        worker.trust.allow(pause_trust("boss", &boss_key, true));
+        worker.executor = Some(worked.clone());
+        worker.shares = ShareStore::with_data(home.path().join("data"));
+        let (worker, worker_events) = Agent::bind(worker).await.unwrap();
+        Self {
+            home,
+            boss_key,
+            worker_key,
+            worker,
+            _worker_events: worker_events,
+            worked,
+        }
+    }
+
+    /// Opens the gate of the tasks whose prompt is `prompt`, for `n` of them.
+    fn open(&self, prompt: &str, n: usize) {
+        self.worked.gates[prompt].add_permits(n);
+    }
+
+    /// How many times the worker started a task whose own one-line prompt is `prompt`.
+    /// Any context from earlier steps comes before that line.
+    fn started(&self, prompt: &str) -> usize {
+        let started = self.worked.started.lock().unwrap();
+        started
+            .iter()
+            .filter(|p| p.lines().last() == Some(prompt))
+            .count()
+    }
+
+    async fn until_started(&self, prompt: &str, times: usize) {
+        tokio::time::timeout(wait(), async {
+            while self.started(prompt) < times {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{prompt} didn't start {times} time(s)"));
+    }
+
+    /// Starts the boss (again), connected to the worker.
+    async fn boss(&self) -> PauseBoss {
+        let profile = Profile::open_in(self.home.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", self.boss_key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+            .trust
+            .allow(pause_trust("worker", &self.worker_key, false));
+        config.task_ids = Some(profile.task_ids_path());
+        config.task_grace = Duration::from_secs(3600);
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            workspace: self.home.path().to_owned(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let server = ui::start(
+            agent.clone(),
+            events,
+            info,
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        agent.connect(self.worker.addr()).await.unwrap();
+        while agent.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/#t=").unwrap();
+        PauseBoss {
+            agent,
+            port: port.parse().unwrap(),
+            host: format!("127.0.0.1:{port}"),
+            token: token.to_owned(),
+        }
+    }
+
+    /// The plan runs the boss keeps for a restart.
+    fn kept(&self) -> Vec<Value> {
+        let profile = Profile::open_in(self.home.path(), "boss").unwrap();
+        std::fs::read_dir(profile.runs_in_progress_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read(e.path()).ok())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .collect()
+    }
+}
+
+impl PauseBoss {
+    async fn call(&self, method: &str, path: &str) -> Response {
+        let body = (method == "POST").then_some("{}");
+        request(self.port, method, path, &self.host, Some(&self.token), body).await
+    }
+
+    /// Starts plan `text`: its id.
+    async fn plan(&self, text: &str) -> u64 {
+        let body = json!({ "text": text }).to_string();
+        let started = request(
+            self.port,
+            "POST",
+            "/api/plans",
+            &self.host,
+            Some(&self.token),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(started.status, 200, "{}", started.body);
+        started.json()["plan"].as_u64().unwrap()
+    }
+
+    async fn steps(&self) -> Vec<Value> {
+        let state = self.call("GET", "/api/state").await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["step"].is_string())
+            .cloned()
+            .collect()
+    }
+
+    /// Waits until the plan's steps are as `done` says: them then.
+    async fn until(&self, what: &str, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let waited = tokio::time::timeout(wait(), async {
+            loop {
+                let steps = self.steps().await;
+                if done(&steps) {
+                    return steps;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        match waited {
+            Ok(steps) => steps,
+            Err(_) => panic!("{what}: {:#?}", self.steps().await),
+        }
+    }
+}
+
+/// Step `step` of `steps`.
+fn step_of<'a>(steps: &'a [Value], step: &str) -> &'a Value {
+    steps
+        .iter()
+        .rfind(|t| t["step"] == step)
+        .unwrap_or_else(|| panic!("no step {step} in {steps:#?}"))
+}
+
+fn status_of(steps: &[Value], step: &str) -> String {
+    step_of(steps, step)["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Pausing a plan (#1035): no step that hasn't started starts, the step already running
+/// finishes, and each card says who paused it; resuming starts the next step.
+#[tokio::test]
+async fn a_paused_plan_starts_no_new_step_its_running_step_finishes_and_resume_starts_the_next() {
+    let rig = PauseRig::new(&["first"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan("first @worker first\nsecond after first @worker second")
+        .await;
+    rig.until_started("first", 1).await;
+
+    let pause = format!("/api/plans/{plan}/pause");
+    let paused = boss.call("POST", &pause).await;
+    assert_eq!(paused.status, 200, "{}", paused.body);
+    assert!(
+        paused.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("Paused plan")
+    );
+    let again = boss.call("POST", &pause).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("already paused")
+    );
+    let unknown = boss.call("POST", "/api/plans/999999/pause").await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    boss.until("each card says the plan is paused", |steps| {
+        steps.len() == 2 && steps.iter().all(|t| t["paused"]["plan"]["by"] == "you")
+    })
+    .await;
+
+    rig.open("first", 1);
+    boss.until("the running step finished", |steps| {
+        status_of(steps, "first") == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.started("second"), 0, "a paused plan started a step");
+    let steps = boss.steps().await;
+    assert!(
+        !["running", "done"].contains(&status_of(&steps, "second").as_str()),
+        "{steps:#?}"
+    );
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let again = boss
+        .call("POST", &format!("/api/plans/{plan}/resume"))
+        .await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let steps = boss
+        .until("the next step ran after resuming", |steps| {
+            steps.iter().all(|t| t["status"] == "done")
+        })
+        .await;
+    assert!(steps.iter().all(|t| t["paused"].is_null()), "{steps:#?}");
+    assert_eq!(rig.started("second"), 1);
+    boss.agent.shutdown().await;
+}
+
+/// Pausing a step (#1035): a waiting step is held, and only the steps after it wait while
+/// the rest of the plan goes on; a running step is stopped, and resuming it sends it again.
+#[tokio::test]
+async fn a_held_step_blocks_only_the_steps_after_it_and_a_stopped_step_resumes() {
+    let rig = PauseRig::new(&["gate", "long"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan(
+            "gate @worker gate\nheld after gate @worker held\nnext after held @worker next\n\
+             other after gate @worker other\nlong @worker long",
+        )
+        .await;
+    rig.until_started("gate", 1).await;
+    rig.until_started("long", 1).await;
+
+    let hold = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/held/pause"))
+        .await;
+    assert_eq!(hold.status, 200, "{}", hold.body);
+    let unknown = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/nope/pause"))
+        .await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    rig.open("gate", 1);
+    let steps = boss
+        .until("the step not after the held one ran", |steps| {
+            status_of(steps, "other") == "done"
+        })
+        .await;
+    assert_eq!(step_of(&steps, "held")["paused"]["step"]["by"], "you");
+    assert!(step_of(&steps, "other")["paused"].is_null());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.started("held"), 0, "a held step started");
+    assert_eq!(rig.started("next"), 0, "a step after a held one started");
+
+    // A running step is stopped: it waits again until resumed.
+    let stop = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/long/pause"))
+        .await;
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    boss.until("the stopped step waits", |steps| {
+        status_of(steps, "long") == "waiting"
+            && step_of(steps, "long")["paused"]["step"].is_object()
+    })
+    .await;
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/held/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    boss.until("the held step and the one after it ran", |steps| {
+        status_of(steps, "held") == "done" && status_of(steps, "next") == "done"
+    })
+    .await;
+    assert_eq!(status_of(&boss.steps().await, "long"), "waiting");
+    assert_eq!(
+        rig.started("long"),
+        1,
+        "a stopped step started again by itself"
+    );
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/long/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    rig.until_started("long", 2).await;
+    rig.open("long", 2);
+    let steps = boss
+        .until("the plan ended", |steps| {
+            steps.iter().all(|t| t["status"] == "done")
+        })
+        .await;
+    assert_eq!(steps.len(), 5, "{steps:#?}");
+    assert_eq!(rig.started("held"), 1);
+    assert_eq!(rig.started("next"), 1);
+    boss.agent.shutdown().await;
+}
+
+/// Pauses are kept with the run (#1035): after the agent restarts the plan is still
+/// paused and a held step still held, until each is resumed.
+#[tokio::test]
+async fn pauses_survive_a_restart() {
+    let rig = PauseRig::new(&["first"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan(
+            "first @worker first\nsecond after first @worker second\n\
+             third after second @worker third",
+        )
+        .await;
+    rig.until_started("first", 1).await;
+    for path in ["pause", "steps/third/pause"] {
+        let paused = boss
+            .call("POST", &format!("/api/plans/{plan}/{path}"))
+            .await;
+        assert_eq!(paused.status, 200, "{}", paused.body);
+    }
+    let file = rig.kept().pop().expect("the run is kept while it goes");
+    assert_eq!(file["paused"]["plan"]["by"], "you", "{file}");
+    assert_eq!(file["paused"]["steps"]["third"]["by"], "you", "{file}");
+
+    // The boss stops; `first` ends while it is away.
+    boss.agent.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    rig.open("first", 1);
+    tokio::time::timeout(wait(), async {
+        while !rig
+            .worked
+            .ended
+            .lock()
+            .unwrap()
+            .contains(&"first".to_owned())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first ended while the boss was away");
+
+    let boss = rig.boss().await;
+    let steps = boss
+        .until("the plan is still paused after the restart", |steps| {
+            steps.len() == 3
+                && status_of(steps, "first") == "done"
+                && steps.iter().all(|t| t["paused"]["plan"]["by"] == "you")
+        })
+        .await;
+    assert_eq!(step_of(&steps, "third")["paused"]["step"]["by"], "you");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        rig.started("second"),
+        0,
+        "a paused plan started a step after a restart"
+    );
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    boss.until("the plan went on", |steps| {
+        status_of(steps, "second") == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.started("third"),
+        0,
+        "a held step started after a restart"
+    );
+    let file = rig.kept().pop().expect("the run is kept while it goes");
+    assert!(file["paused"].get("plan").is_none(), "{file}");
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/third/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    boss.until("the plan ended", |steps| {
+        steps.iter().all(|t| t["status"] == "done")
+    })
+    .await;
+    tokio::time::timeout(wait(), async {
+        while !rig.kept().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nothing kept once it ended");
+    assert_eq!(rig.started("first"), 1);
+    boss.agent.shutdown().await;
+}
+
 /// Runs git `args` in repository `dir`.
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -4830,8 +5287,61 @@ async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes(
     server.stopped().await.unwrap();
 }
 
-/// Issue #1049: the Tasks panel's switch for where the checks a folder's pull request CI
-/// also runs go: local by default, each mode saved to the profile, a bad one refused.
+/// Issue #1093: the Settings page's merge queue switch: strict by default, each mode saved to the
+/// profile, a bad one refused in the server's words.
+#[tokio::test]
+async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both_modes() {
+    use proofkin::profile::PlanMergeQueue;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-queue";
+    assert_eq!(page.call("GET", path, None).await.json()["mode"], "strict");
+    for (mode, expected) in [
+        ("off", PlanMergeQueue::Off),
+        ("strict", PlanMergeQueue::Strict),
+    ] {
+        let response = page.call("PUT", path, Some(json!({ "mode": mode }))).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["mode"], mode);
+        assert_eq!(profile.reload().unwrap().config.plan_merge_queue, expected);
+        assert_eq!(page.call("GET", path, None).await.json()["mode"], mode);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "mode": "sometimes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_merge_queue,
+        PlanMergeQueue::Strict
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1093: a queued pull request's plan card shows its place in its repository's merge
+/// queue while it runs, and the Settings page's switch says what it does, "Saving…" while it
+/// saves, and a refusal inline (tests/merge_queue.test.cjs, run in node).
+#[test]
+fn the_plan_card_shows_the_place_in_the_merge_queue() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_queue.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge queue card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
+/// folder's pull request CI also runs go: local by default, each mode saved to the profile,
+/// a bad one refused.
 #[tokio::test]
 async fn the_tasks_checks_setting_defaults_to_local_and_persists_each_mode() {
     use proofkin::profile::PlanChecks;
@@ -8787,6 +9297,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "brief",
             "agent-factory",
             "release",
+            "develop-sdlc",
         ]
     );
     let discover = &books["playbooks"][1]["outline"];
@@ -10456,6 +10967,62 @@ async fn a_signed_out_sessions_stream_sends_nothing() {
     }
 }
 
+/// Each live stream ends once its lifetime is up (`PROOFKIN_UI_STREAM_SECS`, 3 s here; 10
+/// minutes by default), even if its tab never goes away, as behind a relay that doesn't say
+/// so (#1080): the page's streams end with a `reopen` event. A change made while the stream
+/// is closed is in the state the page reloads as it reopens, and the reopened stream carries
+/// what comes next.
+#[tokio::test]
+async fn each_live_stream_ends_after_its_lifetime_and_a_change_made_meanwhile_is_in_the_state() {
+    let fixture = TrackerFixture::new();
+    let (mut child, port, link, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "0"),
+            ("PROOFKIN_UI_STREAM_SECS", "3"),
+        ])
+        .await;
+    let host = format!("127.0.0.1:{port}");
+    let session = new_ui_session(port, &link).await;
+    for path in ["/api/events", "/api/private-chat/events"] {
+        let opened = std::time::Instant::now();
+        let mut events = ui_events(port, path, &session).await;
+        let mut lines = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(Some(line)) = events.next_line().await {
+                lines.push(line);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{path} ended within 10 s: {lines:?}"));
+        let lasted = opened.elapsed();
+        assert!(lasted >= Duration::from_millis(2500), "{path}: {lasted:?}");
+        let reopen = lines
+            .iter()
+            .position(|line| line == "event: reopen")
+            .unwrap_or_else(|| panic!("{path} ended with a reopen event: {lines:?}"));
+        assert_eq!(lines[reopen + 1], r#"data: {"type":"reopen"}"#, "{path}");
+    }
+
+    // The page reopens at once and reloads the state: what changed meanwhile is in it.
+    let chat = r#"{"text":"said while the stream was closed"}"#;
+    let sent = request(port, "POST", "/api/chat", &host, Some(&session), Some(chat)).await;
+    assert_eq!(sent.status, 200);
+    let mut events = ui_events(port, "/api/events", &session).await;
+    let state = request(port, "GET", "/api/state", &host, Some(&session), None).await;
+    assert_eq!(state.status, 200);
+    assert!(
+        state.body.contains("said while the stream was closed"),
+        "{}",
+        state.body
+    );
+    let chat = r#"{"text":"said after the stream reopened"}"#;
+    let sent = request(port, "POST", "/api/chat", &host, Some(&session), Some(chat)).await;
+    assert_eq!(sent.status, 200);
+    let feed = next_chat_event(&mut events, true).await;
+    assert_eq!(feed["text"], "said after the stream reopened");
+    child.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not() {
     let fixture = TrackerFixture::new();
@@ -11855,6 +12422,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory-share.js",
         "/connect.js",
         "/standin.js",
+        "/settings.js",
         "/develop.js",
     ] {
         let url = format!("{script}?v={version}");
@@ -11986,8 +12554,11 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
 /// with Run task's models for it and its folders linked to a repository,
 /// Ask me first or Act on its own; the running turn's live status and Cancel turn; approval
 /// cards that approve, reject with a note (an error inline, keeping it) or, for a plan, open
-/// the plan editor, whose Run approves it; what the session made; and Delete session
-/// (tests/develop.test.cjs, run in node).
+/// the plan editor, whose Run approves it; what the session made; and Delete session; the
+/// cards of review_pull_request, resume_run, run_plan_after and cancel_retry; the cards of the
+/// release tools, which always ask, the release events and the live checks waiting for the
+/// peers' upgrade; and Tasks' Waiting to start with Cancel (tests/develop.test.cjs, run in
+/// node).
 #[test]
 fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop.test.cjs");
@@ -13245,6 +13816,47 @@ fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
     layout_cases("page");
 }
 
+/// Runs one part of the Settings page's cases (tests/settings.test.cjs) in node, on
+/// ui/index.html, ui/settings.js and the parts of ui/app.js and the other scripts it shows.
+fn settings_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("settings.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the Settings page tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Each section of the Settings page, in the issue's order, has its heading and link; each
+/// setting shows its name, what it does and its value now, and its controls save through the
+/// same API as before (keep awake, upgrades, pause, peers, share limits and pull requests,
+/// models, merge, Work IQ's budget, the stand-in, workers, hosts, Connect and retention).
+#[test]
+fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api() {
+    settings_cases("sections");
+}
+
+/// The header's gear and `#settings/<section>` open the page at that section, with focus on its
+/// heading; the search filters settings by name, says how many match, and Escape or a section's
+/// link clears it; closing returns to the main page and the gear.
+#[test]
+fn settings_deep_links_open_their_section_and_search_finds_a_setting() {
+    settings_cases("routes");
+}
+
+/// The main page keeps the peers, feed, composer and tasks with no configuration cards, and its
+/// links to settings (Set up GitHub and the others) each open a section that exists.
+#[test]
+fn the_main_page_has_no_configuration_cards_and_its_links_open_their_settings() {
+    settings_cases("main");
+}
+
 #[test]
 fn the_allowlist_dialog_only_offers_peer_permissions_in_change_mode() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -13320,6 +13932,31 @@ fn this_agent_shows_the_allowed_web_ui_hosts_each_with_remove() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Runs one section of tests/action_rows.test.cjs in node on ui/app.css (#1116).
+fn action_rows_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("action_rows.test.cjs"))
+        .arg(root.join("ui").join("app.css"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the action row tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn buttons_never_break_inside_a_word_and_list_actions_do_not_shrink() {
+    action_rows_cases("stylesheet");
+}
+
+#[test]
+fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
+    action_rows_cases("narrow");
+}
+
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
 /// github.com/login/device, what happens next, Cancel, the agent's refusals in its words, and
 /// focus where the next step is (tests/github_sign_in.test.cjs, run in node).
@@ -13383,6 +14020,45 @@ fn reconnect_case(case: &str) {
         .arg(case)
         .output()
         .expect("node must be installed to run the web UI reconnect tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Through a relay that never passes the stream on (a wedged Dev Tunnel port, #1080), the
+/// page still loads its state as it starts; within 6 s its pill says "Live updates delayed:
+/// refreshing every 10 s", it reads the state every 10 s and tries a new stream every 30 s;
+/// once one opens the refreshing stops and the pill is live again. An open stream silent for
+/// two keepalive periods counts as delayed too (tests/stream_delay.test.cjs).
+#[test]
+fn a_stream_that_never_opens_still_loads_the_state_and_refreshes_until_one_opens() {
+    stream_delay_case("never-opens");
+}
+
+/// While live updates are delayed, a hidden tab reads nothing; shown again, it refreshes at
+/// once and every 10 s from then on (tests/stream_delay.test.cjs).
+#[test]
+fn refreshing_while_live_updates_are_delayed_pauses_while_the_tab_is_hidden() {
+    stream_delay_case("hidden");
+}
+
+/// When the agent ends a stream (its `reopen` event), the page opens the stream and the
+/// private chat's again at once and reloads them, so a change made while the stream was
+/// closed shows (tests/stream_delay.test.cjs).
+#[test]
+fn the_page_reopens_a_stream_the_agent_ended_and_reloads_the_state() {
+    stream_delay_case("reopen");
+}
+
+fn stream_delay_case(case: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("stream_delay.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the web UI live update tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -13897,7 +14573,7 @@ impl Executor for Planner {
 
 async fn plan_draft_ui(
     home: &std::path::Path,
-    planner: Arc<Planner>,
+    planner: Arc<dyn Executor>,
 ) -> (Profile, Agent, u16, String) {
     let dir = home.join("owner");
     std::fs::create_dir_all(&dir).unwrap();
@@ -14197,6 +14873,320 @@ async fn an_untracked_draft_is_preserved_and_describe_shows_the_notice() {
     assert!(app.body.contains("drafted.untracked"));
     assert!(app.body.contains(proofkin::plan_draft::UNTRACKED_NOTICE));
     assert!(app.body.contains("toast(result + tracking,"));
+    agent.shutdown().await;
+}
+
+/// Calls the web UI's API at `port` with `token`: `method` on `path`, with `body` (none if
+/// null).
+async fn designer_call(port: u16, token: &str, method: &str, path: &str, body: Value) -> Response {
+    let host = format!("127.0.0.1:{port}");
+    let body = (!body.is_null()).then(|| body.to_string());
+    request(port, method, path, &host, Some(token), body.as_deref()).await
+}
+
+/// Describe a workflow (README, "Designing a workflow"): in the graph view, what the owner
+/// says goes to the profile's model as Draft with a model sends it (POST /api/plans/draft,
+/// here a fake model that answers again once the check finds a problem), and the plan it
+/// drafts replaces the one on the graph, drawn as its graph to review, edit and run, its
+/// first step focused; Undo brings the old plan back, and a failed draft keeps what was
+/// typed and says why.
+#[tokio::test]
+async fn describing_a_workflow_gives_a_plan_shown_as_its_graph() {
+    let home = tempfile::tempdir().unwrap();
+    let planner = Arc::new(Planner::default());
+    let (_, agent, port, token) = plan_draft_ui(home.path(), planner.clone()).await;
+    let goal = "Fix the login bug, then let me sign it off";
+    let drafted = designer_call(
+        port,
+        &token,
+        "POST",
+        "/api/plans/draft",
+        json!({ "goal": goal, "model": "planner-1" }),
+    )
+    .await;
+    assert_eq!(drafted.status, 200, "{}", drafted.body);
+    let drafted = drafted.json();
+    assert_eq!(drafted["tries"], 2);
+    assert!(planner.prompts.lock().unwrap()[0].contains(goal));
+    plan_designer_cases("describe", &json!({ "drafted": drafted }).to_string());
+
+    // The graph view's form sends the owner's words to that same request.
+    let host = format!("127.0.0.1:{port}");
+    let builder = request(port, "GET", "/plan-builder.js", &host, None, None).await;
+    assert!(
+        builder
+            .body
+            .contains(r#"describe: (goal) => api("/api/plans/draft""#),
+        "{}",
+        builder.body
+    );
+    agent.shutdown().await;
+}
+
+/// The owner's model, as Improve this workflow asks it for changes: it keeps each prompt,
+/// and first suggests changing a step the plan doesn't have, then a change, an addition and
+/// a removal that fit.
+#[derive(Default)]
+struct Improver {
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+const IMPROVED_PLAN: &str = "claim: C-1 It works\n\
+    build @alice:app verify=test claims=C-1 Build it\n\
+    docs after build @alice:app Write the docs\n\
+    notes after build @alice:app Write the release notes\n";
+
+#[async_trait]
+impl Executor for Improver {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn list_models(&self, _: Provider) -> anyhow::Result<Vec<Offered>> {
+        Ok(Vec::new())
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        assert_eq!(ctx.access, Access::ReadOnly, "improving only reads");
+        let mut prompts = self.prompts.lock().unwrap();
+        prompts.push(task.prompt.clone());
+        let answer = if prompts.len() == 1 {
+            json!({ "suggestions": [
+                { "kind": "change", "step": "ghost", "line": "ghost @alice:app Boo", "why": "?" },
+            ] })
+        } else {
+            json!({ "suggestions": [
+                {
+                    "kind": "change",
+                    "step": "docs",
+                    "line": "docs @alice:app Write the docs",
+                    "why": "It doesn't need the build: it can run beside it",
+                },
+                {
+                    "kind": "add",
+                    "step": "ok",
+                    "line": "ok after build,docs approve @me Ship it?",
+                    "why": "A sign-off before it ships",
+                },
+                { "kind": "remove", "step": "notes", "why": "The docs step writes them" },
+            ] })
+        };
+        Ok(Ran::new(
+            format!("Here is what I suggest.\n\n```json\n{answer:#}\n```\n"),
+            task.model.clone(),
+        )
+        .with_effort(task.effort.clone()))
+    }
+}
+
+/// Improve this workflow (README, "Designing a workflow"): the profile's model (a fake one)
+/// reads the plan and suggests changes (POST /api/plans/improve); a suggestion that doesn't
+/// fit the plan (a step it hasn't) goes back to the model, which answers again. Improving
+/// changes nothing: on the graph view each suggestion shows marked (added, removed,
+/// changed), and the plan changes only by the ones the owner accepts, one by one, each
+/// undoable; rejected ones leave it as it was. A plan that doesn't read is refused.
+#[tokio::test]
+async fn improving_a_workflow_applies_only_the_suggestions_the_owner_accepts() {
+    let home = tempfile::tempdir().unwrap();
+    let improver = Arc::new(Improver::default());
+    let (profile, agent, port, token) = plan_draft_ui(home.path(), improver.clone()).await;
+    let improve = |body: Value| {
+        let token = token.clone();
+        async move { designer_call(port, &token, "POST", "/api/plans/improve", body).await }
+    };
+
+    let improved = improve(json!({ "plan": IMPROVED_PLAN, "model": "planner-1" })).await;
+    assert_eq!(improved.status, 200, "{}", improved.body);
+    let improved = improved.json();
+    assert_eq!(improved["tries"], 2, "{improved}");
+    assert_eq!(improved["provider"], "copilot");
+    assert_eq!(improved["model"], "planner-1");
+    assert_eq!(improved["run"], Value::Null, "the plan never ran");
+    let kinds: Vec<&str> = improved["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["change", "add", "remove"]);
+    {
+        let prompts = improver.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[0].contains("notes after build @alice:app"),
+            "{}",
+            prompts[0]
+        );
+        assert!(prompts[0].contains("run in parallel"), "{}", prompts[0]);
+        assert!(
+            prompts[1].contains("the plan has no step ghost"),
+            "{}",
+            prompts[1]
+        );
+    }
+    let state = designer_call(port, &token, "GET", "/api/state", Value::Null)
+        .await
+        .json();
+    assert_eq!(state["tasks"], json!([]), "improving starts no task");
+    assert!(
+        state["feed"].as_array().unwrap().iter().any(|f| f["text"]
+            == "copilot's model (planner-1) suggested 3 changes to a plan for owner in 2 \
+                tries; nothing changes until they accept one"),
+        "{}",
+        state["feed"]
+    );
+    assert!(
+        !profile.runs_dir().exists()
+            || std::fs::read_dir(profile.runs_dir())
+                .unwrap()
+                .next()
+                .is_none(),
+        "improving starts no run"
+    );
+
+    plan_designer_cases(
+        "improve",
+        &json!({ "text": IMPROVED_PLAN, "improved": improved }).to_string(),
+    );
+
+    let broken = improve(json!({ "plan": "fix after nothing @alice:app Fix" })).await;
+    assert_eq!(broken.status, 400);
+    assert!(
+        broken.body.contains("doesn't read as a plan"),
+        "{}",
+        broken.body
+    );
+    let empty = improve(json!({ "plan": " " })).await;
+    assert_eq!(empty.status, 400);
+    assert_eq!(improver.prompts.lock().unwrap().len(), 2);
+    agent.shutdown().await;
+}
+
+/// Save as a playbook (README, "Designing a workflow"): the graph view's form sends the plan
+/// with its {{variables}}, a name and a description (POST /api/playbooks); the playbook is
+/// kept in the profile and offered with the built-in ones (GET /api/playbooks) with its
+/// variables, filled in like them (POST /api/playbooks/<name>). A name saved already is a
+/// conflict unless replaced; a built-in name, a bad variable or a plan that doesn't read is
+/// refused; a saved playbook can be removed, a built-in one can't.
+#[tokio::test]
+async fn a_plan_saved_as_a_playbook_is_offered_with_its_variables() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        plan_draft_ui(home.path(), Arc::new(Planner::default())).await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let path = path.to_owned();
+        let token = token.clone();
+        async move { designer_call(port, &token, method, &path, body).await }
+    };
+    let text =
+        "// Fix it.\nfix @{{peer}}:app Fix {{change}}\nok after fix approve @me Ship {{change}}?\n";
+    let printed = plan_designer_cases("save", &json!({ "text": text }).to_string());
+    let sent: Value = serde_json::from_str(printed.lines().next().unwrap()).unwrap();
+    assert_eq!(sent["text"], text);
+
+    let saved = call("POST", "/api/playbooks", sent.clone()).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(
+        saved.json(),
+        json!({ "name": "fix-and-ship", "replaced": false })
+    );
+    assert!(profile.playbooks_path().exists());
+    let offered = |books: Value| {
+        books["playbooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "fix-and-ship")
+            .cloned()
+    };
+    let book = offered(call("GET", "/api/playbooks", Value::Null).await.json())
+        .expect("offered with the built-in playbooks");
+    assert_eq!(book["saved"], true);
+    assert_eq!(book["description"], "Fix a bug and ship it");
+    assert_eq!(book["text"], text);
+    assert_eq!(
+        book["vars"],
+        json!([{ "name": "peer", "default": null }, { "name": "change", "default": null }])
+    );
+    assert_eq!(book["outline"]["steps"].as_array().unwrap().len(), 2);
+
+    // Filled in like a built-in one.
+    let vars = json!({ "vars": { "peer": "bob", "change": "login-bug" } });
+    let filled = call("POST", "/api/playbooks/fix-and-ship", vars).await;
+    assert_eq!(filled.status, 200, "{}", filled.body);
+    assert_eq!(
+        filled.json()["text"],
+        "// Fix it.\nfix @bob:app Fix login-bug\nok after fix approve @me Ship login-bug?\n"
+    );
+    let missing = call("POST", "/api/playbooks/fix-and-ship", json!({ "vars": {} })).await;
+    assert_eq!(missing.status, 400);
+    assert!(missing.body.contains("change"), "{}", missing.body);
+
+    // Saved again: a conflict, unless replaced.
+    let again = call("POST", "/api/playbooks", sent.clone()).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.body.contains("already a playbook 'fix-and-ship'"),
+        "{}",
+        again.body
+    );
+    let mut replace = sent.clone();
+    replace["replace"] = json!(true);
+    replace["description"] = json!("Fix a bug, then ship it");
+    let replaced = call("POST", "/api/playbooks", replace).await;
+    assert_eq!(replaced.json()["replaced"], true, "{}", replaced.body);
+    let book = offered(call("GET", "/api/playbooks", Value::Null).await.json()).unwrap();
+    assert_eq!(book["description"], "Fix a bug, then ship it");
+    for (body, says) in [
+        (
+            json!({ "name": "sdlc", "description": "x", "text": text }),
+            "built-in",
+        ),
+        (
+            json!({ "name": "odd", "description": "x", "text": "a @{{a b}}:app A" }),
+            "isn't a variable",
+        ),
+        (
+            json!({ "name": "odd", "description": "x", "text": "a after nothing @b A" }),
+            "doesn't read as a plan",
+        ),
+        (
+            json!({ "name": "odd", "description": " ", "text": text }),
+            "description",
+        ),
+    ] {
+        let refused = call("POST", "/api/playbooks", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains(says), "{says}: {}", refused.body);
+    }
+
+    // Removed; a built-in one stays.
+    let built_in = call("DELETE", "/api/playbooks/sdlc", Value::Null).await;
+    assert_eq!(built_in.status, 400);
+    let removed = call("DELETE", "/api/playbooks/fix-and-ship", Value::Null).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(
+        call("DELETE", "/api/playbooks/fix-and-ship", Value::Null)
+            .await
+            .status,
+        404
+    );
+    assert!(offered(call("GET", "/api/playbooks", Value::Null).await.json()).is_none());
+
+    // The page wires the form, and offers a saved playbook with a way to remove it.
+    let host = format!("127.0.0.1:{port}");
+    let app = request(port, "GET", "/app.js", &host, None, None).await;
+    assert!(
+        app.body
+            .contains(r#"class: "badge neutral pick-saved", text: "Saved""#)
+    );
+    assert!(app.body.contains(r#"confirm: "Remove playbook""#));
+    let builder = request(port, "GET", "/plan-builder.js", &host, None, None).await;
+    assert!(
+        builder
+            .body
+            .contains(r#"api("/api/playbooks", { method: "POST""#)
+    );
     agent.shutdown().await;
 }
 
@@ -16304,9 +17294,10 @@ async fn a_digital_worker_shows_its_owners_workiq_account_and_leaves_changes_to_
     agent.shutdown().await;
 }
 
-/// The page has the Work IQ card after the GitHub card, every element app.js looks up for
-/// it, and the card's two dialogs (sign in, budget), which close with Escape and Cancel like
-/// the others; the card loads from and acts through the Work IQ API.
+/// The page has the Work IQ card after the GitHub card (in Settings, after GitHub and the
+/// tracker), every element app.js looks up for it, and the card's two dialogs (sign in,
+/// budget), which close with Escape and Cancel like the others; the card loads from and acts
+/// through the Work IQ API.
 #[tokio::test]
 async fn the_page_has_the_workiq_card_after_the_github_card_and_guards_its_dialogs() {
     let home = tempfile::tempdir().unwrap();
@@ -16314,11 +17305,11 @@ async fn the_page_has_the_workiq_card_after_the_github_card_and_guards_its_dialo
     let host = format!("127.0.0.1:{port}");
     let page = request(port, "GET", "/", &host, None, None).await.body;
     let at = |needle: &str| page.find(needle).expect(needle);
-    let card = at(r#"<section class="card" aria-labelledby="workiq-h">"#);
+    let card = at(r#"<section class="card" aria-labelledby="workiq-h""#);
     assert!(at(r#"aria-labelledby="github-h""#) < card);
-    assert!(card < at(r#"aria-labelledby="tracker-h""#));
+    assert!(at(r#"aria-labelledby="tracker-h""#) < card);
     let section = &page[card..card + page[card..].find("</section>").unwrap()];
-    assert!(section.contains(">Work IQ</h2>"), "{section}");
+    assert!(section.contains(">Work IQ</h3>"), "{section}");
     assert!(section.contains(r#"id="workiq""#), "{section}");
     let app = request(port, "GET", "/app.js", &host, None, None)
         .await

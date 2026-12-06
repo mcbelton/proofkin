@@ -1,0 +1,19 @@
+// The flow Proofkin is developed with: a change's issue, built by a model step on the peer
+// you choose with the quick checks, reviewed by a squad, finished under all of CI's checks,
+// accepted by you, then its pull request, which handles review comments, conflicts and CI
+// rounds and is merged once its CI passes (with automatic merges on: proofkin plans merge
+// auto). Once a batch of changes is in, you sign off the release (the release playbook).
+// Vars: issue (#N or owner/repo#N), peer, folder (the peer's clone, taking pull request
+//       steps), reviewers (a squad), quick (the quick checks), ci (all of CI's checks),
+//       approver
+checks: local
+claim: DEV-1 The change its issue asks for is made, with tests, and the quick checks pass
+claim: DEV-2 After review, the change passes all of the checks CI runs
+claim: DEV-3 The owner accepted the change before its pull request
+claim: DEV-4 A release follows once a batch of changes is in
+build @{{peer}}:{{folder}} issue={{issue}} skill=implement-change verify={{quick}} attempts=3 claims=DEV-1 Make the change its issue asks for, with tests. Keep it focused on that issue and document user-visible changes.
+review after build #{{reviewers}}:{{folder}} skill=code-review apply=build verify={{quick}} Review this change independently: read the diff and the issue, fix what is wrong or missing, and report what you changed.
+finish after review @{{peer}}:{{folder}} skill=implement-change apply=review verify={{ci}} attempts=3 claims=DEV-2 Finish the change after its review, so that every check CI runs passes.
+accept after finish approve @{{approver}} claims=DEV-3 Accept this change for its pull request, or ask for changes.
+pull after accept pr @{{peer}}:{{folder}} Make the change its issue asks for
+release after pull approve @{{approver}} claims=DEV-4 Once a batch of changes is in, release them with the release playbook. Approve when the release is out.

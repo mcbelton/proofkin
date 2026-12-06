@@ -19,7 +19,7 @@ const take = (name) => {
 const dollar = /^const \$ = .*$/m.exec(app);
 assert.ok(dollar, "app.js defines $");
 const helpers = [dollar[0], ...["el", "api", "confirmDialog", "shownStatus", "waitKind", "taskWait", "stepRetryChoice",
-  "stepRetryNode", "taskNode", "planTitle", "planNode", "renderTasks", "clearTasks"].map(take)];
+  "stepRetryNode", "taskNode", "planTitle", "planNode", "pausedLine", "pauseButton", "renderTasks", "clearTasks"].map(take)];
 
 // ---------- the page ----------
 const toasts = [];
@@ -40,7 +40,7 @@ const sandbox = {
   },
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
   state: { tasks: [], runs: [], peers: [] },
-  openPlans: new Map(), openResults: new Map(),
+  openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(),
   stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
   statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),

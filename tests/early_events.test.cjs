@@ -54,7 +54,11 @@ function earlyPage() {
     EventSource: class {
       static CLOSED = 2;
       constructor() { source = this; }
+      addEventListener() {}
+      close() {}
     },
+    // The stream's open and silence watches don't fire here (tests/stream_delay.test.cjs).
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     api: (route) => {
       assert.equal(route, "/api/state");
       return new Promise((resolve) => { seen.answer = resolve; });
@@ -67,8 +71,8 @@ function earlyPage() {
     renderTasks: () => seen.taskRenders.push(Array.from(state.tasks, (t) => `${t.id}:${t.status}`)),
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
-    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadChecksSetting: noop,
-    loadUpgradeSettings: noop, loadKeepAwake: noop, loadTools: noop, loadWorkers: noop,
+    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
+    loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop,
   };
   // Count each draw of the peer cards, with the boss's name the page had then.

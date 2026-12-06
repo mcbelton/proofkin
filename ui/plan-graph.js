@@ -227,6 +227,13 @@ const planGraph = (() => {
 
   const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
+  /// The changes a model suggests (show's marks): on the step, in its name and in the legend.
+  const MARKS = {
+    added: { short: "Added", said: "suggested: add it", legend: "Added: a step the model suggests adding" },
+    removed: { short: "Removed", said: "suggested: remove it", legend: "Removed: a step the model suggests removing" },
+    changed: { short: "Changed", said: "suggested: change it", legend: "Changed: a step the model suggests changing" },
+  };
+
   /// A node's status in words: with what it is doing, or the plan that resumed it.
   function statusText(n) {
     if (!n.status) return "";
@@ -532,9 +539,10 @@ const planGraph = (() => {
     const problems = st.problems.get(n.id) ?? [];
     const worst = problems.some((p) => p.error) ? "error" : problems.length ? "warning" : null;
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
-    const name = describe(n, problems);
+    const mark = MARKS[st.opts.marks?.[n.id]] ? st.opts.marks[n.id] : null;
+    const name = [describe(n, problems), mark ? MARKS[mark].said : null].filter(Boolean).join(", ");
     const lines = [
-      svgText({ class: "pg-name", x: 16, y: 24 }, clip(n.id, 22)),
+      svgText({ class: "pg-name", x: 16, y: 24 }, clip(n.id, mark ? 14 : 22)),
       svgText({ class: n.status ? "pg-line pg-status-line" : "pg-line", x: 16, y: 44 },
         clip(n.status ? statusText(n) : n.todo || "No task yet", 30)),
       svgText({ class: "pg-line", x: 16, y: 63 }, clip(`${KINDS[n.kind] ?? KINDS.model}${n.target ? ` · ${n.target}` : ""}`, 30)),
@@ -549,12 +557,15 @@ const planGraph = (() => {
       class: "pg-node", tabindex: "0", role: action ? "button" : "img",
       "aria-label": action ? `${name}. ${action}` : name,
       "data-index": n.index, "data-step": n.id, "data-kind": n.kind, "data-status": n.status, "data-problem": worst,
+      "data-mark": mark,
       "data-selected": selected ? "true" : null, "aria-current": selected ? "true" : null,
       transform: `translate(${n.x} ${n.y})`,
     }, title,
     svg("rect", { class: "pg-box", width: n.w, height: n.h, rx: 8 }),
     svg("rect", { class: "pg-bar", width: 6, height: n.h - 16, x: 4, y: 8, rx: 3 }),
     ...lines,
+    // A suggested change says which in words, not only in its border (WCAG 1.4.1).
+    mark ? svgText({ class: "pg-mark", x: n.w - (worst ? 32 : 12), y: 24, "text-anchor": "end", "aria-hidden": "true" }, MARKS[mark].short) : null,
     worst ? svg("g", { class: "pg-badge", "aria-hidden": "true" },
       svg("circle", { cx: n.w - 16, cy: 18, r: 10 }), svgText({ x: n.w - 16, y: 23, "text-anchor": "middle" }, "!")) : null,
     // A handle to drag an arrow from (a shortcut: the designer's panel does the same).
@@ -591,8 +602,10 @@ const planGraph = (() => {
   function drawTable(st) {
     const live = st.laid.nodes.some((n) => n.status);
     const checked = st.problems.size > 0;
+    const marked = st.laid.nodes.some((n) => MARKS[st.opts.marks?.[n.id]]);
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
     const heads = ["Step", "Kind", "Runs on", "After", "Applies", "Model", "Checks",
+      ...(marked ? ["Suggested"] : []),
       ...(live ? ["Status"] : []), ...(checked ? ["Problems"] : []), ...(action || live ? ["Links"] : [])];
     const rows = st.laid.nodes.map((n) => {
       const links = linksOf(n).map((l) => outLink(l.href, l.text, l.label, false));
@@ -606,6 +619,7 @@ const planGraph = (() => {
         html("td", { text: n.apply ?? "—" }),
         html("td", { text: n.model ?? "—" }),
         html("td", { text: n.checks.join(", ") || "—" }),
+        marked ? html("td", { text: MARKS[st.opts.marks?.[n.id]]?.short ?? "—" }) : null,
         live ? html("td", { text: statusText(n) || "—" }) : null,
         checked ? html("td", { text: (st.problems.get(n.id) ?? []).map((p) => `${p.error ? "Error" : "Warning"}: ${p.message}`).join(" ") || "—" }) : null,
         action || live ? html("td", { class: "pg-links" }, go, ...links) : null,
@@ -622,10 +636,12 @@ const planGraph = (() => {
     const line = (kind) => svg("svg", { viewBox: "0 0 28 10", "aria-hidden": "true" },
       svg("line", { x1: 1, y1: 5, x2: 27, y2: 5, class: `pg-edge pg-edge-${kind}` }));
     const statuses = Object.keys(STATUSES).filter((s) => st.laid.nodes.some((n) => n.status === s));
+    const marks = Object.keys(MARKS).filter((m) => st.laid.nodes.some((n) => st.opts.marks?.[n.id] === m));
     st.legend.replaceChildren(...[
       html("li", {}, line("after"), "Runs after the step the arrow comes from"),
       html("li", {}, line("apply"), "apply: builds on that step's work"),
       ...statuses.map((s) => html("li", {}, html("span", { class: "pg-dot", "data-status": s, "aria-hidden": "true" }), STATUSES[s])),
+      ...marks.map((m) => html("li", {}, html("span", { class: "pg-swatch", "data-mark": m, "aria-hidden": "true" }), MARKS[m].legend)),
       st.problems.size ? html("li", {}, html("span", { class: "pg-dot pg-dot-problem", "aria-hidden": "true", text: "!" }), "A problem the plan check found") : null,
       st.opts.onConnect ? html("li", {}, html("span", { class: "pg-dot pg-dot-port", "aria-hidden": "true" }), "Drag from a step's handle to another step to make that one run after it") : null,
       html("li", { text: "Each step: its name, its task or status, its kind and who runs it, its model and checks" }),
@@ -636,7 +652,9 @@ const planGraph = (() => {
   /// was panned and zoomed, and the focused step stay. `opts`: label (the graph's name),
   /// caption, problems (the plan check's, marked on their steps), onActivate(node) and
   /// actionLabel (what activating a step does), selected (the step marked as chosen) and
-  /// onConnect(from, to) (each step gets a handle to drag an arrow from to another step).
+  /// onConnect(from, to) (each step gets a handle to drag an arrow from to another step),
+  /// and marks ({step: "added" | "removed" | "changed"}: the changes a model suggests,
+  /// marked on their steps in words and in the legend).
   function show(box, graph, opts = {}) {
     let st = shown.get(box);
     if (!st || !box.contains(st.root)) {
@@ -684,7 +702,7 @@ const planGraph = (() => {
   };
 
   return {
-    KINDS, STATUSES, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, describe, statusText, neighbour,
+    KINDS, STATUSES, MARKS, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, describe, statusText, neighbour,
     show, fit: fitShown, focusFirst,
   };
 })();

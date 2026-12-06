@@ -89,10 +89,37 @@ if (args[0] === "pr") {
   process.exit(0);
 }
 if (args[0] === "run") {
-  assert.deepEqual(args, ["run", "view", "--repo", "github.com/acme/app", "--job", "713", "--log-failed"]);
+  const repo = ["--repo", "github.com/acme/app"];
+  if (args[1] === "view" && args.includes("--json")) {
+    assert.deepEqual(args, ["run", "view", "42", ...repo, "--json", "status"]);
+    const n = prior.filter((call) => call.op === "RunStatus").length;
+    const status = state.runStatuses?.[n] ?? "completed";
+    record({ op: "RunStatus", variables: { status } });
+    console.log(JSON.stringify({ status }));
+    process.exit(0);
+  }
+  if (args[1] === "download") {
+    assert.deepEqual(args.slice(0, 8), ["run", "download", "42", ...repo, "--name", "evidence-report", "--dir"]);
+    record({ op: "EvidenceReport", variables: {} });
+    if (!state.evidenceReport) {
+      fs.writeSync(2, "no valid artifacts found to download");
+      process.exit(1);
+    }
+    fs.mkdirSync(args[8], { recursive: true });
+    fs.writeFileSync(path.join(args[8], "report.json"), JSON.stringify(state.evidenceReport));
+    process.exit(0);
+  }
+  assert.deepEqual(args, ["run", "view", ...repo, "--job", "713", "--log-failed"]);
   assert.equal(head(), state.checkHead);
+  const n = prior.filter((call) => call.op === "FailedJobLog").length;
   record({ op: "FailedJobLog", variables: { head: head() } });
-  fs.writeSync(1, state.jobLog);
+  // `jobLogs` gives each try's answer: a log, "" for an empty one, or null for a refusal.
+  const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.jobLog;
+  if (answer === null) {
+    fs.writeSync(2, "job is still in progress; logs will be available when it is complete");
+    process.exit(1);
+  }
+  fs.writeSync(1, answer);
   process.exit(0);
 }
 assert.equal(args[0], "api");
@@ -132,6 +159,17 @@ if (args.at(-1) === "repos/acme/app/pulls/7") {
   record({ op: "BossPullRequestDiff", variables: { head: head() } });
   fs.writeSync(1, execFileSync("git", ["--git-dir", state.origin, "diff", `main...${state.branch}`]));
   if (state.diffSuffix) fs.writeSync(1, state.diffSuffix);
+  process.exit(0);
+}
+if (args.at(-1).startsWith("repos/acme/app/compare/")) {
+  assert.ok(boss, "only the boss compares a ready head with its base");
+  assert.deepEqual(args.slice(0, 3), ["api", "--hostname", "github.com"]);
+  const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]main[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
+  assert.ok(match, args.join(" "));
+  const behind = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
+    `${match[1]}..main`], { encoding: "utf8" }).trim());
+  record({ op: "BossCompare", variables: { head: match[1], behind } });
+  console.log(JSON.stringify({ behind_by: behind }));
   process.exit(0);
 }
 if (args[1] !== "graphql") {

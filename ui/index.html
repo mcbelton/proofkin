@@ -37,6 +37,7 @@
   <script src="/factory-share.js?v={{version}}" defer></script>
   <script src="/connect.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
+  <script src="/settings.js?v={{version}}" defer></script>
 </head>
 <body>
   <section class="session-banner" id="session-banner" role="alert" aria-labelledby="session-h" hidden>
@@ -93,6 +94,9 @@
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
     </div>
+    <a class="btn small settings-link" id="settings-open" href="#settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"></path></svg>Settings
+    </a>
     <button type="button" class="btn small" id="layout-reset" title="Open every pane, card and the message box again at their default sizes">Reset layout</button>
     <div class="theme-switch" role="radiogroup" aria-label="Color theme">
       <button type="button" role="radio" data-theme-choice="system" aria-checked="true" title="Follow system theme">
@@ -114,7 +118,7 @@
       <button type="button" role="tab" id="peers-pane-tab" data-pane="left" aria-controls="peers-pane" aria-selected="false" tabindex="-1">Peers</button>
     </div>
     <div class="layout-top">
-    <aside class="sidebar pane" id="peers-pane" aria-label="Peers and identity">
+    <aside class="sidebar pane" id="peers-pane" aria-label="Peers">
       <div class="pane-head">
         <span class="pane-title">Peers</span>
         <span class="pane-counts" id="peers-pane-counts"></span>
@@ -133,165 +137,9 @@
           <span class="count" id="peer-count"></span>
         </div>
         <ul class="list" id="peer-list"></ul>
+        <p class="muted small card-note">Who may connect, and what each may do: <a href="#settings/peers" id="peers-settings-link">Peers and allowlist settings</a>.</p>
       </section>
 
-      <section class="card" aria-labelledby="trust-h">
-        <div class="card-head">
-          <h2 id="trust-h">Allowlist</h2>
-          <button type="button" class="btn small" id="add-peer-btn">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add peer
-          </button>
-        </div>
-        <p class="muted small card-note" id="trust-note">Peers that may connect and chat. Change… lets one run tasks on this agent's accounts.</p>
-        <ul class="list" id="trust-list" aria-describedby="trust-note"></ul>
-        <section class="invite-panel" id="machine-invites" aria-labelledby="invites-h" hidden>
-          <div class="card-head">
-            <h3 id="invites-h">Open invites</h3>
-            <button type="button" class="btn small" id="invite-open">Invite a machine…</button>
-          </div>
-          <ul class="list" id="invite-list" aria-labelledby="invites-h">
-            <li class="empty">Loading open invites…</li>
-          </ul>
-          <p class="form-error" id="invite-list-error" role="alert"></p>
-        </section>
-      </section>
-
-      <section class="card" aria-labelledby="workers-h">
-        <div class="card-head">
-          <h2 id="workers-h">Digital workers</h2>
-          <button type="button" class="btn small" id="add-worker-btn" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New worker
-          </button>
-        </div>
-        <ul class="list" id="worker-list"></ul>
-      </section>
-
-      <section class="card" aria-labelledby="factory-h">
-        <div class="card-head">
-          <h2 id="factory-h">Agent factory</h2>
-        </div>
-        <div class="factory-head-actions">
-          <button type="button" class="btn small primary" id="factory-new-btn">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
-          </button>
-          <button type="button" class="btn small" id="factory-catalog-btn" aria-label="From peers">From peers <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
-        </div>
-        <ul class="list" role="list" id="factory-list"></ul>
-      </section>
-
-      <section class="card" aria-labelledby="squads-h">
-        <div class="card-head">
-          <h2 id="squads-h">Squads</h2>
-          <button type="button" class="btn small" id="add-squad-btn">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New squad
-          </button>
-        </div>
-        <ul class="list" id="squad-list"></ul>
-      </section>
-
-      <section class="card" aria-labelledby="github-h">
-        <div class="card-head">
-          <h2 id="github-h">GitHub</h2>
-          <button type="button" class="btn small" id="link-repo-btn" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Link repo
-          </button>
-        </div>
-        <div id="github"></div>
-      </section>
-
-      <section class="card" aria-labelledby="workiq-h">
-        <div class="card-head">
-          <h2 id="workiq-h" tabindex="-1">Work IQ</h2>
-        </div>
-        <div>
-          <div id="workiq"></div>
-          <div id="workiq-checks" class="workiq-checks" role="status" aria-live="polite"></div>
-        </div>
-      </section>
-
-      <section class="card" aria-labelledby="standin-h">
-        <div class="card-head">
-          <div class="standin-title">
-            <h2 id="standin-h">Stand-in</h2>
-            <span class="count" id="standin-queue-count"></span>
-          </div>
-          <div class="head-actions">
-            <button type="button" class="btn small" id="standin-toggle" hidden>Turn on</button>
-            <button type="button" class="btn small" id="standin-open">Set up…</button>
-          </div>
-        </div>
-        <div id="standin"><p class="muted small">Loading…</p></div>
-        <p class="form-error field-error" id="standin-card-error" role="alert"></p>
-        <button type="button" class="btn small" id="standin-try-open">Try a question…</button>
-        <div class="standin-part">
-          <h3 id="standin-queue-h">Waiting for you</h3>
-          <ul class="list standin-entries" id="standin-queue" role="list" aria-labelledby="standin-queue-h" tabindex="-1">
-            <li class="empty muted small">Loading…</li>
-          </ul>
-          <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
-        </div>
-        <div class="standin-part">
-          <h3 id="standin-digest-h">Digest of your time away</h3>
-          <div class="standin-digest" id="standin-digest" role="group" aria-labelledby="standin-digest-h"><p class="muted small">Loading…</p></div>
-          <p class="form-error field-error" id="standin-digest-error" role="alert"></p>
-        </div>
-        <div class="standin-part">
-          <h3 id="standin-log-h">Log</h3>
-          <div class="field">
-            <label for="standin-log-kind">Decisions to show</label>
-            <select id="standin-log-kind" aria-describedby="standin-log-hint">
-              <option value="">Every decision</option>
-              <option value="answer">Answered</option>
-              <option value="take-message">Took a message</option>
-              <option value="skip">Skipped</option>
-            </select>
-            <span class="muted small" id="standin-log-hint">What the stand-in decided for each question from Teams and peers, newest first.</span>
-          </div>
-          <ul class="list standin-entries" id="standin-log" role="list" aria-labelledby="standin-log-h" tabindex="-1">
-            <li class="empty muted small">Loading…</li>
-          </ul>
-          <button type="button" class="btn small" id="standin-log-more" hidden>Show more</button>
-          <p class="form-error field-error" id="standin-log-error" role="alert"></p>
-        </div>
-      </section>
-
-      <section class="card" aria-labelledby="tracker-h">
-        <div class="card-head">
-          <h2 id="tracker-h">Tracker</h2>
-          <button type="button" class="btn small" id="tracker-btn" hidden>Link</button>
-        </div>
-        <div id="tracker"></div>
-      </section>
-
-      <section class="card" aria-labelledby="tools-h">
-        <div class="card-head">
-          <h2 id="tools-h">Plugins &amp; tools</h2>
-          <button type="button" class="btn small" id="tools-open">Manage</button>
-        </div>
-        <p class="muted small" id="tools-summary">Skills, MCP servers and plugins for your agents and your peers' tasks.</p>
-      </section>
-
-      <section class="card" aria-labelledby="connect-h">
-        <div class="card-head">
-          <h2 id="connect-h">Connect other agents</h2>
-          <button type="button" class="btn small" id="connect-toggle" hidden>Turn on</button>
-        </div>
-        <div id="connect"></div>
-      </section>
-
-      <section class="card" aria-labelledby="ticket-h">
-        <div class="card-head"><h2 id="ticket-h">Your ticket</h2></div>
-        <p class="muted small">Give this to peers so they can allowlist this agent.</p>
-        <div class="ticket-box"><code class="ticket mono" id="ticket" tabindex="0" aria-label="Your ticket"></code></div>
-        <button type="button" class="btn small" id="copy-ticket">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V5a2 2 0 0 1 2-2h10"></path></svg>Copy ticket
-        </button>
-      </section>
-
-      <section class="card" aria-labelledby="agent-h">
-        <div class="card-head"><h2 id="agent-h">This agent</h2></div>
-        <dl class="facts" id="facts"></dl>
-      </section>
     </aside>
     <div class="pane-resizer" id="peers-pane-resizer" role="separator" aria-orientation="vertical" aria-controls="peers-pane" aria-label="Resize the peers pane" tabindex="0"></div>
 
@@ -398,7 +246,7 @@
             <button type="button" class="btn small" id="develop-new">New session</button>
             <button type="button" class="btn small danger" id="develop-delete" aria-haspopup="dialog" hidden>Delete session…</button>
           </div>
-          <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, and files issues and runs plans for you. The latest 20 sessions are kept.</p>
+          <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, files issues, runs and resumes plans, and reviews pull requests for you. The latest 20 sessions are kept.</p>
           <fieldset class="develop-group" id="develop-lead">
             <legend>Lead</legend>
             <div class="develop-fields">
@@ -434,8 +282,14 @@
             <legend>Changes</legend>
             <label class="check"><input type="radio" name="develop-mode" value="ask_first" checked aria-describedby="develop-mode-hint"> Ask me first</label>
             <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
-            <p class="muted small" id="develop-mode-hint">Filing issues, running plans and cancelling tasks. Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once; each change is in the activity and the audit log.</p>
+            <p class="muted small" id="develop-mode-hint">Filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once; each change is in the activity and the audit log.</p>
             <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
+          </fieldset>
+          <fieldset class="develop-group develop-follow" id="develop-follow" hidden>
+            <legend>Follow-through</legend>
+            <button type="button" class="btn small" id="develop-follow-toggle" aria-describedby="develop-follow-hint">Pause follow-through</button>
+            <p class="muted small" id="develop-follow-hint">The lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes: what happens is gathered for 2 minutes, and it wakes at most 12 times an hour.</p>
+            <p class="muted small" id="develop-follow-now" aria-live="polite"></p>
           </fieldset>
           <div class="develop-made" id="develop-made" hidden>
             <h3 id="develop-made-h">What it made</h3>
@@ -452,6 +306,7 @@
           </div>
           <p class="muted small" id="develop-usage"></p>
           <p class="muted small" id="develop-why" aria-live="polite"></p>
+          <p class="small" id="develop-setup" hidden><a href="#settings/github">Set up GitHub</a></p>
           <p class="form-error" id="develop-error" role="alert"></p>
         </section>
         <div id="chat-options" class="chat-options">
@@ -557,16 +412,22 @@
         <p class="muted small">Your answer is signed with this agent's key and becomes evidence in the requester's run.</p>
         <ol class="task-list" id="approvals-list"></ol>
       </section>
+      <section id="develop-after" class="develop-after-panel" aria-labelledby="develop-after-h" hidden>
+        <div class="card-head panel-head">
+          <h2 id="develop-after-h">Waiting to start</h2>
+          <span class="count" id="develop-after-count"></span>
+        </div>
+        <p class="muted small">Plans a lead session kept to run once an issue closes as completed or a pull request merges. If the issue closes as not planned or the pull request closes unmerged, the plan doesn't start and the lead hears so.</p>
+        <ol class="task-list" id="develop-after-list"></ol>
+      </section>
       <section aria-labelledby="tasks-h">
         <div class="card-head panel-head">
           <h2 id="tasks-h" tabindex="-1">Tasks</h2>
           <span class="head-actions">
-            <span id="task-checks-control"></span>
             <button type="button" class="btn small" id="clear-tasks-btn" hidden>Clear finished</button>
             <span class="count" id="task-count"></span>
           </span>
         </div>
-        <p class="form-error" id="task-checks-error" role="alert"></p>
         <div class="task-clear-bar" id="task-clear-bar" role="group" aria-label="Clear the selected tasks" hidden>
           <button type="button" class="btn small" id="select-failed-btn">Select failed</button>
           <button type="button" class="btn small" id="select-finished-btn">Select all finished</button>
@@ -600,53 +461,16 @@
         <ul class="kb-list" id="kb-list"></ul>
         <details class="skills-box">
           <summary id="skills-summary">Skills</summary>
-          <p class="muted small">Instructions agents follow in plan steps (<span class="mono">skill=name</span>). Add your own or import them in <strong>Plugins &amp; tools</strong>.</p>
+          <p class="muted small">Instructions agents follow in plan steps (<span class="mono">skill=name</span>). Add your own or import them in <a href="#settings/tools">Plugins &amp; tools</a>.</p>
           <ul class="kb-list" id="skill-list"></ul>
         </details>
-      </section>
-      <section class="runs-panel" aria-labelledby="plans-h">
-        <div class="card-head panel-head">
-          <h2 id="plans-h">Plans</h2>
-          <button type="button" class="btn small" id="plan-auto-resume" aria-describedby="plan-auto-resume-hint" disabled>Loading...</button>
-        </div>
-        <p class="muted small" id="plan-auto-resume-hint">Automatically resume runs that stopped because a machine or service failed, not because of problems in the work.</p>
-        <p class="form-error" id="plan-auto-resume-error" role="alert"></p>
-        <button type="button" class="btn small" id="plan-delegate" aria-describedby="plan-delegate-hint" disabled>Loading...</button>
-        <p class="muted small" id="plan-delegate-hint">Let the boss's model review and answer your plan sign-offs. You can still answer first. Microsoft 365 changes always need you.</p>
-        <p class="form-error" id="plan-delegate-error" role="alert"></p>
-        <button type="button" class="btn small" id="plan-merge" aria-describedby="plan-merge-hint" disabled>Loading...</button>
-        <p class="muted small" id="plan-merge-hint">Let the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.</p>
-        <p class="form-error" id="plan-merge-error" role="alert"></p>
-        <button type="button" class="btn small" id="plan-upgrade-peers" aria-describedby="plan-upgrade-peers-hint" disabled>Loading...</button>
-        <p class="muted small" id="plan-upgrade-peers-hint">Ask older peers that allow upgrades to install this boss's version and restart when idle.</p>
-        <p class="form-error" id="plan-upgrade-peers-error" role="alert"></p>
-        <button type="button" class="btn small" id="plan-install-releases" aria-describedby="plan-install-releases-hint" disabled>Loading...</button>
-        <p class="muted small" id="plan-install-releases-hint">Off by default. Check GitHub for newer Proofkin releases, then install and restart only when this agent is idle.</p>
-        <p class="form-error" id="plan-install-releases-error" role="alert"></p>
-        <form id="plan-keep-awake-form">
-          <label class="field">
-            <span>Keep this machine awake</span>
-            <select id="plan-keep-awake" aria-describedby="plan-keep-awake-hint" disabled>
-              <option value="plugged-in">Only when plugged in</option>
-              <option value="always">Even on battery</option>
-              <option value="off">Off</option>
-            </select>
-            <span class="muted small" id="plan-keep-awake-hint">Prevent idle sleep during plans and tasks for peers, without keeping the display on.</span>
-          </label>
-          <p class="small" id="plan-keep-awake-status" role="status">Loading...</p>
-          <p class="form-error" id="plan-keep-awake-error" role="alert"></p>
-          <div class="form-actions">
-            <button type="button" class="btn small" id="plan-keep-awake-cancel" disabled>Cancel</button>
-            <button type="submit" class="btn small primary" id="plan-keep-awake-save" disabled>Save</button>
-          </div>
-        </form>
       </section>
       <section class="runs-panel" aria-labelledby="schedules-h">
         <div class="card-head panel-head">
           <h2 id="schedules-h">Schedules</h2>
           <span class="count" id="schedules-count"></span>
         </div>
-        <p class="muted small">Plans this agent runs on its own at set times, while it runs. Each run is an evidence run; a run never overlaps the previous one.</p>
+        <p class="muted small">Plans this agent runs on its own at set times, while it runs. Each run is an evidence run; a run never overlaps the previous one. How plans resume after failures and who answers their sign-offs: <a href="#settings/agent">plan settings</a>.</p>
         <ol class="task-list" id="schedule-list"></ol>
       </section>
       <section class="runs-panel" aria-labelledby="runs-h">
@@ -667,6 +491,321 @@
       </section>
     </section>
   </div>
+
+  <section class="settings-page" id="settings" aria-labelledby="settings-title" hidden>
+    <div class="settings-top">
+      <h1 id="settings-title">Settings</h1>
+      <a class="btn small" id="settings-close" href="#">Back to the conversation</a>
+    </div>
+    <div class="settings-find">
+      <label for="settings-search">Find a setting</label>
+      <input type="search" id="settings-search" autocomplete="off" spellcheck="false" aria-describedby="settings-search-hint">
+      <p class="muted small" id="settings-search-hint">Type part of a setting's name or of what it does, such as GitHub or budget. Escape clears it.</p>
+      <p class="small" id="settings-search-status" role="status"></p>
+    </div>
+    <div class="settings-body">
+      <nav class="settings-nav" aria-label="Settings sections"><ul id="settings-nav"></ul></nav>
+      <div class="settings-sections">
+        <section class="settings-section" id="settings-agent" aria-labelledby="settings-agent-h">
+          <h2 id="settings-agent-h" tabindex="-1">This agent</h2>
+          <section class="card" aria-labelledby="agent-h" data-setting="identity">
+            <div class="card-head"><h3 id="agent-h">Name and identity</h3></div>
+            <div class="setting-about"></div>
+            <dl class="facts" id="facts"></dl>
+          </section>
+          <section class="card" aria-labelledby="ticket-h" data-setting="ticket">
+            <div class="card-head"><h3 id="ticket-h">Your ticket</h3></div>
+            <div class="setting-about"></div>
+            <p class="muted small">Give this to peers so they can allowlist this agent.</p>
+            <div class="ticket-box"><code class="ticket mono" id="ticket" tabindex="0" aria-label="Your ticket"></code></div>
+            <button type="button" class="btn small" id="copy-ticket">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V5a2 2 0 0 1 2-2h10"></path></svg>Copy ticket
+            </button>
+          </section>
+          <section class="card setting" aria-labelledby="setting-upgrade-peers-h" data-setting="upgrade-peers">
+            <div class="card-head"><h3 id="setting-upgrade-peers-h">Upgrade older peers</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-upgrade-peers" aria-describedby="plan-upgrade-peers-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-upgrade-peers-hint">Ask older peers that allow upgrades to install this boss's version and restart when idle.</p>
+            <p class="form-error" id="plan-upgrade-peers-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-install-releases-h" data-setting="install-releases">
+            <div class="card-head"><h3 id="setting-install-releases-h">Install new releases</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-install-releases" aria-describedby="plan-install-releases-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-install-releases-hint">Off by default. Check GitHub for newer Proofkin releases, then install and restart only when this agent is idle.</p>
+            <p class="form-error" id="plan-install-releases-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-keep-awake-h" data-setting="keep-awake">
+            <div class="card-head"><h3 id="setting-keep-awake-h">Keep this machine awake</h3></div>
+            <div class="setting-about"></div>
+            <form id="plan-keep-awake-form">
+              <label class="field">
+                <span>Keep this machine awake</span>
+                <select id="plan-keep-awake" aria-describedby="plan-keep-awake-hint" disabled>
+                  <option value="plugged-in">Only when plugged in</option>
+                  <option value="always">Even on battery</option>
+                  <option value="off">Off</option>
+                </select>
+                <span class="muted small setting-what" id="plan-keep-awake-hint">Prevent idle sleep during plans and tasks for peers, without keeping the display on.</span>
+              </label>
+              <p class="small" id="plan-keep-awake-status" role="status">Loading...</p>
+              <p class="form-error" id="plan-keep-awake-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="plan-keep-awake-cancel" disabled>Cancel</button>
+                <button type="submit" class="btn small primary" id="plan-keep-awake-save" disabled>Save</button>
+              </div>
+            </form>
+          </section>
+          <section class="card setting" aria-labelledby="setting-auto-resume-h" data-setting="auto-resume">
+            <div class="card-head"><h3 id="setting-auto-resume-h">Resume runs after failures</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-auto-resume" aria-describedby="plan-auto-resume-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-auto-resume-hint">Automatically resume runs that stopped because a machine or service failed, not because of problems in the work.</p>
+            <p class="form-error" id="plan-auto-resume-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-delegate-h" data-setting="delegate">
+            <div class="card-head"><h3 id="setting-delegate-h">Delegated sign-offs</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-delegate" aria-describedby="plan-delegate-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-delegate-hint">Let the boss's model review and answer your plan sign-offs. You can still answer first. Microsoft 365 changes always need you.</p>
+            <p class="form-error" id="plan-delegate-error" role="alert"></p>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-peers" aria-labelledby="settings-peers-h">
+          <h2 id="settings-peers-h" tabindex="-1">Peers and allowlist</h2>
+          <section class="card" aria-labelledby="trust-h" data-setting="allowlist">
+            <div class="card-head">
+              <h3 id="trust-h">Allowlist</h3>
+              <button type="button" class="btn small" id="add-peer-btn">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add peer
+              </button>
+            </div>
+            <div class="setting-about"></div>
+            <p class="muted small card-note" id="trust-note">Peers that may connect and chat. Change… lets one run tasks on this agent's accounts.</p>
+            <ul class="list" id="trust-list" aria-describedby="trust-note"></ul>
+            <section class="invite-panel" id="machine-invites" aria-labelledby="invites-h" hidden>
+              <div class="card-head">
+                <h3 id="invites-h">Open invites</h3>
+                <button type="button" class="btn small" id="invite-open">Invite a machine…</button>
+              </div>
+              <ul class="list" id="invite-list" aria-labelledby="invites-h">
+                <li class="empty">Loading open invites…</li>
+              </ul>
+              <p class="form-error" id="invite-list-error" role="alert"></p>
+            </section>
+          </section>
+          <section class="card" aria-labelledby="squads-h" data-setting="squads">
+            <div class="card-head">
+              <h3 id="squads-h">Squads</h3>
+              <button type="button" class="btn small" id="add-squad-btn">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New squad
+              </button>
+            </div>
+            <div class="setting-about"></div>
+            <ul class="list" id="squad-list"></ul>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-folders" aria-labelledby="settings-folders-h">
+          <h2 id="settings-folders-h" tabindex="-1">Shared folders and checks</h2>
+          <section class="card setting" aria-labelledby="setting-shared-folders-h" data-setting="shared-folders">
+            <div class="card-head"><h3 id="setting-shared-folders-h">Shared folders</h3></div>
+            <div class="setting-about"></div>
+            <dl class="facts" id="facts-shares"></dl>
+          </section>
+          <section class="card setting" aria-labelledby="setting-pull-request-checks-h" data-setting="pull-request-checks">
+            <div class="card-head"><h3 id="setting-pull-request-checks-h">Pull request checks</h3></div>
+            <div class="setting-about"></div>
+            <p class="muted small">Each folder above that takes pull request steps lists the checks its rounds run. To change them, run <code>proofkin share pull-requests NAME --checks fmt,clippy,claims --profile {{profile}}</code> on this computer; <code>--checks ""</code> clears them.</p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-ci-checks-h" data-setting="ci-checks">
+            <div class="card-head"><h3 id="setting-ci-checks-h">Where CI's checks run</h3></div>
+            <div class="setting-about"></div>
+            <span id="plan-checks-control"></span>
+            <p class="muted small setting-what" id="plan-checks-hint">Where steps whose work goes to a pull request run the checks the folder's pull request CI also runs: on the worker, left to that CI, or whichever finished them faster. A plan's <code>checks:</code> line overrides it.</p>
+            <p class="form-error" id="plan-checks-error" role="alert"></p>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-models" aria-labelledby="settings-models-h">
+          <h2 id="settings-models-h" tabindex="-1">Models and providers</h2>
+          <section class="card setting" aria-labelledby="setting-models-h" data-setting="models">
+            <div class="card-head"><h3 id="setting-models-h">Models</h3></div>
+            <div class="setting-about"></div>
+            <dl class="facts" id="facts-models"></dl>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-github" aria-labelledby="settings-github-h">
+          <h2 id="settings-github-h" tabindex="-1">GitHub and the tracker</h2>
+          <section class="card" aria-labelledby="github-h" data-setting="github">
+            <div class="card-head">
+              <h3 id="github-h">GitHub</h3>
+              <button type="button" class="btn small" id="link-repo-btn" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Link repo
+              </button>
+            </div>
+            <div class="setting-about"></div>
+            <div id="github"></div>
+          </section>
+          <section class="card" aria-labelledby="tracker-h" data-setting="tracker">
+            <div class="card-head">
+              <h3 id="tracker-h">Tracker</h3>
+              <button type="button" class="btn small" id="tracker-btn" hidden>Link</button>
+            </div>
+            <div class="setting-about"></div>
+            <div id="tracker"></div>
+          </section>
+          <section class="card setting" aria-labelledby="setting-merge-h" data-setting="merge">
+            <div class="card-head"><h3 id="setting-merge-h">Automatic merges</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-merge" aria-describedby="plan-merge-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-merge-hint">Let the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.</p>
+            <p class="form-error" id="plan-merge-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-merge-queue-h" data-setting="merge-queue">
+            <div class="card-head"><h3 id="setting-merge-queue-h">Merge queue</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-merge-queue" aria-describedby="plan-merge-queue-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-merge-queue-hint">With automatic merges: merge ready pull requests one at a time per repository, in the order they became ready, each only once its CI ran on the latest main. Turned off, each merges as soon as its CI passed.</p>
+            <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-workiq" aria-labelledby="settings-workiq-h">
+          <h2 id="settings-workiq-h" tabindex="-1">Work IQ and notices</h2>
+          <section class="card" aria-labelledby="workiq-h" data-setting="workiq">
+            <div class="card-head">
+              <h3 id="workiq-h" tabindex="-1">Work IQ</h3>
+            </div>
+            <div class="setting-about"></div>
+            <div>
+              <div id="workiq"></div>
+              <div id="workiq-checks" class="workiq-checks" role="status" aria-live="polite"></div>
+            </div>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-standin" aria-labelledby="settings-standin-h">
+          <h2 id="settings-standin-h" tabindex="-1">Stand-in</h2>
+          <section class="card" aria-labelledby="standin-h" data-setting="standin">
+            <div class="card-head">
+              <div class="standin-title">
+                <h3 id="standin-h">Stand-in</h3>
+                <span class="count" id="standin-queue-count"></span>
+              </div>
+              <div class="head-actions">
+                <button type="button" class="btn small" id="standin-toggle" hidden>Turn on</button>
+                <button type="button" class="btn small" id="standin-open">Set up…</button>
+              </div>
+            </div>
+            <div class="setting-about"></div>
+            <div id="standin"><p class="muted small">Loading…</p></div>
+            <p class="form-error field-error" id="standin-card-error" role="alert"></p>
+            <button type="button" class="btn small" id="standin-try-open">Try a question…</button>
+            <div class="standin-part">
+              <h3 id="standin-queue-h">Waiting for you</h3>
+              <ul class="list standin-entries" id="standin-queue" role="list" aria-labelledby="standin-queue-h" tabindex="-1">
+                <li class="empty muted small">Loading…</li>
+              </ul>
+              <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
+            </div>
+            <div class="standin-part">
+              <h3 id="standin-digest-h">Digest of your time away</h3>
+              <div class="standin-digest" id="standin-digest" role="group" aria-labelledby="standin-digest-h"><p class="muted small">Loading…</p></div>
+              <p class="form-error field-error" id="standin-digest-error" role="alert"></p>
+            </div>
+            <div class="standin-part">
+              <h3 id="standin-log-h">Log</h3>
+              <div class="field">
+                <label for="standin-log-kind">Decisions to show</label>
+                <select id="standin-log-kind" aria-describedby="standin-log-hint">
+                  <option value="">Every decision</option>
+                  <option value="answer">Answered</option>
+                  <option value="take-message">Took a message</option>
+                  <option value="skip">Skipped</option>
+                </select>
+                <span class="muted small" id="standin-log-hint">What the stand-in decided for each question from Teams and peers, newest first.</span>
+              </div>
+              <ul class="list standin-entries" id="standin-log" role="list" aria-labelledby="standin-log-h" tabindex="-1">
+                <li class="empty muted small">Loading…</li>
+              </ul>
+              <button type="button" class="btn small" id="standin-log-more" hidden>Show more</button>
+              <p class="form-error field-error" id="standin-log-error" role="alert"></p>
+            </div>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-workers" aria-labelledby="settings-workers-h">
+          <h2 id="settings-workers-h" tabindex="-1">Digital workers and the factory</h2>
+          <section class="card" aria-labelledby="workers-h" data-setting="workers">
+            <div class="card-head">
+              <h3 id="workers-h">Digital workers</h3>
+              <button type="button" class="btn small" id="add-worker-btn" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New worker
+              </button>
+            </div>
+            <div class="setting-about"></div>
+            <ul class="list" id="worker-list"></ul>
+          </section>
+          <section class="card" aria-labelledby="factory-h" data-setting="factory">
+            <div class="card-head">
+              <h3 id="factory-h">Agent factory</h3>
+            </div>
+            <div class="setting-about"></div>
+            <div class="factory-head-actions">
+              <button type="button" class="btn small primary" id="factory-new-btn">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
+              </button>
+              <button type="button" class="btn small" id="factory-catalog-btn" aria-label="From peers">From peers <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
+            </div>
+            <ul class="list" role="list" id="factory-list"></ul>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-access" aria-labelledby="settings-access-h">
+          <h2 id="settings-access-h" tabindex="-1">Remote access</h2>
+          <section class="card setting" aria-labelledby="setting-ui-hosts-h" data-setting="ui-hosts">
+            <div class="card-head"><h3 id="setting-ui-hosts-h">Web UI hosts</h3></div>
+            <div class="setting-about"></div>
+            <dl class="facts" id="facts-access"></dl>
+          </section>
+          <section class="card setting" aria-labelledby="setting-github-signin-h" data-setting="github-signin">
+            <div class="card-head"><h3 id="setting-github-signin-h">GitHub sign-in at other hosts</h3></div>
+            <div class="setting-about"></div>
+            <p class="muted small">At a host added without <code>--no-github-sign-in</code>, a tab signs in with GitHub as this profile's own account or one you allow. Set the GitHub app with <code>proofkin ui github-app CLIENT_ID --profile {{profile}}</code>, and allow another account with <code>proofkin ui github-users add LOGIN --profile {{profile}}</code>.</p>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-tools" aria-labelledby="settings-tools-h">
+          <h2 id="settings-tools-h" tabindex="-1">Tools and MCP servers</h2>
+          <section class="card" aria-labelledby="tools-h" data-setting="tools">
+            <div class="card-head">
+              <h3 id="tools-h">Plugins &amp; tools</h3>
+              <button type="button" class="btn small" id="tools-open">Manage</button>
+            </div>
+            <div class="setting-about"></div>
+            <p class="muted small" id="tools-summary">Skills, MCP servers and plugins for your agents and your peers' tasks.</p>
+          </section>
+          <section class="card" aria-labelledby="connect-h" data-setting="connect">
+            <div class="card-head">
+              <h3 id="connect-h">Connect other agents</h3>
+              <button type="button" class="btn small" id="connect-toggle" hidden>Turn on</button>
+            </div>
+            <div class="setting-about"></div>
+            <div id="connect"></div>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-data" aria-labelledby="settings-data-h">
+          <h2 id="settings-data-h" tabindex="-1">Data and retention</h2>
+          <section class="card setting" aria-labelledby="setting-data-folder-h" data-setting="data-folder">
+            <div class="card-head"><h3 id="setting-data-folder-h">Profile and data folder</h3></div>
+            <div class="setting-about"></div>
+            <p class="muted small">To remove this profile with its identity key, stored credentials, allowlist and provider sign-ins, stop its agent and run <code>proofkin profile delete --profile {{profile}}</code>.</p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-standin-retention-h" data-setting="standin-retention">
+            <div class="card-head"><h3 id="setting-standin-retention-h">Stand-in log retention</h3></div>
+            <div class="setting-about"></div>
+            <p class="muted small" id="settings-retention-hint">Opens the stand-in's settings at the log's retention, on their General tab.</p>
+            <button type="button" class="btn small" id="settings-retention-open" aria-describedby="settings-retention-hint">Change…</button>
+          </section>
+        </section>
+      </div>
+    </div>
+  </section>
 
   <dialog id="add-dialog" aria-labelledby="add-h">
     <form method="dialog" id="add-form" novalidate>

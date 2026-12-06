@@ -266,6 +266,65 @@ const planDesigner = (() => {
     });
   }
 
+  /// A suggested change (POST /api/plans/improve): `kind` add, remove or change, `step`
+  /// its step, `line` the step's whole line (with its indented task text) for add and change.
+  const SUGGESTED = { add: "Add", remove: "Remove", change: "Change" };
+
+  /// The one step suggestion `s`'s line writes, or {error}.
+  function suggestedStep(s) {
+    const line = String(s.line ?? "").replace(/\r\n?/g, "\n").replace(/^\s+|\s+$/g, "");
+    const steps = line ? model(line).steps : [];
+    if (steps.length !== 1) return { error: `The suggestion for ${s.step} isn't one step's line.` };
+    if (steps[0].id !== s.step) return { error: `The suggested line is for step ${steps[0].id}, not ${s.step}.` };
+    return { step: steps[0] };
+  }
+
+  /// Makes suggestion `s` on plan `text`: removes its step (as Delete step does), adds its
+  /// line after the last step, or writes its line in place of the step's. {text, said} or
+  /// {error}, the text unchanged.
+  function applySuggestion(text, s) {
+    if (!s || !SUGGESTED[s.kind]) return { error: "That isn't a suggested change to a step." };
+    if (s.kind === "remove") {
+      const r = removeStep(text, s.step);
+      return r.error ? r : { ...r, said: `Removed step ${s.step}, as suggested` };
+    }
+    const made = suggestedStep(s);
+    if (made.error) return made;
+    return edit(text, (steps) => {
+      const at = steps.findIndex((o) => o.id === s.step);
+      if (s.kind === "add") {
+        if (at >= 0) return { error: `There is already a step called ${s.step}.` };
+        steps.push({ ...made.step, src: null });
+        return { select: s.step, said: `Added step ${s.step}, as suggested` };
+      }
+      if (at < 0) return missing(s.step);
+      steps[at] = { ...made.step, src: steps[at].src };
+      return { select: s.step, said: `Changed step ${s.step}, as suggested` };
+    });
+  }
+
+  /// Plan `text` as it would be with every suggestion made, and how each suggested step is
+  /// marked for the graph ({step: added, removed or changed}). A step suggested for
+  /// removal stays, marked; a suggestion that no longer fits is left out.
+  function previewSuggestions(text, suggestions) {
+    let now = text;
+    const marks = {};
+    for (const s of suggestions ?? []) {
+      if (s.kind === "remove") {
+        if (find(model(now).steps, s.step)) marks[s.step] = "removed";
+        continue;
+      }
+      const r = applySuggestion(now, s);
+      if (r.error) continue;
+      now = r.text;
+      marks[s.step] = s.kind === "add" ? "added" : "changed";
+    }
+    return { text: now, marks };
+  }
+
+  /// The `{{name}}` variables of plan `text`, in order, each once (src/playbooks.rs).
+  const variablesOf = (text) => [...new Set([...text.matchAll(/\{\{([^{}]*)\}\}/g)].map((m) => m[1]))];
+
   /// The plan check's problems (POST /api/plans/check, for plan `text`), each on the step
   /// it names or whose line (or a line of whose task text) it is about.
   function problemsOn(text, check) {
@@ -342,6 +401,11 @@ const planDesigner = (() => {
   /// graph again and checks the plan), choices(step) (what the panel suggests: targets,
   /// models, checks, skills, topics and defaultTarget(kind)), markdown(textarea) (the box
   /// that shows its Markdown, or the textarea) and goToLine(index) (the Text view, on a step's line).
+  /// With describe(goal) (a model's draft: {plan, tries}), improve(text) (a model's
+  /// suggestions: {suggestions, provider, model, run, left_out}) and savePlaybook({name,
+  /// description, text, replace}), each a promise that rejects with the server's error (its
+  /// `status`), the toolbar offers Describe a workflow, Improve this workflow and Save as a
+  /// playbook.
   function mount(box, opts) {
     const id = `pd-${++seq}`;
     const d = { id, box, opts, selected: null, problems: [], history: history(), drawn: null, panelKey: null, timer: null };
@@ -355,15 +419,34 @@ const planDesigner = (() => {
     d.status = html("p", { class: "visually-hidden", role: "status", "aria-live": "polite" });
     d.graph = html("div", { class: "pd-graph" });
     d.panel = html("aside", { class: "pd-panel", "aria-labelledby": `${id}-panel-h` });
+    d.flows = [
+      opts.describe ? ["describe", "Describe a workflow…", "Say what the workflow does; a model drafts its plan"] : null,
+      opts.improve ? ["improve", "Improve this workflow…", "A model suggests changes, which you accept or reject one by one"] : null,
+      opts.savePlaybook ? ["save", "Save as a playbook…", "Keep this plan, with its {{variables}}, with your playbooks"] : null,
+    ].filter(Boolean).map(([key, text, title]) => html("button", {
+      type: "button", class: "btn small", "data-flow": key, "aria-expanded": "false", "aria-controls": `${id}-form`, text, title,
+    }));
+    d.flow = null;
+    d.form = html("section", { class: "pd-form", id: `${id}-form`, hidden: true, "aria-labelledby": `${id}-form-h` });
     d.root = html("div", { class: "pd" },
       html("div", { class: "pd-tools", role: "group", "aria-label": "Edit the plan's steps" },
         html("span", { class: "pd-add" }, html("label", { for: `${id}-kind`, text: "New step" }), d.kind, d.add),
         d.remove, html("span", { class: "pd-history" }, d.undo, d.redo)),
+      d.flows.length ? html("div", { class: "pd-tools pd-flows", role: "group", "aria-label": "Design the workflow" }, ...d.flows) : null,
+      d.form,
       html("p", { class: "muted small pd-help", id: `${id}-help`, text: "Enter on a step edits it in the panel beside the graph, Escape there goes back to it; Delete deletes it; Ctrl+Z undoes and Ctrl+Y redoes. Each edit rewrites the plan's text, keeping its comments." }),
       d.error,
       html("div", { class: "pd-body" }, d.graph, d.panel),
       d.status);
     box.replaceChildren(d.root);
+
+    for (const b of d.flows) b.addEventListener("click", () => openForm(d, b.getAttribute("data-flow")));
+    // Escape in a workflow form closes it (not the dialog it is in).
+    d.form.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      closeForm(d);
+    });
 
     d.add.addEventListener("click", () => {
       const kind = d.kind.value;
@@ -387,7 +470,7 @@ const planDesigner = (() => {
         return;
       }
       const node = e.target.closest?.(".pg-node");
-      if (node && (e.key === "Delete" || e.key === "Backspace") && !mod) {
+      if (node && !d.form.contains(node) && (e.key === "Delete" || e.key === "Backspace") && !mod) {
         e.preventDefault();
         removeChosen(d, node.getAttribute("data-step"));
       }
@@ -407,6 +490,7 @@ const planDesigner = (() => {
       select: (step, focus = false) => choose(d, step, focus),
       selected: () => d.selected,
       reset: () => {
+        closeForm(d, false);
         d.history.clear();
         d.selected = null;
         d.problems = [];
@@ -467,6 +551,263 @@ const planDesigner = (() => {
     d.status.textContent = `Deleted step ${step}: Ctrl+Z brings it back`;
     const next = ids[at + 1] ?? ids[at - 1];
     ((next && next !== step && nodeOf(d, next)) || d.add).focus();
+  }
+
+  // ---------- designing the workflow with a model, and saving it ----------
+
+  /// Opens the workflow form `key` (describe, improve or save) under the toolbar, or closes
+  /// it if it is open; one is open at a time.
+  function openForm(d, key) {
+    if (d.flow === key) {
+      closeForm(d);
+      return;
+    }
+    closeForm(d, false);
+    d.flow = key;
+    d.opener = d.flows.find((b) => b.getAttribute("data-flow") === key) ?? null;
+    for (const b of d.flows) b.setAttribute("aria-expanded", String(b === d.opener));
+    const build = { describe: describeForm, improve: improveForm, save: saveForm }[key];
+    d.form.replaceChildren(build(d));
+    d.form.hidden = false;
+    d.form.querySelector("textarea, input, .btn.primary")?.focus();
+  }
+
+  /// Closes the open workflow form; `focus`: the button that opened it takes the focus.
+  function closeForm(d, focus = true) {
+    if (!d.flow) return;
+    d.flow = null;
+    d.suggested = null;
+    d.form.hidden = true;
+    d.form.replaceChildren();
+    for (const b of d.flows) b.setAttribute("aria-expanded", "false");
+    if (focus) d.opener?.focus();
+    d.opener = null;
+  }
+
+  /// A workflow form's heading, its error line and its Cancel and primary buttons.
+  function formParts(d, title, primary, cancel = "Cancel") {
+    const parts = {
+      h: html("h3", { class: "pd-form-h", id: `${d.id}-form-h`, text: title }),
+      error: html("p", { class: "form-error", id: `${d.id}-form-error`, role: "alert" }),
+      cancel: html("button", { type: "button", class: "btn", text: cancel }),
+      go: html("button", { type: "submit", class: "btn primary", text: primary }),
+    };
+    parts.cancel.addEventListener("click", () => closeForm(d));
+    parts.actions = html("div", { class: "form-actions" }, parts.cancel, parts.go);
+    return parts;
+  }
+
+  /// Runs `work` with `button` disabled and saying `text` ("Saving…") until it is done.
+  async function busy(button, text, work) {
+    const was = button.textContent;
+    button.disabled = true;
+    button.textContent = text;
+    try {
+      return await work();
+    } finally {
+      button.disabled = false;
+      button.textContent = was;
+    }
+  }
+
+  /// A field of a workflow form: its label above it, its hint below.
+  function formField(d, key, label, control, hint) {
+    control.id = `${d.id}-${key}`;
+    control.setAttribute("aria-describedby", `${control.id}-hint ${d.id}-form-error`);
+    return html("div", { class: "pd-field" },
+      html("label", { for: control.id, text: label }),
+      control,
+      html("p", { class: "muted small", id: `${control.id}-hint`, text: hint }));
+  }
+
+  /// Shows `message` as the form's error, on `control` (which takes the focus).
+  function formError(parts, message, control) {
+    parts.error.textContent = message;
+    if (!control) return;
+    control.setAttribute("aria-invalid", "true");
+    control.focus();
+  }
+
+  /// Describe a workflow: what the owner says, a model drafts as a plan (opts.describe), which
+  /// replaces this one on the graph, undoably.
+  function describeForm(d) {
+    const p = formParts(d, "Describe a workflow", "Draft the workflow");
+    const goal = html("textarea", { rows: 4, placeholder: "e.g. Fix the bug in #12 on alice's app folder, have bob review it, then open a pull request…" });
+    const form = html("form", { class: "pd-form-body", novalidate: true },
+      p.h,
+      formField(d, "goal", "What the workflow does", goal,
+        "In your words: its steps, who does each and what proves the work. A model drafts the plan, which replaces this one on the graph to review, edit and run; Undo brings this one back. Nothing runs."),
+      p.error, p.actions);
+    goal.addEventListener("input", () => goal.removeAttribute("aria-invalid"));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      p.error.textContent = "";
+      const words = goal.value.trim();
+      if (!words) {
+        formError(p, "Say what the workflow should do.", goal);
+        return;
+      }
+      let drafted;
+      try {
+        drafted = await busy(p.go, "Drafting…", () => d.opts.describe(words));
+      } catch (err) {
+        if (d.flow === "describe") formError(p, err.message, goal);
+        return;
+      }
+      if (d.flow !== "describe") return;
+      closeForm(d, false);
+      const tries = drafted.tries > 1 ? ` in ${drafted.tries} tries` : "";
+      run(d, { text: drafted.plan, select: null, said: `Drafted the workflow${tries}: review its steps on the graph; Ctrl+Z undoes it` });
+      if (!planGraph.focusFirst(d.graph)) d.add.focus();
+    });
+    return form;
+  }
+
+  /// Improve this workflow: a model suggests changes (opts.improve), shown on a graph of the
+  /// plan with all of them, marked; the owner accepts or rejects each, and only an accepted
+  /// one changes the plan (undoably).
+  function improveForm(d) {
+    const p = formParts(d, "Improve this workflow", "Suggest changes", "Close");
+    const results = html("div", { class: "pd-suggested" });
+    const form = html("form", { class: "pd-form-body", novalidate: true },
+      p.h,
+      html("p", { class: "muted small", text: "A model reads this plan and, if it ran, its last run's results and timings, then suggests changes: steps that can run in parallel, missing checks or reviews, sign-offs before risky steps, cheaper models for simple steps. Nothing changes until you accept a suggestion." }),
+      p.error, p.actions, results);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      p.error.textContent = "";
+      const text = d.opts.getText();
+      if (!model(text).steps.length) {
+        formError(p, "The plan has no steps yet: describe a workflow or add a step first.");
+        return;
+      }
+      let got;
+      try {
+        got = await busy(p.go, "Suggesting…", () => d.opts.improve(text));
+      } catch (err) {
+        if (d.flow === "improve") formError(p, err.message);
+        return;
+      }
+      if (d.flow !== "improve") return;
+      d.suggested = { list: [...(got.suggestions ?? [])], about: got, decided: 0 };
+      showSuggestions(d, results, p, 0);
+    });
+    return form;
+  }
+
+  const MARK_OF = { add: "added", remove: "removed", change: "changed" };
+
+  /// The suggestions not yet accepted or rejected, each with Accept and Reject, and the plan
+  /// with all of them on a graph; `focusAt`: the suggestion whose Accept takes the focus.
+  function showSuggestions(d, box, parts, focusAt) {
+    const { list, about, decided } = d.suggested;
+    const n = list.length;
+    const by = `${about.provider}'s model${about.model ? ` (${about.model})` : ""}`;
+    const read = about.run ? `, having read run ${about.run}` : "";
+    if (!n) {
+      const text = decided ? "You accepted or rejected every suggestion." : `${by} suggests no changes${read}.`;
+      box.replaceChildren(html("p", { class: "pd-suggest-none", text }));
+      say(d, text);
+      if (decided) parts.go.focus();
+      return;
+    }
+    const items = list.map((s, i) => {
+      const what = `${SUGGESTED[s.kind]} step ${s.step}`;
+      const accept = html("button", { type: "button", class: "btn small", text: "Accept", "aria-label": `Accept: ${what}` });
+      const reject = html("button", { type: "button", class: "btn small", text: "Reject", "aria-label": `Reject: ${what}` });
+      accept.addEventListener("click", () => decide(d, box, parts, i, true));
+      reject.addEventListener("click", () => decide(d, box, parts, i, false));
+      return html("li", { class: "pd-suggestion", "data-mark": MARK_OF[s.kind] },
+        html("p", {}, html("strong", { text: what }), s.why ? `: ${s.why}` : ""),
+        s.line ? html("pre", { class: "pd-suggest-line" }, html("code", { text: s.line })) : null,
+        html("div", { class: "pd-suggest-actions" }, accept, reject));
+    });
+    const preview = previewSuggestions(d.opts.getText(), list);
+    const graph = html("div", { class: "pd-preview" });
+    const left = about.left_out?.length && !decided ? ` ${about.left_out.length} more didn't fit the plan and are left out.` : "";
+    box.replaceChildren(
+      html("p", { text: `${by} suggests ${n} change${n === 1 ? "" : "s"}${read}. Accept or reject each; the graph below shows the plan with all of them.${left}` }),
+      html("ol", { class: "pd-suggestions" }, ...items),
+      graph);
+    planGraph.show(graph, planGraph.fromPlan(planText.parsePlan(preview.text)), {
+      label: "The plan with the suggested changes",
+      caption: "The plan with every suggestion made: each suggested step is marked",
+      marks: preview.marks,
+    });
+    planGraph.fit(graph);
+    if (focusAt != null) items[Math.min(focusAt, n - 1)].querySelector("button").focus();
+    if (!decided) say(d, `${by} suggests ${n} change${n === 1 ? "" : "s"}`);
+  }
+
+  /// Accepts (makes) or rejects suggestion `i`; either way it leaves the list.
+  function decide(d, box, parts, i, accept) {
+    const s = d.suggested.list[i];
+    parts.error.textContent = "";
+    if (accept) {
+      const result = applySuggestion(d.opts.getText(), s);
+      if (result.error) {
+        formError(parts, `${result.error} Reject it, or change the plan first.`);
+        return;
+      }
+      run(d, result);
+    } else {
+      say(d, `Rejected: ${SUGGESTED[s.kind]} step ${s.step}`);
+    }
+    d.suggested.list.splice(i, 1);
+    d.suggested.decided += 1;
+    showSuggestions(d, box, parts, i);
+  }
+
+  /// Save as a playbook: the plan, with its {{variables}}, saved with the profile's
+  /// playbooks (opts.savePlaybook) under a name and a description.
+  function saveForm(d) {
+    const p = formParts(d, "Save as a playbook", "Save playbook");
+    const name = html("input", { type: "text", maxlength: 48, spellcheck: "false", autocomplete: "off", placeholder: "e.g. fix-and-ship…" });
+    const about = html("input", { type: "text", maxlength: 200, placeholder: "e.g. Fix a bug, have it reviewed and open its pull request…" });
+    const replace = html("input", { type: "checkbox", id: `${d.id}-replace` });
+    const again = html("p", { class: "pd-check", hidden: true }, replace,
+      html("label", { for: replace.id, text: "Replace the playbook saved under this name" }));
+    const vars = variablesOf(d.opts.getText());
+    const varsText = vars.length
+      ? `Its variables, asked for when you start a plan from it: ${vars.map((v) => `{{${v}}}`).join(", ")}.`
+      : "It has no variables: write {{name}} in the plan where a value goes, such as @{{peer}}, to be asked for it when you start a plan from the playbook.";
+    const form = html("form", { class: "pd-form-body", novalidate: true },
+      p.h,
+      formField(d, "pb-name", "Name", name, "Lowercase letters, digits and dashes."),
+      formField(d, "pb-about", "Description", about, "One line: what the playbook is for. It shows when you start a plan from a playbook."),
+      html("p", { class: "muted small", text: `${varsText} The playbook is kept in this profile; nothing runs.` }),
+      again, p.error, p.actions);
+    for (const input of [name, about]) input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      p.error.textContent = "";
+      const playbook = { name: name.value.trim(), description: about.value.trim(), text: d.opts.getText(), replace: replace.checked };
+      if (!playbook.name) {
+        formError(p, "Give the playbook a name.", name);
+        return;
+      }
+      if (!playbook.description) {
+        formError(p, "Say in a line what the playbook is for.", about);
+        return;
+      }
+      let saved;
+      try {
+        saved = await busy(p.go, "Saving…", () => d.opts.savePlaybook(playbook));
+      } catch (err) {
+        if (d.flow !== "save") return;
+        if (err.status === 409) {
+          again.hidden = false;
+          formError(p, err.message, replace);
+        } else {
+          formError(p, err.message, /description/.test(err.message) ? about : /name/.test(err.message) ? name : null);
+        }
+        return;
+      }
+      if (d.flow !== "save") return;
+      closeForm(d);
+      say(d, `${saved?.replaced ? "Replaced" : "Saved"} the playbook ${playbook.name}: it is offered when you start a plan from a playbook`);
+    });
+    return form;
   }
 
   /// Chooses step `step` for the panel; `focus`: its first field takes the focus.
@@ -738,5 +1079,6 @@ const planDesigner = (() => {
   return {
     model, write, addStep, removeStep, connect, disconnect, setApply, setTarget, setOption, setUsing,
     setAvailability, setTask, renameStep, problemsOn, history, mount, ADDABLE, EFFORTS,
+    applySuggestion, previewSuggestions, variablesOf,
   };
 })();

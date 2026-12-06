@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "ACTION-ROWS-1116",
+      "area": "ui",
+      "claim": "Buttons never break their label inside a word (issue #1116): `.btn` sets `overflow-wrap: normal` and no list rule makes a button wrap anywhere. In rows pairing wrapping text with an action (the allowed web UI hosts, a shared folder's Task limit and Team plan), the action doesn't shrink (`flex: none`), the text takes the rest, and in a narrow pane the action wraps under the text: at a 317 px sidebar's width Remove keeps its one-line label and the host name wraps.",
+      "tests": [
+        "ui::buttons_never_break_inside_a_word_and_list_actions_do_not_shrink",
+        "ui::in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps"
+      ]
+    }
+  ]
+}

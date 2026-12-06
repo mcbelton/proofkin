@@ -47,7 +47,11 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     EventSource: class {
       static CLOSED = 2;
       constructor() { source = this; }
+      addEventListener() {}
+      close() {}
     },
+    // The stream's open and silence watches don't fire here (tests/stream_delay.test.cjs).
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     location: { reload() { seen.reloads++; } },
     confirmDialog: async (options) => { seen.confirmations.push(options); return seen.confirmed; },
     api: async (path, options) => {
@@ -58,8 +62,8 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     renderMe: () => seen.renders++,
     renderPlanDraftModels: noop, renderPeers: noop, renderFeed: noop, renderTasks: noop,
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
-    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadChecksSetting: noop,
-    loadUpgradeSettings: noop,
+    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
+    loadChecksSetting: noop, loadUpgradeSettings: noop,
     loadKeepAwake: noop, loadTools: noop, loadWorkers: noop, loadConnect: noop, loadFactory: noop,
     loadInvites: noop, toast: assert.fail,
   };

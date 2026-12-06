@@ -156,7 +156,7 @@ async function pageCases() {
   // What this browser kept comes back: the peers pane collapsed, the tasks pane's width, a
   // collapsed card and the message box's height.
   const store = storage({ "proofkin-layout": JSON.stringify({
-    left: { collapsed: true }, right: { width: 500 }, cards: ["trust"], composer: { height: 300 },
+    left: { collapsed: true }, right: { width: 500 }, cards: ["health"], composer: { height: 300 },
   }) });
   sandbox.initLayout(store);
   const root = $(".layout");
@@ -177,18 +177,17 @@ async function pageCases() {
   assert.equal($("#peers-pane-counts").textContent, "2 online");
   assert.equal($("#tasks-pane-counts").textContent, "1 running");
 
-  // Each card in a pane has a button that collapses it to its heading; its content (and only
-  // the cards of the panes, not one nested in a card) moves into the body it controls.
+  // Each card in a pane has a button that collapses it to its heading; its content moves into
+  // the body it controls. (Settings, not a pane, has no such buttons.)
   const cardToggles = document.querySelectorAll(".card-toggle");
   const cards = [...$("#peers-pane").children, ...$("#tasks-pane").children].filter((c) => c.matches("section"));
   assert.equal(cardToggles.length, cards.length);
-  assert.ok(cards.length >= 15, `${cards.length} cards`);
-  assert.equal($("#machine-invites").querySelector(".card-toggle"), null);
-  const trust = $("#trust-card-toggle");
-  assert.equal(trust.getAttribute("aria-expanded"), "false");
-  assert.equal(trust.getAttribute("aria-labelledby"), "trust-h");
-  assert.ok($("#trust-card-body").hidden);
-  assert.ok($("#trust-card-body").contains($("#machine-invites")));
+  assert.ok(cards.length >= 8, `${cards.length} cards`);
+  const health = $("#health-card-toggle");
+  assert.equal(health.getAttribute("aria-expanded"), "false");
+  assert.equal(health.getAttribute("aria-labelledby"), "health-h");
+  assert.ok($("#health-card-body").hidden);
+  assert.ok($("#health-card-body").contains($("#health")));
   const peers = $("#peers-card-toggle");
   assert.equal(peers.getAttribute("aria-expanded"), "true");
   assert.ok(!$("#peers-card-body").hidden);
@@ -293,9 +292,9 @@ async function pageCases() {
   assert.equal(layout().composer.height, 640, "the drag ended");
 
   // Cards and the message box collapse and open.
-  await fire(trust, "click");
-  assert.equal(trust.getAttribute("aria-expanded"), "true");
-  assert.ok(!$("#trust-card-body").hidden);
+  await fire(health, "click");
+  assert.equal(health.getAttribute("aria-expanded"), "true");
+  assert.ok(!$("#health-card-body").hidden);
   await fire(peers, "click");
   assert.equal(peers.getAttribute("aria-expanded"), "false");
   assert.ok($("#peers-card-body").hidden);

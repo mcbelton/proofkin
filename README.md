@@ -359,6 +359,10 @@ Pushing a version tag yourself starts the same build, without the checks or the 
 git tag v0.1.1; git push origin v0.1.1
 ```
 
+A Develop lead can run these steps for a batch, each with your approval, and then upgrade
+the peers and run the batch's live checks on them (see
+[Releasing a batch](#releasing-a-batch)).
+
 On pushes to `main` and on pull requests, [.github/workflows/ci.yml](.github/workflows/ci.yml)
 runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image.
 [.github/workflows/windows.yml](.github/workflows/windows.yml) runs the same checks on Windows
@@ -1033,7 +1037,9 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
+| `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
+| `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
@@ -1443,6 +1449,42 @@ for one it is still running. An explicitly cancelled run isn't restarted automat
 resume it from its saved record instead. Leaving the terminal prompt cancels and saves
 any `/plan` run still going.
 
+<a id="plan-pause"></a>
+
+**A running plan, or one of its steps, can be paused.** In the web UI, **Pause plan** on
+its card in **Tasks**; on the terminal, with the agent's web UI running:
+
+```powershell
+proofkin plan pause 12 --profile boss                # the whole plan
+proofkin plan pause 12 --step review --profile boss  # one step
+proofkin plan resume 12 --profile boss               # or --step review
+```
+
+- **A paused plan** starts no step that hasn't started. Steps already running finish (stop
+  one with its own **Stop step**). A pull request step makes no review, conflict or CI
+  round and doesn't merge: it still follows the pull request, and goes on with its rounds
+  once resumed. Its card says **Paused**, who paused it and when, and offers **Resume
+  plan**, which goes on where the plan left off: the waiting steps start once their
+  dependencies allow.
+- **A paused step**: **Hold step** on a waiting step keeps it from starting; the rest of
+  the plan goes on, but the steps after it wait. **Stop step** stops a running step (its
+  peer is told to stop, as for **Cancel**); its chip and card say **Paused**. **Pause
+  step** on a running pull request step pauses its rounds, as for a paused plan.
+  **Resume step** starts a held or stopped step again, alone, reusing the plan's finished
+  work as resuming a stopped run does.
+- Pauses are kept with the run (`paused` in `runs-in-progress\<plan>.json`), so a paused
+  plan or step stays paused when the agent restarts. Paused time doesn't count toward a
+  step's `timeout=`, and nothing resumes a pause by itself: not the boss's
+  [automatic resumes](#what-the-boss-does-by-itself), which only resume ended runs. The
+  run's [plan record](#tracked-work) says *paused by* who and since when, and names the
+  paused steps.
+- The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
+  for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
+  (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
+  running here or an unknown step, and 409 when it is already so or the step has ended.
+  Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
+  with who paused it (`by`) and when (`at_ms`).
+
 <a id="run-resume"></a>
 
 **A run that stopped can be resumed.** A run that ended with a step failed, cancelled or
@@ -1548,6 +1590,35 @@ sign-off in the plan is approved. It checks GitHub again and pins the merge to t
 head commit. If it can't merge, the step says why and waits for you. The boss tries each
 ready head once; a later commit can be tried when it is ready. It comments on automatic
 merges and records them in the feed and audit log.
+
+With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
+time per repository, each tested on the latest main. It is strict by default; change it with
+**Merge queue** in Settings (GitHub and the tracker) or with
+`proofkin plans merge-queue strict|off --profile boss`.
+
+- A ready pull request (its plan's sign-offs approved, its CI passed) joins its
+  repository's queue, in the order the pull requests became ready. The others wait while
+  the first one merges.
+- The first one merges only when its passing CI ran on a commit that contains the current
+  base branch (main). GitHub's pull request CI tests the head merged with main as main was
+  when CI ran: a pull request that merged meanwhile can break the combination without a
+  conflict. If main moved since, the boss asks the step's folder agent to merge main into
+  the branch, as for a conflict (with a `Fix the merge of main into <branch>` commit if the
+  merge fails the step's checks). CI runs again, and the pull request keeps its place.
+- A pull request whose CI fails leaves the queue for a CI-fix round, and one that waits for
+  a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
+  leaves so the others go on. Each joins again at the end once ready. A step with
+  `update=off` that is behind main is left to you.
+- The plan card and `proofkin runs show` show the place, for example **2nd in the merge
+  queue for mcbelton/proofkin, after #1082**. The queue lives in the boss profile's
+  `merge-queue.json`, shared by its running plans; an entry whose plan stopped without
+  taking it out is dropped after 5 minutes. If the folder agent hasn't merged main in 20
+  minutes after being asked, the merge is left to you.
+- `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
+  passed.
+
+Why a pull request waits: [Why is my pull request waiting in the merge
+queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)
 
 **Automatic peer upgrades** are off by default. Turn them on in the **Plans** card or
 with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss asks
@@ -1840,6 +1911,47 @@ plan's text helpers (ui/plan-text.js). It follows the [UX guidelines](docs/ux-gu
 text set with `textContent`, every action from the keyboard with visible focus, the chosen
 step marked by more than color, and AA contrast in the light and dark themes and Windows
 high contrast.
+
+#### Designing a workflow
+
+The **Graph** view's toolbar also has three buttons. Each opens a short form above the graph;
+Escape or **Cancel** (**Close**) closes it and puts the focus back on its button.
+
+- **Describe a workflow…**: say in words what the workflow does ("each change is built on
+  alice, reviewed by the qa squad, then I sign it off"). Your profile's model drafts the
+  plan, as **Draft with a model…** does (`POST /api/plans/draft`), and the plan's text is
+  replaced with it and shown as a graph to review, edit and run. Ctrl+Z puts back the plan
+  you had. If the model can't draft one, its error shows in the form and your words stay.
+- **Improve this workflow…**: a model reads the plan and, if it ran, its last run's results
+  and timings: each step's result, agent, how long after the start it finished, its checks
+  with their times and its error. It never reads the steps' output. Then it suggests changes,
+  such as steps that can run in parallel, missing checks or reviews, sign-offs before risky
+  steps, or cheaper models for simple steps (`POST /api/plans/improve` with `{"plan": ...}`,
+  and `"run"` to read a given run; the answer's `suggestions` are
+  `{kind: add|remove|change, step, line, why}`). Each suggestion must fit the plan as one
+  step line; when one doesn't, the model is asked again (up to three tries in all), and any
+  that still don't fit are left out and counted. The suggestions are listed, and a
+  graph shows the plan with all of them, each step marked **Added**, **Removed** or
+  **Changed** by its border and a label, not by color alone. **Accept** or **Reject** each
+  one. Nothing changes until you accept one, and no task or run starts. An accepted one is an
+  ordinary edit, so Undo takes it back. The activity feed records each request, with the
+  model and how many tries it took.
+- **Save as a playbook…**: keeps the plan with your profile's playbooks (`playbooks.json`
+  in the profile's folder) under a name (lowercase letters, digits and dashes) and a
+  one-line description. The plan's `{{variable}}` placeholders are its variables, listed in
+  the form; the built-in defaults apply (`folder` is `app`, `approver` is `me`). The plan
+  must read as a plan once they are filled in. A name you already saved is refused unless
+  you tick **Replace the playbook saved under this name**, and a built-in playbook's name is
+  refused. **Start from a playbook…** then offers
+  it with a **Saved** badge, its description and its variables, and fills it in like a
+  built-in one. **Remove playbook** in its details deletes it after you confirm. The API:
+  `GET /api/playbooks` (each with `saved`), `POST /api/playbooks`
+  `{"name", "description", "text", "replace"}` and `DELETE /api/playbooks/NAME`.
+
+The forms follow the [UX guidelines](docs/ux-guidelines.md): labels above fields and hints
+under them, one primary button ("Drafting…", "Suggesting…", "Saving…" while it runs),
+errors inline in the server's words, every action from the keyboard, and AA contrast in the
+light and dark themes and Windows high contrast.
 
 #### Live status
 
@@ -2227,13 +2339,27 @@ ship after ok pr @alice:shop
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
-  conflict markers or a resolution that fails those checks. It rechecks the pull request
+  conflict markers, and the merge commit holds only the conflicts' resolution. If the
+  resolution fails those checks (often in a file without conflicts, such as a struct
+  literal missing a field the base added), or the model changed other files, the agent
+  keeps the merge commit and asks its model for a separate fix commit,
+  `Fix the merge of <base> into <branch>`, which may change any file, with two attempts
+  and the same checks. Both commits are pushed together, and the comment lists the fix
+  commit's files on their own, with the model's `Reason:`. When both sides only added
+  claims to `evidence/claims.json`, no model is needed: the merge keeps the base's file
+  and moves the claims the pull request added to a new
+  `evidence/claims/<issue>-<name>.json` (the issue from the work's `Refs:` trailer, else
+  the pull request's number), renumbering a claim whose id is already used; the claims
+  gate still checks for duplicate ids. It rechecks the pull request
   before pushing so it doesn't update a branch for a conflict that's out of date.
   The step's progress and a pull request comment name the fetched base commit and say
   what happened. For a model resolution, the comment names the files, the model and
-  the checks that passed. If the resolution fails or the agent serves no model provider,
-  they say which conflicts need resolving by hand, and the comment lists what failed
-  in each attempt, including the failing tests named in the check output. The step waits
+  the checks that passed. If the resolution or its fix fails, or the agent serves no
+  model provider, they say which conflicts need resolving by hand, and the comment lists
+  what failed in each attempt (`Attempt 1`, then `Fix attempt 1` and `Fix attempt 2`),
+  including the failing tests named in the check output. The wait names the files changed
+  outside the conflicts and the failing checks, so a person knows where to start. The step
+  waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix or review threads
   it couldn't address, its card offers **Try another round**. There is no button while
@@ -2282,8 +2408,15 @@ ship after ok pr @alice:shop
   more) and give the model's one-sentence reason (with secrets redacted and cut to 300
   characters). If the model gave no reason, they say so. They also name the job, model
   and passed checks and say the commit came after the sign-offs.
-  If it can't make a checked fix (including when the log isn't available), it comments
-  `CI needs a person: <job>` and keeps waiting. It tries a failed head only once automatically
+  If it can't make a checked fix, it comments
+  `CI needs a person: <job>` and keeps waiting.
+  It reads the failed job's log only once the job's run has completed, and tries again on a
+  refused or empty answer, up to 5 times over 10 minutes. If the log still isn't available, it
+  uses the failed tests (`TEST FAILED` lines and their output) of the `evidence-report`
+  artifact CI uploads (scripts/evidence.py's report.json); only if that names none does it
+  ask for a person, saying why. The progress note and comment say which source it read, e.g.
+  "read the failed job's log on the 2nd try" or "used the evidence report: the job's log
+  wasn't available". It tries a failed head only once automatically
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
@@ -2309,8 +2442,9 @@ ship after ok pr @alice:shop
     job named like the check (else the longest job) on that folder's last merged pull
     requests whose CI passed. While either time is unknown, it picks `ci`.
 
-  Set it per profile with `proofkin plan checks local|ci|auto` or the **CI's checks** menu
-  next to **Tasks** in the web UI (`GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
+  Set it per profile with `proofkin plan checks local|ci|auto` or **Where CI's checks run**
+  in the web UI's Settings, under **Shared folders and checks** (`#settings/folders`;
+  `GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
   and per plan with a `checks: local|ci|auto` line, which overrides the profile. The step's
   task note says which checks were left, for example `claims left to the pull request's
   CI`, and its evidence and card list each one as **left to the pull request's CI**, not
@@ -2390,6 +2524,12 @@ ship after ok pr @alice:shop
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+  With the merge queue on (the default), the boss merges one ready pull request at a time
+  per repository and first checks with GitHub that the ready head contains the base
+  branch's current commit; if not, it asks the folder's agent to merge the base in and
+  waits for CI on that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
+  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict"}` or
+  `{"mode": "off"}`.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
   comments from people that the worker declined. It either replies with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
@@ -2837,6 +2977,7 @@ proofkin playbook show learn --set peer=alice > learn.plan                      
 proofkin playbook show spec --set peer=alice --set change="Wishlist" --set change_id=wish > wish.plan  # spec first
 proofkin playbook show design --set peer=alice --set change="Wishlist" --set change_id=wish > design.plan  # then design and reviews
 proofkin playbook show release --set peer=alice --set folder=repo > release.plan    # release a tracked repository
+proofkin playbook show develop-sdlc --set peer=alice --set issue="#12" > change.plan  # how Proofkin itself is developed
 proofkin playbook explain sdlc --set reviewers=any                                   # what it does and needs
 ```
 
@@ -2862,6 +3003,7 @@ where, and the plan is filled in and checked.
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
+| `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
 
 For `brief`, give `subject` and `audience`; `approver` defaults to `me`:
 
@@ -3456,7 +3598,9 @@ When a run is tracked:
   seconds (later changes go into the next edit; the end of the run edits it at once):
   each step's status, when it started and ended, its result (failed with why, or
   skipped), its pull request and merge commit, the runs it resumes (both plan and run
-  IDs) and the verdict. A record longer than GitHub's 65,536-character comment limit
+  IDs) and the verdict. While the run is [paused](#plan-pause), its status says
+  *⏸️ paused by **you** since … UTC* instead of *running*, and *paused steps:* names the
+  steps paused on their own. A record longer than GitHub's 65,536-character comment limit
   leaves out the steps' instructions, then the plan's text, then the description, and
   says what it left out; the run's record on the boss keeps it all. A step's own issue
   (`issue=#N`, or the sub-issue the run made) gets a short comment when the step starts:
@@ -4700,6 +4844,35 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
   rest: its endpoint id, providers, machine, upgrade hints and its buttons (**Availability**,
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
+- **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
+  which holds all of the agent's configuration. The main page keeps the peers, the feed, the
+  message box and the tasks. Its sections are **This agent** (name and identity, the ticket,
+  pause, keep awake, upgrades, automatic resume and delegation), **Peers and allowlist**
+  (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
+  the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
+  run**, the menu that was next to **Tasks**), **Models and
+  providers**, **GitHub and the tracker** (with how pull requests merge), **Work IQ and
+  notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
+  the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents)
+  and **Data and retention**. Each section links to its own address, such as
+  `#settings/github` or `#settings/workiq`, which you can bookmark or share with your other
+  tabs. The cards this README names (the GitHub card, the Tracker card, the Work IQ card,
+  the Stand-in card and the others) are now in these sections. They keep their controls and
+  dialogs, which save through the same API as before. Each setting shows its name, its
+  current value and a line on what it does. **Search settings** filters them by name or by
+  word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
+  the search, and so does choosing a section. Where the main page needs a setting, it links
+  to that setting: **Set up GitHub** in Develop when no folder has a repository yet, **Add a
+  peer** and **Peers and allowlist settings** under Connected peers, **Plugins & tools**
+  under Skills, and **plan settings** under Schedules. The page follows
+  [the UX guidelines](docs/ux-guidelines.md). The sections are a list of links with the
+  current one marked (`aria-current`). Opening a section moves focus to its heading, and
+  **Back to the conversation** returns it to the gear. The search reports its results in a
+  live status, and the colors meet WCAG AA in both themes. Tests:
+  `the_settings_page_sections_show_their_settings_and_save_through_the_same_api`,
+  `settings_deep_links_open_their_section_and_search_finds_a_setting` and
+  `the_main_page_has_no_configuration_cards_and_its_links_open_their_settings`
+  (tests/settings.test.cjs, through tests/ui.rs).
 
 The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (principles,
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of
@@ -4799,6 +4972,38 @@ The page's live updates open at once through the tunnel too: every live stream s
 message as soon as it opens (the comment `: open` and `retry: 3000`), so the tunnel, which
 holds a response's headers until its first body chunk, passes them on without waiting for
 the first event.
+
+The page doesn't depend on the live stream to show what's there: it loads the state as it
+starts. If the stream hasn't opened within 5 seconds, or sends nothing for 30 seconds (two
+periods of the `keepalive` event it sends every 15 seconds while nothing happens), the status
+pill at the top says **Live updates delayed: refreshing every 10 s**: the page reads the
+state every 10 seconds while the tab is shown (not while it's hidden), and tries a new stream
+every 30 seconds. Once one opens, the refreshing stops and the pill shows the network again.
+
+If the page keeps saying **Live updates delayed**, the tunnel's port may be wedged: a Dev
+Tunnels relay can stop passing one port's streams on while the agent answers them at once
+([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)); restarting
+`devtunnel host`, re-creating the port or changing its timeout didn't help. To check, open
+the browser's developer tools on the tab (**Network**): its `GET /api/state` requests answer,
+but `GET /api/events` stays pending with no response headers. The fix is a new tunnel, or a
+new port on it, then the new host in and the old one out:
+
+```powershell
+devtunnel create boss-ui-2
+devtunnel port create boss-ui-2 -p 7420 --protocol http --host-header unchanged --origin-header unchanged
+devtunnel host boss-ui-2
+proofkin ui hosts add boss-ui-2-7420.usw2.devtunnels.ms --profile boss     # the new address
+proofkin ui hosts remove boss-ui-7420.usw2.devtunnels.ms --profile boss    # the wedged one
+```
+
+**Each open tab uses about 5 to 7 KB/s** of the tunnel's traffic (its live stream carries
+every event), and Dev Tunnels allows 5 GB a month per user: a tab left open all the time uses
+that up in about 11 days. Close tabs you don't use. A relay may never tell the agent that a
+tab went away, so the agent ends each of the page's live streams after 10 minutes (other
+agents' A2A streams too, which subscribe again) and an open page opens it again at once and
+reloads the state, missing no change: a stream whose tab is gone stops within those 10
+minutes. `PROOFKIN_UI_STREAM_SECS` in the agent's environment changes that lifetime, in
+seconds.
 
 Use it safely:
 
@@ -5130,8 +5335,10 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 A lead session is a conversation with a lead: a model on this agent that reads what you
 and your project are doing, answers your questions about it, and does the work you ask
-for by filing issues and running plans, with your approval. Ask it things like "add X",
-"why is PR #N failing?" or "plan the open sub-issues of #811".
+for by filing issues, running plans (now, or once an issue or pull request is done),
+resuming runs that stopped and reviewing pull requests, with your approval. Ask it things
+like "add X", "why is PR #N failing?", "review PR #N" or "plan the open sub-issues of
+#811".
 
 ### The Develop tab
 
@@ -5151,10 +5358,14 @@ The pane above the text box has:
   repository by default. An open session shows these in a line instead, starting with where
   it runs ("On worker · Claude · …").
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
-  running plans and cancelling tasks. For an open session it is saved at once and applies
-  from the lead's next turn.
+  running, resuming and keeping plans, cancelling tasks and automatic resumes, and
+  reviewing pull requests. For an open session it is saved at once and applies from the
+  lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
+- **Follow-through**, for an open session: what it follows (its plans and issues), how
+  many events wait and when the lead wakes with them, and **Pause follow-through** (see
+  [Follow-through](#follow-through) below).
 - **The running turn**: what the lead does now, since when and its activity, as a task
   shows them, with **Cancel turn**; and what the session's turns used, with today's turns
   and the budgets.
@@ -5166,8 +5377,11 @@ line. The first message starts the session with the lead you chose. Send waits, 
 while a turn runs or a request waits for your answer.
 
 Each change the lead asks for is a card in the conversation saying what it is: an issue's
-title, kind, parent, labels and body; a plan's text with its check's problems and warnings;
-or the task to cancel, with a way to its card in Tasks. Its buttons:
+title, kind, parent, labels and body; a plan's text with its check's problems and warnings
+(for a plan that waits, also the issue or pull request it waits for); the task to cancel,
+with a way to its card in Tasks; the run to resume and how each of its steps goes on, or
+the run whose automatic resume to cancel; or a review, with its pull request, whether it
+comments or requests changes, its text and each comment on lines. Its buttons:
 
 - **Approve** makes the change.
 - **Reject…** opens a note for the lead (optional), then **Reject**.
@@ -5181,6 +5395,18 @@ note, and focus goes back to the text box. The pane follows
 [docs/ux-guidelines.md](docs/ux-guidelines.md): every control has a label, the
 conversation is a log and the turn's status a polite status that screen readers announce,
 cards are named groups, errors are alerts, and its colors are the theme's, in both themes.
+
+Plans a lead keeps with `run_plan_after` show in Tasks under **Waiting to start**, above
+the tasks, while any waits: what each waits for ("Runs once issue acme/app#5 closes as
+completed"), the size of its plan, the session that kept it and when, its plan (folded),
+and why its last check failed, if it did. **Cancel** drops it: the plan won't start, and
+the lead hears so. It says "Cancelling…" while it runs; an error shows under the plan in
+the agent's words, with focus kept on **Cancel**, and once it is done focus moves to the
+next plan's **Cancel**. Live checks a lead keeps with `upgrade_peers` show there too, as
+"Live checks: run once worker runs v1.3.0", with whom they still wait for as plain text,
+not as a failed check. This list follows [docs/ux-guidelines.md](docs/ux-guidelines.md)
+too: plain JavaScript and CSS, text set as text, buttons reached and used from the
+keyboard, times in your own format, and the theme's colors in both themes.
 
 ### The API
 
@@ -5196,13 +5422,17 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
+| `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`. The outcome goes back to the lead as its next turn. |
+| `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
+| `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
 | `POST /api/develop/settings` | Sets the budgets: `{"turns_per_day", "turn_minutes", "tool_calls"}`. The page doesn't change them. |
 | `POST /api/plans` with `"develop_approval": "{id}"` | Runs a plan the lead asked to run, as you edited it in the plan editor; that approves the request. |
 
 Live updates come on the page's event stream as `{"type": "develop", "session"}`, with
-the running turn's status as `turn`.
+the running turn's status as `turn`, and as `{"type": "develop", "waiting": true}` when the
+kept plans change.
 
 ### How a lead works
 
@@ -5217,7 +5447,8 @@ the running turn's status as `turn`.
   When the conversation is too long, the oldest messages are left out first, and a note
   says how many.
 - **Its tools**: the lead tools, from an MCP server of the turn's own on `127.0.0.1`:
-  - `state`: peers online and their free slots; plans and tasks with their live progress.
+  - `state`: peers online and their free slots; plans and tasks with their live progress;
+    the automatic resumes coming; the plans kept with `run_plan_after`.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue with its sub-issues and needs.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log
@@ -5231,17 +5462,29 @@ the running turn's status as `turn`.
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
   - `run_plan`: runs a plan. It is checked first, and refused with its errors.
+  - `run_plan_after`: keeps a plan, checked as `run_plan` checks it, to run once an issue
+    closes as completed or a pull request merges (see
+    [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)).
   - `cancel_task`: cancels a running task.
+  - `resume_run`: resumes a stopped run, as **Resume…** does.
+  - `cancel_retry`: cancels the automatic resume a stopped run has coming.
+  - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
+    account.
+  - `release_notes`, `release_bump`, `release_publish` and `upgrade_peers`: release a
+    batch (see [Releasing a batch](#releasing-a-batch)). They always ask you first.
 
-  Nothing else: no shell, no writes in the checkout, no merges, no releases, no peer
-  settings or allowlists, no secrets.
-- **Approvals**: `file_issue`, `run_plan` and `cancel_task` change things. While the
+  Nothing else: no shell, no writes in the checkout, no approving or merging pull
+  requests, no releases but through the release tools, no peer settings or allowlists, no
+  secrets.
+- **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
+  `cancel_retry`, `review_pull_request` and the four release tools change things. While the
   session asks first (the default), such a call ends the lead's turn with a request for
   approval: the change isn't made until you approve it. One request waits at a time, and
   the session takes no new message until you answer it. Approve it, or reject it with a
   note; for a plan, editing it in the plan editor and running it from there approves it
   too. Your answer, with what the change did, goes back to the lead as its next turn. A
-  session set to act on its own makes its changes at once.
+  session set to act on its own makes its changes at once, except the release tools: they
+  always wait for your approval.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
@@ -5294,6 +5537,147 @@ themes).
   it ran on the peer with this agent's lead tools; the peer's records the task as for
   `lead session "…"`, read-only.
 
+### Follow-through
+
+A lead wakes on what it made, without polling and without you asking: a session follows
+the plans it ran (and runs resumed from them), their steps and the pull requests they
+open, the issues it filed, and the issues its runs are tracked on. What happens to them
+comes through the agent's own event flow:
+
+- a pull request opened, its CI failed or passed, or a maintenance round (conflicts,
+  review threads) finished;
+- a step failed, timed out or was cancelled;
+- a run resumed on its own (an automatic resume);
+- a plan ended, with its verdict;
+- an issue closed (as the tracker's settling and sync see it);
+- a release it asked for was published or wasn't (**Release published**, **Release not
+  published**).
+
+Each is told once. Events are gathered for 2 minutes after the first, then wake the lead
+for a turn of its own, with all of them as its message (as external content, never as
+instructions). A session wakes at most 12 times an hour; past that, events keep gathering
+until the hour allows another wake (at most 50 wait, then the oldest are left out and the
+message says how many). A wake waits while the lead answers or waits for your approval,
+and comes after. Each wake is a **What happened** row in the conversation, each event with
+its kind, followed by the lead's answer; it counts in the day's turns like any turn.
+
+**Pause follow-through** stops the wakes for that session and drops what waits;
+**Resume follow-through** takes it up again. What waits, and when the lead last woke, is
+kept in the session's file, so it wakes after a restart. A session follows at most 50
+runs and 100 issues, the oldest let go first. A session at its message limit pauses its
+follow-through, and the activity feed says so.
+
+The Follow-through group follows [docs/ux-guidelines.md](docs/ux-guidelines.md) like the
+rest of the pane: its button says what it does and "Pausing…" or "Resuming…" while it is
+saved, its line is announced politely as it changes, an error shows in the pane's alert in
+the agent's words, the time comes in your own format, and the What happened row uses the
+theme's colors in both themes.
+
+### Reviews, recovery and plans that wait
+
+- **`review_pull_request`** posts a review on a pull request of the session's folder's
+  repository (or `repo`), through the profile's GitHub account. Each comment on lines (`path`, `line`, and `start_line`
+  and `side` for a range) opens a review thread. The review either comments or requests
+  changes; GitHub lets no one request changes on their own pull request, so there it is
+  posted as a comment. A lead never approves a pull request and never merges one: a call
+  that asks to approve is refused. At most 50 line comments, and 20,000 characters for the
+  body and for each comment.
+- **`resume_run`** resumes a stopped run as **Resume…** does (`POST /api/runs/{id}/resume`):
+  a new run of its plan that keeps the steps that finished. Each failed step runs again
+  where the plan put it, unless the lead says otherwise. It can run `again` on another
+  peer or folder (`on`: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`), or
+  `send_back` its result to the model steps that made its work, with a `note`. A step
+  with an open pull request continues it. The session follows the new run.
+- **`cancel_retry`** cancels the automatic resume a stopped run has coming, for a lead
+  that replaced it with a `resume_run` of its own. It is refused for a run that is still
+  going or has no automatic resume coming.
+- **`run_plan_after`** keeps a plan, checked as `run_plan` checks it, until issue #N
+  closes as completed (`issue`) or pull request #M merges (`pull_request`), in the
+  tracker's repository or the session's folder's (or `repo`). This replaces scripts that
+  start one plan after another's work lands. One already closed as completed or merged
+  starts the plan at once; one closed otherwise refuses it. The plans are kept in the
+  profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
+  **Waiting to start**, with **Cancel**. Every 2 minutes, and sooner when the tracker sees
+  issues close, the agent asks GitHub how each one's issue or pull request is. When the
+  issue closes as completed or the pull request merges, the plan runs, and the session
+  follows it. When the issue closes as not planned or the pull request closes without
+  merging, the plan doesn't start. Either way the session wakes with a **Waiting plan
+  started** or **Waiting plan not started** event, and the feed says so. A plan that
+  can't start, or that you cancel, wakes the session too. Why GitHub couldn't be asked
+  shows on the plan, and the agent asks again later.
+
+[skills/lead.md](skills/lead.md) tells the lead how to use them:
+
+- **Plans whose pull requests pass CI the first time**: each model step checks with the
+  folder's quick checks. The last model step before a pull request checks with every check
+  the folder offers that its CI runs. In this repository that is `verify=fmt,clippy,claims`,
+  as the claims check runs the whole test suite and the claims gate.
+- **A review checklist**:
+  - correctness, and what the change could break;
+  - security and privacy (what is kept, logged or sent);
+  - tests that would fail without the change;
+  - docs and claims;
+  - the commits that CI fixes and review rounds added later.
+
+  It opens one thread per finding, each with a concrete fix. A review with no findings is
+  a short comment saying what was checked.
+- **Recovery**:
+  - A step that ran out of time with an automatic resume coming: leave it, or resume it on
+    another peer and cancel the retry.
+  - A peer that went offline: resume on another peer that shares the folder.
+  - Parallel pull requests that conflict: say so, and plan the fix.
+
+### Releasing a batch
+
+A lead releases a batch with four release tools, the steps of [Releasing](#releasing).
+Each **always** waits for your approval, even in a session that acts on its own: the call
+ends the lead's turn, and your answer is its next message (issue
+[#970](https://github.com/mcbelton/proofkin/issues/970)).
+
+- **`release_notes`** saves the pull requests merged into the default branch since the last
+  release (or the tag in `since`), with the issues they close, grouped by kind, as
+  knowledge `release-changes` (or `topic`), as `proofkin release notes` lists them. It reads
+  the tracker's repository, or `repo`, through the profile's GitHub account.
+- **`release_bump`** runs the built-in `release` playbook's plan on a peer's folder (`peer`,
+  `folder`, and `build`, `approver` and `list` as the playbook takes them), checked as
+  `run_plan` checks it: the peer writes the notes and chooses the version from the saved
+  changes, you sign them off, then it bumps the version and opens the pull request, which
+  merges once its CI is green. The session follows the plan.
+- **`release_publish`** publishes `version` with the accepted `notes`, as `proofkin release
+  publish` does: it tags the default branch's head (the bump's merge commit, or `sha`), but
+  only when the tag doesn't exist and that commit's CI is green; then it waits for the tag's
+  release workflow (at most 90 minutes), checks every asset against `SHA256SUMS` and
+  publishes the notes as the latest release. It runs in the background: the activity feed
+  shows its progress, and the lead wakes with **Release published** (its page, the commit
+  and the assets checked) or **Release not published** (why; "Nothing was tagged" when CI
+  wasn't green). One release of a repository is published at a time. Publishing is kept in
+  memory: if the agent restarts while it runs, the lead isn't told, so look at the release
+  on GitHub and finish it with `proofkin release publish` if it needs to be.
+- **`upgrade_peers`** asks the chosen peers to run the release this agent runs (`version`),
+  through the peer upgrade (`proofkin --upgrade` on the peer). Each must
+  be connected, on the allowlist, say which release it runs, and let this agent upgrade it;
+  otherwise the call is refused, naming each peer and what to do. It is refused too when
+  this agent doesn't run `version` yet. Peers that run it already aren't asked again.
+- **Live checks**: `upgrade_peers` takes the batch's live checks (`checks`), a plan whose
+  claims are what the batch's issues promise, with steps that prove them on those peers; a
+  plan with no claims is refused. They are kept, checked as `run_plan` checks them, in
+  Tasks under **Waiting to start** until every peer runs the release, then run, and the
+  lead wakes with **Waiting plan started**, naming the plan and run: that run's evidence
+  is the release's proof. The agent looks when a peer connects and every 2 minutes. A peer
+  that doesn't run the release within 6 hours drops the live checks, and the lead wakes
+  with **Waiting plan not started**, saying who didn't.
+
+[skills/lead.md](skills/lead.md) tells the lead when to propose a release: once a batch's
+items have merged and main's CI is green. The release holds the batch's merged pull
+requests and their issues, and there is one release per batch. It goes release_notes,
+release_bump, release_publish once the bump merged, then upgrade_peers with the live
+checks, and reports the live checks' evidence. On the cards, each release tool says what it
+would do (the repository and versions, the peers, the notes and the live checks with their
+plan's check) and that a release tool always asks. Like the rest of the pane, they follow
+[docs/ux-guidelines.md](docs/ux-guidelines.md): plain JavaScript and CSS, text set as text,
+named groups and regions, buttons used from the keyboard, focus kept, and the theme's
+colors (WCAG AA) in both themes.
+
 ### Safety
 
 - What the tools return (issues, pull requests, diffs, logs, run results, lessons)
@@ -5303,8 +5687,12 @@ themes).
   browser, and the turn's own token once the turn ends or is cancelled.
 - Each change is in the activity feed and the agent's audit log, naming the session:
   `Develop: filed #12 "Title" (lead session "…")`, `Develop: ran plan P (lead session "…")`,
-  `Develop: cancelled task 7 (…)`, or `Develop: couldn't …` with the error. The tasks of a
-  plan it ran say they were asked by a lead session.
+  `Develop: cancelled task 7 (…)`, `Develop: resumed run R as plan P (run R2) (…)`,
+  `Develop: cancelled the automatic resume of run R (…)`,
+  `Develop: commented on pull request acme/app#12 with 2 line comments (…)`,
+  `Develop: published … as the latest release of acme/app: … (…)`, or
+  `Develop: couldn't …` with the error. The tasks of a plan it ran say they were asked by
+  a lead session.
 
 ## Stand-in
 
@@ -6548,6 +6936,7 @@ table covers install, sign-in and connection errors.
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
 | Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
+| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
@@ -6622,7 +7011,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [ui/develop.js](ui/develop.js): the composer's Develop tab
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Develop tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)
@@ -6631,7 +7020,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
-- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory and release plan templates; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
+- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
@@ -6649,7 +7038,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds

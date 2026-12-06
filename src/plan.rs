@@ -75,6 +75,7 @@ use crate::workiq::context::{
 };
 use crate::workiq::notice::{Notifier, SignOff};
 
+pub mod merge_queue;
 mod merges;
 
 /// Longest prerequisite result passed on to a dependent step.
@@ -5118,6 +5119,194 @@ impl RunCancellation {
     }
 }
 
+/// Who paused a plan or one of its steps, and when (unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    pub by: String,
+    pub at: u64,
+}
+
+impl Pause {
+    fn now(by: &str) -> Self {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self {
+            by: by.to_owned(),
+            at,
+        }
+    }
+}
+
+/// What of a plan run is paused (#1035): the whole plan (no step that hasn't started starts,
+/// and its pull request steps make no round and don't merge), and single steps (a waiting
+/// one is held, a running one stopped, a pull request step makes no round). Kept with the
+/// run, so it stays paused across restarts; nothing resumes it but its owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paused {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Pause>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub steps: BTreeMap<String, Pause>,
+}
+
+impl Paused {
+    pub fn is_empty(&self) -> bool {
+        self.plan.is_none() && self.steps.is_empty()
+    }
+}
+
+type KeepPauses = Arc<dyn Fn(&Paused) + Send + Sync>;
+
+/// A plan run's pauses (see [`Paused`]): its owner changes them, its runner waits on them.
+/// Each change is handed to the function [`RunPauses::set_keep`] gave, which saves it.
+#[derive(Clone)]
+pub struct RunPauses {
+    tx: Arc<tokio::sync::watch::Sender<Paused>>,
+    changing: Arc<Mutex<()>>,
+    keep: Arc<Mutex<Option<KeepPauses>>>,
+}
+
+impl std::fmt::Debug for RunPauses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RunPauses").field(&self.now()).finish()
+    }
+}
+
+impl Default for RunPauses {
+    fn default() -> Self {
+        Self::new(Paused::default())
+    }
+}
+
+impl RunPauses {
+    pub fn new(paused: Paused) -> Self {
+        Self {
+            tx: Arc::new(tokio::sync::watch::Sender::new(paused)),
+            changing: Arc::default(),
+            keep: Arc::default(),
+        }
+    }
+
+    /// What is paused now.
+    pub fn now(&self) -> Paused {
+        self.tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Paused> {
+        self.tx.subscribe()
+    }
+
+    /// Has `keep` save what is paused now, then each change (never two at once).
+    pub fn set_keep(&self, keep: impl Fn(&Paused) + Send + Sync + 'static) {
+        let _changing = self.changing.lock().unwrap();
+        keep(&self.now());
+        *self.keep.lock().unwrap() = Some(Arc::new(keep));
+    }
+
+    fn change(&self, f: impl FnOnce(&mut Paused) -> bool) -> bool {
+        let _changing = self.changing.lock().unwrap();
+        if !self.tx.send_if_modified(f) {
+            return false;
+        }
+        let now = self.now();
+        let keep = self.keep.lock().unwrap().clone();
+        if let Some(keep) = keep {
+            keep(&now);
+        }
+        true
+    }
+
+    /// Pauses the plan; false if it already was.
+    pub fn pause_plan(&self, by: &str) -> bool {
+        self.change(|p| {
+            if p.plan.is_some() {
+                return false;
+            }
+            p.plan = Some(Pause::now(by));
+            true
+        })
+    }
+
+    /// Resumes the plan; false if it wasn't paused.
+    pub fn resume_plan(&self) -> bool {
+        self.change(|p| p.plan.take().is_some())
+    }
+
+    /// Pauses step `id`; false if it already was.
+    pub fn pause_step(&self, id: &str, by: &str) -> bool {
+        self.change(|p| {
+            if p.steps.contains_key(id) {
+                return false;
+            }
+            p.steps.insert(id.to_owned(), Pause::now(by));
+            true
+        })
+    }
+
+    /// Resumes step `id`; false if it wasn't paused.
+    pub fn resume_step(&self, id: &str) -> bool {
+        self.change(|p| p.steps.remove(id).is_some())
+    }
+
+    pub fn plan_paused(&self) -> bool {
+        self.tx.borrow().plan.is_some()
+    }
+
+    pub fn step_paused(&self, id: &str) -> bool {
+        self.tx.borrow().steps.contains_key(id)
+    }
+
+    /// Whether step `id` may do nothing now: the plan or the step is paused.
+    pub fn holds(&self, id: &str) -> bool {
+        let paused = self.tx.borrow();
+        paused.plan.is_some() || paused.steps.contains_key(id)
+    }
+
+    fn any(&self) -> bool {
+        !self.tx.borrow().is_empty()
+    }
+
+    /// A flag that is true while step `id` [`holds`](Self::holds), and the future that keeps
+    /// it so (it never ends: run it beside what reads the flag).
+    fn hold_flag(
+        &self,
+        id: &str,
+    ) -> (
+        tokio::sync::watch::Receiver<bool>,
+        impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(self.holds(id));
+        let mut changes = self.subscribe();
+        let id = id.to_owned();
+        let forward = async move {
+            loop {
+                let held = {
+                    let paused = changes.borrow_and_update();
+                    paused.plan.is_some() || paused.steps.contains_key(&id)
+                };
+                tx.send_if_modified(|was| std::mem::replace(was, held) != held);
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        (rx, forward)
+    }
+}
+
+/// A running step its owner stopped by pausing it (#1035): it waits until resumed.
+#[derive(Debug)]
+pub struct StepStopped;
+
+impl std::fmt::Display for StepStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped by its owner until it is resumed")
+    }
+}
+
+impl std::error::Error for StepStopped {}
+
 /// What a plan run is part of: its id and, for a lead's team run, the agents the work
 /// came down from (see [`run_plan_with`]).
 #[derive(Debug, Clone, Default)]
@@ -5154,6 +5343,8 @@ pub struct RunContext {
     pub journal: Option<Journal>,
     /// Explicit cancellation (as opposed to a restart, which leaves journaled work running).
     pub cancellation: RunCancellation,
+    /// What its owner paused of it (see [`Paused`]).
+    pub pauses: RunPauses,
     /// Where each `approve @me` sign-off is also told in Microsoft 365, when the profile
     /// turned that on (see [`notices`]).
     pub notices: Option<Arc<Notifier>>,
@@ -5562,6 +5753,7 @@ async fn unless_moved(
 /// The work of `step`, sent before this agent restarted, waited for again (see
 /// [`Resume`]): who it went to, and its result to come. It is left running if this
 /// agent stops again.
+#[allow(clippy::too_many_arguments)]
 fn rejoin(
     agent: &Agent,
     sent: SentStep,
@@ -5570,6 +5762,7 @@ fn rejoin(
     step: &str,
     approval_steps: Option<ApprovalSteps>,
     review: Option<crate::signoff::Review>,
+    pull_pauses: Option<&RunPauses>,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -5579,7 +5772,11 @@ fn rejoin(
     let work: Work = match (sent.work, peer) {
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
-            Box::pin(delegation.finish(retro.clone().reporting(step.to_owned(), progress.clone())))
+            let report = retro.clone().reporting(step.to_owned(), progress.clone());
+            match pull_pauses {
+                Some(pauses) => pausing_rounds(delegation, pauses, step, report),
+                None => Box::pin(delegation.finish(report)),
+            }
         }
         (SentWork::Task { .. }, None) => {
             Box::pin(async { Err(anyhow!("it isn't known which peer has its task")) })
@@ -5634,6 +5831,67 @@ async fn within<T>(secs: Option<u64>, work: impl Future<Output = Result<T>>) -> 
                 ))
             }),
     }
+}
+
+/// [`within`] for step `id` of a run with `pauses`: time the plan or the step is paused
+/// doesn't count toward its timeout, and when `stoppable`, pausing the step stops its work
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
+async fn within_pauses<T>(
+    secs: Option<u64>,
+    pauses: RunPauses,
+    id: String,
+    stoppable: bool,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let stopped = async {
+        let mut changes = pauses.subscribe();
+        if !stoppable
+            || changes
+                .wait_for(|p| p.steps.contains_key(&id))
+                .await
+                .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    };
+    let timed = async {
+        match secs {
+            None => work.await,
+            Some(secs) => crate::awake::timeout_except(
+                std::time::Duration::from_secs(secs),
+                || pauses.holds(&id),
+                work,
+            )
+            .await
+            .unwrap_or_else(|| {
+                Err(anyhow!(
+                    "cancelled: it took longer than its timeout={}",
+                    timeout_text(secs)
+                ))
+            }),
+        }
+    };
+    tokio::select! {
+        result = timed => result,
+        () = stopped => Err(StepStopped.into()),
+    }
+}
+
+/// A pull request step's delegated work, whose peer makes no round and doesn't merge while
+/// the plan or the step is paused (see [`crate::agent::Delegation::pause_with`]).
+fn pausing_rounds(
+    delegation: crate::agent::Delegation,
+    pauses: &RunPauses,
+    step: &str,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Work {
+    let (held, forward) = pauses.hold_flag(step);
+    Box::pin(async move {
+        tokio::select! {
+            result = delegation.pause_with(held).finish(progress) => result,
+            () = forward => Err(anyhow!("the plan's pauses ended")),
+        }
+    })
 }
 
 /// The owner's allowlist as it is at this moment, for a check at send time.
@@ -6454,6 +6712,8 @@ pub(crate) async fn run_plan_reporting(
     // changes only if your signed answer is for a request that showed exactly them (see
     // [`signed_changes`]).
     let mut asked_texts: HashMap<String, String> = HashMap::new();
+    // Its owner pausing or resuming it, or one of its steps, wakes it (#1035).
+    let mut pause_changes = ctx.pauses.subscribe();
     'run: loop {
         // Skip steps whose prerequisites failed; start steps whose prerequisites are done.
         let mut changed = true;
@@ -6490,6 +6750,15 @@ pub(crate) async fn run_plan_reporting(
                     .iter()
                     .all(|d| matches!(states[d], StepState::Done { .. }))
                 {
+                    continue;
+                }
+                // A held step, or one that hasn't started in a paused plan, waits (#1035);
+                // work sent before a restart is waited for again (its pauses still apply).
+                if ctx.pauses.holds(&step.id) && !sent_before.contains_key(&step.id) {
+                    if !matches!(states[&step.id], StepState::Waiting) {
+                        on_update(&step.id, &StepState::Waiting, None);
+                        states.insert(step.id.clone(), StepState::Waiting);
+                    }
                     continue;
                 }
                 let pull = ctx.resume.pulls.get(&step.id);
@@ -6548,6 +6817,7 @@ pub(crate) async fn run_plan_reporting(
                     let record_checks = record_pull_request_checks && plan.claims.is_empty();
                     approvals.send_replace(merges::all_approved(plan, &states));
                     running.spawn(async move {
+                        let pauses = ctx.pauses.clone();
                         let work = merges::watch_without_peer(
                             &agent,
                             &ctx,
@@ -6558,7 +6828,8 @@ pub(crate) async fn run_plan_reporting(
                             record_checks,
                             report,
                         );
-                        (id, peer, within(step.timeout, work).await)
+                        let work = within_pauses(step.timeout, pauses, id.clone(), false, work);
+                        (id, peer, work.await)
                     });
                     continue;
                 }
@@ -6608,6 +6879,7 @@ pub(crate) async fn run_plan_reporting(
                         &step.id,
                         approval_steps,
                         review,
+                        step.pr.then_some(&ctx.pauses),
                     );
                     if let Some(note) = pr_note {
                         text.push_str("; ");
@@ -6627,7 +6899,9 @@ pub(crate) async fn run_plan_reporting(
                     let (id, timeout) = (step.id.clone(), step.timeout);
                     ctx.retro.started(&id, &peer_name);
                     ctx.retro.resumed(&id);
-                    running.spawn(async move { (id, peer_name, within(timeout, work).await) });
+                    let work =
+                        within_pauses(timeout, ctx.pauses.clone(), id.clone(), !step.pr, work);
+                    running.spawn(async move { (id, peer_name, work.await) });
                     continue;
                 }
                 let deps: Vec<Earlier> = step
@@ -7199,7 +7473,11 @@ pub(crate) async fn run_plan_reporting(
                         .retro
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
-                    let work: Work = Box::pin(delegation.finish(progress));
+                    let work: Work = if step.pr {
+                        pausing_rounds(delegation, &ctx.pauses, &step.id, progress)
+                    } else {
+                        Box::pin(delegation.finish(progress))
+                    };
                     if matches!(step.target, Target::Squad(_)) {
                         let (mover, moved) = tokio::sync::oneshot::channel();
                         machine_waits.insert(step.id.clone(), MachineWait::new(mover));
@@ -7242,16 +7520,25 @@ pub(crate) async fn run_plan_reporting(
                         .map_or_else(String::new, |run| format!(" of run {run}"));
                     agent.name_active_work(format!("step {id}{run}"))
                 });
+                // Pausing a step stops its work, but not a pull request's (its rounds wait)
+                // nor Microsoft 365 changes being made (none is made again).
+                let stoppable = !step.pr && step.applies_changes().is_none();
+                let work = within_pauses(timeout, ctx.pauses.clone(), id.clone(), stoppable, work);
                 running.spawn(async move {
                     let _label = label;
-                    (id, peer_name, within(timeout, work).await)
+                    (id, peer_name, work.await)
                 });
             }
         }
         let waiting = states
             .values()
             .any(|state| matches!(state, StepState::WaitingForPeer { .. }));
-        if running.is_empty() && !waiting {
+        // A paused plan, or one with a held step, goes on until its owner resumes it.
+        let held = ctx.pauses.any()
+            && states
+                .values()
+                .any(|state| matches!(state, StepState::Waiting));
+        if running.is_empty() && !waiting && !held {
             break;
         }
         // A squad step held back on its member's machine for long moves, if another can run it.
@@ -7286,7 +7573,16 @@ pub(crate) async fn run_plan_reporting(
             }
         }
         let machine_waiting = machine_waits.values().any(MachineWait::waiting);
-        merges.start_ready(agent, ctx, plan, &states);
+        for id in merges.start_ready(agent, ctx, plan, &states) {
+            if let Some(StepState::Running {
+                progress: Some(progress),
+                ..
+            }) = states.get_mut(&id)
+            {
+                merges.show_note(&id, progress);
+                on_update(&id, &states[&id], None);
+            }
+        }
         if !ctx.resume.pulls.is_empty() {
             approvals.send_replace(merges::all_approved(plan, &states));
         }
@@ -7294,7 +7590,10 @@ pub(crate) async fn run_plan_reporting(
             biased;
             _ = ctx.cancellation.cancelled() => break,
             () = interruption.wait() => break,
+            Ok(()) = pause_changes.changed() => {}
             () = tokio::time::sleep(Duration::from_secs(1)), if waiting || machine_waiting => {}
+            // Queued pull requests watch for their turn.
+            () = tokio::time::sleep(merge_queue::POLL), if merges.queued() => {}
             joined = running.join_next(), if !running.is_empty() => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
@@ -7302,6 +7601,13 @@ pub(crate) async fn run_plan_reporting(
                 machine_waits.remove(&id);
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 merges.stop(&id);
+                // Stopped by its owner: it starts again, alone, once resumed (#1035).
+                if result.as_ref().is_err_and(|e| e.is::<StepStopped>()) {
+                    ctx.retro.moved(&id);
+                    on_update(&id, &StepState::Waiting, None);
+                    states.insert(id, StepState::Waiting);
+                    continue;
+                }
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
                 let blocked = result.as_ref().ok()
                     .filter(|delivered| delivered.refused && !step.approve)
@@ -7441,7 +7747,7 @@ pub(crate) async fn run_plan_reporting(
             }
             attempt = merges.jobs.join_next(), if !merges.jobs.is_empty() => {
                 if let Some(Ok(attempt)) = attempt
-                    && let Some(id) = merges.complete(ctx, &mut states, attempt)
+                    && let Some(id) = merges.complete(agent, ctx, &mut states, attempt)
                 {
                     on_update(&id, &states[&id], None);
                 }
@@ -7468,6 +7774,7 @@ pub(crate) async fn run_plan_reporting(
                             progress.text.push_str(note);
                         }
                     }
+                    merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);
                     let state = StepState::Running {
                         peer: peer.clone(),

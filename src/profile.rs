@@ -340,6 +340,24 @@ impl PlanMerge {
     }
 }
 
+/// How the boss's automatic merges take turns in a repository (`proofkin plans merge-queue`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanMergeQueue {
+    /// One ready pull request at a time per repository, in the order they became ready,
+    /// each merged only once its passing CI ran on a commit containing the current base.
+    #[default]
+    Strict,
+    /// Each ready pull request merges as soon as its CI passed, as before the queue.
+    Off,
+}
+
+impl PlanMergeQueue {
+    fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
+}
+
 /// Where a plan step runs the checks its folder's pull request CI also runs (the folder's
 /// `ci_checks`), when the step's work goes to a pull request step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -442,6 +460,9 @@ pub struct ProfileConfig {
     /// Who merges ready pull requests from this profile's own plan runs.
     #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
     pub plan_merge: PlanMerge,
+    /// Whether automatic merges wait their turn in each repository's merge queue.
+    #[serde(default, skip_serializing_if = "PlanMergeQueue::is_strict")]
+    pub plan_merge_queue: PlanMergeQueue,
     /// Where this profile's plan steps run the checks their folder's pull request CI also
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
@@ -881,6 +902,20 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.plan_merge = mode;
         profile.write_config()
+    }
+
+    /// Whether automatic merges take turns in a merge queue (see [`PlanMergeQueue`]).
+    pub fn set_plan_merge_queue(&self, mode: PlanMergeQueue) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_merge_queue = mode;
+        profile.write_config()
+    }
+
+    /// The boss's merge queues across this profile's plan runs (see
+    /// [`crate::plan::merge_queue`]).
+    pub fn merge_queue_path(&self) -> PathBuf {
+        self.dir.join("merge-queue.json")
     }
 
     /// Where this profile's plan steps run the checks their folder's pull request CI also
@@ -1363,6 +1398,11 @@ impl Profile {
     /// Squads this profile groups its peers into (see [`crate::plan`]).
     pub fn squads_path(&self) -> PathBuf {
         self.dir.join("squads.json")
+    }
+
+    /// Playbooks this profile saved (see [`crate::playbooks::Saved`]).
+    pub fn playbooks_path(&self) -> PathBuf {
+        self.dir.join("playbooks.json")
     }
 
     /// The owner's stand-in configuration (see [`crate::standin`]).

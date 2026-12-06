@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-FIX-COMMIT-1088",
+      "area": "pull-requests",
+      "claim": "A pull request step's conflict update whose resolved merge fails the folder's checks (for example a struct literal outside the conflicts that misses a field the base added) keeps the merge commit to the conflicts' resolution and makes a separate fix commit on it, which may change any file; the checks run on the fix and both commits are pushed together, and the round's comment lists the fix commit's files on their own. If the fix still fails, the step waits for a person, and the wait names the files changed outside the conflicts and the failing check.",
+      "tests": [
+        "pull_updates::a_merge_whose_checks_fail_after_resolving_gets_a_fix_commit_pushed_with_it",
+        "pull_updates::a_fix_commit_that_still_fails_its_checks_waits_for_a_person_naming_the_check",
+        "pull_updates::the_wait_after_a_failed_merge_fix_names_files_outside_the_conflicts_and_the_check"
+      ]
+    },
+    {
+      "id": "PR-CLAIMS-MOVE-1088",
+      "area": "pull-requests",
+      "claim": "A conflict in evidence/claims.json where the pull request and its base both only added claims resolves without a model: the base's file is kept, the claims the pull request added move to a new evidence/claims/<issue>-<name>.json, and a claim whose id is already used is renumbered; a conflict where a side changed an existing claim is left to the model.",
+      "tests": [
+        "pull_updates::a_claims_conflict_where_both_sides_only_added_claims_resolves_without_a_model",
+        "lib::pulls::claims::a_claims_conflict_where_a_side_changed_a_claim_is_left_to_the_model"
+      ]
+    }
+  ]
+}

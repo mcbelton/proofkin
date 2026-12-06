@@ -23,6 +23,7 @@ use crate::github::{CloneUpdate, GithubCredentials, Repo, TaskBase};
 use crate::tracker::Api;
 
 pub(crate) mod ci;
+pub(crate) mod claims;
 mod copilot;
 pub(crate) mod maintenance;
 pub mod retry;

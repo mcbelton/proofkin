@@ -13,6 +13,7 @@ folder the worker shares. Use your own names.
 - [A worker that can't build](#a-worker-that-cant-build)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
+- [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [Slow work and overload](#slow-work-and-overload)
 - [Plan check messages](#plan-check-messages)
 - [After a deploy or upgrade](#after-a-deploy-or-upgrade)
@@ -79,7 +80,7 @@ name or number that changes.
 | `waiting for GitHub checks on `abc1234` (Fix CI: `test`)` | The fix was pushed; the boss waits for CI on that commit. | Wait. |
 | `CI needs a person: `test`` | The fix failed, or the rounds are used up. The boss also commented on the pull request. | Fix it yourself, or **Try again** on the card (`POST /api/pr/retry`). |
 | `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
-| `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
+| `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
 | `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
@@ -354,7 +355,8 @@ as `proofkin <proofkin@localhost>`, with these subjects:
 | --- | --- |
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
-| `Merge <base> into <branch>` | A conflict update, or a CI fix or review round on a head behind its base |
+| `Merge <base> into <branch>` | A conflict update, a merge queue update (main moved since the pull request's CI ran), or a CI fix or review round on a head behind its base |
+| `Fix the merge of <base> into <branch>` | A conflict or merge queue update whose merge failed its checks: the fix on top of the merge |
 
 List them:
 
@@ -404,6 +406,30 @@ Also look for semantic conflicts, which merge without a textual conflict but bre
 - a function one side renamed or removed, still called by new code from the other.
 
 CI catches most of these; a review catches the rest.
+
+## Why is my pull request waiting in the merge queue?
+
+With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
+pull requests one at a time per repository, each tested on the latest main (the strict
+merge queue, the default). A pull request's CI tests its head merged with main as main was
+when CI ran; another pull request merging meanwhile can break that combination without a
+conflict. The plan card and `proofkin runs show <id> --profile boss` say where it is:
+
+| The card says | Why it waits | What to do |
+| --- | --- | --- |
+| **2nd in the merge queue for acme/app, after #1082** | The pull requests before it merge first, in the order they became ready | Nothing. Each takes one CI run, plus one more if main moved |
+| **1st in the merge queue for acme/app: main moved since its CI ran, so the boss asked for main to be merged in; it keeps its place** | Its passing CI ran on an older main. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again | Nothing, unless CI fails; the other pull requests wait meanwhile |
+| No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
+| **the boss left the merge to you: main moved since its CI ran, and this step doesn't merge main into its branch (update=off)** | The step may not update its branch | Merge main in yourself, or merge the pull request by hand |
+| **… the folder's agent didn't merge it in within 20 minutes** or **… isn't connected to merge it in** | The folder's agent was busy, offline or on an older version | Check the worker; merge main in or merge the pull request yourself |
+
+The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
+plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,
+its entries are dropped after 5 minutes without being marked seen.
+
+To merge each ready pull request as soon as its own CI passed, as before, turn the queue off
+with **Merge queue** in Settings (GitHub and the tracker) or with
+`proofkin plans merge-queue off --profile boss` (`strict` turns it back on).
 
 ## Slow work and overload
 
@@ -476,6 +502,7 @@ tunnel and allow the tunnel's host name (see the README's
 | `The web UI at <host> needs a GitHub sign-in, and profile 'boss' has no GitHub client ID for it yet. ...` | The host needs a GitHub sign-in, and the profile has no OAuth app for it. | Register a GitHub OAuth app with **Enable Device Flow**, then `proofkin ui github-app <CLIENT_ID> --profile boss`. Or add the host with `--no-github-sign-in` to have it take the link alone. |
 | `At <host>, sign in with GitHub: the agent's link alone doesn't open the web UI here.` | The link's token doesn't open a host that needs a GitHub sign-in. | Sign in with GitHub on the page, as an allowed account (`proofkin ui github-users list --profile boss`). |
 | The page stays on **Connecting…**, with **Connected peers** empty and **Plans** on **Loading…** | The page opens once its live stream's headers arrive, and a proxy that holds a response's headers until its first body chunk (a Dev Tunnel's relay does) held them until the first event: up to 15 seconds, or longer when nothing happens. | Upgrade the agent. Every live stream now sends a first message as soon as it opens (the comment `: open` and `retry: 3000`), so the proxy passes the headers on and the page opens at once. |
+| The status pill says **Live updates delayed: refreshing every 10 s** | The live stream hasn't opened within 5 seconds, or sent nothing, not even its keepalive, for 30 seconds. The page reads the state every 10 seconds while the tab is shown and tries a new stream every 30 seconds. Through a Dev Tunnel that keeps saying so, the tunnel's port is likely wedged: its relay stops passing that port's streams on ([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)), and restarting the host or re-creating the port doesn't help. In the tab's developer tools (**Network**), `GET /api/state` answers but `GET /api/events` stays pending with no response headers. | Make a new tunnel (or a new port), then `proofkin ui hosts add <NEW_HOST> --profile boss` and `proofkin ui hosts remove <OLD_HOST> --profile boss`, and open the new address. Each open tab uses about 5 to 7 KB/s of the tunnel's monthly allowance (5 GB a month per user), so close tabs you don't use; the agent ends each live stream after 10 minutes (`PROOFKIN_UI_STREAM_SECS`) and an open page reopens it, so a closed tab's stream stops within that time. |
 | Through a Dev Tunnel the page says **Connecting…** and never asks for the GitHub sign-in (older versions) | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looked like one on the agent's computer and waited for the link. | On the agent's computer: `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. |
 | `403` page or `{"error": "This tunnel forwards the page as localhost. Run: devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged, then reload."}`, and the feed's `The web UI refused a tab forwarded for <host>: ...` | The same rewrite: a request with a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) whose `Host` isn't the host it was forwarded for. A proxy that names no forwarded host, or several that disagree, is refused the same way. | Run the `devtunnel port update` command the message gives, then reload. New tunnels: create the port with `--protocol http --host-header unchanged --origin-header unchanged` (see the README's steps). |
 

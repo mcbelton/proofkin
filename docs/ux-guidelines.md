@@ -43,6 +43,17 @@ its definition of done.
   **Reset layout** returns to the default. Details that a list repeats for every row (a
   peer card's machine, hints and buttons) go behind a disclosure button (**Details**) that
   keeps its focus as the list redraws.
+- Configuration lives on the **Settings** page (ui/settings.js, `#settings`), not on the
+  main page: the main page is for the peers, the feed, the composer and the tasks. Where
+  the main page needs a setting it links to its section (`<a href="#settings/github">Set
+  up GitHub</a>`), never to a copy of the control. A new setting goes in its section's
+  `.settings-section` in ui/index.html as a box with `data-setting="<id>"`, an `h3` that
+  names it and a `.setting-about` slot, plus an entry in `SETTINGS` (ui/settings.js) with
+  its section, name, what it does in one plain sentence, words a search should find it by
+  and how to read its current value. The page fills in what it does and its value, and
+  search, deep links and the tests (tests/settings.test.cjs) then cover it. A new section
+  needs an entry in `SETTINGS_SECTIONS`, a link in `#settings-nav` and a focusable `h2`
+  (`tabindex="-1"`) that opening it focuses.
 - The composer never hides its text box or its main button: long helper content
   (the plan explainer) is collapsed by default, remembers whether its owner opened
   it, and the composer scrolls inside itself rather than overflowing. Open, the plan
@@ -53,6 +64,12 @@ its definition of done.
   the job beside it, instead of a cramped text box.
 - Dialogs are at most `100vw - 32px` wide and `100vh - 64px` tall; their body
   scrolls (`overscroll-behavior: contain`), their actions stay visible.
+- Long values (host names, paths, ids) wrap anywhere (`overflow-wrap: anywhere`) so
+  they never widen a pane. Buttons never break inside a word: `.btn` sets
+  `overflow-wrap: normal`, so a label wraps between words at most. In a row that pairs
+  wrapping text with an action (allowed web UI hosts, a shared folder's Task limit and
+  Team plan), the action doesn't shrink (`flex: none`), the text takes the rest, and the
+  row wraps (`flex-wrap: wrap`) to put the action under the text in a narrow pane.
 
 ## Design tokens
 

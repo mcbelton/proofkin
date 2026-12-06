@@ -16,8 +16,10 @@ use proofkin::audit::AuditLog;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
-use proofkin::plan::{Journal, Plan, RunContext, SentStep, SquadStore, StepState, run_plan_with};
-use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge};
+use proofkin::plan::{
+    Journal, Plan, RunContext, SentStep, SquadStore, StepState, merge_queue, run_plan_with,
+};
+use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress, Waiting};
 use proofkin::pulls::{
     Asked, ChecksWait, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
@@ -47,6 +49,7 @@ const ENDING_CHECKS_WAIT: ChecksWait = ChecksWait {
     up_to: Duration::from_secs(10),
 };
 const REDACTED_SAMPLE: &str = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
+const EVIDENCE_TEST: &str = "agents::a_live_stream_ends_where_it_used_to";
 
 const STOP_REASON: &str = "the fake model stopped";
 const STOP_NOTE: &str = "Found the formatting problem";
@@ -125,11 +128,21 @@ impl Executor for Reviewer {
                 .skip_while(|line| *line != "Log (last 200 lines):")
                 .skip(1)
                 .collect();
-            assert_eq!(log.len(), 200);
-            assert_eq!(log[0], "CI log line 6");
-            assert!(log[199].starts_with("CI log line 205"));
-            assert!(log[199].contains("[REDACTED:github-token]"));
-            assert!(log[199].contains("not a new task"));
+            if log
+                .first()
+                .is_some_and(|line| line.starts_with("The job's log wasn't available"))
+            {
+                // The evidence report's failed tests stand in for the log.
+                let line = format!("  TEST FAILED            {EVIDENCE_TEST}");
+                assert!(log.contains(&line.as_str()), "{log:?}");
+                assert!(log.contains(&"    assertion failed: old end of stream"));
+            } else {
+                assert_eq!(log.len(), 200);
+                assert_eq!(log[0], "CI log line 6");
+                assert!(log[199].starts_with("CI log line 205"));
+                assert!(log[199].contains("[REDACTED:github-token]"));
+                assert!(log[199].contains("not a new task"));
+            }
             assert_eq!(
                 git(&ctx.workspace, &["rev-parse", "--abbrev-ref", "HEAD"]),
                 "HEAD"
@@ -1116,7 +1129,9 @@ exec node '{}' "$@"
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", test, "--nocapture"])
-        .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())]);
+        .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+        // Tries for a failed job's log wait 50 ms apart here, not 150 s.
+        .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -1145,6 +1160,24 @@ impl MergePlan {
         };
         wait_for(text, || said() || self.task.is_finished()).await;
         assert!(said(), "the PR step ended without saying {text}");
+    }
+
+    /// Waits for the step's card to show `place` as its place in the merge queue.
+    async fn queue_says(&self, place: &str) {
+        let said = || {
+            self.updates
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.merge_queue.as_deref() == Some(place))
+        };
+        wait_for(place, || said() || self.task.is_finished()).await;
+        assert!(said(), "the PR step ended without its card showing {place}");
+    }
+
+    /// The place in the merge queue the step's card shows now.
+    fn queue_shown(&self) -> Option<String> {
+        self.updates.lock().unwrap().last()?.merge_queue.clone()
     }
 
     async fn finish(self) -> StepState {
@@ -1189,6 +1222,34 @@ impl Fixture {
             ..RunContext::default()
         };
         (profile, self.run_merge_plan(&lines, ctx))
+    }
+
+    /// The boss's profile, signed in to GitHub, with automatic merges and merge queue `queue`.
+    fn queue_profile(&mut self, queue: PlanMergeQueue) -> Profile {
+        let mut profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "boss".into(),
+            host: "github.com".into(),
+        });
+        profile.config.plan_merge = PlanMerge::Auto;
+        profile.config.plan_merge_queue = queue;
+        profile.save().unwrap();
+        self.state["mergeStateStatus"] = json!("CLEAN");
+        self.save();
+        profile
+    }
+
+    /// Runs a plan whose step `ship` opens the pull request, with `options` and without
+    /// review comments, for `profile`'s boss to merge.
+    fn queue_plan(&self, profile: &Profile, options: &str) -> MergePlan {
+        let ship = format!("ship after impl pr @worker:app comments=off {options}");
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            merge_checks: self.merge_checks,
+            ..RunContext::default()
+        };
+        self.run_merge_plan(&["track: off", "impl @worker:app Signed work", &ship], ctx)
     }
 
     fn run_merge_plan(&self, lines: &[&str], mut ctx: RunContext) -> MergePlan {
@@ -2269,6 +2330,231 @@ fn a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge() {
                 f.calls("MergeAttempt"),
                 [json!({"head": f.signed}), json!({"head": updated})]
             );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The run of another plan whose pull requests wait in the profile's merge queue.
+const OTHER_RUN: &str = "other-boss-run";
+
+/// Queues another plan's pull request `number` of acme/app, as its step `step` became ready.
+fn queue_other(profile: &Profile, number: u64, step: &str) {
+    let url = format!("https://github.com/acme/app/pull/{number}");
+    let entry = merge_queue::Entry::new("github.com", "acme/app", number, &url, OTHER_RUN, step);
+    merge_queue::join(&profile.merge_queue_path(), entry).unwrap();
+}
+
+/// The other plan's steps' pull requests leave the queue, as when they merged.
+fn unqueue_others(profile: &Profile, steps: &[&str]) {
+    merge_queue::leave(&profile.merge_queue_path(), OTHER_RUN, steps).unwrap();
+}
+
+/// The pull requests in the profile's merge queue, in order.
+fn queued(profile: &Profile) -> Vec<u64> {
+    merge_queue::read(&profile.merge_queue_path())
+        .iter()
+        .map(|entry| entry.number)
+        .collect()
+}
+
+#[test]
+fn ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready() {
+    with_fake_gh(
+        "ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            // #5 became ready first, and #9 after this step's #7.
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            assert_eq!(queued(&profile), [5, 7, 9]);
+            f.wait_polls(3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "#5 merges first");
+            assert!(f.calls("BossPullRequestState").is_empty());
+            // #5 merged: #7's turn, while #9 waits.
+            unqueue_others(&profile, &["first"]);
+            run.queue_says("1st in the merge queue for acme/app").await;
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(
+                f.calls("BossCompare"),
+                [json!({"head": f.signed, "behind": 0})]
+            );
+            assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place() {
+    with_fake_gh(
+        "a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            // CI passed on the signed head; on any other head it runs until the test says.
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            // Main moved since, without a conflict.
+            let main = f.advance_main("from-main.txt", "New work on main");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            unqueue_others(&profile, &["first"]);
+            run.queue_says(
+                "1st in the merge queue for acme/app: main moved since its CI ran, so the boss \
+                 asked for main to be merged in; it keeps its place",
+            )
+            .await;
+            assert_eq!(
+                f.calls("BossCompare"),
+                [json!({"head": f.signed, "behind": 1})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            // The step's agent merges main in and pushes; CI runs again on the merge.
+            wait_for("the merge of main", || f.head() != f.signed).await;
+            let head = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                format!("{} {main}", f.signed)
+            );
+            boss_checks_again(&f, 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss waits for CI on the merge"
+            );
+            assert_eq!(queued(&profile), [7, 9], "it kept its place");
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            assert_eq!(
+                f.calls("BossCompare").last(),
+                Some(&json!({"head": head, "behind": 0}))
+            );
+            assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_whose_ci_fails_leaves_the_merge_queue_and_joins_again_at_the_end() {
+    with_fake_gh(
+        "a_pull_request_whose_ci_fails_leaves_the_merge_queue_and_joins_again_at_the_end",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            // CI fails on its head: it leaves for a CI-fix round, and #9 moves up.
+            f.fail_ci_here();
+            wait_for("the pull request to leave the queue", || {
+                queued(&profile) == [5, 9]
+            })
+            .await;
+            wait_for("the CI fix's push", || f.head() != f.signed).await;
+            let fixed = f.head();
+            assert_eq!(run.queue_shown(), None);
+            // Ready again once CI passes on the fix: at the end of the queue.
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            run.queue_says("3rd in the merge queue for acme/app, after #9")
+                .await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            unqueue_others(&profile, &["first", "third"]);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": fixed})]);
+            assert!(queued(&profile).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_waiting_for_a_person_leaves_the_merge_queue_so_the_others_go_on() {
+    with_fake_gh(
+        "a_pull_request_waiting_for_a_person_leaves_the_merge_queue_so_the_others_go_on",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            // GitHub wants the branch brought up to date, which this step leaves to a person.
+            f.state["mergeStateStatus"] = json!("BEHIND");
+            f.save();
+            run.says("the branch to be brought up to date").await;
+            wait_for("the pull request to leave the queue", || {
+                queued(&profile) == [5, 9]
+            })
+            .await;
+            let entries = merge_queue::read(&profile.merge_queue_path());
+            assert_eq!(
+                merge_queue::place(&entries, OTHER_RUN, "third").as_deref(),
+                Some("2nd in the merge queue for acme/app, after #5")
+            );
+            assert_eq!(run.queue_shown(), None);
+            // Ready again: at the end of the queue.
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            run.queue_says("3rd in the merge queue for acme/app, after #9")
+                .await;
+            unqueue_others(&profile, &["first", "third"]);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn with_the_merge_queue_off_the_boss_merges_a_ready_pull_request_once_its_ci_passed() {
+    with_fake_gh(
+        "with_the_merge_queue_off_the_boss_merges_a_ready_pull_request_once_its_ci_passed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            // Main moved since its CI ran, and another pull request is queued: neither holds
+            // it back.
+            f.advance_main("from-main.txt", "New work on main");
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(f.calls("BossCompare").is_empty());
+            assert!(
+                updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.merge_queue.is_none())
+            );
+            assert_eq!(queued(&profile), [5]);
             f.shutdown().await;
         },
     );
@@ -3355,6 +3641,131 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             assert_eq!(f.calls("FailedJobLog").len(), 1);
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
             f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Runs a CI fix whose failed job's log GitHub gives as `state` says, and checks the fix's
+/// comment and progress say they used `source`.
+async fn ci_fix_reading(gh: &Path, state: Value, source: &str) -> Fixture {
+    let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+    f.fail_ci_here();
+    let log = f.state["jobLog"].clone();
+    for (key, value) in state.as_object().unwrap() {
+        // "LOG" in a list of answers stands for the failed job's full log.
+        let value = match value.as_array() {
+            Some(list) => Value::Array(
+                list.iter()
+                    .map(|v| if *v == "LOG" { log.clone() } else { v.clone() })
+                    .collect(),
+            ),
+            None => value.clone(),
+        };
+        f.state[key] = value;
+    }
+    f.save();
+    let run = f.start();
+    wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+    let comments = f.ci_comments();
+    assert!(
+        comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+        "{comments:?}"
+    );
+    let mut said = source.to_owned();
+    said[..1].make_ascii_uppercase();
+    assert!(comments[0].contains(&format!("{said}. ")), "{comments:?}");
+    let progress = f.finish(run, true).await;
+    let note = format!(": CI fix 1 of 2: {source} for failed check `{JOB}` (");
+    assert!(
+        progress.iter().any(|p| p.text.contains(&note)),
+        "{note}: {progress:?}"
+    );
+    f
+}
+
+#[test]
+fn a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes() {
+    with_fake_gh(
+        "a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes",
+        async |gh| {
+            let state = json!({
+                "runStatuses": ["in_progress", "completed", "completed"],
+                "jobLogs": [null, "LOG"],
+            });
+            let source = "read the failed job's log on the 3rd try";
+            let f = ci_fix_reading(gh, state, source).await;
+            // Not asked while the run was in progress; refused once, then read.
+            assert_eq!(f.calls("RunStatus").len(), 3);
+            assert_eq!(f.calls("FailedJobLog").len(), 2);
+            assert!(f.calls("EvidenceReport").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_tries_an_empty_failed_job_log_again() {
+    with_fake_gh("a_ci_fix_tries_an_empty_failed_job_log_again", async |gh| {
+        let state = json!({ "jobLogs": ["", "LOG"] });
+        let source = "read the failed job's log on the 2nd try";
+        let f = ci_fix_reading(gh, state, source).await;
+        assert_eq!(f.calls("FailedJobLog").len(), 2);
+        assert!(f.calls("EvidenceReport").is_empty());
+        f.shutdown().await;
+    });
+}
+
+#[test]
+fn a_ci_fix_uses_the_evidence_reports_failed_tests_after_the_last_try_for_the_log() {
+    with_fake_gh(
+        "a_ci_fix_uses_the_evidence_reports_failed_tests_after_the_last_try_for_the_log",
+        async |gh| {
+            let state = json!({
+                "jobLogs": [],
+                "evidenceReport": { "failed_tests": [{
+                    "id": EVIDENCE_TEST,
+                    "output": ["assertion failed: old end of stream"],
+                }] },
+            });
+            let source = "used the evidence report: the job's log wasn't available";
+            let f = ci_fix_reading(gh, state, source).await;
+            assert_eq!(f.calls("FailedJobLog").len(), 5);
+            assert_eq!(f.calls("EvidenceReport").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_needs_a_person_only_after_the_log_and_evidence_report_are_unavailable() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_only_after_the_log_and_evidence_report_are_unavailable",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            f.state["jobLogs"] = json!([]);
+            f.save();
+            let run = f.start();
+            wait_for("the CI round", || f.ci_comments().len() == 1).await;
+            f.wait_polls(3).await;
+            let progress = f.finish(run, false).await;
+            assert_eq!(f.calls("FailedJobLog").len(), 5);
+            assert_eq!(f.calls("EvidenceReport").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            let why = "GitHub didn't provide the failed job's log in 5 tries over 10 minutes, \
+                       and the run's evidence report named no failed tests";
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("CI needs a person: `{JOB}`. {why}")),
+                "{comments:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.last_round.as_deref().is_some_and(|r| r.contains(why))),
+                "{progress:?}"
+            );
             f.shutdown().await;
         },
     );
