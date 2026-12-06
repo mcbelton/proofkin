@@ -9868,6 +9868,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "develop-sdlc",
             "review-docs",
             "improve-docs",
+            "readiness",
         ]
     );
     let discover = &books["playbooks"][1]["outline"];

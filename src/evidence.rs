@@ -643,6 +643,12 @@ pub(crate) async fn run_built_in_reporting(
             notes: Vec::new(),
         });
     let passed = report.passed();
+    // ready:gaps lists every gap for the tracker to file, so its evidence keeps more.
+    let keep = if name == crate::ready::GAPS {
+        crate::ready::GAPS_OUTPUT
+    } else {
+        OUTPUT_TAIL
+    };
     CheckResult {
         name: name.to_owned(),
         command: format!("built-in {name}"),
@@ -650,7 +656,7 @@ pub(crate) async fn run_built_in_reporting(
         passed,
         fails_without_change: false,
         millis: started.elapsed().as_millis() as u64,
-        output: tail(&crate::redact::redact(&report.text()).0, OUTPUT_TAIL),
+        output: tail(&crate::redact::redact(&report.text()).0, keep),
     }
 }
 
