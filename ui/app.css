@@ -679,7 +679,7 @@ textarea { resize: vertical; }
 .limit-proposals { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .limit-proposal { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
 /* A peer's folders whose Rust toolchain will fail their checks, then where the fix is. */
-.peer-toolchain { display: flex; flex-direction: column; gap: 2px; }
+.peer-toolchain, .peer-github { display: flex; flex-direction: column; gap: 2px; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .peer .sub { margin-top: 3px; }
 .peer-desc { display: block; }

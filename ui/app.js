@@ -1138,6 +1138,7 @@ function renderPeers() {
           p.role ? peerDescription(p) : null,
           machineLine(p),
           peerToolchainWarnings(p),
+          peerGithubWarnings(p),
           p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
             ? "Upgrading when idle" : "Installing upgrade" }) : null,
           p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
@@ -1490,6 +1491,19 @@ function peerToolchainWarnings(p) {
       warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
     el("span", { class: "muted small",
       text: "Steps that check work there go to another member when one can pass. On its machine, proofkin doctor --profile <its profile> names the fix." }));
+}
+
+/** A warning chip for each of a peer's folders whose GitHub repository refuses its account,
+ * as its agent last asked GitHub: SAML single sign-on, an IP allow list or conditional access,
+ * the enterprise boundary or no write access, each saying what to do. Null when there is none. */
+function peerGithubWarnings(p) {
+  const warnings = p.github_warnings ?? [];
+  if (!warnings.length) return null;
+  return el("span", { class: "peer-github" },
+    el("span", { class: "machine-warnings" },
+      warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
+    el("span", { class: "muted small",
+      text: "Its pushes and pull requests there fail until this is fixed. On its machine, proofkin doctor --profile <its profile> checks again." }));
 }
 
 /** The peer whose machine limits the dialog edits, and the button that opened it. */

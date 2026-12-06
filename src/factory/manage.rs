@@ -853,6 +853,7 @@ pub(crate) async fn peer_agent(
     })?;
     let mut config = AgentConfig::new(profile.name.clone(), profile.identity()?);
     config.network = network;
+    config.services = profile.network_services();
     if network == Network::Local {
         config.bind = Some("0.0.0.0:0".parse()?);
     }

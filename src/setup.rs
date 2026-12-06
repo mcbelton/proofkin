@@ -108,12 +108,58 @@ fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 fn report(ok: bool, what: &str, detail: impl AsRef<str>) -> bool {
-    println!(
-        "  {} {what:<22} {}",
-        if ok { "OK  " } else { "MISS" },
-        detail.as_ref()
-    );
+    println!("{}", report_line(ok, what, detail.as_ref()));
     ok
+}
+
+fn report_line(ok: bool, what: &str, detail: &str) -> String {
+    format!("  {} {what:<22} {detail}", if ok { "OK  " } else { "MISS" })
+}
+
+/// Doctor's lines for GitHub's answers about each of `repos` with `user`'s account: its
+/// access, and a refusal for SAML single sign-on (with the authorization link), an IP allow
+/// list or conditional access, or the enterprise boundary, each saying what to do (#1205).
+/// Returns them with whether all were fine.
+async fn github_policy_lines(
+    repos: &[crate::github::Repo],
+    user: &str,
+    probe: &dyn crate::github_policy::RepoProbe,
+) -> (bool, Vec<String>) {
+    let mut ready = true;
+    let mut lines = Vec::new();
+    for repo in repos {
+        let check = crate::github_policy::check_repo(probe, user, repo).await;
+        ready &= check.ok;
+        let what = match &check.policy {
+            Some(policy) => format!("github {} ({policy})", repo.name),
+            None => format!("github {}", repo.name),
+        };
+        lines.push(report_line(check.ok, &what, &check.said));
+    }
+    (ready, lines)
+}
+
+/// Prints the GitHub checks of `profile`'s linked repositories; returns whether all passed.
+async fn github_policy_ready(profile: &Profile) -> Result<bool> {
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?.repos;
+    if repos.is_empty() {
+        println!(
+            "  github  {:<14} no linked repository to check",
+            profile.name
+        );
+        return Ok(true);
+    }
+    let creds = match profile.github() {
+        Ok(creds) => creds,
+        Err(error) => return Ok(report(false, "github account", format!("{error:#}"))),
+    };
+    let user = creds.user.clone();
+    let probe = crate::github_policy::GhProbe(creds);
+    let (ready, lines) = github_policy_lines(&repos, &user, &probe).await;
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(ready)
 }
 
 /// Reports whether the built-in Azure Data Explorer MCP server can start here: Node.js 18+
@@ -914,7 +960,8 @@ fn e2e_ready(profile: Option<&Profile>) -> bool {
 }
 
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
-/// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo.
+/// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
+/// uses its self-hosted relays and lookup, and asks GitHub about its linked repositories.
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -978,23 +1025,45 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         },
     );
 
+    let services = profile
+        .as_ref()
+        .map(Profile::network_services)
+        .unwrap_or_default();
+    report(true, "network services", services.describe());
     let mut config = AgentConfig::new("doctor", iroh::SecretKey::generate());
     config.bind = None;
+    config.services = services.clone();
     let relay = match Agent::bind(config).await {
-        Ok((agent, _events)) => {
+        Ok((agent, _events)) if services.has_relays() => {
             let online = agent.online(Duration::from_secs(15)).await;
             let relay = agent.addr().relay_urls().next().map(|u| u.to_string());
             agent.shutdown().await;
-            relay.filter(|_| online)
+            Some(relay.filter(|_| online))
         }
-        Err(_) => None,
+        Ok((agent, _events)) => {
+            agent.shutdown().await;
+            None
+        }
+        Err(_) => Some(None),
+    };
+    let allow = if services.is_empty() {
+        "*.iroh.link".to_owned()
+    } else {
+        services.relays.join(", ")
     };
     ready &= match relay {
-        Some(url) => report(true, "internet relay", format!("reachable ({url})")),
-        None => report(
+        Some(Some(url)) => report(true, "internet relay", format!("reachable ({url})")),
+        Some(None) => report(
             false,
             "internet relay",
-            "not reachable: allow outbound HTTPS to *.iroh.link (and UDP), or use --network local",
+            format!(
+                "not reachable: allow outbound HTTPS to {allow} (and UDP), or use --network local"
+            ),
+        ),
+        None => report(
+            true,
+            "internet relay",
+            "none: the profile's network names no relay, so peers connect directly",
         ),
     };
 
@@ -1026,6 +1095,11 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             profile.name
         );
         ready &= rust_toolchains_ready(profile, &SystemRust)?;
+        println!(
+            "  GitHub's answers about profile {}'s linked repositories:",
+            profile.name
+        );
+        ready &= github_policy_ready(profile).await?;
     }
     println!(
         "{}",
@@ -1042,6 +1116,76 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// #1205: `proofkin doctor --profile` says, for each linked repository, GitHub's SAML
+    /// single sign-on refusal with the link that authorizes the token, its IP allow list
+    /// refusal, and the enterprise boundary, in words with what to do; and marks them MISS.
+    #[tokio::test]
+    async fn doctor_says_sso_ip_allow_list_and_enterprise_boundary_refusals_of_linked_repositories()
+    {
+        use crate::github_policy::tests::{
+            FakeGithub, IP_MESSAGE, SSO_HEADER, SSO_MESSAGE, allowed, refused, repo,
+        };
+        let github = FakeGithub(
+            [
+                ("acme/app", allowed("internal", true)),
+                (
+                    "acme/sso",
+                    refused("403 Forbidden", SSO_HEADER, SSO_MESSAGE),
+                ),
+                ("acme/ip", refused("403 Forbidden", "", IP_MESSAGE)),
+                ("oss/lib", allowed("public", false)),
+            ]
+            .into_iter()
+            .map(|(slug, answer)| (slug.to_owned(), answer))
+            .collect(),
+        );
+        let repos = ["acme/app", "acme/sso", "acme/ip", "oss/lib"].map(repo);
+
+        let (ready, lines) = github_policy_lines(&repos, "mona_acme", &github).await;
+        assert!(!ready);
+        assert_eq!(
+            lines[0],
+            "  OK   github app             mona_acme can push to acme/app; no single sign-on, IP \
+             allow list or enterprise refusal"
+        );
+        assert!(
+            lines[1].starts_with(
+                "  MISS github sso (SAML single sign-on) GitHub refused: the organization \
+                 requires SAML single sign-on"
+            ),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[1].ends_with(
+                "Open https://github.com/orgs/acme/sso?authorization_request=A1B2C3 signed in \
+                 as the account, authorize the token, then try again"
+            ),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with(
+                "  MISS github ip (IP allow list) GitHub refused: the acme organization has an \
+                 IP allow list, and this machine's address (203.0.113.9) isn't on it. Run the \
+                 agent on a network it allows"
+            ),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].starts_with(
+                "  MISS github lib (enterprise boundary) GitHub refused: the account is an \
+                 Enterprise Managed User, which can't contribute to repositories outside its \
+                 enterprise. Link a repository inside the enterprise"
+            ),
+            "{}",
+            lines[3]
+        );
+
+        let (ready, _) = github_policy_lines(&repos[..1], "mona_acme", &github).await;
+        assert!(ready);
+    }
     #[test]
     fn doctor_says_how_to_get_node_and_playwrights_browsers_for_e2e_checks() {
         let home = tempfile::tempdir().unwrap();

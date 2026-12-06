@@ -70,6 +70,101 @@ fn commit(dir: &Path, file: &str, text: &str, message: &str) {
     );
 }
 
+/// #1205: a push GitHub refuses for an organization's SAML single sign-on, its IP allow list
+/// or the enterprise boundary of an Enterprise Managed User fails at once (no retries) with
+/// the refusal in words and what to do, including SSO's authorization link, instead of git's
+/// raw `remote:` lines. A bare repository's pre-receive hook answers as GitHub does.
+#[tokio::test]
+async fn a_push_refused_for_sso_ip_allow_list_or_enterprise_boundary_says_what_to_do() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin.git");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "--initial-branch=main"]);
+    let hook = origin.join("hooks").join("pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\ncat refusal.txt >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let clone = tmp.path().join("app");
+    Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&origin)
+        .arg(&clone)
+        .status()
+        .unwrap();
+    git(&clone, &["config", "core.autocrlf", "false"]);
+    git(&clone, &["checkout", "-q", "-b", "p2p/boss/1-1"]);
+    commit(&clone, "feature.txt", "new\n", "proofkin: task 1 from boss");
+    let repo = proofkin::github::Repo {
+        name: "app".into(),
+        slug: "acme/app".into(),
+        host: "github.com".into(),
+        path: clone.clone(),
+        branch: "main".into(),
+    };
+    let creds = GithubCredentials {
+        user: "mona_acme".into(),
+        host: "github.com".into(),
+        token: "t0k3n".into(),
+    };
+    let push = |said: &'static str| {
+        let (origin, creds, repo) = (&origin, &creds, &repo);
+        async move {
+            std::fs::write(origin.join("refusal.txt"), said).unwrap();
+            let started = std::time::Instant::now();
+            let error = creds.push(repo, "p2p/boss/1-1").await.unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "a policy refusal isn't retried"
+            );
+            let error = format!("{error:#}");
+            assert!(!error.contains("remote:"), "GitHub's raw answer: {error}");
+            assert!(!error.contains("pre-receive"), "git's raw answer: {error}");
+            error
+        }
+    };
+
+    let sso = push(
+        "The `acme' organization has enabled or enforced SAML SSO. To access\n\
+         this repository, visit https://github.com/orgs/acme/sso?authorization_request=A1B2C3\n\
+         and try your request again.\n",
+    )
+    .await;
+    assert_eq!(
+        sso,
+        "git push failed: GitHub refused: the acme organization requires SAML single sign-on, \
+         and this account's token isn't authorized for it. Open \
+         https://github.com/orgs/acme/sso?authorization_request=A1B2C3 signed in as the \
+         account, authorize the token, then try again"
+    );
+
+    let ip = push(
+        "Although you appear to have the correct authorization credentials,\n\
+         the `acme` organization has an IP allow list enabled,\n\
+         and 203.0.113.9 is not permitted to access this resource.\n",
+    )
+    .await;
+    assert_eq!(
+        ip,
+        "git push failed: GitHub refused: the acme organization has an IP allow list, and this \
+         machine's address (203.0.113.9) isn't on it. Run the agent on a network it allows \
+         (e.g. over the VPN), or ask an owner to add the address"
+    );
+
+    let boundary =
+        push("Enterprise Managed Users cannot push to repositories outside of their enterprise.\n")
+            .await;
+    assert_eq!(
+        boundary,
+        "git push failed: GitHub refused: the account is an Enterprise Managed User, which \
+         can't contribute to repositories outside its enterprise. Link a repository inside the \
+         enterprise, or sign the profile in with an account that may contribute there \
+         (proofkin github login)"
+    );
+}
+
 #[tokio::test]
 async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
     let tmp = tempfile::tempdir().unwrap();

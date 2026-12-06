@@ -497,13 +497,18 @@ impl Reply {
             .cloned()
             .and_then(|e| serde_json::from_value(e).ok())
             .unwrap_or_default();
+        // An enterprise policy's refusal (SAML single sign-on, an IP allow list, the
+        // enterprise boundary) says what to do instead of GitHub's words (#1205).
+        for error in &mut errors {
+            error.message = crate::github_policy::in_words(&error.message);
+        }
         // An HTTP error (bad credentials, rate limit) has a message instead.
         if errors.is_empty()
             && v.get("data").is_none()
             && let Some(message) = v.get("message").and_then(Value::as_str)
         {
             errors.push(GqlError {
-                message: message.to_owned(),
+                message: crate::github_policy::in_words(message),
                 ..GqlError::default()
             });
         }
@@ -589,7 +594,7 @@ impl GhApi {
         if !out.status.success() {
             bail!(
                 "the GitHub CLI failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
             );
         }
         Ok(())
@@ -618,9 +623,14 @@ impl GhApi {
         let answer: Option<Value> = serde_json::from_slice(&out.stdout).ok();
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let message = answer
-                .as_ref()
-                .and_then(|a| a["message"].as_str())
+            let message = answer.as_ref().and_then(|a| a["message"].as_str());
+            if let Some(refusal) = crate::github_policy::Refusal::of(&format!(
+                "{}\n{stderr}",
+                message.unwrap_or_default()
+            )) {
+                bail!("{method} {endpoint}: {refusal}");
+            }
+            let message = message
                 .map(|m| format!("{m} ({})", stderr.trim().trim_start_matches("gh: ")))
                 .unwrap_or_else(|| format!("the GitHub CLI failed: {}", stderr.trim()));
             bail!("{method} {endpoint}: {message}");
@@ -676,7 +686,7 @@ impl GhApi {
         let reply: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
             anyhow!(
                 "the GitHub CLI failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
             )
         })?;
         Ok(Reply::from_value(reply))

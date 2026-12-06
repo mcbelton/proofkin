@@ -15068,6 +15068,26 @@ fn a_peer_whose_rust_will_fail_a_folders_checks_shows_a_warning_chip() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// #1205: a connected peer whose folder's repository GitHub refuses its account (SAML single
+/// sign-on with the authorization link, an IP allow list) shows a warning chip for that folder
+/// in the words its agent sent, as text, with where its owner checks again; a peer that
+/// reports none shows nothing (tests/peer-github.test.cjs, run in node).
+#[test]
+fn a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-github.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer GitHub tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Machine limits dialog shows the limits a controlled peer reports exactly, sends them
 /// back with each empty field at its default, and names a field that is wrong (a ceiling
 /// outside 1 to 100%, a budget under one task) without sending anything

@@ -9,8 +9,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use clap::Args;
 use data_encoding::BASE64URL_NOPAD;
-use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointId, SecretKey, Signature};
+use iroh::endpoint::Connection;
+use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -203,15 +203,17 @@ impl Invite {
         }
     }
 
-    pub(crate) async fn submit(&self, key: SecretKey, network: Network) -> Result<()> {
+    pub(crate) async fn submit(
+        &self,
+        key: SecretKey,
+        network: Network,
+        services: &crate::network::NetworkServices,
+    ) -> Result<()> {
         ensure!(
             Utc::now().timestamp() < self.expires_at,
             "this invite expired"
         );
-        let builder = match network {
-            Network::Local => Endpoint::builder(presets::Minimal),
-            Network::Internet => Endpoint::builder(presets::N0),
-        };
+        let builder = crate::network::endpoint_builder(network, services, None)?;
         let endpoint = builder
             .secret_key(key)
             .bind()

@@ -950,6 +950,20 @@ impl Shared {
                         Some(json!({ "share": s.name, "text": text }))
                     })
                     .collect();
+                // Its folders whose repository GitHub refuses its account (SSO, IP allow
+                // list, enterprise boundary, no write access), in its words (#1205).
+                let github_warnings: Vec<Value> = p
+                    .shares
+                    .iter()
+                    .filter_map(|s| {
+                        let check = s.github_check.as_ref()?;
+                        Some(json!({
+                            "share": s.name,
+                            "text": check.warning()?,
+                            "policy": check.policy,
+                        }))
+                    })
+                    .collect();
                 // The upgrade request it accepted and hasn't finished: since when, and
                 // whether it drains (no new squad or #any steps) with this boss's steps left.
                 let upgrade_wait = upgrade_waits.get(&p.id).map(|wait| {
@@ -987,6 +1001,7 @@ impl Shared {
                     "shares": p.shares,
                     "reviews": reviews,
                     "toolchain_warnings": toolchain_warnings,
+                    "github_warnings": github_warnings,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
                     "paused": p.paused,

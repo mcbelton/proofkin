@@ -2034,6 +2034,16 @@
       ]
     },
     {
+      "id": "NET-10",
+      "area": "network",
+      "claim": "A profile can name self-hosted relays (iroh-relay URLs) and a lookup service (an iroh-dns-server's pkarr URL and DNS domain) with proofkin network set (issue #1205). Its agents on the internet then use only those: they connect to its relay, publish to and look peers up at its lookup service, and query DNS only in its domain; no n0 relay, lookup server or DNS name (iroh.link, n0.computer) is contacted. Without them, an agent looks up n0's relays and lookup as before. The relays and lookup must be http(s) URLs and the domain a DNS name.",
+      "tests": [
+        "lib::network::an_agent_with_self_hosted_relays_and_lookup_uses_them_and_never_n0s",
+        "lib::network::without_self_hosted_services_an_agent_looks_up_n0s_relays_and_lookup",
+        "lib::network::self_hosted_services_must_be_web_urls_and_a_dns_domain"
+      ]
+    },
+    {
       "id": "SQD-4",
       "area": "squads",
       "claim": "A squad step prefers the least loaded machine before its member's own tasks (issue #491). Peers using one Proofkin home share a persistent random machine ID (never a host name or address) and report the tasks running across its peers and the checks using or waiting for the home's check slots. Running tasks, waiting checks, and this boss's pending tasks to all peers on the machine make up the machine load, so a burst of steps sees the work it just sent before another report arrives. After machine load, tasks the member runs or queues for others and the boss's own pending tasks count as before; an older peer without a machine report uses its own task count. The step says why machine load changes the pick, and a named peer is unchanged. The web UI's peers and /peers show which peers share a machine and its load. A step a member turns down (e.g. over the hourly limit) or loses moves to another member, saying why. When a member reports that its task stopped, a squad step (#any included) can be handed on once to a different capable member, with its kept work merged onto that member's current repository. The step's card and report say which member stopped and why, and the step's evidence comes from the member that took over. A named peer's step, a step whose checks found problems in the work, and a step already handed on don't move after a stop. A step that takes longer than its timeout= is cancelled on its peer and fails with the reason, and the steps that depend on it are skipped.",
@@ -2986,6 +2996,18 @@
       "tests": [
         "agents::a_task_in_a_linked_repository_starts_from_its_latest_commit",
         "github::linked_repositories_clone_share_sync_push_and_open_pull_requests"
+      ]
+    },
+    {
+      "id": "GH-10",
+      "area": "github",
+      "claim": "GitHub's enterprise policy refusals are said in words with what to do (issue #1205): SAML single sign-on (with GitHub's authorization link), an IP allow list or conditional access policy (with the address GitHub saw), and the enterprise boundary of an Enterprise Managed User. proofkin doctor --profile checks each linked repository with the profile's account and reports access, these refusals, read-only access and a repository it can't see, marking refusals MISS. A serving agent checks its shared folders' repositories the same way and its peers' Peers list shows a warning chip for each refused folder in those words. A push GitHub refuses for them fails at once, without retrying, with the words instead of git's remote: lines; pull request creation, merges and GitHub API answers say the same words.",
+      "tests": [
+        "lib::github_policy::repository_checks_say_sso_ip_allow_list_and_enterprise_boundary_refusals_in_words",
+        "lib::github_policy::git_graphql_and_merge_refusals_are_said_in_words",
+        "lib::setup::doctor_says_sso_ip_allow_list_and_enterprise_boundary_refusals_of_linked_repositories",
+        "github::a_push_refused_for_sso_ip_allow_list_or_enterprise_boundary_says_what_to_do",
+        "ui::a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip"
       ]
     },
     {
