@@ -2333,8 +2333,15 @@ ship after ok pr @alice:shop
   more) and give the model's one-sentence reason (with secrets redacted and cut to 300
   characters). If the model gave no reason, they say so. They also name the job, model
   and passed checks and say the commit came after the sign-offs.
-  If it can't make a checked fix (including when the log isn't available), it comments
-  `CI needs a person: <job>` and keeps waiting. It tries a failed head only once automatically
+  If it can't make a checked fix, it comments
+  `CI needs a person: <job>` and keeps waiting.
+  It reads the failed job's log only once the job's run has completed, and tries again on a
+  refused or empty answer, up to 5 times over 10 minutes. If the log still isn't available, it
+  uses the failed tests (`TEST FAILED` lines and their output) of the `evidence-report`
+  artifact CI uploads (scripts/evidence.py's report.json); only if that names none does it
+  ask for a person, saying why. The progress note and comment say which source it read, e.g.
+  "read the failed job's log on the 2nd try" or "used the evidence report: the job's log
+  wasn't available". It tries a failed head only once automatically
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.

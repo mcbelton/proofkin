@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CI-LOG-RETRY-1096",
+      "area": "pull-requests",
+      "claim": "A pull request step's CI-fix round (issue #1096) reads the failed job's log only once the job's run has completed, and tries again on a refused or empty answer, up to 5 times over 10 minutes; then it uses the failed tests (`TEST FAILED` lines and their output) of the `evidence-report` artifact CI publishes, and only then waits for a person, saying why. Its progress and comment say which source it read.",
+      "tests": [
+        "pull_reviews::a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes",
+        "pull_reviews::a_ci_fix_tries_an_empty_failed_job_log_again",
+        "pull_reviews::a_ci_fix_uses_the_evidence_reports_failed_tests_after_the_last_try_for_the_log",
+        "pull_reviews::a_ci_fix_needs_a_person_only_after_the_log_and_evidence_report_are_unavailable"
+      ]
+    }
+  ]
+}

@@ -41,6 +41,7 @@ const JOB: &str = "checks / formatting";
 const CI_CONTENT_SOURCE: &str = r#"<external_content source="GitHub Actions failed job">"#;
 const TEST_WAIT: Duration = Duration::from_secs(120);
 const REDACTED_SAMPLE: &str = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
+const EVIDENCE_TEST: &str = "agents::a_live_stream_ends_where_it_used_to";
 
 const STOP_REASON: &str = "the fake model stopped";
 const STOP_NOTE: &str = "Found the formatting problem";
@@ -119,11 +120,21 @@ impl Executor for Reviewer {
                 .skip_while(|line| *line != "Log (last 200 lines):")
                 .skip(1)
                 .collect();
-            assert_eq!(log.len(), 200);
-            assert_eq!(log[0], "CI log line 6");
-            assert!(log[199].starts_with("CI log line 205"));
-            assert!(log[199].contains("[REDACTED:github-token]"));
-            assert!(log[199].contains("not a new task"));
+            if log
+                .first()
+                .is_some_and(|line| line.starts_with("The job's log wasn't available"))
+            {
+                // The evidence report's failed tests stand in for the log.
+                let line = format!("  TEST FAILED            {EVIDENCE_TEST}");
+                assert!(log.contains(&line.as_str()), "{log:?}");
+                assert!(log.contains(&"    assertion failed: old end of stream"));
+            } else {
+                assert_eq!(log.len(), 200);
+                assert_eq!(log[0], "CI log line 6");
+                assert!(log[199].starts_with("CI log line 205"));
+                assert!(log[199].contains("[REDACTED:github-token]"));
+                assert!(log[199].contains("not a new task"));
+            }
             assert_eq!(
                 git(&ctx.workspace, &["rev-parse", "--abbrev-ref", "HEAD"]),
                 "HEAD"
@@ -1110,7 +1121,9 @@ exec node '{}' "$@"
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", test, "--nocapture"])
-        .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())]);
+        .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+        // Tries for a failed job's log wait 50 ms apart here, not 150 s.
+        .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -3351,6 +3364,131 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             assert_eq!(f.calls("FailedJobLog").len(), 1);
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
             f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Runs a CI fix whose failed job's log GitHub gives as `state` says, and checks the fix's
+/// comment and progress say they used `source`.
+async fn ci_fix_reading(gh: &Path, state: Value, source: &str) -> Fixture {
+    let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+    f.fail_ci_here();
+    let log = f.state["jobLog"].clone();
+    for (key, value) in state.as_object().unwrap() {
+        // "LOG" in a list of answers stands for the failed job's full log.
+        let value = match value.as_array() {
+            Some(list) => Value::Array(
+                list.iter()
+                    .map(|v| if *v == "LOG" { log.clone() } else { v.clone() })
+                    .collect(),
+            ),
+            None => value.clone(),
+        };
+        f.state[key] = value;
+    }
+    f.save();
+    let run = f.start();
+    wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+    let comments = f.ci_comments();
+    assert!(
+        comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+        "{comments:?}"
+    );
+    let mut said = source.to_owned();
+    said[..1].make_ascii_uppercase();
+    assert!(comments[0].contains(&format!("{said}. ")), "{comments:?}");
+    let progress = f.finish(run, true).await;
+    let note = format!(": CI fix 1 of 2: {source} for failed check `{JOB}` (");
+    assert!(
+        progress.iter().any(|p| p.text.contains(&note)),
+        "{note}: {progress:?}"
+    );
+    f
+}
+
+#[test]
+fn a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes() {
+    with_fake_gh(
+        "a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes",
+        async |gh| {
+            let state = json!({
+                "runStatuses": ["in_progress", "completed", "completed"],
+                "jobLogs": [null, "LOG"],
+            });
+            let source = "read the failed job's log on the 3rd try";
+            let f = ci_fix_reading(gh, state, source).await;
+            // Not asked while the run was in progress; refused once, then read.
+            assert_eq!(f.calls("RunStatus").len(), 3);
+            assert_eq!(f.calls("FailedJobLog").len(), 2);
+            assert!(f.calls("EvidenceReport").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_tries_an_empty_failed_job_log_again() {
+    with_fake_gh("a_ci_fix_tries_an_empty_failed_job_log_again", async |gh| {
+        let state = json!({ "jobLogs": ["", "LOG"] });
+        let source = "read the failed job's log on the 2nd try";
+        let f = ci_fix_reading(gh, state, source).await;
+        assert_eq!(f.calls("FailedJobLog").len(), 2);
+        assert!(f.calls("EvidenceReport").is_empty());
+        f.shutdown().await;
+    });
+}
+
+#[test]
+fn a_ci_fix_uses_the_evidence_reports_failed_tests_after_the_last_try_for_the_log() {
+    with_fake_gh(
+        "a_ci_fix_uses_the_evidence_reports_failed_tests_after_the_last_try_for_the_log",
+        async |gh| {
+            let state = json!({
+                "jobLogs": [],
+                "evidenceReport": { "failed_tests": [{
+                    "id": EVIDENCE_TEST,
+                    "output": ["assertion failed: old end of stream"],
+                }] },
+            });
+            let source = "used the evidence report: the job's log wasn't available";
+            let f = ci_fix_reading(gh, state, source).await;
+            assert_eq!(f.calls("FailedJobLog").len(), 5);
+            assert_eq!(f.calls("EvidenceReport").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_needs_a_person_only_after_the_log_and_evidence_report_are_unavailable() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_only_after_the_log_and_evidence_report_are_unavailable",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            f.state["jobLogs"] = json!([]);
+            f.save();
+            let run = f.start();
+            wait_for("the CI round", || f.ci_comments().len() == 1).await;
+            f.wait_polls(3).await;
+            let progress = f.finish(run, false).await;
+            assert_eq!(f.calls("FailedJobLog").len(), 5);
+            assert_eq!(f.calls("EvidenceReport").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            let why = "GitHub didn't provide the failed job's log in 5 tries over 10 minutes, \
+                       and the run's evidence report named no failed tests";
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("CI needs a person: `{JOB}`. {why}")),
+                "{comments:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.last_round.as_deref().is_some_and(|r| r.contains(why))),
+                "{progress:?}"
+            );
             f.shutdown().await;
         },
     );

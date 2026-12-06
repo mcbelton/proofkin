@@ -66,7 +66,8 @@ fn contexts(rollup: &Value) -> Result<Page<Value>> {
 #[derive(Debug)]
 pub struct FailedCheck {
     pub(crate) name: String,
-    job: Option<NonZeroU64>,
+    /// The failed job's run and job IDs.
+    job: Option<(NonZeroU64, NonZeroU64)>,
 }
 
 /// A failed required check, or any failed check if GitHub requires none on the pull request
@@ -196,7 +197,7 @@ pub(crate) async fn lead_checks(
     let failed = match failed_check(repo, creds.clone(), number, head).await? {
         Some(failed) => {
             let log = match failed.log(repo, creds).await {
-                Ok(log) => log,
+                Ok(log) => log.text,
                 Err(e) => format!("(no log: {e:#})"),
             };
             Some((failed.name, log))
@@ -312,7 +313,7 @@ fn run_millis(check: &Value) -> Option<u64> {
     u64::try_from(took.num_milliseconds()).ok()
 }
 
-fn actions_job(repo: &Repo, url: &str) -> Option<NonZeroU64> {
+fn actions_job(repo: &Repo, url: &str) -> Option<(NonZeroU64, NonZeroU64)> {
     let url = reqwest::Url::parse(url).ok()?;
     if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case(&repo.host) {
         return None;
@@ -322,53 +323,210 @@ fn actions_job(repo: &Repo, url: &str) -> Option<NonZeroU64> {
         return None;
     }
     let (run, job) = rest.split_once("/job/")?;
-    run.parse::<NonZeroU64>().ok()?;
-    job.parse().ok()
+    Some((run.parse().ok()?, job.parse().ok()?))
+}
+
+/// How many times a CI-fix round asks for a failed job's log, and how long it waits between
+/// tries: 4 waits of 150 s, so 10 minutes in all.
+const LOG_TRIES: u32 = 5;
+const LOG_RETRY_WAIT: Duration = Duration::from_secs(150);
+
+/// The wait between tries for a failed job's log (`PROOFKIN_TEST_CI_LOG_WAIT_MS` shortens it
+/// in tests).
+fn log_retry_wait() -> Duration {
+    std::env::var("PROOFKIN_TEST_CI_LOG_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(LOG_RETRY_WAIT, Duration::from_millis)
+}
+
+/// What a CI-fix round read about a failed check, and which source it came from.
+#[derive(Debug)]
+pub(crate) struct CiLog {
+    pub(crate) text: String,
+    /// Says which source was read, e.g. "read the failed job's log on the 2nd try".
+    pub(crate) source: String,
+}
+
+async fn gh_output(
+    creds: &GithubCredentials,
+    args: &[&str],
+    what: &str,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(gh_program());
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    for var in INHERITED_CREDENTIAL_VARS {
+        Command::env_remove(&mut cmd, var);
+    }
+    Command::envs(
+        &mut cmd,
+        [
+            ("GH_TOKEN", creds.token.as_str()),
+            ("GH_HOST", creds.host.as_str()),
+            ("GH_PROMPT_DISABLED", "1"),
+        ],
+    );
+    tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .with_context(|| format!("GitHub didn't answer {what}"))?
+        .with_context(|| format!("running gh for {what}"))
+}
+
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// Redacted `text`, cut to its first or last 200 lines.
+fn clean_lines(text: &str, last: bool) -> String {
+    // Redact before cutting, in case a private key starts before the cut.
+    let clean = crate::redact::redact(text).0;
+    let lines: Vec<_> = clean.lines().collect();
+    let kept = if last {
+        &lines[lines.len().saturating_sub(200)..]
+    } else {
+        &lines[..lines.len().min(200)]
+    };
+    let mut out = String::new();
+    for line in kept {
+        writeln!(out, "{line}").expect("writing to a String");
+    }
+    out
+}
+
+/// The `TEST FAILED` lines of an evidence report (scripts/evidence.py's report.json), each
+/// with up to 30 lines of the test's output, or `None` if it names no failed test.
+fn evidence_failed_tests(report: &Value) -> Option<String> {
+    let mut text = String::new();
+    for failed in report["failed_tests"].as_array()? {
+        let Some(id) = failed["id"].as_str() else {
+            continue;
+        };
+        writeln!(text, "  TEST FAILED            {id}").expect("writing to a String");
+        for line in failed["output"].as_array().into_iter().flatten().take(30) {
+            if let Some(line) = line.as_str() {
+                writeln!(text, "    {line}").expect("writing to a String");
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 impl FailedCheck {
-    pub(crate) async fn log(&self, repo: &Repo, creds: &GithubCredentials) -> Result<String> {
-        let job = self
+    /// The failed job's log, read once its run has completed and tried again on a refused or
+    /// empty answer ([`LOG_TRIES`] times over 10 minutes), else the failed tests of the
+    /// evidence report the run published.
+    pub(crate) async fn log(&self, repo: &Repo, creds: &GithubCredentials) -> Result<CiLog> {
+        let (run, job) = self
             .job
             .context("this check has no GitHub Actions job log")?;
-        let mut cmd = Command::new(gh_program());
-        cmd.args([
-            "run",
-            "view",
-            "--repo",
-            &format!("{}/{}", repo.host, repo.slug),
-            "--job",
-            &job.to_string(),
-            "--log-failed",
-        ])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-        for var in INHERITED_CREDENTIAL_VARS {
-            Command::env_remove(&mut cmd, var);
+        let target = format!("{}/{}", repo.host, repo.slug);
+        let (run, job) = (run.to_string(), job.to_string());
+        let wait = log_retry_wait();
+        let mut completed = false;
+        for attempt in 1..=LOG_TRIES {
+            if attempt > 1 {
+                tokio::time::sleep(wait).await;
+            }
+            let status = gh_output(
+                creds,
+                &["run", "view", &run, "--repo", &target, "--json", "status"],
+                "the failed job's run status request",
+            )
+            .await;
+            completed = status.is_ok_and(|out| {
+                out.status.success()
+                    && serde_json::from_slice::<Value>(&out.stdout)
+                        .is_ok_and(|v| v["status"] == "completed")
+            });
+            if !completed {
+                continue; // gh refuses a job's log while its run is in progress.
+            }
+            let args = [
+                "run",
+                "view",
+                "--repo",
+                &target,
+                "--job",
+                &job,
+                "--log-failed",
+            ];
+            let Ok(out) = gh_output(creds, &args, "the failed job log request").await else {
+                continue;
+            };
+            if !out.status.success() || out.stdout.is_empty() {
+                continue;
+            }
+            let source = if attempt == 1 {
+                "read the failed job's log".to_owned()
+            } else {
+                format!("read the failed job's log on the {} try", ordinal(attempt))
+            };
+            return Ok(CiLog {
+                text: clean_lines(&String::from_utf8_lossy(&out.stdout), true),
+                source,
+            });
         }
-        Command::envs(
-            &mut cmd,
-            [
-                ("GH_TOKEN", creds.token.as_str()),
-                ("GH_HOST", creds.host.as_str()),
-                ("GH_PROMPT_DISABLED", "1"),
-            ],
+        if let Some(text) = self.evidence_report(creds, &target, &run).await {
+            return Ok(CiLog {
+                text: format!(
+                    "The job's log wasn't available; the failed tests of CI's evidence report:\n{}",
+                    clean_lines(&text, false)
+                ),
+                source: "used the evidence report: the job's log wasn't available".to_owned(),
+            });
+        }
+        if completed {
+            bail!(
+                "GitHub didn't provide the failed job's log in {LOG_TRIES} tries over 10 minutes, \
+                 and the run's evidence report named no failed tests"
+            );
+        }
+        bail!(
+            "the failed job's run didn't complete in {LOG_TRIES} tries over 10 minutes, so \
+             GitHub didn't provide its log, and the run's evidence report named no failed tests"
         );
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .context("GitHub didn't answer the failed job log request")?
-            .context("running gh run view --log-failed")?;
-        if !out.status.success() || out.stdout.is_empty() {
-            bail!("GitHub didn't provide the failed job's log");
-        }
-        // Redact before taking the tail, in case a private key starts before it.
-        let clean = crate::redact::redact(&String::from_utf8_lossy(&out.stdout)).0;
-        let mut tail: Vec<_> = clean.lines().rev().take(200).collect();
-        let mut log = String::new();
-        while let Some(line) = tail.pop() {
-            writeln!(log, "{line}").expect("writing to a String");
-        }
-        Ok(log)
+    }
+
+    /// The failed tests in the `evidence-report` artifact of `run`, if it has any.
+    async fn evidence_report(
+        &self,
+        creds: &GithubCredentials,
+        target: &str,
+        run: &str,
+    ) -> Option<String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "proofkin-evidence-{run}-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.to_string_lossy().into_owned();
+        let args = [
+            "run",
+            "download",
+            run,
+            "--repo",
+            target,
+            "--name",
+            "evidence-report",
+            "--dir",
+            &path,
+        ];
+        let out = gh_output(creds, &args, "the evidence report download").await;
+        let report = match out {
+            Ok(out) if out.status.success() => tokio::fs::read(dir.join("report.json")).await.ok(),
+            _ => None,
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        evidence_failed_tests(&serde_json::from_slice(&report?).ok()?)
     }
 
     /// The CI fix's prompt for the failed job's `log`, with the worker's check `guidance`
