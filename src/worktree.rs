@@ -150,6 +150,23 @@ fn git_blocking(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
     git_output(args, git_command(dir, hooks, args).output())
 }
 
+/// Whether `name` may name a branch (as `git check-ref-format --branch` allows, and never
+/// an option).
+pub fn branch_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.contains("/.")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+}
+
 /// A branch-safe form of `name`.
 pub fn branch_part(name: &str) -> String {
     name.chars()
@@ -646,6 +663,24 @@ impl Worktree {
     /// A clean checkout for one check, with no task files or saved build caches.
     pub(crate) async fn for_check(repo: &Path, root: &Path, base: &str) -> Result<Self> {
         Self::detached(repo, root, "check-baseline", base, false).await
+    }
+
+    /// The commit branch `branch` of the repository at `repo` is on: the local branch, else
+    /// its `origin` remote's.
+    pub(crate) async fn branch_commit(repo: &Path, root: &Path, branch: &str) -> Result<String> {
+        if !branch_name_ok(branch) {
+            bail!("'{branch}' isn't a branch name");
+        }
+        let hooks = root.join(".no-hooks");
+        std::fs::create_dir_all(&hooks)?;
+        for name in [branch.to_owned(), format!("origin/{branch}")] {
+            let spec = format!("{name}^{{commit}}");
+            let found = git(repo, &hooks, &["rev-parse", "--verify", "--quiet", &spec]).await;
+            if let Ok(commit) = found {
+                return Ok(commit.trim().to_owned());
+            }
+        }
+        bail!("the folder's repository has no branch named '{branch}'")
     }
 
     /// A clean checkout of `base` for a lead session's turn to read (see

@@ -148,6 +148,9 @@ enum Command {
     /// Ask a plan's pull request step to try again.
     #[command(subcommand)]
     Pr(PrCommand),
+    /// Run a peer folder's checks now, with no model: its tests, lint or end-to-end tests.
+    #[command(subcommand)]
+    Checks(ChecksCommand),
     /// The knowledge base: what agents learned about your systems (topics, TSGs).
     #[command(subcommand)]
     Kb(KbCommand),
@@ -2533,6 +2536,35 @@ enum OpsCommand {
 }
 
 #[derive(Subcommand)]
+enum ChecksCommand {
+    /// Run checks of a peer's folder on that peer now, on its default branch or a pull
+    /// request's branch: their output shows as it comes, and the result is kept as an
+    /// evidence run (proofkin runs show <id>). Exits 1 if a check fails.
+    #[command(after_help = "\
+Through the profile's web UI if it is running, else with its agent for the time being:
+  proofkin checks run alice:app test lint --profile bob
+  proofkin checks run alice:app e2e --branch fix-sign-in --profile bob")]
+    Run {
+        /// Where: <peer>:<folder>.
+        target: String,
+        /// The checks to run, by name (the folder's own, or built-in ones).
+        #[arg(required = true)]
+        checks: Vec<String>,
+        /// Run them on this branch (a pull request's), not the folder's default branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Seconds to wait for the peer to connect (without a running web UI).
+        #[arg(long, default_value_t = 10)]
+        wait: u64,
+        /// How to reach the peer: over the internet or direct IPs only.
+        #[arg(long, value_enum, default_value_t = Network::Internet)]
+        network: Network,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
 enum RunsCommand {
     /// List saved runs, newest first.
     List {
@@ -2628,6 +2660,14 @@ enum PrCommand {
     /// Release a pull request's merge hold: the boss merges it once ready, through the
     /// merge queue.
     Release {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Ask the boss to try again a merge it left to you: it checks the pull request and
+    /// merges it as it would have done itself (needs the profile's web UI running).
+    Merge {
         /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
         pr: String,
         #[command(flatten)]
@@ -3656,6 +3696,27 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Squad(command)) => run_squad(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
+        Some(Command::Checks(ChecksCommand::Run {
+            target,
+            checks,
+            branch,
+            wait,
+            network,
+            profile,
+        })) => {
+            let profile = Profile::open(&profile.name)?;
+            let run = proofkin::check_run::CliRun {
+                target,
+                checks,
+                branch,
+                wait,
+                network,
+            };
+            if !proofkin::check_run::run_cli(&profile, run).await? {
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(())
+        }
         Some(Command::Kb(command)) => run_kb(command).await,
         Some(Command::Playbook(command)) => run_playbook(command),
         Some(Command::Skill(command)) => run_skill(command),
@@ -7339,6 +7400,7 @@ async fn run_pr(command: PrCommand) -> Result<()> {
         } => (pr, wait, network, profile),
         PrCommand::Hold { pr, profile } => return hold_pull(&pr, &profile.name, false).await,
         PrCommand::Release { pr, profile } => return hold_pull(&pr, &profile.name, true).await,
+        PrCommand::Merge { pr, profile } => return merge_pull(&pr, &profile.name).await,
     };
     let profile = Profile::open(&profile.name)?;
     match request(&profile, &pr)? {
@@ -7375,6 +7437,21 @@ async fn hold_pull(pr: &str, profile: &str, release: bool) -> Result<()> {
         None => bail!(
             "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
              hold or release a merge",
+            profile.name
+        ),
+    }
+    Ok(())
+}
+
+/// `proofkin pr merge`: asks the boss to try again a merge it left to its owner, through
+/// the profile's running web UI, where its plan runs (#1132).
+async fn merge_pull(pr: &str, profile: &str) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    match proofkin::ui::merge_pull_in_running_ui(&profile, pr).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             ask the boss to try a merge again",
             profile.name
         ),
     }

@@ -26,6 +26,9 @@
 //!   chosen agents under the quick checks, the last one under all of CI's checks, the
 //!   owner's acceptance, the pull request (review, conflict and CI rounds), then a release
 //!   once a batch is in;
+//! - `e2e`: end-to-end UX tests of a web app in the folder: Playwright tests a model writes
+//!   from its spec and test plan (each user flow with the keyboard, both themes, axe,
+//!   screenshots), run by the folder's `e2e` check, then accepted by a person.
 //! - `review-docs`: a folder's documents reviewed by a model with the code and the spec:
 //!   `review/ai-review.md`, its findings and the diagrams checked against the code, proven
 //!   by the built-in `review:findings` check (see [`crate::docs_review`]);
@@ -111,6 +114,11 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         include_str!("../playbooks/develop-sdlc.plan"),
     ),
     (
+        "e2e",
+        "End-to-end UX tests of a web app: Playwright tests of every user flow from its spec and test plan, with the keyboard, in both themes, with axe and screenshots, run by the e2e check and accepted by you",
+        include_str!("../playbooks/e2e.plan"),
+    ),
+    (
         crate::docs_review::REVIEW_PLAYBOOK,
         "Review documents with a model: findings (wrong, missing, inconsistent, unclear) with where they are and a suggested change, and the diagrams checked against the code",
         include_str!("../playbooks/review-docs.plan"),
@@ -170,6 +178,8 @@ fn default(playbook: &str, var: &str) -> Option<&'static str> {
         "list" => RELEASE_LIST,
         "quick" if playbook == "develop-sdlc" => "fmt,clippy",
         "ci" if playbook == "develop-sdlc" => "fmt,clippy,test,claims",
+        "app" if playbook == "e2e" => "the web app in the folder",
+        "e2e" => crate::e2e::CHECK,
         "docs" => "all",
         "checks" if playbook == crate::docs_review::IMPROVE_PLAYBOOK => {
             "design:arch,design:data,design:threats,design:tests,design:ops"
@@ -521,11 +531,11 @@ fn values_in(
         if value.is_empty() || value.contains(['\n', '\r']) {
             bail!("{var} must be a single, non-empty line");
         }
-        if !matches!(
+        let free_text = matches!(
             var.as_str(),
             "audience" | "change" | "findings" | "project" | "spec" | "subject"
-        ) && value.contains(char::is_whitespace)
-        {
+        ) || (name == "e2e" && var == "app");
+        if !free_text && value.contains(char::is_whitespace) {
             bail!("{var} must be a single word, got {value:?}");
         }
         values.insert(var, value);
@@ -1322,6 +1332,31 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+        }
+    }
+
+    /// The built-in e2e playbook: a model step following the e2e skill under the folder's
+    /// e2e check, then the owner's acceptance; only the peer is left to pick.
+    #[test]
+    fn the_e2e_playbook_writes_playwright_tests_under_the_e2e_check() {
+        let needed: Vec<String> = variables("e2e")
+            .unwrap()
+            .into_iter()
+            .filter(|(_, default)| default.is_none())
+            .map(|(var, _)| var)
+            .collect();
+        assert_eq!(needed, ["peer"]);
+        let plan = Plan::parse(&render("e2e", &vars(&[("peer", "alice")])).unwrap()).unwrap();
+        let write = &plan.steps[0];
+        assert_eq!(write.skills, ["e2e"]);
+        assert_eq!(write.checks, [crate::e2e::CHECK]);
+        assert!(write.prompt.contains("keyboard"), "{}", write.prompt);
+        assert!(plan.steps[1].approve);
+        let skill = crate::skills::Skills::new(std::env::temp_dir().join("p2p-no-skills"))
+            .instructions(&["e2e".to_owned()])
+            .unwrap();
+        for needed in ["AxeBuilder", "colorScheme", "toBeFocused", "screenshot"] {
+            assert!(skill.contains(needed), "the e2e skill covers {needed}");
         }
     }
 

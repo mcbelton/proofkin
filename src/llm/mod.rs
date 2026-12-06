@@ -198,6 +198,19 @@ pub struct LlmTask {
     /// them (see [`crate::protocol::Message::LeadCall`]). Older workers aren't sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<LeadTurn>,
+    /// Checks run on demand: the worker runs [`LlmTask::checks`] in the folder, on its
+    /// default branch or a pull request's branch, with no model, and signs their results
+    /// (see [`crate::check_run`]). Older workers aren't sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<CheckRun>,
+}
+
+/// Where checks run on demand run: the folder's default branch, or a branch (a pull
+/// request's) the worker fetches.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CheckRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// What a worker learns of the lead session whose turn it runs: enough to name it in its
@@ -275,13 +288,30 @@ impl LlmTask {
             record_ci_times: false,
             agent: None,
             lead: None,
+            check_run: None,
         }
     }
 
-    /// Whether a model does the task: not a team step's (its lead's team does it) nor a
-    /// pull request step's (the worker opens the pull request).
+    /// Whether a model does the task: not a team step's (its lead's team does it), a
+    /// pull request step's (the worker opens the pull request) nor checks run on demand.
     pub fn runs_model(&self) -> bool {
-        self.team.is_none() && self.pull_request.is_none()
+        self.team.is_none() && self.pull_request.is_none() && self.check_run.is_none()
+    }
+
+    /// Checks run on demand in `share` on `branch` (default: its default branch).
+    pub fn check_run(share: &str, checks: Vec<String>, branch: Option<String>) -> Self {
+        // The folder and branch are in the prompt, so the signed record (by its hash) names
+        // them too.
+        let mut prompt = format!("Run checks {} in folder {share}", checks.join(", "));
+        if let Some(branch) = &branch {
+            prompt += &format!(" on branch {branch}");
+        }
+        let mut task = Self::new(Provider::Copilot, prompt);
+        task.title = Some(task.prompt.clone());
+        task.share = Some(share.to_owned());
+        task.checks = checks;
+        task.check_run = Some(CheckRun { branch });
+        task
     }
 
     pub fn in_share(mut self, share: impl Into<String>) -> Self {

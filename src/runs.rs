@@ -667,16 +667,27 @@ impl RunRecord {
         started_unix: u64,
     ) -> Self {
         let prompt = one_line(&task.prompt);
+        let checked = if task.check_run.is_some() {
+            // Checks run on demand: nothing ran before them.
+            format!("on {peer}:{}", task.share.as_deref().unwrap_or_default())
+                + &task
+                    .check_run
+                    .as_ref()
+                    .and_then(|r| r.branch.as_ref())
+                    .map(|b| format!(", branch {b}"))
+                    .unwrap_or_default()
+        } else {
+            format!("after: {}", clip(&prompt, 100))
+        };
         let claims = if task.checks.is_empty() {
             Vec::new()
         } else {
             vec![ClaimDef {
                 id: "T-1".into(),
                 text: format!(
-                    "{} pass{} after: {}",
+                    "{} pass{} {checked}",
                     task.checks.join(", "),
                     if task.checks.len() == 1 { "es" } else { "" },
-                    clip(&prompt, 100)
                 ),
             }]
         };
@@ -1224,11 +1235,53 @@ impl RunRecord {
         md
     }
 
-    /// Saves `run.json`, `report.md`, step patches and the Work IQ context of the steps that
-    /// had some (`<step>.workiq.md`, never in run.json) in `runs_dir/<id>/`.
+    /// What the e2e checks of its steps found, step by step.
+    pub fn e2e_reports(&self) -> impl Iterator<Item = &crate::e2e::E2eReport> {
+        self.steps
+            .iter()
+            .filter_map(|s| match &s.state {
+                StepState::Done {
+                    evidence: Some(evidence),
+                    ..
+                }
+                | StepState::Failed {
+                    evidence: Some(evidence),
+                    ..
+                } => Some(&evidence.e2e),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// Saves `run.json`, `report.md`, step patches, the Work IQ context of the steps that
+    /// had some (`<step>.workiq.md`, never in run.json) and the screenshots and recordings of
+    /// their e2e checks (`e2e/<sha256>`) in `runs_dir/<id>/`.
     pub fn save(&self, runs_dir: &Path) -> Result<PathBuf> {
         let dir = runs_dir.join(&self.id);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        // Screenshots and failure recordings of e2e checks are kept apart, by hash.
+        if self
+            .e2e_reports()
+            .any(|r| r.files.iter().any(|f| f.data.is_some()))
+        {
+            let mut record = self.clone();
+            for s in &mut record.steps {
+                if let StepState::Done {
+                    evidence: Some(evidence),
+                    ..
+                }
+                | StepState::Failed {
+                    evidence: Some(evidence),
+                    ..
+                } = &mut s.state
+                {
+                    for report in &mut evidence.e2e {
+                        crate::e2e::save_files(report, &dir)?;
+                    }
+                }
+            }
+            return record.save(runs_dir);
+        }
         for s in &self.steps {
             if let StepState::Done {
                 patch: Some(patch), ..
