@@ -792,6 +792,10 @@ pub enum Event {
     AutomaticMerge {
         text: String,
     },
+    /// A pull request's merge, or every merge, was held or released (#1125).
+    MergeHold {
+        text: String,
+    },
     /// The notice in Microsoft 365 of a sign-off that waits (titled `title`) couldn't be
     /// sent: why. It isn't sent again, and the sign-off still waits (docs/work-iq.md,
     /// section 7).
@@ -3397,6 +3401,18 @@ impl Agent {
 
     pub(crate) fn report_automatic_merge(&self, text: String) {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
+    }
+
+    /// Audits a merge hold or release and says it in the activity (#1125).
+    pub fn report_merge_hold(
+        &self,
+        profile: &crate::Profile,
+        record: &crate::audit::MergeHoldRecord,
+    ) {
+        crate::audit::AuditLog::new(profile.audit_path()).record_merge_hold(record);
+        let _ = self.inner.events.send(Event::MergeHold {
+            text: record.text(),
+        });
     }
 
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the

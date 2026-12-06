@@ -44,7 +44,7 @@
 //! `checks: local|ci|auto` says where steps whose work goes to a pull request step run the
 //! checks their folder's pull request CI also runs (see [`crate::profile::PlanChecks`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -339,6 +339,10 @@ pub struct Step {
     /// Leave merging this pull request to the owner (`merge=owner`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_owner: bool,
+    /// Start with this pull request's merge held until its owner releases it (`merge=hold`,
+    /// #1125).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_hold: bool,
     /// How many times a sign-off's approver may ask for changes (`changes=N`, at most
     /// [`MAX_CHANGE_ROUNDS`]; 0: they only approve or reject): the work it is on is done
     /// again with their note, then they are asked again. None: [`DEFAULT_CHANGE_ROUNDS`].
@@ -1708,7 +1712,7 @@ makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets yo
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner] [delegate=off] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
@@ -1719,6 +1723,8 @@ review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
 `merge=owner` leaves the merge to the owner even when the boss is set to merge automatically. \
+`merge=hold` starts with its merge held: the step keeps the pull request ready, and the boss \
+merges it only once you release the hold. \
 `delegate=off` leaves the pull request's declined review comments to people. \
 Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
@@ -1978,6 +1984,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut update_off, mut comments_off, mut draft) = (false, false, false);
     let mut ci_off = false;
     let mut merge_owner = false;
+    let mut merge_hold = false;
     let mut delegate_off = false;
     let mut changes: Option<u32> = None;
     let mut base: Option<String> = None;
@@ -2150,12 +2157,14 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         if !pr {
                             bail!("merge= is only for pull request steps");
                         }
-                        if value != "owner" {
-                            bail!(
-                                "merge= only takes 'owner'; leave it out to use the profile setting"
-                            );
+                        match value {
+                            "owner" => merge_owner = true,
+                            "hold" => merge_hold = true,
+                            _ => bail!(
+                                "merge= takes 'owner' or 'hold'; leave it out to use the profile \
+                                 setting"
+                            ),
                         }
-                        merge_owner = true;
                     }
                     "changes" => {
                         let n: u32 = value.parse().map_err(|_| {
@@ -2323,6 +2332,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         ci_off,
         draft,
         merge_owner,
+        merge_hold,
         changes,
         base,
     };
@@ -5127,7 +5137,7 @@ pub struct Pause {
 }
 
 impl Pause {
-    fn now(by: &str) -> Self {
+    pub(crate) fn now(by: &str) -> Self {
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -5148,11 +5158,46 @@ pub struct Paused {
     pub plan: Option<Pause>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub steps: BTreeMap<String, Pause>,
+    /// Pull request steps whose merge its owner held (#1125). Not a pause: the step keeps
+    /// its pull request up to date and ready, and the boss doesn't merge it until released.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge_holds: BTreeMap<String, Pause>,
+    /// Steps `merge=hold` held once when the run started: released, they stay released.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub planned_holds: BTreeSet<String>,
+    /// What each step's pull request was last told of its hold (one comment per change).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge_told: BTreeMap<String, HoldTold>,
+}
+
+/// That pull request `pull` (its URL) was told its merge is held, or released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldTold {
+    pub pull: String,
+    pub held: bool,
 }
 
 impl Paused {
+    /// Whether nothing is paused (merge holds aren't pauses: see [`Paused::merge_holds`]).
     pub fn is_empty(&self) -> bool {
         self.plan.is_none() && self.steps.is_empty()
+    }
+
+    /// Whether there is nothing to keep: no pause, and no merge hold or what goes with one.
+    pub fn is_unset(&self) -> bool {
+        self.is_empty()
+            && self.merge_holds.is_empty()
+            && self.planned_holds.is_empty()
+            && self.merge_told.is_empty()
+    }
+
+    /// Only the pauses, without merge holds.
+    pub fn pauses_only(&self) -> Self {
+        Self {
+            plan: self.plan.clone(),
+            steps: self.steps.clone(),
+            ..Self::default()
+        }
     }
 }
 
@@ -5249,6 +5294,51 @@ impl RunPauses {
         self.change(|p| p.steps.remove(id).is_some())
     }
 
+    /// Holds step `id`'s merge (#1125); false if it already was.
+    pub fn hold_merge(&self, id: &str, by: &str) -> bool {
+        self.change(|p| {
+            if p.merge_holds.contains_key(id) {
+                return false;
+            }
+            p.merge_holds.insert(id.to_owned(), Pause::now(by));
+            true
+        })
+    }
+
+    /// Releases step `id`'s merge hold; false if it wasn't held.
+    pub fn release_merge(&self, id: &str) -> bool {
+        self.change(|p| p.merge_holds.remove(id).is_some())
+    }
+
+    /// Holds step `id`'s merge for its plan's `merge=hold`, once per run: false if it was
+    /// held so before (and maybe released since), or is held already.
+    pub fn hold_planned(&self, id: &str, by: &str) -> bool {
+        self.change(|p| {
+            if !p.planned_holds.insert(id.to_owned()) {
+                return false;
+            }
+            p.merge_holds
+                .entry(id.to_owned())
+                .or_insert_with(|| Pause::now(by));
+            true
+        })
+    }
+
+    /// Who held step `id`'s merge, and when.
+    pub fn merge_hold(&self, id: &str) -> Option<Pause> {
+        self.tx.borrow().merge_holds.get(id).cloned()
+    }
+
+    /// What step `id`'s pull request was last told of its hold.
+    pub fn merge_told(&self, id: &str) -> Option<HoldTold> {
+        self.tx.borrow().merge_told.get(id).cloned()
+    }
+
+    /// Notes what step `id`'s pull request was told.
+    pub fn set_merge_told(&self, id: &str, told: HoldTold) {
+        self.change(|p| p.merge_told.insert(id.to_owned(), told.clone()) != Some(told));
+    }
+
     pub fn plan_paused(&self) -> bool {
         self.tx.borrow().plan.is_some()
     }
@@ -5293,6 +5383,31 @@ impl RunPauses {
         };
         (rx, forward)
     }
+}
+
+/// Holds every merge of `profile`'s plan runs for `by`, or with `frozen` false releases them
+/// (#1125; merges held one by one stay held): the record to audit, or none if it already was
+/// so.
+pub fn freeze_merges(
+    profile: &crate::profile::Profile,
+    frozen: bool,
+    by: &str,
+) -> Result<Option<crate::audit::MergeHoldRecord>> {
+    if !profile.set_plan_merge_freeze(frozen.then_some(by))? {
+        return Ok(None);
+    }
+    Ok(Some(crate::audit::MergeHoldRecord {
+        ts_ms: merge_queue::now_ms(),
+        merge_hold: if frozen {
+            crate::audit::MergeHoldEvent::Freeze
+        } else {
+            crate::audit::MergeHoldEvent::Thaw
+        },
+        by: by.to_owned(),
+        run: None,
+        step: None,
+        pull: None,
+    }))
 }
 
 /// A running step its owner stopped by pausing it (#1035): it waits until resumed.
@@ -6707,6 +6822,16 @@ pub(crate) async fn run_plan_reporting(
     // changes only if your signed answer is for a request that showed exactly them (see
     // [`signed_changes`]).
     let mut asked_texts: HashMap<String, String> = HashMap::new();
+    // `merge=hold` holds its step's merge once (#1125): released, it stays released.
+    if let Some(profile) = &ctx.owner_profile {
+        for step in plan.steps.iter().filter(|step| step.pr && step.merge_hold) {
+            if !states.get(&step.id).is_some_and(StepState::finished)
+                && ctx.pauses.hold_planned(&step.id, merges::PLANNED_HOLD)
+            {
+                merges::report_hold(agent, profile, ctx, &step.id, true, merges::PLANNED_HOLD);
+            }
+        }
+    }
     // Its owner pausing or resuming it, or one of its steps, wakes it (#1035).
     let mut pause_changes = ctx.pauses.subscribe();
     'run: loop {
@@ -7588,7 +7713,7 @@ pub(crate) async fn run_plan_reporting(
             Ok(()) = pause_changes.changed() => {}
             () = tokio::time::sleep(Duration::from_secs(1)), if waiting || machine_waiting => {}
             // Queued pull requests watch for their turn.
-            () = tokio::time::sleep(merge_queue::POLL), if merges.queued() => {}
+            () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => {}
             joined = running.join_next(), if !running.is_empty() => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
@@ -8071,6 +8196,33 @@ mod tests {
     use crate::llm::Access;
     use crate::shares::ShareInfo;
 
+    #[test]
+    fn a_planned_merge_hold_holds_once_and_merge_holds_are_kept_apart_from_pauses() {
+        let kept = Arc::new(Mutex::new(Vec::<Paused>::new()));
+        let pauses = RunPauses::default();
+        let keep = kept.clone();
+        pauses.set_keep(move |paused| keep.lock().unwrap().push(paused.clone()));
+        assert!(pauses.hold_planned("ship", "you (merge=hold)"));
+        assert_eq!(pauses.merge_hold("ship").unwrap().by, "you (merge=hold)");
+        assert!(!pauses.hold_merge("ship", "you"), "already held");
+        assert!(!pauses.holds("ship"), "a merge hold doesn't pause the step");
+        assert!(pauses.now().is_empty() && !pauses.now().is_unset());
+        assert!(pauses.release_merge("ship"));
+        assert!(!pauses.release_merge("ship"));
+        assert!(
+            !pauses.hold_planned("ship", "you (merge=hold)"),
+            "merge=hold holds only once per run"
+        );
+        assert!(pauses.merge_hold("ship").is_none());
+        assert!(pauses.hold_merge("ship", "you"));
+        let last = kept.lock().unwrap().last().cloned().unwrap();
+        let again: Paused = serde_json::from_value(serde_json::to_value(&last).unwrap()).unwrap();
+        assert_eq!(again, last);
+        let restarted = RunPauses::new(again);
+        assert_eq!(restarted.merge_hold("ship").unwrap().by, "you");
+        assert!(!restarted.hold_planned("ship", "you (merge=hold)"));
+        assert!(last.pauses_only().is_unset());
+    }
     #[test]
     fn availability_steps_round_trip_without_a_task() {
         let text = concat!(

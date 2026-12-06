@@ -260,6 +260,9 @@ pub fn outline_of(name: &str, text: &str, given: &BTreeMap<String, String>) -> R
             }
             if step.merge_owner {
                 line += ". You merge it.";
+            } else if step.merge_hold {
+                auto_merge = true;
+                line += ". Its merge starts held: the boss merges it once you release the hold.";
             } else {
                 auto_merge = true;
                 line += ". The boss merges it once its CI passes, with automatic merges on.";

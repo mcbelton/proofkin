@@ -463,6 +463,10 @@ pub struct ProfileConfig {
     /// Whether automatic merges wait their turn in each repository's merge queue.
     #[serde(default, skip_serializing_if = "PlanMergeQueue::is_strict")]
     pub plan_merge_queue: PlanMergeQueue,
+    /// Who held every merge of this profile's plan runs, and when (`proofkin plans merge
+    /// freeze`, #1125): none merges until thawed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_merge_freeze: Option<crate::plan::Pause>,
     /// Where this profile's plan steps run the checks their folder's pull request CI also
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
@@ -910,6 +914,19 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.plan_merge_queue = mode;
         profile.write_config()
+    }
+
+    /// Holds every merge of this profile's plan runs for `by`, or with `None` ends that
+    /// (#1125): false if it already was so. Single holds stay as they are.
+    pub fn set_plan_merge_freeze(&self, by: Option<&str>) -> Result<bool> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        if profile.config.plan_merge_freeze.is_some() == by.is_some() {
+            return Ok(false);
+        }
+        profile.config.plan_merge_freeze = by.map(crate::plan::Pause::now);
+        profile.write_config()?;
+        Ok(true)
     }
 
     /// The boss's merge queues across this profile's plan runs (see

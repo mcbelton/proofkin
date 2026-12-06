@@ -231,6 +231,9 @@ struct StepPauses {
     plan: Option<PauseView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<PauseView>,
+    /// Who held its pull request's merge, and when (#1125).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge: Option<PauseView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -253,6 +256,7 @@ impl StepPauses {
         Self {
             plan: paused.plan.as_ref().map(PauseView::from),
             step: paused.steps.get(step).map(PauseView::from),
+            merge: paused.merge_holds.get(step).map(PauseView::from),
         }
     }
 
@@ -1491,6 +1495,69 @@ pub async fn pause_plan_in_running_ui(
     ))
 }
 
+/// Sends `body` to `path` of the profile's running web UI with `method`: the `message` it
+/// answers, its error, or `None` if no web UI is running.
+async fn ask_running_ui(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let reply = client
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(body)?)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value =
+        serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
+/// Holds (or with `release`, releases) the merge of pull request `pr` (its number or URL)
+/// in the profile's running web UI (#1125): what it says, or `None` if none is running.
+pub async fn hold_pull_in_running_ui(
+    profile: &Profile,
+    pr: &str,
+    release: bool,
+) -> Result<Option<String>> {
+    let action = if release { "release" } else { "hold" };
+    let path = format!("/api/pr/{action}");
+    ask_running_ui(profile, reqwest::Method::POST, &path, &json!({ "pr": pr })).await
+}
+
+/// Holds every merge (or with `frozen` false, releases them) in the profile's running web
+/// UI (#1125): what it says, or `None` if none is running.
+pub async fn freeze_merges_in_running_ui(
+    profile: &Profile,
+    frozen: bool,
+) -> Result<Option<String>> {
+    let body = json!({ "frozen": frozen });
+    let path = "/api/plans/merge-freeze";
+    ask_running_ui(profile, reqwest::Method::PUT, path, &body).await
+}
+
 /// `text` as one URL path segment.
 fn urlencoding_path(text: &str) -> String {
     text.bytes()
@@ -1877,7 +1944,7 @@ async fn start_inner(
                 Event::ApprovalClosed { .. } => {
                     pump.send(json!({ "type": "approvals", "approvals": approvals_json(&pump) }));
                 }
-                Event::AutomaticMerge { text } => {
+                Event::AutomaticMerge { text } | Event::MergeHold { text } => {
                     pump.system("task", text);
                     pump.send(json!({ "type": "audit" }));
                 }
@@ -1939,6 +2006,10 @@ async fn start_inner(
             get(merge_queue_setting).put(change_merge_queue_setting),
         )
         .route(
+            "/api/plans/merge-freeze",
+            get(merge_freeze_setting).put(change_merge_freeze_setting),
+        )
+        .route(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
@@ -1963,7 +2034,14 @@ async fn start_inner(
             "/api/plans/{id}/steps/{step}/resume",
             post(resume_step_route),
         )
+        .route("/api/plans/{id}/steps/{step}/hold", post(hold_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/release",
+            post(release_step_route),
+        )
         .route("/api/pr/retry", post(retry_pull_request))
+        .route("/api/pr/hold", post(hold_pull_request))
+        .route("/api/pr/release", post(release_pull_request))
         .route("/api/previews", post(create_preview))
         .route("/api/documents", post(open_documents))
         .route("/api/approvals/{id}", post(answer_approval))
@@ -4595,6 +4673,229 @@ async fn resume_step_route(
     Ok(Json(json!({ "message": message })))
 }
 
+/// Holds (or with `release`, releases) the merge of pull request step `step` of running plan
+/// `plan` for `by` (#1125), audited and said in the activity: what to tell its owner, or a
+/// 404 for a plan that isn't running here or an unknown step, a 400 for a step that isn't a
+/// pull request step, and a 409 for one that already is so or a step that ended.
+fn hold_merge(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    release: bool,
+    by: &str,
+) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let (pull_request, ended, run, pull) = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task)
+        .map(|t| {
+            (
+                t.pull_request,
+                t.finished_ms.is_some(),
+                t.run.clone(),
+                t.pull.clone(),
+            )
+        })
+        .unwrap_or_default();
+    if !pull_request {
+        return Err(bad_request(format!(
+            "step {step} of plan {plan} isn't a pull request step"
+        )));
+    }
+    if ended {
+        return Err(conflict(format!("step {step} has already ended")));
+    }
+    let (event, message) = if release {
+        if !control.pauses.release_merge(step) {
+            return Err(conflict(format!("step {step}'s merge isn't held")));
+        }
+        (
+            crate::audit::MergeHoldEvent::Release,
+            format!(
+                "Released the merge hold of step {step} of plan {plan}: the boss merges it once \
+                 it is ready."
+            ),
+        )
+    } else {
+        if !control.pauses.hold_merge(step, by) {
+            return Err(conflict(format!("step {step}'s merge is already held")));
+        }
+        (
+            crate::audit::MergeHoldEvent::Hold,
+            format!(
+                "Held the merge of step {step} of plan {plan}: it stays ready, and the boss \
+                 merges it only once you release the hold."
+            ),
+        )
+    };
+    shared.agent.report_merge_hold(
+        &shared.info.profile,
+        &crate::audit::MergeHoldRecord {
+            ts_ms: now_ms() as u64,
+            merge_hold: event,
+            by: by.to_owned(),
+            run,
+            step: Some(step.to_owned()),
+            pull: pull.map(|pull| pull.url),
+        },
+    );
+    Ok(message)
+}
+
+async fn hold_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let message = hold_merge(&s, id, &step, false, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn release_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let message = hold_merge(&s, id, &step, true, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoldPullRequest {
+    pr: String,
+}
+
+/// The running plan and pull request step of pull request `pr` (its number or URL), or a
+/// 404 if none here has it, and a 409 if several pull requests have its number.
+fn pull_request_step(shared: &Shared, pr: &str) -> Result<(u64, String), ApiError> {
+    let pr = pr.trim();
+    let url = |text: &str| text.trim_end_matches('/').to_ascii_lowercase();
+    let number = pr.trim_start_matches('#').parse::<u64>().ok();
+    if number.is_none() && !pr.starts_with("https://") {
+        return Err(bad_request("give a pull request number or its HTTPS URL"));
+    }
+    let plans: HashSet<u64> = shared.plans.lock().unwrap().keys().copied().collect();
+    let found: Vec<(u64, String, String)> = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.pull_request && t.finished_ms.is_none())
+        .filter_map(|t| {
+            let (plan, step, pull) = (t.plan?, t.step.clone()?, t.pull.as_ref()?);
+            let matches = match number {
+                Some(number) => pull.number == number,
+                None => url(&pull.url) == url(pr),
+            };
+            (matches && plans.contains(&plan)).then(|| (plan, step, url(&pull.url)))
+        })
+        .collect();
+    let urls: HashSet<&str> = found.iter().map(|(.., url)| url.as_str()).collect();
+    if urls.len() > 1 {
+        let mut urls: Vec<_> = urls.into_iter().collect();
+        urls.sort_unstable();
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!(
+                "pull request {pr} is in more than one repository; give its URL: {}",
+                urls.join(", ")
+            ) })),
+        ));
+    }
+    found
+        .into_iter()
+        .next()
+        .map(|(plan, step, _)| (plan, step))
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": format!("no running pull request step has pull request {pr}")
+                })),
+            )
+        })
+}
+
+async fn hold_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = hold_merge(&s, plan, &step, false, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn release_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = hold_merge(&s, plan, &step, true, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeFreezeSetting {
+    frozen: bool,
+}
+
+fn merge_freeze_json(profile: &Profile) -> Value {
+    json!({ "freeze": profile.config.plan_merge_freeze.as_ref().map(PauseView::from) })
+}
+
+/// Whether every merge of the profile's plan runs is held (`proofkin plans merge freeze`,
+/// #1125), by whom and since when.
+async fn merge_freeze_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(merge_freeze_json(&profile)))
+}
+
+/// Holds every merge, or releases that (single holds stay), for `by`: audited and said in
+/// the activity; a 409 if it already is so.
+async fn change_merge_freeze_setting(
+    State(s): State<AppState>,
+    body: Result<Json<MergeFreezeSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    let changed =
+        crate::plan::freeze_merges(&s.info.profile, setting.frozen, "you").map_err(bad_request)?;
+    let Some(record) = changed else {
+        let error = if setting.frozen {
+            "every merge is already held"
+        } else {
+            "merges aren't all held"
+        };
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": error }))));
+    };
+    s.agent.report_merge_hold(&s.info.profile, &record);
+    s.send(json!({ "type": "plan-settings" }));
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    let mut answer = merge_freeze_json(&profile);
+    answer["message"] = json!(if setting.frozen {
+        "Held every merge: no pull request merges until you release them."
+    } else {
+        "Released every merge; pull requests held one by one stay held."
+    });
+    Ok(Json(answer))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryPullRequest {
@@ -4909,8 +5210,9 @@ struct PlanProgress {
     /// For a run that resumes a stopped one: that run, and what it reuses and does again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<crate::resume::Resuming>,
-    /// What its owner paused of it (#1035): it stays paused across restarts.
-    #[serde(default, skip_serializing_if = "crate::plan::Paused::is_empty")]
+    /// What its owner paused of it (#1035), and the merges held (#1125): they stay so
+    /// across restarts.
+    #[serde(default, skip_serializing_if = "crate::plan::Paused::is_unset")]
     paused: crate::plan::Paused,
     /// Its running steps, each with its peer and what that last said it does (without the
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
@@ -5088,7 +5390,7 @@ async fn run_plan_here(
             reused: r.reused.clone(),
         }),
         ended: progress.finished.clone(),
-        paused: pauses.now(),
+        paused: pauses.now().pauses_only(),
     };
     let mut tracking_problem = None;
     let tracking = if restarted {
@@ -5198,7 +5500,7 @@ async fn run_plan_here(
                 show_pauses(&shared, &steps, paused);
             }
             if let Some(notice) = &notice {
-                notice.paused(paused);
+                notice.paused(&paused.pauses_only());
             }
         };
         pauses.set_keep(keep);
