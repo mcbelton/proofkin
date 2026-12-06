@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "CARD-HEADS-WRAP-1262",
+      "area": "ui",
+      "claim": "A card head never draws its actions over its title (issue #1262): ui/app.css lets `.card-head` wrap and no longer lets `.card-title` shrink below its text (no `min-width: 0`). A card head's `.head-actions` wrap, aligned to the end (`margin-left: auto`, `justify-content: flex-end`), and its buttons keep one-line labels (`white-space: nowrap`, `flex: none`). Laid out by the flex-row model of #1116, the Tasks head with its note, Select failed, Clear finished and the count shows Tasks on its own line at 340, 410 and 460 px, its actions below it in order with the count last, no line wider than the head and no button breaking its label; at 560 px it stays on one line.",
+      "tests": [
+        "ui::buttons_never_break_inside_a_word_and_list_actions_do_not_shrink",
+        "ui::in_a_narrow_pane_the_tasks_heads_actions_wrap_below_its_title_with_one_line_labels"
+      ]
+    }
+  ]
+}
