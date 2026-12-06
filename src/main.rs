@@ -979,10 +979,11 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     },
     /// List the questions waiting for you, oldest first: those the stand-in took a message for
     /// that you haven't marked done, for at most 90 days. queue done <ID> marks one done, so it
-    /// leaves the queue; it stays in the log. queue answer <ID> --text TEXT answers one: --send
-    /// posts your answer in the asker's Teams chat, as you, quoting their question; --save-to
-    /// TOPIC adds the question and your answer to that topic's knowledge as an FAQ entry the
-    /// stand-in answers from. Either marks it done.
+    /// leaves the queue; it stays in the log. Each says where sending your answer posts it.
+    /// queue answer <ID> --text TEXT answers one: --send posts your answer as you where they
+    /// asked: in their Teams chat, quoting their question, or in a watched channel's thread;
+    /// --save-to TOPIC adds the question and your answer to that topic's knowledge as an FAQ
+    /// entry the stand-in answers from. Either marks it done.
     #[command(after_help = "\
 examples:
   proofkin standin queue --profile alice
@@ -992,7 +993,8 @@ examples:
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
 period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
-label; it can be sent to questions from Teams chats only. A send that fails is logged, saves
+label; it can be sent to questions from Teams chats and watched channels only, and not to a
+channel's question logged before Proofkin kept its thread. A send that fails is logged, saves
 nothing and leaves the question in the queue.")]
     Queue {
         /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
@@ -1005,8 +1007,8 @@ nothing and leaves the question in the queue.")]
         /// With answer: your answer, at most 4000 characters.
         #[arg(long, value_name = "TEXT", requires = "id")]
         text: Option<String>,
-        /// With answer: post your answer in the asker's Teams chat, as you, quoting their
-        /// question.
+        /// With answer: post your answer as you where they asked: in their Teams chat,
+        /// quoting their question, or in a watched channel's thread.
         #[arg(long, requires = "text")]
         send: bool,
         /// With answer: add the question and your answer to the knowledge of this stand-in

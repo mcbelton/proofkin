@@ -232,7 +232,7 @@ fn logged(home: &Path, asker: &str, text: &str, age: u64) -> proofkin::standin::
     stand_in.away = proofkin::standin::Away::On;
     let owner = proofkin::standin::Owner::of(&profile);
     let judged = stand_in.judge(&owner, &question, &[], &profile.knowledge());
-    proofkin::standin::log::record(&profile, &question, &judged).unwrap()
+    proofkin::standin::log::record(&profile, &question, None, &judged).unwrap()
 }
 
 /// Without a standin.json, `show` prints the defaults (off, away auto, the label with the

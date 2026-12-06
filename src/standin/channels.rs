@@ -391,14 +391,27 @@ fn link_of(data: &Value, key: &str, path: &str) -> Option<String> {
 /// The `create_entity` call that posts `text` in plain text in `thread` of the channel
 /// `channel`, as a reply to its first message; none when an ID isn't one Teams gives.
 pub(super) fn reply_in_thread(channel: &str, thread: &Thread, text: &str) -> Option<Change> {
-    let ok = team_id_ok(&thread.team) && channel_id_ok(channel) && message_id_ok(&thread.root);
-    ok.then(|| Change {
-        tool: CREATE_TOOL.to_owned(),
-        path: replies(&thread.team, channel, &thread.root),
-        body: Some(json!({ "body": { "contentType": "text", "content": text } })),
-        if_match: None,
-    })
-    .filter(|change| changes::check(change).is_ok())
+    thread_ok(channel, thread)
+        .then(|| Change {
+            tool: CREATE_TOOL.to_owned(),
+            path: replies(&thread.team, channel, &thread.root),
+            body: Some(json!({ "body": { "contentType": "text", "content": text } })),
+            if_match: None,
+        })
+        .filter(|change| changes::check(change).is_ok())
+}
+
+/// Whether a reply can be posted in `thread` of the channel `channel`: each ID is one Teams
+/// gives.
+pub(super) fn thread_ok(channel: &str, thread: &Thread) -> bool {
+    team_id_ok(&thread.team) && channel_id_ok(channel) && message_id_ok(&thread.root)
+}
+
+/// Whether `id` is a Teams channel's rather than a chat's: a channel's ends with
+/// `@thread.tacv2` (or `@thread.skype`, in older teams); a group chat's with `@thread.v2`.
+pub(super) fn is_channel(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    id.ends_with("@thread.tacv2") || id.ends_with("@thread.skype")
 }
 
 /// Whether `id` can be a channel message's ID: letters, digits, dashes and underscores.
