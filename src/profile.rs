@@ -1724,6 +1724,12 @@ impl Profile {
         self.dir.join("squads.json")
     }
 
+    /// Projects of several repositories this profile plans together (see
+    /// [`crate::project`]).
+    pub fn projects_path(&self) -> PathBuf {
+        self.dir.join("projects.json")
+    }
+
     /// Playbooks this profile saved (see [`crate::playbooks::Saved`]).
     pub fn playbooks_path(&self) -> PathBuf {
         self.dir.join("playbooks.json")

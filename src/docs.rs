@@ -59,9 +59,24 @@ fn keep(docs: &mut Documents, total: &mut usize, path: String, text: String) -> 
     true
 }
 
+/// The repository (`owner/repo`) `path` is in when it is a project's document (see
+/// [`combine`]), and its path there; "" and `path` itself otherwise.
+fn in_repo(path: &str) -> (&str, &str) {
+    let mut parts = path.splitn(3, '/');
+    if let (Some(owner), Some(repo), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        && !documentable(path)
+        && documentable(rest)
+    {
+        return (&path[..owner.len() + 1 + repo.len()], rest);
+    }
+    ("", path)
+}
+
 /// Where `path` comes in reading order: the README, the spec, the design (in the review
-/// pack's order), the reviews, then the rest of `docs/`.
-fn order_key(path: &str) -> (usize, usize, &str) {
+/// pack's order), the reviews, then the rest of `docs/`; a project's repositories one after
+/// the other, each in that order.
+fn order_key(path: &str) -> (&str, usize, usize, &str) {
+    let (repo, path) = in_repo(path);
     let (top, within) = if path == README {
         (0, 0)
     } else if path.starts_with("spec/") {
@@ -74,7 +89,7 @@ fn order_key(path: &str) -> (usize, usize, &str) {
     } else {
         (4, 0)
     };
-    (top, within, path)
+    (repo, top, within, path)
 }
 
 /// `docs` in reading order.
@@ -82,6 +97,24 @@ pub fn ordered(docs: &Documents) -> Vec<(&str, &str)> {
     let mut list: Vec<(&str, &str)> = docs.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
     list.sort_by(|a, b| order_key(a.0).cmp(&order_key(b.0)));
     list
+}
+
+/// A project's documents (#1158): those of each of its repositories, given as `owner/repo`
+/// with theirs, under `owner/repo/`; within the view's limits, the repositories given first
+/// and the documents early in reading order come first.
+pub fn combine(repos: &[(String, Documents)]) -> Documents {
+    let (mut docs, mut total) = (Documents::new(), 0);
+    for (slug, theirs) in repos {
+        for (path, text) in ordered(theirs) {
+            keep(
+                &mut docs,
+                &mut total,
+                format!("{slug}/{path}"),
+                text.to_owned(),
+            );
+        }
+    }
+    docs
 }
 
 /// The documents a run's patches create, in step order (a later step's version wins).
@@ -421,6 +454,33 @@ mod tests {
             docs["design/architecture.md"], "# New\n",
             "a later step wins"
         );
+    }
+
+    #[test]
+    fn a_projects_documents_keep_each_repositorys_reading_order_under_its_name() {
+        let repo = |paths: &[&str]| -> Documents {
+            paths
+                .iter()
+                .map(|p| ((*p).to_owned(), format!("# {p}")))
+                .collect()
+        };
+        let web = repo(&["docs/use.md", "README.md", "spec/SPEC.md"]);
+        let api = repo(&["design/architecture.md", "README.md"]);
+        let repos = [("acme/web".to_owned(), web), ("acme/api".to_owned(), api)];
+        let docs = combine(&repos);
+        let paths: Vec<&str> = ordered(&docs).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            paths,
+            [
+                "acme/api/README.md",
+                "acme/api/design/architecture.md",
+                "acme/web/README.md",
+                "acme/web/spec/SPEC.md",
+                "acme/web/docs/use.md",
+            ],
+            "each repository's documents in reading order, under its owner/repo/"
+        );
+        assert_eq!(docs["acme/web/spec/SPEC.md"], "# spec/SPEC.md");
     }
 
     #[test]

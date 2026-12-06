@@ -200,6 +200,15 @@ impl Slot {
             )
             .map(Some);
         }
+        if let Some(project) = crate::project::of_plan(profile, plan)? {
+            return Self::for_repo(
+                profile,
+                &project.tracker,
+                &github_host(profile)?,
+                Self::preferred(plan.kind),
+            )
+            .map(Some);
+        }
         Ok(Self::default_for_plan(profile, plan)?
             .map(|(path, config)| (OpenRuns::Linked(path), config)))
     }
@@ -3581,8 +3590,11 @@ pub fn work_repo_warning(
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Option<Problem> {
-    // A plan that names its repository (tracker:, or track: owner/repo#N) chose it.
+    // A plan that names its repository (tracker:, or track: owner/repo#N) chose it; a
+    // project's plan is tracked in its project's tracker, and its check says where its steps
+    // work (crate::project::warnings).
     if plan.tracking_repo().is_some()
+        || plan.project.is_some()
         || plan.track == Some(Track::Off)
         || plan.kind == Some(Kind::Task)
     {
@@ -3646,28 +3658,34 @@ pub(crate) fn check_issue_destination(plan: &Plan, default_repo: Option<&str>) -
 }
 
 /// The plans' tracker repository of `plan`: the one it names (`tracker:` or `track:`), else
-/// the linked tracker's that would track it. Its `wait: #N` lines name issues there.
+/// its project's tracker (`project:`), else the linked tracker's that would track it. Its
+/// `wait: #N` lines name issues there.
 pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>> {
     if let Some(repo) = plan.tracking_repo() {
         return Ok(Some(repo.to_owned()));
     }
+    if let Some(project) = crate::project::of_plan(profile, plan)? {
+        return Ok(Some(project.tracker));
+    }
     Ok(Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo))
 }
 
-/// Checks issue references without needing to connect to GitHub.
+/// Checks issue references without needing to connect to GitHub, and that the project the
+/// plan names (`project:`) is one of the profile's.
 pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
+    let project = crate::project::of_plan(profile, plan)?;
     let default = if plan.track != Some(Track::Off)
         && plan.tracking_repo().is_none()
         && plan.names_issues()
     {
-        Slot::default_for_plan(profile, plan)?
+        match project {
+            Some(project) => Some(project.tracker),
+            None => Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo),
+        }
     } else {
         None
     };
-    check_issue_destination(
-        plan,
-        default.as_ref().map(|(_, config)| config.repo.as_str()),
-    )
+    check_issue_destination(plan, default.as_deref())
 }
 
 pub async fn check(profile: &Profile, plan: &Plan) -> Option<Problem> {
@@ -8421,6 +8439,7 @@ mod tests {
                 visibility: Some("public".into()),
             }),
             tasks_tracker: None,
+            projects: Default::default(),
             profile: None,
         };
         let draft_prompt = |number, issue| {

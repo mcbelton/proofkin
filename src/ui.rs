@@ -296,6 +296,13 @@ struct StepShape {
     /// its card shows apart from the plan record kept from `track:` (#1171).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     named_issue: bool,
+    /// For a step of a plan in a project of several repositories (#1158): the project, and
+    /// the repository its folder is linked to, by which the plan card groups its pull
+    /// requests in the order they merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
 }
 
 impl StepShape {
@@ -310,12 +317,34 @@ impl StepShape {
                 .clone()
                 .or_else(|| plan_model.filter(|_| step.runs_model()).map(str::to_owned)),
             named_issue: step.issue.is_some(),
+            project: None,
+            repo: None,
+        }
+    }
+
+    /// Step `step` of `plan`'s, with the project the plan is in and the repository `repos`
+    /// says the step works in (see [`project_repos`]).
+    fn in_plan(step: &crate::plan::Step, plan: &Plan, repos: &BTreeMap<String, String>) -> Self {
+        Self {
+            project: plan.project.clone(),
+            repo: repos.get(&step.id).cloned(),
+            ..Self::of(step, plan.model.as_deref())
         }
     }
 
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// The repository each step of `plan` works in, when the plan is in a project of several
+/// repositories (see [`crate::project::plan_repos`]); empty otherwise.
+fn project_repos(s: &Shared, plan: &Plan) -> BTreeMap<String, String> {
+    if plan.project.is_none() {
+        return BTreeMap::new();
+    }
+    let squads = s.squads.lock().unwrap().clone();
+    crate::project::plan_repos(plan, &s.agent.peers(), &squads)
 }
 
 /// The review that sent a step's earlier result back, independent of its live progress.
@@ -1098,6 +1127,7 @@ impl Shared {
             "trusted": trusted,
             "ignored": listing.ignored,
             "squads": squads,
+            "projects": self.projects_json(&peers),
             // The last hour of each peer's machine, by machine ID, oldest first.
             "machine_history": self.agent.machine_history(),
             "now_ms": crate::check_history::now_ms(),
@@ -1106,6 +1136,29 @@ impl Shared {
 
     fn broadcast_peers(&self) {
         self.publish_peers(false);
+    }
+
+    /// The profile's projects of several repositories (see [`crate::project`]): each one's
+    /// repositories in the order their changes land, with the folders of connected `peers`
+    /// linked to each, and its tracker.
+    fn projects_json(&self, peers: &[PeerInfo]) -> Value {
+        let store = crate::project::ProjectStore::load(&self.info.profile.projects_path())
+            .unwrap_or_default();
+        store
+            .projects
+            .iter()
+            .map(|project| {
+                let repos: Vec<Value> = project
+                    .repos
+                    .iter()
+                    .map(|repo| {
+                        let folders = crate::project::folders_of(repo, peers);
+                        json!({ "repo": repo, "folders": folders })
+                    })
+                    .collect();
+                json!({ "name": project.name, "tracker": project.tracker, "repos": repos })
+            })
+            .collect()
     }
 
     /// An evidence run was saved: pages list it, and the Squads card says again how long
@@ -2363,6 +2416,8 @@ async fn start_inner(
         .route("/api/reviews", get(tools::reviews).post(tools::set_reviews))
         .route("/api/squads", post(save_squad))
         .route("/api/squads/{name}", delete(remove_squad))
+        .route("/api/projects", post(save_project))
+        .route("/api/projects/{name}", delete(remove_project))
         .route("/api/workers", get(workers::list).post(workers::create))
         .route(
             "/api/workers/{name}",
@@ -3006,12 +3061,15 @@ struct DocumentsBody {
     repo: Option<String>,
     branch: Option<String>,
     pull: Option<u64>,
+    /// A project (#1158): the documents of each of its repositories, at the branch its clone
+    /// tracks when it is linked, else at its default branch.
+    project: Option<String>,
 }
 
-/// Opens the Documents view of a run's result, a shared folder or a linked repository
-/// (see [`crate::docs`]): returns its sandbox's address, what it shows and the documents'
-/// paths, with the findings of a model's review among them. The documents' text goes only
-/// to the sandbox.
+/// Opens the Documents view of a run's result, a shared folder, a linked repository or a
+/// project (see [`crate::docs`]): returns its sandbox's address, what it shows and the
+/// documents' paths, with the findings of a model's review among them. The documents' text
+/// goes only to the sandbox.
 async fn open_documents(
     State(s): State<AppState>,
     Json(body): Json<DocumentsBody>,
@@ -3072,9 +3130,46 @@ async fn open_documents(
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
         (docs, repo.slug.clone(), label)
+    } else if let Some(name) = &body.project {
+        let profile = s.info.profile.reload().map_err(internal)?;
+        let project = crate::project::ProjectStore::load(&profile.projects_path())
+            .map_err(internal)?
+            .find(name)
+            .map_err(bad_request)?
+            .clone();
+        let linked = crate::github::RepoStore::load(&profile.repos_path()).map_err(internal)?;
+        let creds = profile
+            .github()
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        let api = crate::tracker::GhApi::new(creds);
+        let (mut repos, mut labels, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+        for slug in &project.repos {
+            let branch = linked
+                .repos
+                .iter()
+                .find(|r| r.slug.eq_ignore_ascii_case(slug))
+                .map_or("HEAD", |r| r.branch.as_str());
+            let at = crate::docs::At::Branch(branch.to_owned());
+            match crate::docs::from_github(&api, slug, &at).await {
+                Ok((docs, label)) => {
+                    repos.push((slug.clone(), docs));
+                    labels.push(label);
+                }
+                Err(e) => unread.push(format!("{slug}: {e:#}")),
+            }
+        }
+        if repos.is_empty() {
+            return Err(bad_request(unread.join("; ")));
+        }
+        let mut source = format!("project {name}: {}", labels.join(", "));
+        if !unread.is_empty() {
+            source += &format!(" (not read: {})", unread.join("; "));
+        }
+        (crate::docs::combine(&repos), name.clone(), source)
     } else {
         return Err(bad_request(
-            "give a run, a shared folder, or a linked repository with a branch or pull request",
+            "give a run, a shared folder, a linked repository with a branch or pull request, \
+             or a project",
         ));
     };
     let paths: Vec<&str> = crate::docs::ordered(&docs)
@@ -4465,11 +4560,12 @@ fn start_plan_for(
     let work = crate::plan::work_context(&profile, &plan).map_err(|e| format!("{e:#}"))?;
     let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let mut ids = HashMap::new();
+    let repos = project_repos(s, &plan);
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
         let mut view = step_view(id, plan_id, step, via);
-        view.shape = StepShape::of(step, plan.model.as_deref());
+        view.shape = StepShape::in_plan(step, &plan, &repos);
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
@@ -5975,9 +6071,10 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
             );
         }
     }
+    let repos = project_repos(s, &resumed.plan);
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
-        view.shape = StepShape::of(step, resumed.plan.model.as_deref());
+        view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
         view.resumes = Some(earlier.clone());
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
@@ -7426,6 +7523,55 @@ async fn remove_squad(
     Ok(Json(json!({ "removed": name })))
 }
 
+#[derive(Deserialize)]
+struct ProjectBody {
+    name: String,
+    /// Its repositories, in the order their changes land unless `order` says.
+    repos: Vec<String>,
+    #[serde(default)]
+    order: Vec<String>,
+    #[serde(default)]
+    tracker: Option<String>,
+}
+
+/// `POST /api/projects`: creates or replaces a project of several repositories (see
+/// [`crate::project`]).
+async fn save_project(
+    State(s): State<AppState>,
+    Json(body): Json<ProjectBody>,
+) -> Result<Json<Value>, ApiError> {
+    let project = crate::project::Project::new(
+        &body.name,
+        &body.repos,
+        &body.order,
+        body.tracker.as_deref(),
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::project::ProjectStore::update(&s.info.profile.projects_path(), |store| {
+        store.set(project.clone());
+        Ok(())
+    })
+    .map_err(|e| internal(format!("{e:#}")))?;
+    s.system("info", format!("Project {} saved", project.name));
+    s.broadcast_peers();
+    Ok(Json(json!({ "name": project.name })))
+}
+
+/// `DELETE /api/projects/{name}`: plans that name it no longer check out.
+async fn remove_project(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let path = s.info.profile.projects_path();
+    let removed = crate::project::ProjectStore::update(&path, |store| Ok(store.remove(&name)))
+        .map_err(|e| internal(format!("{e:#}")))?;
+    if !removed {
+        return Err(bad_request(format!("there is no project {name}")));
+    }
+    s.broadcast_peers();
+    Ok(Json(json!({ "removed": name })))
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -7603,6 +7749,10 @@ async fn plan_check(s: &Shared, text: &str) -> Value {
     );
     problems.extend(tracker::check(&profile, &plan).await);
     problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
+    // Where a project's plan works, and whether its pull requests merge in its order (#1158).
+    if let Ok(Some(project)) = crate::project::of_plan(&profile, &plan) {
+        problems.extend(crate::project::warnings(&project, &plan, &peers, &squads));
+    }
     // Its waits, and the running plans and open pull requests that touch its files (#1094).
     problems.extend(
         wait_problems(s, &profile, &plan)
@@ -7689,6 +7839,9 @@ async fn draft_plan(
     let started = SystemTime::now();
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
     let profile = s.profile_now();
+    let project = ask
+        .project(&profile)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
     let provider = plan_draft::provider_for(&profile, ask.provider).map_err(|e| {
         (
             StatusCode::CONFLICT,
@@ -7715,7 +7868,10 @@ async fn draft_plan(
     let drafted = plan_draft::write(
         executor.as_ref(),
         model,
-        &ask.request(issue),
+        &plan_draft::Request {
+            project,
+            ..ask.request(issue)
+        },
         &available,
         &progress,
     )

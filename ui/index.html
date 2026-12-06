@@ -278,8 +278,13 @@
                 <label for="develop-folder">Folder</label>
                 <select id="develop-folder" aria-describedby="develop-lead-hint"></select>
               </div>
+              <div class="develop-field" id="develop-project-field" hidden>
+                <label for="develop-project">Project</label>
+                <select id="develop-project" aria-describedby="develop-project-hint"><option value="">None</option></select>
+              </div>
             </div>
             <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
+            <p class="muted small" id="develop-project-hint" hidden>With a project, the lead learns its repositories in the order their changes land and the folders linked to each, and drafts plans for it: each step goes to the right repository, and their pull requests merge in that order.</p>
           </fieldset>
           <p class="small develop-summary" id="develop-summary" hidden></p>
           <fieldset class="develop-group develop-changes">
@@ -849,6 +854,16 @@
             </div>
             <div class="setting-about"></div>
             <div id="tracker"></div>
+          </section>
+          <section class="card" aria-labelledby="projects-h" data-setting="projects">
+            <div class="card-head">
+              <h3 id="projects-h">Projects</h3>
+              <button type="button" class="btn small" id="add-project-btn">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New project
+              </button>
+            </div>
+            <div class="setting-about"></div>
+            <ul class="list" id="project-list"></ul>
           </section>
           <section class="card setting" aria-labelledby="setting-merge-h" data-setting="merge">
             <div class="card-head"><h3 id="setting-merge-h">Merging</h3></div>
@@ -1715,6 +1730,32 @@
     </form>
   </dialog>
 
+  <dialog id="project-dialog" aria-labelledby="project-h">
+    <form method="dialog" id="project-form" novalidate>
+      <h2 id="project-h">New project</h2>
+      <p class="muted small">A project plans an app's repositories together, such as its web app, API and infrastructure. In a plan, <span class="mono">project: name</span> tracks the run in the project's tracker, and its pull requests merge in the project's order: one in a repository waits until the plan's pull requests in the repositories above it merge.</p>
+      <label class="field">
+        <span>Project name</span>
+        <input id="project-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. shop">
+      </label>
+      <label class="field">
+        <span>Repositories, in the order their changes land</span>
+        <textarea id="project-repos" rows="4" spellcheck="false" autocomplete="off" aria-describedby="project-repos-hint" placeholder="acme/infra&#10;acme/api&#10;acme/web"></textarea>
+      </label>
+      <p class="muted small" id="project-repos-hint">One owner/repo per line, at least two. Put first the one whose changes others depend on: the API before the web app that calls it.</p>
+      <label class="field">
+        <span>Tracker <span class="muted">(optional)</span></span>
+        <input id="project-tracker" type="text" spellcheck="false" autocomplete="off" placeholder="owner/repo" aria-describedby="project-tracker-hint">
+      </label>
+      <p class="muted small" id="project-tracker-hint">The repository whose issues track the project's plans. Empty: the first repository.</p>
+      <p class="form-error" id="project-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="project-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="project-submit">Save project</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="team-dialog" aria-labelledby="team-h">
     <form method="dialog" id="team-form" novalidate>
       <h2 id="team-h">Team plan</h2>
@@ -2571,11 +2612,16 @@
             <option value="run">A run's result</option>
             <option value="share">A folder this agent shares (read only)</option>
             <option value="repo">A linked repository</option>
+            <option value="project">A project's repositories</option>
           </select>
         </label>
         <label class="field" id="docs-run-field"><span>Run</span><select id="docs-run"></select></label>
         <label class="field" id="docs-share-field" hidden><span>Folder</span><select id="docs-share"></select></label>
         <label class="field" id="docs-repo-field" hidden><span>Repository</span><select id="docs-repo"></select></label>
+        <label class="field" id="docs-project-field" hidden><span>Project</span>
+          <select id="docs-project" aria-describedby="docs-project-hint"></select>
+          <span class="muted small" id="docs-project-hint">The documents of each of its repositories, under its owner/repo, at the branch its link tracks (else its default branch). Read through GitHub with this profile's account.</span>
+        </label>
         <label class="field" id="docs-at-field" hidden><span>Branch or pull request <span class="muted">(optional)</span></span>
           <input id="docs-at" type="text" spellcheck="false" autocomplete="off" placeholder="main or #12" aria-describedby="docs-at-hint">
           <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read through GitHub with this profile's account.</span>

@@ -273,7 +273,7 @@ const sandbox = {
   providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
   modelsSummary: () => "the defaults",
   openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
-  state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], peers: [], tasks: [] },
+  state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], projects: [], peers: [], tasks: [] },
   renderMeAvatar() {}, renderTasks() {}, renderPeers() {}, renderSquads() {}, loadState: async () => {},
   syncChatWorkiq() {}, openPreview() {}, teamStepCount: () => 1, deferWhileMenuOpen: () => false,
   availabilityNotice: () => null, avatar: () => document.createElement("span"), icon: () => document.createElement("svg"), ICONS: {},
@@ -377,7 +377,7 @@ async function sectionsCases() {
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
-    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "cancel-ci": "On",
+    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",
   };
