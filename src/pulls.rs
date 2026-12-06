@@ -319,6 +319,11 @@ pub struct PullRequestCheck {
     pub required: bool,
     /// The conclusion of a completed check, its current status, or a commit status state.
     pub result: String,
+    /// How long a finished check run took, when its requester asked for CI times (see
+    /// [`crate::llm::LlmTask::record_ci_times`]); absent otherwise, so other records sign as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub millis: Option<u64>,
 }
 
 impl MergedPullRequest {
@@ -378,12 +383,47 @@ fn own_status(name: &str) -> bool {
 /// `deferred` failed on the worker without the change too: which of the merged head's CI
 /// checks decided instead (the required ones, or all when none are), and their verdict.
 pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> String {
-    let clean = |text: &str| text.replace(char::is_control, " ").replace('`', "'");
-    let names = deferred
+    let (checks, fail) = if deferred.len() == 1 {
+        ("check", "fails")
+    } else {
+        ("checks", "fail")
+    };
+    format!(
+        "The worker's {checks} {} {fail} on the worker without the change too, so the pull \
+         request's CI decided: {}.",
+        named_checks(deferred),
+        ci_verdict(pull)
+    )
+}
+
+/// What a pull request step says once its pull request merged, when its work left checks
+/// `left` to the pull request's CI: that CI was their gate, and its verdict.
+pub(crate) fn ci_left(left: &[String], pull: &MergedPullRequest) -> String {
+    let checks = if left.len() == 1 { "check" } else { "checks" };
+    format!(
+        "The work's {checks} {} {} {}, so that CI was the gate: {}.",
+        named_checks(left),
+        if left.len() == 1 { "was" } else { "were" },
+        crate::evidence::LEFT_TO_CI,
+        ci_verdict(pull)
+    )
+}
+
+fn clean_text(text: &str) -> String {
+    text.replace(char::is_control, " ").replace('`', "'")
+}
+
+fn named_checks(names: &[String]) -> String {
+    names
         .iter()
-        .map(|name| format!("`{}`", clean(name)))
+        .map(|name| format!("`{}`", clean_text(name)))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+/// Which of the merged head's CI checks decide (the required ones, or all when none are),
+/// and their verdict.
+fn ci_verdict(pull: &MergedPullRequest) -> String {
     let any_required = pull.checks.iter().any(|check| check.required);
     let deciding = pull
         .checks
@@ -392,9 +432,9 @@ pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> Strin
         .map(|check| {
             format!(
                 "`{}`{}: {}",
-                clean(check.name.trim()),
+                clean_text(check.name.trim()),
                 if check.required { " (required)" } else { "" },
-                clean(check.result.trim())
+                clean_text(check.result.trim())
             )
         })
         .collect::<Vec<_>>();
@@ -405,23 +445,14 @@ pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> Strin
         ChecksVerdict::NotStarted => "didn't run",
     };
     let short: String = pull.head.chars().take(12).collect();
-    let (checks, fail) = if deferred.len() == 1 {
-        ("check", "fails")
-    } else {
-        ("checks", "fail")
-    };
-    let decided = if deciding.is_empty() {
+    if deciding.is_empty() {
         format!("GitHub reported no CI check on its merged head `{short}`")
     } else {
         format!(
             "it {verdict} on its merged head `{short}`: {}",
             deciding.join(", ")
         )
-    };
-    format!(
-        "The worker's {checks} {names} {fail} on the worker without the change too, so the pull \
-         request's CI decided: {decided}."
-    )
+    }
 }
 
 /// Whether a check's result (see [`PullRequestCheck::result`]) means it hasn't finished.
@@ -1445,6 +1476,7 @@ mod tests {
                     name: name.into(),
                     required,
                     result: result.into(),
+                    millis: None,
                 })
                 .collect()
         }
@@ -1496,6 +1528,7 @@ mod tests {
             name: name.into(),
             required,
             result: result.into(),
+            millis: None,
         };
         let pull = |checks| MergedPullRequest {
             number: 7,
@@ -1526,6 +1559,17 @@ mod tests {
         let none = ci_decided(&["claims".into()], &pull(Vec::new()));
         let decided = "CI decided: GitHub reported no CI check on its merged head `0123456789ab`.";
         assert!(none.ends_with(decided), "{none}");
+        // Issue #1049: checks the boss left to the pull request's CI say that CI was their
+        // gate, with its verdict.
+        assert_eq!(
+            ci_left(&["claims".into()], &passed),
+            "The work's check `claims` was left to the pull request's CI, so that CI was the \
+             gate: it passed on its merged head `0123456789ab`: `build` (required): SUCCESS."
+        );
+        assert!(
+            ci_left(&["claims".into(), "test".into()], &failed)
+                .starts_with("The work's checks `claims`, `test` were left to the pull")
+        );
     }
 
     #[test]

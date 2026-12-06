@@ -777,12 +777,12 @@ function grammarCases() {
   // At the start of a line: a new step and the header lines, each with what it means.
   assert.deepEqual(offered(""), [
     "step1 | a new step: its name, then who runs it, its options and what to do",
-    ...["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate"].map((h) => `${h}: | ${meanings.headers[h]}`),
+    ...["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks"].map((h) => `${h}: | ${meanings.headers[h]}`),
   ]);
   assert.deepEqual(ids("tr"), ["track:", "tracker:"]);
-  assert.deepEqual(ids("track: #1\nclaim: C-1 Works\na @x Do\n|\nstep2 @y Go"), ["step3", "claim:", "tracker:", "retro:", "resume:", "delegate:"],
+  assert.deepEqual(ids("track: #1\nclaim: C-1 Works\na @x Do\n|\nstep2 @y Go"), ["step3", "claim:", "tracker:", "retro:", "resume:", "delegate:", "checks:"],
     "once-only headers the plan has, and below a claim or step those that go before them, aren't offered");
-  assert.deepEqual(ids("kind: bug\n|"), ["step1", "claim:", "track:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:"]);
+  assert.deepEqual(ids("kind: bug\n|"), ["step1", "claim:", "track:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:", "checks:"]);
   assert.deepEqual(ids("fix"), [], "a step's own name");
 
   // A step's kind, before who runs it, with after where it can go.
@@ -871,7 +871,7 @@ function ctrlSpaceCases() {
   input.value = "";
   input.setSelectionRange(0, 0);
   ctrlSpace();
-  assert.deepEqual(labels(), ["step1", "claim:", "track:", "kind:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:"]);
+  assert.deepEqual(labels(), ["step1", "claim:", "track:", "kind:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:", "checks:"]);
   key("Escape");
   input.value = "fix ";
   input.setSelectionRange(4, 4);
