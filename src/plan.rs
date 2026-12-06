@@ -12802,6 +12802,7 @@ p after a pr @bob:app {option}"
                 &squads,
                 &busy,
                 &HashMap::new(),
+                &[],
                 None,
                 &history,
                 None,
@@ -12847,6 +12848,7 @@ p after a pr @bob:app {option}"
             &squads,
             &busy,
             &HashMap::new(),
+            &[],
             None,
             &history,
             None,
@@ -13481,6 +13483,7 @@ p after a pr @bob:app {option}"
                 history,
                 None,
                 false,
+                &HashMap::new(),
                 |_| None,
             )
             .unwrap();
@@ -13583,6 +13586,7 @@ p after a pr @bob:app {option}"
             &history,
             Some("m1"),
             false,
+            &HashMap::new(),
             |_| None,
         )
         .unwrap();
