@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "SHOW-1151",
+      "area": "web UI",
+      "claim": "Get started shows for an agent without folders and hides once a repository is linked (issue #1151).",
+      "tests": [
+        "ui::get_started_shows_without_folders_and_hides_once_a_repository_is_linked"
+      ]
+    },
+    {
+      "id": "STEPS-1151",
+      "area": "web UI",
+      "claim": "Get started: each step shows its missing and done states (issue #1151).",
+      "tests": [
+        "lib::start::each_step_shows_its_missing_and_done_states",
+        "lib::start::this_machine_is_chosen_only_when_the_owner_says_so"
+      ]
+    },
+    {
+      "id": "CLI-1151",
+      "area": "cli",
+      "claim": "`proofkin start` with flags links a repository without questions (issue #1151).",
+      "tests": [
+        "agents::proofkin_start_with_flags_links_a_repository_without_questions"
+      ]
+    },
+    {
+      "id": "DOCS-1151",
+      "area": "docs",
+      "claim": "The guide exists and the README links it first (issue #1151).",
+      "tests": [
+        "lib::start::the_guide_exists_and_the_readme_links_it_first"
+      ]
+    }
+  ]
+}

@@ -301,6 +301,22 @@ examples:
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Get started: from a model sign-in to the first plan on your repository. Shows each
+    /// step, done or what's missing, and asks for what's missing in a terminal; with --repo,
+    /// links the repository with its checks without questions (for scripts).
+    Start {
+        #[command(flatten)]
+        profile: ProfileArg,
+        /// Repository to link without questions: owner/repo, host/owner/repo or an https URL.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// Folder name peers use (default: the repository name).
+        #[arg(long = "as", value_name = "NAME", requires = "repo")]
+        name: Option<String>,
+        /// A check that proves the work in the repository (repeatable).
+        #[arg(long = "check", value_name = "NAME=COMMAND", requires = "repo")]
+        checks: Vec<String>,
+    },
     /// Show the tasks peers ran on a profile's agents (who, provider, access, outcome).
     /// Prompts are not stored, only their SHA-256 and length.
     Audit {
@@ -4415,6 +4431,15 @@ async fn main() -> Result<ExitCode> {
                 std::process::exit(1);
             }
             Ok(())
+        }
+        Some(Command::Start {
+            profile,
+            repo,
+            name,
+            checks,
+        }) => {
+            let args = proofkin::start::StartArgs { repo, name, checks };
+            proofkin::start::run(&profile.name, args).await
         }
         Some(Command::Audit {
             profile,

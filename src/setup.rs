@@ -112,7 +112,7 @@ fn report(ok: bool, what: &str, detail: impl AsRef<str>) -> bool {
     ok
 }
 
-fn report_line(ok: bool, what: &str, detail: &str) -> String {
+pub(crate) fn report_line(ok: bool, what: &str, detail: &str) -> String {
     format!("  {} {what:<22} {detail}", if ok { "OK  " } else { "MISS" })
 }
 

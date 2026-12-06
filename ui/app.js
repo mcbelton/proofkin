@@ -8812,7 +8812,7 @@ function repoNewDevelop() {
   const made = repoNew.made;
   repoNew.opener = null;
   $("#repo-new-dialog").close();
-  if (location.hash.startsWith("#settings")) location.hash = "";
+  if (location.hash.startsWith("#settings") || location.hash === "#start") location.hash = "";
   document.querySelector('[data-mode="develop"]')?.click();
   const folder = $("#develop-folder");
   if (made && [...folder.options].some((o) => o.value === made.folder)) folder.value = made.folder;
@@ -8824,7 +8824,7 @@ function repoNewIdea() {
   const made = repoNew.made;
   repoNew.opener = null;
   $("#repo-new-dialog").close();
-  if (location.hash.startsWith("#settings")) location.hash = "";
+  if (location.hash.startsWith("#settings") || location.hash === "#start") location.hash = "";
   if (typeof openIdeaNew !== "function") return;
   openIdeaNew();
   if (!made?.peer) return;

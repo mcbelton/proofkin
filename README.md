@@ -2,6 +2,10 @@
 
 **Peer-to-peer agents that prove their work.** (Code name: *Murmuration*.)
 
+**New here? [Use Proofkin on your repository in 10 minutes](docs/get-started.md).** It
+takes you from installing to the first plan on your own repository: **Get started** in the
+web UI, or `proofkin start` in a terminal.
+
 Peer-to-peer agents in Rust that run and delegate LLM coding tasks **over the internet**.
 Agents connect with [iroh](https://iroh.computer) (encrypted QUIC, NAT hole punching, relay
 fallback), are addressed by public key instead of IP, only talk to peers on their
@@ -230,6 +234,7 @@ repository are built in the tests with test keys.
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
 proofkin auth login copilot --profile me --gh-user <github-login>
+proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
 proofkin --name me --providers copilot --serve
@@ -251,7 +256,13 @@ is described in the rest of this README.
 > still start with `p2pa1`), so peers on either version work together. Remove the old
 > `p2pagents` executable when you like (`%LOCALAPPDATA%\p2pagents\bin` on Windows).
 
-## Quick start (Windows, after setup)
+## Develop Proofkin itself
+
+To use Proofkin on your own repository, follow
+[Use Proofkin on your repository in 10 minutes](docs/get-started.md) instead. This part builds,
+tests and demonstrates Proofkin from its source.
+
+### Quick start (Windows, after setup)
 
 Get the source once, then run these from its folder in any PowerShell window. The script
 reloads `PATH` itself, so it also works in terminals opened before Rust was installed:
@@ -6137,6 +6148,36 @@ proofkin open --profile me --print   # prints the private link instead
 
 If the agent isn't running with `--ui`, `proofkin open` tells you how to start it.
 
+**Get started.** While the agent has no linked repository or shared folder, the web UI opens
+**Get started** (`#start`): one page of steps from a model sign-in to the first plan on your
+repository. Each step says in one line why it matters and shows whether it's done or what's
+missing, with its action in place:
+
+1. **Sign in a model provider**: Copilot, Claude or Codex, checked as `proofkin doctor` does.
+   Copilot signs in here with an account of the GitHub CLI; Claude and Codex from a terminal.
+2. **Sign in to GitHub**: an account of the GitHub CLI, with the `repo` and `workflow`
+   scopes. **Grant** (such as **Grant workflow**) asks GitHub for the scopes it lacks.
+3. **Link a repository**: type `owner/repo` or search among your 100 most recently pushed
+   repositories, or share a folder on this machine, with its checks (`NAME=COMMAND` lines).
+   **A new GitHub repository** opens [New repository](#new-repository-starting-an-app)
+   instead: its starter brings its checks and CI, and nothing is created until you confirm.
+4. **Choose where work runs**: this machine, with its limits, or **Invite a worker…** (the
+   machine invite of Settings).
+5. **What do you want to build?**: **Open in Develop** opens Develop on the repository with
+   your text in the message box. Send it, and the lead drafts the first plan.
+
+Nothing is signed in, linked or chosen until you click. Leave the page whenever you like:
+**Get started** at the top brings it back until its steps are done. Its API is
+`GET /api/start` (the steps), `PUT /api/start/machine` (`{"here": true}`),
+`GET /api/start/repos?q=` and `POST /api/start/folder` (`{"name", "path", "checks"}`).
+
+In a terminal, `proofkin start --profile me` shows the same steps and asks for what's
+missing. `proofkin start --profile me --repo owner/repo [--as NAME] [--check NAME=COMMAND …]`
+asks nothing, for scripts. If the profile has no GitHub account, it uses the GitHub CLI's
+active account on the repository's host. It links the repository with its checks, leaving
+one linked already as it is, and runs the work on this machine unless the profile has a
+worker. Then it prints each step. The [guide](docs/get-started.md) walks through it all.
+
 Each start makes a new link. A tab that opens it keeps its own sign-in across agent
 restarts, until the tab goes unused for 7 days or the profile forgets that sign-in.
 The agent reuses the profile's UI port after the first start unless you choose a
@@ -9059,6 +9100,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
+- [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)

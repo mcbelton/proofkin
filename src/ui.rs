@@ -59,6 +59,7 @@ mod retro;
 mod sessions;
 mod sharing;
 mod standin;
+mod start;
 mod tools;
 mod tunnel;
 mod workers;
@@ -95,6 +96,7 @@ const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
@@ -2398,6 +2400,10 @@ async fn start_inner(
         )
         .route("/api/repos", post(link_repo))
         .route("/api/new-repo", post(new_repo))
+        .route("/api/start", get(start::state))
+        .route("/api/start/machine", put(start::machine))
+        .route("/api/start/repos", get(start::repos))
+        .route("/api/start/folder", post(start::share_folder))
         .route("/api/repos/{name}", delete(unlink_repo))
         .route("/api/repos/{name}/sync", post(sync_repo))
         .route("/api/repos/{name}/pr", post(open_pr))
@@ -2714,6 +2720,10 @@ async fn start_inner(
         .route(
             "/settings.js",
             get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_JS) }),
+        )
+        .route(
+            "/start.js",
+            get(|| async { asset("text/javascript; charset=utf-8", START_JS) }),
         )
         .route(
             "/plan-family.js",
