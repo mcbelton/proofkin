@@ -4806,6 +4806,7 @@ async function openRun(id) {
     renderRunWorkiq(run.workiq ?? []);
     renderRunGraph(run.graph ?? []);
     await renderRunE2e(id, run.e2e ?? 0);
+    await renderRunPerf(id, run.perf ?? 0);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
     // Already open when another run is opened from it (the run it resumes, or resumes it).
     if (!$("#run-dialog").open) $("#run-dialog").showModal();
@@ -4889,6 +4890,241 @@ function e2eTestNode(runId, t) {
       type: "button", class: "btn small", "aria-label": `Download the ${what.toLowerCase()} of ${t.title}`,
       onclick: (e) => downloadE2eFile(runId, f, e.currentTarget),
     }, `${what} (${bytesText(f.bytes)})`))) : null);
+}
+
+/** A latency in milliseconds, in the unit that reads best ("420.5 ms", "105 ns"). */
+function perfMs(ms) {
+  if (ms === null || ms === undefined) return "–";
+  if (ms < 0.001) return `${Math.round(ms * 1e6)} ns`;
+  if (ms < 1) return `${(ms * 1000).toFixed(1)} µs`;
+  if (ms < 10_000) return `${ms.toFixed(1)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+const perfRate = (rate) => (rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`);
+const perfErrors = (rate) => (rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`);
+const perfBytes = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+
+/** The rows a perf report's charts and table show: each endpoint, or the whole run if the
+ * tool measured no endpoints. */
+function perfRows(report) {
+  if (report.endpoints?.length) return report.endpoints;
+  if (!report.total) return [];
+  return [{ ...report.total, name: "Whole run", baseline: report.baseline?.total ?? null, slo: report.total_slo }];
+}
+
+/** A bar chart (SVG) of `rows`: a bar for each of `bars` ({key, cls, label}) per row, with
+ * the baseline's value of `mark` as a solid line and its SLO as a dashed one. Its text is set
+ * with textContent; the table beside it has the same numbers. */
+function perfChart({ title, rows, bars, mark, format }) {
+  const width = 640;
+  const left = 190;
+  const barH = 9;
+  const rowH = bars.length * (barH + 3) + 14;
+  const top = 6;
+  const height = top + rows.length * rowH + 24;
+  const values = rows.flatMap((r) => [...bars.map((b) => r[b.key]), r.baseline?.[mark], r.slo?.[mark]])
+    .filter((v) => typeof v === "number" && v > 0);
+  const scale = values.length ? Math.max(...values) : 1;
+  const x = (v) => left + (width - left - 16) * (Math.max(0, v ?? 0) / scale);
+  const svg = svgNode("svg", {
+    viewBox: `0 0 ${width} ${height}`, class: "perf-chart", role: "img", focusable: "false",
+    "aria-label": `${title}, by endpoint: bars for ${bars.map((b) => b.label).join(", ")}; a solid line marks the baseline, a dashed line the SLO. The table below has the numbers.`,
+  });
+  rows.forEach((r, i) => {
+    const y = top + i * rowH;
+    const name = svgNode("text", { x: String(left - 8), y: String(y + rowH / 2), "text-anchor": "end", "dominant-baseline": "middle", class: "perf-label" });
+    name.textContent = r.name.length > 28 ? `${r.name.slice(0, 27)}…` : r.name;
+    const row = svgNode("g", {}, name);
+    const tip = svgNode("title", {});
+    tip.textContent = `${r.name}: ${bars.map((b) => `${b.label} ${format(r[b.key])}`).join(", ")}`
+      + (typeof r.baseline?.[mark] === "number" ? `; baseline ${format(r.baseline[mark])}` : "")
+      + (typeof r.slo?.[mark] === "number" ? `; SLO ${format(r.slo[mark])}` : "");
+    row.append(tip);
+    bars.forEach((b, j) => row.append(svgNode("rect", {
+      x: String(left), y: String(y + 4 + j * (barH + 3)), height: String(barH),
+      width: String(Math.max(1, x(r[b.key]) - left)), class: `perf-bar ${b.cls}`,
+    })));
+    const line = (value, cls) => row.append(svgNode("line", {
+      x1: String(x(value)), x2: String(x(value)), y1: String(y + 1), y2: String(y + rowH - 9), class: `perf-mark ${cls}`,
+    }));
+    if (typeof r.baseline?.[mark] === "number") line(r.baseline[mark], "baseline");
+    if (typeof r.slo?.[mark] === "number") line(r.slo[mark], "slo");
+    svg.append(row);
+  });
+  const axisY = top + rows.length * rowH + 4;
+  svg.append(svgNode("line", { x1: String(left), x2: String(width - 16), y1: String(axisY), y2: String(axisY), class: "perf-axis" }));
+  for (const at of [0, 0.5, 1]) {
+    const tick = svgNode("text", { x: String(x(scale * at)), y: String(axisY + 14), "text-anchor": at === 0 ? "start" : at === 1 ? "end" : "middle", class: "perf-tick" });
+    tick.textContent = format(scale * at);
+    svg.append(tick);
+  }
+  return el("figure", { class: "perf-figure" }, svg,
+    el("figcaption", { class: "perf-legend muted small" },
+      ...bars.map((b) => el("span", {}, el("span", { class: `perf-swatch ${b.cls}`, "aria-hidden": "true" }), b.label)),
+      el("span", {}, el("span", { class: "perf-swatch baseline", "aria-hidden": "true" }), "Baseline"),
+      el("span", {}, el("span", { class: "perf-swatch slo", "aria-hidden": "true" }), "SLO")));
+}
+
+/** Every number of a perf report, beside its baseline and SLO, as a table. */
+function perfTable(report) {
+  const rows = report.endpoints?.length && report.total
+    ? [{ ...report.total, name: "Whole run", baseline: report.baseline?.total ?? null, slo: report.total_slo }, ...report.endpoints]
+    : perfRows(report);
+  const vs = (value, base, format) => (base ? `${format(value)} (was ${format(base)})` : format(value));
+  return el("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": `Metrics of ${report.check}` },
+    el("table", { class: "perf-table" },
+      el("caption", { class: "muted small", text: report.baseline ? "Each value with its baseline's in brackets." : "No baseline yet." }),
+      el("thead", {}, el("tr", {}, ...["Endpoint", "p50", "p95", "p99", "Max", "Throughput", "Errors", "Requests", "SLO"]
+        .map((h) => el("th", { scope: "col", text: h })))),
+      el("tbody", {}, ...rows.map((r) => el("tr", { class: r.name === report.slowest ? "slowest" : null },
+        el("th", { scope: "row", class: "mono", text: r.name === report.slowest ? `${r.name} (slowest)` : r.name }),
+        el("td", { text: vs(r.p50_ms, r.baseline?.p50_ms, perfMs) }),
+        el("td", { text: vs(r.p95_ms, r.baseline?.p95_ms, perfMs) }),
+        el("td", { text: vs(r.p99_ms, r.baseline?.p99_ms, perfMs) }),
+        el("td", { text: perfMs(r.max_ms) }),
+        el("td", { text: vs(r.throughput, r.baseline?.throughput, perfRate) }),
+        el("td", { text: vs(r.error_rate, r.baseline?.error_rate, perfErrors) }),
+        el("td", { text: String(r.requests) }),
+        el("td", { text: perfSloText(r.slo) }))))));
+}
+
+function perfSloText(slo) {
+  if (!slo) return "–";
+  const parts = [["p50", slo.p50_ms, perfMs], ["p95", slo.p95_ms, perfMs], ["p99", slo.p99_ms, perfMs],
+    ["max", slo.max_ms, perfMs], ["errors", slo.error_rate, perfErrors]]
+    .filter(([, v]) => v !== null && v !== undefined)
+    .map(([k, v, f]) => `${k} ≤ ${f(v)}`);
+  if (slo.throughput !== null && slo.throughput !== undefined) parts.push(`throughput ≥ ${perfRate(slo.throughput)}`);
+  return `${parts.join(", ")}${slo.source ? ` (${slo.source})` : ""}`;
+}
+
+/** A link to issue `issue` ({repo, number, url, title}) on GitHub, in a new tab. */
+function perfIssueLink(issue) {
+  const href = webAddressOf(issue.url);
+  const text = `Filed as #${issue.number}`;
+  return href
+    ? el("a", { href, target: "_blank", rel: "noopener", class: "small", "aria-label": `${text} in ${issue.repo} on GitHub (opens in a new tab)` }, text)
+    : el("span", { class: "small", text });
+}
+
+/** The model's analysis of a perf report: what is slow, then its fixes, each with a box to
+ * file it as an issue on this agent's tracker (once). */
+function perfAnalysisNode(runId, report) {
+  const a = report.analysis;
+  const issues = report.issues ?? {};
+  const boxes = [];
+  const items = new Map();
+  const list = el("ul", { class: "perf-fixes", "aria-label": "Suggested fixes" }, ...a.fixes.map((f) => {
+    const filed = issues[f.id];
+    const box = el("input", { type: "checkbox", id: `perf-fix-${report.index}-${f.id}`, value: f.id, disabled: Boolean(filed) });
+    if (!filed) boxes.push(box);
+    const item = el("li", { class: "perf-fix" },
+      el("p", { class: "perf-fix-head" },
+        el("label", { for: box.id }, box, el("strong", { text: `${f.id}: ${f.title}` })),
+        filed ? perfIssueLink(filed) : null),
+      el("dl", {},
+        el("dt", { text: "Cause" }), el("dd", { text: f.cause }),
+        f.place ? [el("dt", { text: "Where" }), el("dd", { class: "mono", text: f.place })] : null,
+        el("dt", { text: "Fix" }), el("dd", { text: f.fix })));
+    items.set(f.id, item);
+    return item;
+  }));
+  const error = el("p", { class: "form-error", role: "alert" });
+  const button = el("button", { type: "submit", class: "btn primary", disabled: !boxes.length }, "File issues");
+  const form = el("form", {
+    class: "perf-analysis-form",
+    "aria-label": `File fixes of ${report.check} as issues`,
+    onsubmit: async (e) => {
+      e.preventDefault();
+      error.textContent = "";
+      const fixes = boxes.filter((b) => b.checked && !b.disabled).map((b) => b.value);
+      if (!fixes.length) {
+        error.textContent = "Choose the fixes to file.";
+        return;
+      }
+      button.disabled = true;
+      button.textContent = "Filing…";
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/perf/issues`, {
+          method: "POST", body: JSON.stringify({ report: report.index, fixes }),
+        });
+        for (const issue of res.issues ?? []) {
+          const box = boxes.find((b) => b.value === issue.fix);
+          if (box) { box.checked = false; box.disabled = true; }
+          items.get(issue.fix)?.querySelector(".perf-fix-head")?.append(perfIssueLink(issue));
+        }
+        if (res.errors?.length) error.textContent = res.errors.join(" ");
+        const made = (res.issues ?? []).filter((i) => !i.already).length;
+        if (made) toast(`Filed ${nOf(made, "issue")}`);
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        button.textContent = "File issues";
+        button.disabled = !boxes.some((b) => !b.disabled);
+      }
+    },
+  },
+  list,
+  el("p", { class: "muted small", text: "Each fix you choose becomes an enhancement issue, labeled performance, on this agent's tracker. A fix is filed once." }),
+  error,
+  el("div", { class: "form-actions" }, button));
+  return el("div", { class: "perf-analysis" },
+    el("h4", { text: "Analysis" }),
+    el("p", {}, el("strong", { text: "Slowest: " }), a.slowest),
+    a.summary ? el("p", { text: a.summary }) : null,
+    form);
+}
+
+/** What run `id`'s perf checks measured (`count` reports): each check's result, charts of
+ * its latency, throughput and error rate against the baseline and the SLOs, the table of
+ * them, what missed, and the model's analysis with fixes to file as issues. */
+async function renderRunPerf(id, count) {
+  const section = $("#run-perf");
+  const view = $("#run-perf-view");
+  section.hidden = !count;
+  view.replaceChildren();
+  if (!count) return;
+  let reports;
+  try {
+    reports = (await api(`/api/runs/${encodeURIComponent(id)}/perf`)).reports ?? [];
+  } catch (err) {
+    view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the performance tests: ${err.message}` }));
+    return;
+  }
+  for (const report of reports) {
+    const where = report.branch ? ` · branch ${report.branch} at ${String(report.commit ?? "").slice(0, 12)}` : "";
+    view.append(el("p", { class: `perf-tally${report.passed ? "" : " bad"}` },
+      el("strong", { class: "mono", text: report.check }),
+      `: ${report.passed ? "✓ Passed" : "✗ Failed"} · ${report.tool ?? "no results"}${where} · ${stamp(report.at * 1000)}`));
+    const base = report.baseline;
+    view.append(el("p", { class: "muted small", text: base
+      ? `Compared with commit ${base.commit.slice(0, 12)} (${base.source === "pinned" ? "the owner's pinned baseline" : `the ${base.branch} branch's last run`}, ${stamp(base.at * 1000)}); a regression beyond ${report.margin_percent}% fails.`
+      : `No baseline yet: the main branch's first run becomes it. A regression beyond ${report.margin_percent}% fails.` }));
+    const u = report.usage;
+    if (u) {
+      view.append(el("p", { class: "muted small", text: `${u.service ? "Service" : "Check"}: CPU ${u.cpu_avg_percent}% average, ${u.cpu_peak_percent}% peak (of one core); memory ${perfBytes(u.memory_avg_bytes)} average, ${perfBytes(u.memory_peak_bytes)} peak.` }));
+    }
+    if (report.findings?.length) {
+      view.append(el("ul", { class: "perf-findings", "aria-label": "What missed" },
+        ...report.findings.map((f) => el("li", {}, el("span", { class: "perf-kind", text: f.kind === "slo" ? "✗ SLO" : "✗ Regression" }), ` ${f.text}`))));
+    }
+    for (const error of report.errors ?? []) view.append(el("pre", { class: "e2e-error", tabindex: "0", text: error }));
+    for (const note of report.notes ?? []) view.append(el("p", { class: "muted small", text: note }));
+    const rows = perfRows(report);
+    if (rows.length) {
+      view.append(
+        perfChart({ title: "Latency", rows, mark: "p95_ms", format: perfMs, bars: [
+          { key: "p50_ms", cls: "p50", label: "p50" }, { key: "p95_ms", cls: "p95", label: "p95" }, { key: "p99_ms", cls: "p99", label: "p99" }] }),
+        perfChart({ title: "Throughput", rows, mark: "throughput", format: perfRate, bars: [{ key: "throughput", cls: "p95", label: "Throughput" }] }),
+        perfChart({ title: "Error rate", rows, mark: "error_rate", format: perfErrors, bars: [{ key: "error_rate", cls: "errors", label: "Error rate" }] }),
+        perfTable(report));
+    }
+    if (report.profile) {
+      view.append(el("details", { class: "worker-log" }, el("summary", { text: "Profile" }),
+        el("pre", { tabindex: "0", text: report.profile })));
+    }
+    if (report.analysis) view.append(perfAnalysisNode(id, report));
+  }
 }
 
 /** Saves a screenshot, trace or video an e2e check kept with run `runId`. */
@@ -6430,6 +6666,8 @@ function runDialogFor(title) {
   $("#run-graph").hidden = true;
   $("#run-e2e").hidden = true;
   $("#run-e2e-view").replaceChildren();
+  $("#run-perf").hidden = true;
+  $("#run-perf-view").replaceChildren();
   $("#run-download").hidden = true;
 }
 

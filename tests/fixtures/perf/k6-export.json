@@ -1,0 +1,15 @@
+{
+  "root_group": { "name": "", "path": "", "id": "d41d8cd98f00b204e9800998ecf8427e", "groups": {}, "checks": {} },
+  "metrics": {
+    "http_req_duration": { "avg": 40.2, "min": 2.0, "med": 30.0, "max": 400.0, "p(90)": 120.0, "p(95)": 150.5, "p(99)": 300.25 },
+    "http_req_duration{name:GET /health}": {
+      "avg": 40.2, "min": 2.0, "med": 30.0, "max": 400.0, "p(90)": 120.0, "p(95)": 150.5, "p(99)": 300.25,
+      "thresholds": { "max>=0": false }
+    },
+    "http_reqs": { "count": 600, "rate": 10.0 },
+    "http_reqs{name:GET /health}": { "count": 600, "rate": 10.0, "thresholds": { "count>=0": false } },
+    "http_req_failed": { "passes": 3, "fails": 597, "value": 0.005 },
+    "http_req_failed{name:GET /health}": { "passes": 3, "fails": 597, "value": 0.005, "thresholds": { "rate>=0": false } },
+    "vus": { "value": 5, "min": 5, "max": 5 }
+  }
+}

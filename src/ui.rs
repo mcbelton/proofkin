@@ -2137,6 +2137,8 @@ async fn start_inner(
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/runs/{id}/e2e", get(checks::run_e2e))
         .route("/api/runs/{id}/e2e/{sha}", get(checks::run_e2e_file))
+        .route("/api/runs/{id}/perf", get(checks::run_perf))
+        .route("/api/runs/{id}/perf/issues", post(checks::file_perf_issues))
         .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
@@ -8885,6 +8887,8 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "resume": run_resume_json(s, id),
         // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
         "e2e": run.e2e_reports().count(),
+        // Performance reports: GET /api/runs/{id}/perf shows them.
+        "perf": run.perf_reports().count(),
     }))
 }
 

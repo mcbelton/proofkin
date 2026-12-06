@@ -3294,6 +3294,7 @@ where, and the plan is filled in and checked.
 | `review-docs` | A model's review of documents (one, several or `all`), read with the code and the spec: `review/ai-review.md`, with findings (wrong, missing, inconsistent, unclear) that say where they are and suggest a change, and the diagrams checked against the code (`review:findings`). See [Review documents with a model](#review-documents-with-a-model) |
 | `improve-docs` | The findings of a review you picked, applied after your approval to the documents, or to the code where a finding says the product should change, under the design checks, then a pull request. See [Review documents with a model](#review-documents-with-a-model) |
 | `readiness` | A feature's production readiness in `ready/`: requirements traced to the spec's stories and measurable, a readiness checklist and a report of each item met with its evidence or its gap (`ready:requirements`, `ready:checklist`), your acceptance, then an issue on the tracker for each gap with its Done when (`ready:gaps`). See [Production readiness](#production-readiness) |
+| `perf` | Performance tests of a service or library from its SLOs: k6 load tests or benchmarks (criterion for Rust), the folder's `perf` check meeting the SLOs with no regression from the baseline beyond the margin, and a model's analysis of what is slow, its likely causes and fixes (`perf:analysis`); then your acceptance. See [Performance tests](#performance-tests-perf) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 | `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
@@ -3335,6 +3336,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `architecture-design`, `adr`, `data-design`, `threat-modeling`, `test-strategy`, `operability-design` | The design package: architecture and diagrams, decision records, data dictionary and flows, STRIDE threat model, test plan, operations plan |
 | `review-technical`, `review-product`, `review-leadership`, `review-customer` | The review pack, each in its audience's tone: technical, product (PM), leadership (LT) decks and the customer feedback document |
 | `production-readiness` | The readiness package: requirements traced and measurable, the readiness checklist, and a report of each item met with the evidence found, or its gap with an issue or a Done when |
+| `perf` | Performance tests from a service's SLOs (k6 for an HTTP service, the language's benchmark harness for a library) and an analysis of what the `perf` check measured: what is slow, the likely causes in the code and fixes |
 | `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
 | `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass ([docs/troubleshooting.md](docs/troubleshooting.md)) |
 
@@ -4871,6 +4873,91 @@ You then sign off on the tests.
 both (in `PLAYWRIGHT_BROWSERS_PATH` or Playwright's default folder) and says how to install
 what is missing. A missing one makes the doctor fail only when one of the profile's folders
 has an `e2e` check.
+
+### Performance tests (`perf`)
+
+A `perf` check runs a folder's load tests or benchmarks and judges what they measured
+against a baseline and the folder's SLOs (issue #1039). A bare `perf` in a folder's checks
+(`--check perf`) runs `k6 run perf/load.js`. Write `perf=<command>` to run something else,
+for example `perf=cargo bench --bench parse`.
+
+**It runs alone.** The check takes every check slot on the peer's machine once they are
+free, and the checks queued behind it wait, so other work doesn't skew what it measures
+(quick checks, which skip the queue, aside). It never skips the queue itself.
+While it runs, the worker samples the CPU and memory of the check's processes, or of the
+service if the test writes its process ID to `$PROOFKIN_PERF_DIR/service.pid`.
+
+**What it records.** For the whole run and for each endpoint (or benchmark): latency p50,
+p95, p99 and max, throughput and error rate, plus the CPU (average and peak) and memory
+used. The worker reads them from a folder of its own, which it names in
+`PROOFKIN_PERF_DIR`:
+
+- k6's summary: `K6_SUMMARY_EXPORT` points there, or the test's `handleSummary` writes
+  `k6-summary.json` there. Tag each request with its endpoint (`tags: { name: "GET /search" }`).
+- criterion's results: `CRITERION_HOME` points there.
+- any other harness: `metrics.json` there, as
+  `{"tool", "endpoints": [{"name", "p50_ms", "p95_ms", "p99_ms", "max_ms", "throughput", "requests", "error_rate"}]}`.
+- a profile, if the tool gives one: `profile.txt` (its first 16 KB is kept for the analysis).
+
+The metrics are signed with the check's result, in whole numbers so they read back exactly.
+
+**SLOs, baseline and margin.** The owner keeps them in the folder's `perf/slos.json`:
+
+```json
+{
+  "margin_percent": 10,
+  "baseline": "3f2c9e1",
+  "slos": [
+    { "endpoint": "GET /search", "p95_ms": 300, "error_rate": 0.01, "source": "design/operations.md SLO-2" },
+    { "p95_ms": 500, "throughput": 50 }
+  ]
+}
+```
+
+An SLO without an endpoint is for the whole run. Each run's metrics are kept on the
+worker per folder and branch (in the folder's worktrees folder, under `.perf`, the last 50 a
+branch). The baseline is the run of the commit the owner pins (`baseline`), else the main
+(or `master`) branch's last run. A run that failed is kept but never becomes a baseline.
+The check fails when:
+
+- an SLO is missed (it says by how much and where the SLO comes from);
+- the p50, p95 or p99 latency, or the throughput, is worse than the baseline's by more
+  than `margin_percent` (10 unless set), overall or for an endpoint, or the error rate is
+  (with 0.1 percentage points of slack, so a few failures in a clean run aren't one);
+- the command fails or writes no metrics.
+
+A step's or a playbook's own run is judged the same way. Runs on demand (`proofkin checks
+run alice:app perf --branch fix-search`) are kept under the branch they ran on.
+
+**Analysis.** The built-in `perf` skill and `perf` playbook have a model write the tests
+from the SLOs (`design/operations.md`, from `design:ops`, and the test plan), run them, and
+write `perf/analysis.md`: a `Slowest:` line, what is slow and what the numbers show, then a
+fix per likely cause (`## F1: title` with `Cause:`, `Where:` and `Fix:`). The built-in
+`perf:analysis` check proves it names the endpoint the perf check measured slowest, and
+keeps it signed with the run's metrics.
+
+```powershell
+proofkin playbook show perf --set peer=alice --set folder=shop --set service="the shop API" > perf.plan
+```
+
+**In the web UI.** The run dialog's **Performance** section shows each report's metrics:
+
+- a chart for each endpoint's p50, p95, p99 and max, with its baseline (a solid mark) and
+  its SLO (a dashed mark);
+- the same numbers in a table, with throughput, error rate and the CPU and memory used;
+- what missed, and the model's analysis.
+
+Tick the analysis's fixes and choose **File issues**: each becomes an enhancement labeled
+`performance` on the profile's tracker. It says what is slow, the cause, where and the fix,
+and names the run, branch and commit it came from. A fix already filed links to its issue
+instead. The charts are SVG
+images with a text alternative and a title for each bar, so the table and the charts say
+the same thing. The section can be reached with the keyboard, follows the page's theme
+and keeps WCAG AA contrast in both. `GET /api/runs/{id}/perf` returns the reports, and
+`POST /api/runs/{id}/perf/issues` with `{"report", "fixes"}` files the fixes.
+
+**Prerequisites.** The peer needs the tool the check runs ([k6](https://k6.io), or the
+language's benchmark harness) and the service running, if the test calls one.
 
 ### Options
 
@@ -7730,6 +7817,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/ready.rs](src/ready.rs), [design-starter/ready/](design-starter/ready) and [playbooks/readiness.plan](playbooks/readiness.plan): [production readiness](#production-readiness), the `ready:requirements`, `ready:checklist` and `ready:gaps` checks, and the gaps the tracker files as issues
+- [src/perf.rs](src/perf.rs), [skills/perf.md](skills/perf.md) and [playbooks/perf.plan](playbooks/perf.plan): [performance tests](#performance-tests-perf): the `perf` check's metrics from k6, criterion or `metrics.json`, the runs kept by branch, the baseline and SLO comparison, the `perf:analysis` check and the issues its fixes become
 - [src/docs_review.rs](src/docs_review.rs), [playbooks/review-docs.plan](playbooks/review-docs.plan) and [playbooks/improve-docs.plan](playbooks/improve-docs.plan): [reviewing documents with a model](#review-documents-with-a-model), the `review:findings` check and improving from picked findings
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)

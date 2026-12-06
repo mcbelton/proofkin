@@ -450,6 +450,10 @@ The web UI's **Peers** list and `/peers` show the same.
   one. Set `PROOFKIN_CHECK_SLOTS` to the same number in each agent's environment. Checks
   whose last five runs took under 30 seconds skip the queue
   (`PROOFKIN_CHECK_SLOTS_QUICK_SECS`).
+- A `perf` check runs alone: it waits until every check slot is free, takes them all, and
+  the checks queued after it wait until it ends, so a busy machine can hold it back for a
+  while. Quick checks that skip the queue aren't held back
+  ([Performance tests](../README.md#performance-tests-perf)).
 - So two workers on one machine don't double its builds: a squad picks the least loaded
   machine, and `checks_waiting` shows checks held back.
 

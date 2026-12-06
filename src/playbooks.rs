@@ -29,6 +29,9 @@
 //! - `e2e`: end-to-end UX tests of a web app in the folder: Playwright tests a model writes
 //!   from its spec and test plan (each user flow with the keyboard, both themes, axe,
 //!   screenshots), run by the folder's `e2e` check, then accepted by a person.
+//! - `perf`: performance tests of a service or library in the folder: k6 load tests or
+//!   benchmarks a model writes from its SLOs, run by the folder's `perf` check against the
+//!   baseline and the SLOs, with the model's analysis (see [`crate::perf`]), then accepted.
 //! - `review-docs`: a folder's documents reviewed by a model with the code and the spec:
 //!   `review/ai-review.md`, its findings and the diagrams checked against the code, proven
 //!   by the built-in `review:findings` check (see [`crate::docs_review`]);
@@ -119,6 +122,11 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         include_str!("../playbooks/e2e.plan"),
     ),
     (
+        "perf",
+        "Performance tests of a service or library: k6 load tests or benchmarks from its SLOs, run by the perf check against the baseline and the SLOs, with a model's analysis of what is slow and fixes, accepted by you",
+        include_str!("../playbooks/perf.plan"),
+    ),
+    (
         crate::docs_review::REVIEW_PLAYBOOK,
         "Review documents with a model: findings (wrong, missing, inconsistent, unclear) with where they are and a suggested change, and the diagrams checked against the code",
         include_str!("../playbooks/review-docs.plan"),
@@ -180,6 +188,8 @@ fn default(playbook: &str, var: &str) -> Option<&'static str> {
         "ci" if playbook == "develop-sdlc" => "fmt,clippy,test,claims",
         "app" if playbook == "e2e" => "the web app in the folder",
         "e2e" => crate::e2e::CHECK,
+        "service" if playbook == "perf" => "the service in the folder",
+        "perf" => crate::perf::CHECK,
         "docs" => "all",
         "checks" if playbook == crate::docs_review::IMPROVE_PLAYBOOK => {
             "design:arch,design:data,design:threats,design:tests,design:ops"
@@ -534,7 +544,8 @@ fn values_in(
         let free_text = matches!(
             var.as_str(),
             "audience" | "change" | "findings" | "project" | "spec" | "subject"
-        ) || (name == "e2e" && var == "app");
+        ) || (name == "e2e" && var == "app")
+            || (name == "perf" && var == "service");
         if !free_text && value.contains(char::is_whitespace) {
             bail!("{var} must be a single word, got {value:?}");
         }
@@ -1357,6 +1368,40 @@ mod tests {
             .unwrap();
         for needed in ["AxeBuilder", "colorScheme", "toBeFocused", "screenshot"] {
             assert!(skill.contains(needed), "the e2e skill covers {needed}");
+        }
+    }
+
+    /// The built-in perf playbook: a model step following the perf skill under the folder's
+    /// perf check and the built-in check of its analysis, then the owner's acceptance; only
+    /// the peer is left to pick.
+    #[test]
+    fn the_perf_playbook_writes_load_tests_and_an_analysis_under_the_perf_checks() {
+        let needed: Vec<String> = variables("perf")
+            .unwrap()
+            .into_iter()
+            .filter(|(_, default)| default.is_none())
+            .map(|(var, _)| var)
+            .collect();
+        assert_eq!(needed, ["peer"]);
+        let plan = Plan::parse(&render("perf", &vars(&[("peer", "alice")])).unwrap()).unwrap();
+        let measure = &plan.steps[0];
+        assert_eq!(measure.skills, ["perf"]);
+        assert_eq!(measure.checks, [crate::perf::CHECK, crate::perf::ANALYSIS]);
+        assert!(measure.prompt.contains("SLOs"), "{}", measure.prompt);
+        assert!(plan.steps[1].approve);
+        let skill = crate::skills::Skills::new(std::env::temp_dir().join("p2p-no-skills"))
+            .instructions(&["perf".to_owned()])
+            .unwrap();
+        for needed in [
+            "k6",
+            "criterion",
+            "handleSummary",
+            "PROOFKIN_PERF_DIR",
+            "perf/slos.json",
+            "perf/analysis.md",
+            "Slowest:",
+        ] {
+            assert!(skill.contains(needed), "the perf skill covers {needed}");
         }
     }
 

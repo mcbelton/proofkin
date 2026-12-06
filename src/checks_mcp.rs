@@ -274,15 +274,31 @@ impl Checks {
             }
             first = format!("{}\n{how}; it ran first, as {why}\n\n", output_of(&r));
         }
-        let (r, waited) = crate::evidence::run_check_in(
-            self.slots.as_ref(),
-            name,
-            command,
-            &self.dir,
-            RUN_TIMEOUT,
-            &mut count,
-        )
-        .await;
+        // A perf check's metrics and what missed come back in its output (none of it kept).
+        let (r, waited) = if name == crate::perf::CHECK {
+            let (r, _) = crate::perf::run(
+                self.slots.as_ref(),
+                name,
+                command,
+                &self.dir,
+                RUN_TIMEOUT,
+                None,
+                None,
+                &mut count,
+            )
+            .await;
+            (r, None)
+        } else {
+            crate::evidence::run_check_in(
+                self.slots.as_ref(),
+                name,
+                command,
+                &self.dir,
+                RUN_TIMEOUT,
+                &mut count,
+            )
+            .await
+        };
         said(
             format!(
                 "{first}{}; {} of {MAX_RUNS} runs left\n\n{}",

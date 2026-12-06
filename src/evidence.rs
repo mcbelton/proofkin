@@ -394,6 +394,11 @@ pub struct Evidence {
     /// records sign as before).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub e2e: Vec<crate::e2e::E2eReport>,
+    /// What its `perf` checks measured (see [`crate::perf`]): the metrics, the baseline and
+    /// SLOs they were compared with, what missed, and the model's analysis (absent when there
+    /// were none, so other records sign as before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perf: Vec<crate::perf::PerfReport>,
     /// Ed25519 signature (hex) over everything above.
     #[serde(default)]
     pub signature: String,
@@ -434,6 +439,7 @@ impl Evidence {
             pull_request: None,
             fallback: None,
             e2e: Vec::new(),
+            perf: Vec::new(),
             signature: String::new(),
         }
     }
@@ -552,6 +558,9 @@ impl Evidence {
             }
         }
         for report in &self.e2e {
+            text += &report.summary_markdown();
+        }
+        for report in &self.perf {
             text += &report.summary_markdown();
         }
         if let Some(git) = &self.git {
@@ -852,6 +861,33 @@ pub(crate) async fn run_check_in(
 pub(crate) struct CheckOptions {
     pub(crate) env: Vec<(String, String)>,
     pub(crate) live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// It runs alone: it takes every check slot, never as a quick check (a perf check).
+    pub(crate) exclusive: bool,
+    /// Set to the check's process ID once it starts (to sample what it uses).
+    pub(crate) pid: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+}
+
+/// [`run_check_in`] with `options`.
+pub(crate) async fn run_check_options(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    options: &CheckOptions,
+    progress: impl FnMut(CheckProgress),
+) -> (CheckResult, Option<Duration>) {
+    run_check_with_output(
+        slots,
+        name,
+        command,
+        dir,
+        timeout,
+        output_tail,
+        options,
+        progress,
+    )
+    .await
 }
 
 /// [`run_check_reporting`] with `options`: its output also goes to `options.live` as it comes.
@@ -892,12 +928,12 @@ async fn run_check_with_output(
     let admission: Result<_> = async {
         let slots = slots.map_err(|e| anyhow!("{:#}", e))?;
         let history = slots.history(name, command);
-        let slot = if history.is_quick() {
+        let slot = if !options.exclusive && history.is_quick() {
             None
         } else {
             Some(
                 slots
-                    .acquire_for(Some(dir), |wait| {
+                    .acquire_with(Some(dir), options.exclusive, |wait| {
                         progress(match wait {
                             SlotWait::Queue(running) => CheckProgress::Waiting(running),
                             SlotWait::Resources(why) => CheckProgress::Held(why),
@@ -963,6 +999,9 @@ async fn run_check_command(
     let (exit_code, output) = match cmd.spawn() {
         Err(e) => (None, format!("could not start the check: {e}")),
         Ok(mut child) => {
+            if let (Some(pid), Some(id)) = (&options.pid, child.id()) {
+                pid.store(id, std::sync::atomic::Ordering::SeqCst);
+            }
             // Kills the tree unless the check finishes (timeout or cancellation).
             let mut guard = TreeGuard(child.id());
             let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());

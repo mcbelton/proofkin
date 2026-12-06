@@ -9102,8 +9102,31 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         attempt: (u32, u32),
         timeout: Duration,
         lock: Option<&str>,
-        mut baseline: Option<CheckBaseline<'_>>,
+        baseline: Option<CheckBaseline<'_>>,
     ) -> (Vec<CheckResult>, Vec<String>) {
+        let mut perf = Vec::new();
+        self.run_task_checks_with(
+            id, task_id, workspace, checks, attempt, timeout, lock, baseline, &mut perf,
+        )
+        .await
+    }
+
+    /// [`Self::run_task_checks`], with what its `perf` checks measured (see [`crate::perf`])
+    /// in `perf`, replacing what an earlier attempt's measured.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_task_checks_with(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        workspace: &Path,
+        checks: &[(&String, Option<&String>)],
+        attempt: (u32, u32),
+        timeout: Duration,
+        lock: Option<&str>,
+        mut baseline: Option<CheckBaseline<'_>>,
+        perf: &mut Vec<crate::perf::PerfReport>,
+    ) -> (Vec<CheckResult>, Vec<String>) {
+        perf.clear();
         let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
         let mut notes = Vec::new();
@@ -9121,12 +9144,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 },
             );
         };
-        // The lock update must finish before any other check uses the dependencies.
+        // The lock update must finish before any other check uses the dependencies, and a
+        // perf check before the analysis of what it measured.
         let is_deps = |name: &str| name == crate::spec::DEPS;
+        let is_analysis = |name: &str| name == crate::perf::ANALYSIS;
         let ordered = checks
             .iter()
             .filter(|(name, _)| is_deps(name))
-            .chain(checks.iter().filter(|(name, _)| !is_deps(name)));
+            .chain(
+                checks
+                    .iter()
+                    .filter(|(name, _)| !is_deps(name) && !is_analysis(name)),
+            )
+            .chain(checks.iter().filter(|(name, _)| is_analysis(name)));
         for (i, (name, command)) in ordered.enumerate() {
             let mut text = match attempts {
                 1 => String::new(),
@@ -9162,6 +9192,35 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 checking(text);
             };
             let mut result = match command {
+                Some(command) if name.as_str() == crate::perf::CHECK => {
+                    // Kept with the folder's earlier runs, and compared with its baseline; the
+                    // owner's SLOs are the folder's own, not the workspace's.
+                    let place = match baseline.as_ref() {
+                        Some(b) => {
+                            let store = self
+                                .worktrees_dir
+                                .join(&b.share.name)
+                                .join(crate::perf::STORE_DIR);
+                            crate::perf::Place::of(store, Some(&b.share.path), workspace, None)
+                                .await
+                        }
+                        None => None,
+                    };
+                    let slots = crate::check_slots::CheckSlots::for_user();
+                    let (result, measured) = crate::perf::run(
+                        slots.as_ref(),
+                        name,
+                        command,
+                        workspace,
+                        timeout,
+                        None,
+                        place.as_ref(),
+                        report,
+                    )
+                    .await;
+                    perf.push(measured);
+                    result
+                }
                 Some(command) => {
                     run_check_reporting(name, command, workspace, timeout, report)
                         .await
@@ -9170,9 +9229,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 None if is_deps(name) => {
                     crate::evidence::refresh_cargo_lock(workspace, lock, timeout, report).await
                 }
-                None => run_built_in_reporting(name, workspace, timeout, report).await,
+                None => {
+                    let mut result = run_built_in_reporting(name, workspace, timeout, report).await;
+                    if name.as_str() == crate::perf::ANALYSIS {
+                        crate::perf::verify_analysis(&mut result, workspace, perf);
+                    }
+                    result
+                }
             };
             if !result.passed
+                && name.as_str() != crate::perf::CHECK
                 && let (Some(command), Some(baseline)) = (command, baseline.as_mut())
             {
                 if let Some(previous) = results.iter().find(|r| r.name == result.name && !r.passed)
@@ -9452,6 +9518,7 @@ Your task:
             }
         };
         let mut results = Vec::<CheckResult>::new();
+        let mut perf_reports = Vec::<crate::perf::PerfReport>::new();
         let (mut reports, mut used) = (Vec::<String>::new(), 0);
         let mut check_comparisons = CheckComparisons::new();
         let mut failed_before = Vec::<String>::new();
@@ -9741,7 +9808,7 @@ Your task:
                 comparisons: &mut check_comparisons,
             };
             let (checked, notes) = self
-                .run_task_checks(
+                .run_task_checks_with(
                     id,
                     task_id,
                     &ctx.workspace,
@@ -9750,6 +9817,7 @@ Your task:
                     CHECK_TIMEOUT,
                     lock.as_deref(),
                     Some(baseline),
+                    &mut perf_reports,
                 )
                 .await;
             results = checked;
@@ -9910,6 +9978,7 @@ Your task:
         evidence.context.extend(labeled);
         evidence.attempts = used;
         evidence.checks = results;
+        evidence.perf = perf_reports;
         evidence.left_to_ci = left_to_ci;
         evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
