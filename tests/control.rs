@@ -520,6 +520,7 @@ async fn offline_when_idle_finishes_the_step_and_disconnects_only_noncontrollers
             task(),
             Some(Origin {
                 run: Some("third-run".into()),
+                plan: None,
                 step: Some("build".into()),
                 task: None,
             }),

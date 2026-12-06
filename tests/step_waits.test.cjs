@@ -9,7 +9,7 @@ const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitKind", "taskWait", "waitingTitle",
-  "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode", "planNode"].map((name) => {
+  "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode", "planTitle", "planNode"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
   assert.ok(body, `app.js defines ${name}`);

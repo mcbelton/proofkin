@@ -20,7 +20,7 @@ const take = (name) => {
 const dollar = /^const \$ = .*$/m.exec(app);
 assert.ok(dollar, "app.js defines $");
 const helpers = [dollar[0], ...["el", "api", "shownStatus", "waitKind", "taskWait", "stepRetryChoice",
-  "stepRetryKey", "stepRetryNode", "taskNode", "planNode", "renderTasks"].map(take)];
+  "stepRetryKey", "stepRetryNode", "taskNode", "planTitle", "planNode", "renderTasks"].map(take)];
 
 // ---------- the page ----------
 const toasts = [];
@@ -101,9 +101,9 @@ function helperCases() {
   assert.deepEqual(shape(30), { run: null, resumes: "r20", parent: 20, children: [], root: 10, how: "manual" });
   assert.deepEqual([...F.planFamilyMembers(plans, 10)], [10, 20, 30]);
   assert.equal(F.planFamilyNewest(plans, 10).id, 30);
-  assert.equal(F.planFamilyTitle(plans.get(20)), "Resumed automatically · try 1 of 2 · plan 20");
-  assert.equal(F.planFamilyTitle(plans.get(30)), "Resumed manually · plan 30");
-  assert.equal(F.planFamilyTitle({ ...plans.get(30), how: null }), "Resumed · plan 30");
+  assert.equal(F.planFamilyTitle(plans.get(20)), "Resumed automatically · try 1 of 2 · plan 20 · resumes plan 10");
+  assert.equal(F.planFamilyTitle(plans.get(30)), "Resumed manually · plan 30 · resumes plan 20");
+  assert.equal(F.planFamilyTitle({ ...plans.get(30), how: null }), "Resumed · plan 30 · resumes plan 20");
   assert.equal(F.planFamilySummary(plans, 10), "1 of 2 steps done · b running in plan 30");
   // A failed step a later run took up shows resumed; the newest run's own failure doesn't.
   assert.equal(F.planFamilyStatus(plans.get(10).steps[1], plans.get(10)), "resumed");
@@ -146,9 +146,10 @@ function show(fixture, more = {}) {
 }
 
 async function cardCases() {
-  // One plan that stopped: its card as before, offering Resume….
+  // One plan that stopped: its card as before, titled with its plan ID, offering Resume….
   show({ tasks: first(), runs: [{ id: "r10" }], runLinks: [] });
   assert.equal(list.children.length, 1);
+  assert.equal(title(10), "Plan 10 · started T1011");
   assert.equal(line(10), "1 of 2 steps done · 1 failed");
   assert.equal(resumeButtons(10).length, 1);
   assert.ok(!resumeButtons(10)[0].disabled);
@@ -161,7 +162,7 @@ async function cardCases() {
   assert.equal(children.className, "plan-children");
   assert.ok(children.getAttribute("aria-label"));
   assert.equal(children.children[0], card(20));
-  assert.equal(title(20), "Resumed automatically · try 1 of 2 · plan 20");
+  assert.equal(title(20), "Resumed automatically · try 1 of 2 · plan 20 · resumes plan 10");
   // The outer card sums up the newest run; its own bar is the newest run's.
   assert.equal(line(10), "1 of 2 steps done · b failed in plan 20");
   const bar = card(10).querySelector(".plan-bar");
@@ -243,7 +244,7 @@ async function cardCases() {
   show(twoResumes);
   assert.deepEqual(list.children.map((c) => c.getAttribute("data-plan")), ["10"]);
   assert.ok(list.querySelector('[data-plan="10"] .plan-children [data-plan="20"] .plan-children [data-plan="30"]'));
-  assert.equal(title(30), "Resumed manually · plan 30");
+  assert.equal(title(30), "Resumed manually · plan 30 · resumes plan 20");
   assert.equal(line(10), "1 of 2 steps done · b running in plan 30");
   // The Tab order follows the nesting: a run's own controls, then its resumes'.
   const buttons = list.querySelectorAll("button");
@@ -263,6 +264,13 @@ async function cardCases() {
   assert.equal(line(10), "2 of 2 steps done in plan 30");
   assert.equal(why(resumeButtons(20)[0]), "Resumed in plan 30");
   assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…" && !b.disabled).length, 0);
+
+  // A resume whose plan was cleared has its own card: its title names both plans, the one it
+  // resumes as the saved runs say.
+  show({ tasks: second(), runs: [{ id: "r20", resumes: "r10", plan: 20, resumes_plan: 10 }, { id: "r10", plan: 10 }],
+    runLinks: oneResume.runLinks });
+  assert.deepEqual(list.children.map((c) => c.getAttribute("data-plan")), ["20"]);
+  assert.equal(title(20), "Plan 20 · resumes plan 10 · started T1021");
 }
 
 (async () => {

@@ -324,6 +324,9 @@ struct StoredTask {
 struct TaskFile {
     #[serde(default)]
     tasks: Vec<StoredTask>,
+    /// The next task and plan ID, so none is used again once its tasks are cleared.
+    #[serde(default)]
+    next_id: u64,
 }
 
 impl From<&TaskView> for StoredTask {
@@ -428,8 +431,8 @@ impl StoredTask {
 }
 
 /// The tasks kept from before the agent last stopped (none if there are none or the
-/// file can't be read), and how many of them it stopped.
-fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
+/// file can't be read), how many of them it stopped, and the next ID it kept.
+fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize, u64) {
     let file = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<TaskFile>(&bytes)
             .with_context(|| format!("parsing {}", path.display())),
@@ -444,13 +447,41 @@ fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
                 .filter(|t| matches!(t.status.as_str(), "running" | "waiting"))
                 .count();
             let tasks = file.tasks.into_iter().map(StoredTask::into_view).collect();
-            (tasks, stopped)
+            (tasks, stopped, file.next_id)
         }
         Err(e) => {
             eprintln!("the tasks from before are not shown: {e:#}");
-            (Vec::new(), 0)
+            (Vec::new(), 0, 0)
         }
     }
+}
+
+/// The first task and plan ID the web UI of `profile` gives: after every one it gave before,
+/// as `tasks` (the kept tasks) and `kept` (the next ID kept with them) say, and the plan runs
+/// in progress and saved, so no plan ID is used again, even after its tasks were cleared.
+fn first_task_id(profile: &Profile, tasks: &[TaskView], kept: u64) -> u64 {
+    let in_progress = std::fs::read_dir(profile.runs_in_progress_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let kept: PlanProgress =
+                serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            kept.steps.values().copied().chain([kept.plan]).max()
+        })
+        .max();
+    tasks
+        .iter()
+        .flat_map(|t| [Some(t.id), t.plan])
+        .chain([
+            in_progress,
+            RunRecord::highest_plan(&profile.runs_dir()),
+            kept.checked_sub(1),
+        ])
+        .flatten()
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -1178,6 +1209,7 @@ fn keep_tasks(shared: &AppState) {
                 prune_tasks(&mut kept, KEPT_TASKS);
                 TaskFile {
                     tasks: kept.iter().map(StoredTask::from).collect(),
+                    next_id: s.next_task_id.load(Ordering::Relaxed),
                 }
             };
             let path = path.clone();
@@ -1354,15 +1386,9 @@ async fn start_inner(
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
-    let (tasks, stopped) = load_tasks(&info.profile.tasks_path());
-    // Ids go on from the kept tasks' (a plan's id is one too).
-    let next_task_id = tasks
-        .iter()
-        .flat_map(|t| [Some(t.id), t.plan])
-        .flatten()
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let (tasks, stopped, kept_id) = load_tasks(&info.profile.tasks_path());
+    // Ids go on from the kept tasks' (a plan's id is one too), and from cleared ones'.
+    let next_task_id = first_task_id(&info.profile, &tasks, kept_id);
     let ui_hosts = hosts::Settings::of(
         &info
             .profile
@@ -4062,6 +4088,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         ..
     } = ready;
     let earlier = resumed.earlier.id.clone();
+    let earlier_plan = resumed.earlier.plan;
     let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let ids: HashMap<String, u64> = resumed
         .plan
@@ -4152,10 +4179,14 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     if let Some(automatic) = automatic {
         s.system("task", automatic.message);
     } else {
+        let plans = match earlier_plan {
+            Some(earlier_plan) => format!(" (plan {earlier_plan}) in plan {plan_id}"),
+            None => format!(" in plan {plan_id}"),
+        };
         s.system(
             "task",
             format!(
-                "Resuming run {earlier}: {reused} step{} reused, {runs} to run",
+                "Resuming run {earlier}{plans}: {reused} step{} reused, {runs} to run",
                 if reused == 1 { "" } else { "s" },
             ),
         );
@@ -4364,12 +4395,35 @@ async fn run_plan_here(
     // restart takes up the issues it had, and one that resumes a stopped run takes up
     // that run's (an untracked one resumes untracked).
     let profile = shared.profile_now();
+    let runs_dir = shared.info.profile.runs_dir();
+    let earlier = resuming
+        .as_ref()
+        .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
+    // What its plan record on GitHub says beyond the plan's steps.
+    let info = crate::tracker::PlanInfo {
+        plan: Some(plan_id),
+        text: Some(text.clone()),
+        started: Some(started),
+        resumes: resuming.as_ref().map(|r| crate::tracker::Resumed {
+            run: r.run.clone(),
+            plan: earlier.as_ref().and_then(|e| e.plan),
+            reused: r.reused.clone(),
+        }),
+        ended: progress.finished.clone(),
+    };
     let mut tracking_problem = None;
     let tracking = if restarted {
         match &progress.tracked {
             Some(tracked) => {
-                match crate::tracker::resume(&profile, &plan, &run_id, shared.agent.name(), tracked)
-                    .await
+                match crate::tracker::resume(
+                    &profile,
+                    &plan,
+                    &run_id,
+                    shared.agent.name(),
+                    tracked,
+                    &info,
+                )
+                .await
                 {
                     Ok(tracking) => tracking,
                     Err(err) => {
@@ -4383,7 +4437,7 @@ async fn run_plan_here(
             }
             None => None,
         }
-    } else if let Some(resuming) = &resuming {
+    } else if resuming.is_some() {
         match &progress.tracked {
             Some(tracked) => {
                 let labelled = crate::plan::with_result_labels(&plan, &progress.resume().finished);
@@ -4393,7 +4447,7 @@ async fn run_plan_here(
                     &run_id,
                     shared.agent.name(),
                     tracked,
-                    &resuming.run,
+                    &info,
                 )
                 .await
                 {
@@ -4410,7 +4464,7 @@ async fn run_plan_here(
             None => None,
         }
     } else {
-        match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name()).await {
+        match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name(), &info).await {
             Ok(tracking) => tracking,
             Err(e) => {
                 shared.system("warn", format!("The run isn't tracked on GitHub: {e:#}"));
@@ -4434,10 +4488,6 @@ async fn run_plan_here(
         }
     }
     let resume = progress.resume();
-    let runs_dir = shared.info.profile.runs_dir();
-    let earlier = resuming
-        .as_ref()
-        .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
     let work_log = match (&resuming, &earlier) {
         (Some(r), Some(earlier)) => {
             crate::plan::WorkLog::with(crate::resume::reused_workiq(&runs_dir, earlier, &r.reused))
@@ -4462,6 +4512,7 @@ async fn run_plan_here(
     };
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
+        plan: Some(plan_id),
         chain: Vec::new(),
         record_pull_request_checks: true,
         issues: tracking
@@ -4554,6 +4605,7 @@ async fn run_plan_here(
         started,
     );
     run.id = run_id;
+    run.plan = Some(plan_id);
     run.peer_ids = crate::runs::peer_ids(&shared.agent);
     run.workiq = ctx.work_log.records();
     match (&resuming, &earlier) {
@@ -5722,7 +5774,7 @@ async fn link_tracker(
     }
     for (slot, tracker) in [(Slot::Main, &mut main), (Slot::Tasks, &mut tasks)] {
         if let Some(tracker) = tracker {
-            tracker.save_link(&profile, slot).map_err(internal)?;
+            tracker.save_link(&profile, slot, None).map_err(internal)?;
             let work = if slot == Slot::Tasks {
                 "Task plans"
             } else {
@@ -6813,6 +6865,7 @@ async fn open_run_pull_request(
     );
     let origin = crate::protocol::Origin {
         run: Some(run.id.clone()),
+        plan: run.plan,
         step: None,
         task: Some(task_id),
     };

@@ -520,6 +520,8 @@ pub struct Asked {
     pub by: String,
     /// The evidence run it is part of.
     pub run: Option<String>,
+    /// That run's plan ID (see [`crate::runs::RunRecord::plan`]).
+    pub plan: Option<u64>,
     /// Its plan step; none when it was asked for from a finished run's card.
     pub step: Option<String>,
     /// This agent's owner approved opening it (the folder has them approve each one).
@@ -808,16 +810,26 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
     }
     let by = clean(&asked.by);
     let run = asked.run.as_deref().map(clean);
-    body += &match (&asked.step, &run) {
-        (Some(_), _) => {
+    body += &match (&asked.step, &run, asked.plan) {
+        (Some(_), Some(run), Some(plan)) => {
+            format!(
+                "Opened by Proofkin for **{by}**, as a pull request step of their plan {plan} (run `{run}`).\n"
+            )
+        }
+        (Some(_), _, _) => {
             format!("Opened by Proofkin for **{by}**, as a pull request step of their plan.\n")
         }
-        (None, Some(run)) => {
+        (None, Some(run), Some(plan)) => {
+            format!(
+                "Opened by Proofkin for **{by}**, who asked for it from their plan {plan} (evidence run `{run}`).\n"
+            )
+        }
+        (None, Some(run), None) => {
             format!(
                 "Opened by Proofkin for **{by}**, who asked for it from their evidence run `{run}`.\n"
             )
         }
-        (None, None) => format!("Opened by Proofkin for **{by}**, who asked for it.\n"),
+        (None, None, _) => format!("Opened by Proofkin for **{by}**, who asked for it.\n"),
     };
     if let Some(approval) = &asked.approval {
         let note = code(&approval.note);
@@ -1301,6 +1313,7 @@ mod tests {
         let from_run = Asked {
             by: "boss".into(),
             run: Some("20261123-064022-169d7".into()),
+            plan: None,
             step: None,
             approval: Some(OwnerApproval {
                 by: "alice".into(),
@@ -1314,6 +1327,33 @@ mod tests {
         assert_eq!(number_of("https://github.com/acme/app/pull/12"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/pull/12/"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/issues/12"), None);
+    }
+
+    /// A pull request a plan's step opens names the plan's ID and its run (#1030), as one
+    /// asked for from a finished run's card does.
+    #[test]
+    fn a_pull_requests_description_names_its_plan_id_and_run() {
+        let asked = Asked {
+            by: "boss".into(),
+            run: Some("20261205-235915-688d4".into()),
+            plan: Some(136),
+            step: Some("ship".into()),
+            approval: None,
+        };
+        assert_eq!(
+            description(&["acme/app#3".into()], "acme/app", &asked, &[]),
+            "Closes #3\n\nOpened by Proofkin for **boss**, as a pull request step of their plan \
+             136 (run `20261205-235915-688d4`).\n"
+        );
+        let from_card = Asked {
+            step: None,
+            ..asked
+        };
+        assert_eq!(
+            description(&[], "acme/app", &from_card, &[]),
+            "Opened by Proofkin for **boss**, who asked for it from their plan 136 (evidence run \
+             `20261205-235915-688d4`).\n"
+        );
     }
 
     #[test]
@@ -1353,6 +1393,7 @@ mod tests {
             &Asked {
                 by: "boss".into(),
                 run: Some("20261123-064022-169d7".into()),
+                plan: None,
                 step: Some("ship".into()),
                 approval: None,
             },

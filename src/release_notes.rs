@@ -777,6 +777,7 @@ mod tests {
             host: "github.example.com".into(),
             project: None,
             open_runs: Vec::new(),
+            hide_plan_details: false,
         }
         .save(&Slot::Main.path(&profile))
         .unwrap();

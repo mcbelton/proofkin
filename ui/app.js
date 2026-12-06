@@ -2422,6 +2422,14 @@ function showStep(id) {
   card.focus({ preventScroll: true });
 }
 
+/** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
+ * and when it started. */
+function planTitle(planId, steps) {
+  const resumes = steps.find((s) => s.resumes)?.resumes;
+  const earlier = resumes ? state.runs.find((r) => r.id === resumes)?.plan : null;
+  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(steps[0].started_ms)}`;
+}
+
 /** A plan run (here, or a team run this agent leads for a peer): how far it is, its
  * steps in the order they can run, then each step. In a family (`plans`, see planFamilies)
  * the runs that resume it show inside its card, and the outer card sums up the newest run. */
@@ -2500,7 +2508,7 @@ function planNode(planId, steps, plans = null) {
   const head = el("div", { class: "plan-head" },
     el("span", {
       class: "task-title",
-      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step` : `Plan · started ${stamp(steps[0].started_ms)}`,
+      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps),
     }),
     el("span", { class: "head-actions" },
       planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
@@ -3108,7 +3116,7 @@ async function loadRuns() {
         // What it was about is prose: its id only when it has no title.
         el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
         el("span", { class: `status ${status}`, text: verdict })),
-      el("div", { class: "task-meta" }, `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
+      el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
   }
 }
 

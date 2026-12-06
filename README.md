@@ -2676,7 +2676,7 @@ its peer committed work. With checks, the run claims they pass after the task (`
 it passes only if they did.
 
 ```powershell
-proofkin runs list --profile boss
+proofkin runs list --profile boss            # each run with its plan ID: plan 9, resumes plan 7
 proofkin runs show <id> --profile boss       # the report
 proofkin runs verify <id> --profile boss     # re-check every signature and patch hash
 proofkin runs verify --dir \\share\runs\<id> # ... from a run folder anyone sent you
@@ -3285,8 +3285,41 @@ When a run is tracked:
   account. A step's issue is *blocked by* the issues of the steps it runs after;
 - the plan's `about:` text is the run issue's **About** section (redacted, at most 6,000
   characters), before *What it must prove* and *Steps*, and its first line titles the
-  issue unless `track:` gives a title. With `track: #N`, the run comments the text on
-  that issue once, when it starts, after *📝 Run `<id>` of **<agent>**:*;
+  issue unless `track:` gives a title. With `track: #N`, the text reaches that issue in the
+  run's plan record (below);
+- the run's issue gets one **plan record** comment when the run starts. It is named for
+  the plan's ID, the number the web UI gives the plan (its card's *Plan 136*), next to
+  the run's ID:
+
+  ```text
+  ### 📋 Plan 136 · run `20261205-235915-688d4` · **boss** · started 2026-12-05 23:59:15 UTC · 🏗 running: 0 of 3 steps ended
+  Kind: feature · effort: high · tracker: acme/shop · works on #12.
+  | Step | Runs on | Provider and model | Effort | Checks | Attempts | Timeout | After and apply | Issue | Status |
+  ```
+
+  Each step has a row: the agent and folder (`@worker:app`) or squad (`#reviewers`) it runs
+  on, its provider and model, effort, checks (`verify=`), attempts, timeout, the steps it
+  runs after or whose work it applies, its issue and its status. After the table come the
+  plan's `about:` text, each step's instructions in a collapsed *details*, and the plan's
+  text in a collapsed fenced block, so the plan can be read and run again exactly. The
+  boss **edits the comment in place** as steps start and end, at most once every 30
+  seconds (later changes go into the next edit; the end of the run edits it at once):
+  each step's status, when it started and ended, its result (failed with why, or
+  skipped), its pull request and merge commit, the runs it resumes (both plan and run
+  IDs) and the verdict. A record longer than GitHub's 65,536-character comment limit
+  leaves out the steps' instructions, then the plan's text, then the description, and
+  says what it left out; the run's record on the boss keeps it all. A step's own issue
+  (`issue=#N`, or the sub-issue the run made) gets a short comment when the step starts:
+  *▶️ Plan 136 (run `…`) works on this in step `keep` on @worker:app*, linking the record.
+  The ✅, 🏁 and 🔁 comments and a pull request step's description name the plan ID too,
+  and a resume names both plans (*plan 133 resumes plan 115*). Everything posted is
+  redacted like the other comments, with local paths and endpoint IDs taken out as well.
+  To keep step instructions and the plan's text off GitHub, run
+  `proofkin tracker link acme/shop --plan-details off` (`on` to show them again; `tracker
+  link` without the option keeps the setting). The record, the run's issue and the step
+  issues then keep the table and the statuses, step issues are titled *Step <id>*,
+  and `tracker status` says *plan records: table and statuses only*. A run in a repository
+  that isn't linked follows the main tracker's setting;
 - with a `kind:` line, the run issue the run makes gets the kind's **issue type** and
   **label**, and each step issue it makes gets the type *Task* and the same label:
 
@@ -4244,6 +4277,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   earlier failed runs with it. When the list grows past 500 tasks (200 kept across restarts),
   the oldest done and cancelled plans and tasks go first; failed ones go, oldest first, only
   when that isn't enough.
+  Each plan's card is titled with its plan ID (*Plan 7 · started 10:42*), the number its
+  evidence run keeps (`plan` in `run.json`, shown by `proofkin runs list` and `runs show`).
+  A plan ID is never given to another plan or task, even after **Clear finished** and a
+  restart. Starting a resume names both plans: *Resuming run 1716… (plan 7) in plan 9*.
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with three views of
   the same plan:
@@ -4428,7 +4465,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   out), the dialog says why in the agent's words, naming the step. A run and the runs that
   resume it are one card in **Tasks**: each resuming run shows inside the card of the run it
   resumes (a second resume inside the first), titled with how it started, such as
-  *Resumed automatically · try 1 of 2 · plan 71* or *Resumed manually · plan 72*. The outer
+  *Resumed automatically · try 1 of 2 · plan 71 · resumes plan 70* or *Resumed manually ·
+  plan 72 · resumes plan 71*. The outer
   card's bar and line show the newest run's state (*3 of 4 steps done · ship running in plan
   71*), and a failed or cancelled step of an earlier run shows **resumed**, linking to the
   plan that took it up. Only the newest run offers **Resume…**, once it has stopped: on an

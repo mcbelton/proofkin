@@ -5262,6 +5262,7 @@ impl Inner {
             let mut asked = crate::pulls::Asked {
                 by: from.to_owned(),
                 run: origin.and_then(|o| o.run.clone()),
+                plan: origin.and_then(|o| o.plan),
                 step: origin.and_then(|o| o.step.clone()),
                 approval: None,
             };
@@ -10428,6 +10429,7 @@ mod tests {
         let task = LlmTask::new(Provider::Copilot, "still working");
         let origin = Origin {
             run: None,
+            plan: None,
             step: Some("work".into()),
             task: None,
         };
@@ -10485,6 +10487,7 @@ mod tests {
             task,
             Some(Origin {
                 run: None,
+                plan: None,
                 step: Some("resumed".into()),
                 task: None,
             }),
