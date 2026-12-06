@@ -771,6 +771,38 @@ async fn changed_files(hub: &dyn Hub, owner: &str, name: &str, number: u64) -> R
     Ok(paths)
 }
 
+/// Pull request `number`'s changed paths, and the code owners the base branch's CODEOWNERS
+/// gives them to: logins, a team's members where readable (else the team's `org/slug`).
+/// Owners are left out when CODEOWNERS can't be read. For choosing a reviewer (#1127).
+pub(crate) async fn changed_paths_and_owners(
+    hub: &dyn Hub,
+    slug: &str,
+    number: u64,
+    base: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (owner, name) = slug
+        .split_once('/')
+        .context("expected a GitHub owner/repo")?;
+    let paths = changed_files(hub, owner, name, number).await?;
+    let mut unreadable = Vec::new();
+    let owned = code_owned(hub, owner, name, number, base, &mut unreadable)
+        .await
+        .unwrap_or_default();
+    let mut owners: Vec<String> = Vec::new();
+    for owner in owned.iter().flat_map(|o| &o.owners) {
+        let names = match (&owner.reviewer, &owner.members) {
+            (Reviewer::Team { .. }, Some(members)) => members.clone(),
+            (reviewer, _) => vec![reviewer.name()],
+        };
+        for name in names {
+            if !owners.iter().any(|known| same(known, &name)) {
+                owners.push(name);
+            }
+        }
+    }
+    Ok((paths, owners))
+}
+
 async fn team_members(hub: &dyn Hub, org: &str, slug: &str) -> Result<Vec<String>> {
     if !name_ok(org) || !name_ok(slug) {
         bail!("@{org}/{slug} isn't a GitHub team");

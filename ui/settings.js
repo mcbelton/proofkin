@@ -78,6 +78,12 @@ const SETTINGS = [
     value: ({ delegate }) => settingsOnOff(delegate),
   },
   {
+    id: "pull-request-reviews", section: "agent", name: "Pull request reviews",
+    what: "The repositories whose pull requests this agent reviews for the peers you choose, with a skill and model, an agent role or Copilot code review, posting with its own GitHub account. Off by default.",
+    words: "review reviewer pull request pr peer code-review skill agent role copilot github opt in 1127",
+    value: ({ peerReviews }) => peerReviewsValue(peerReviews),
+  },
+  {
     id: "allowlist", section: "peers", name: "Allowlist",
     what: "The peers that may connect and chat, what each may do on this agent's accounts, and invites for your machines.",
     words: "add peer trust ticket invite machine grant access",
@@ -291,6 +297,7 @@ function settingsSnapshot() {
     autoResume: read(() => autoResumeEnabled),
     workOff: read(() => workOffSetting.enabled()),
     delegate: read(() => delegateSetting),
+    peerReviews: read(() => peerReviews),
     merge: read(() => mergeMode),
     mergeQueue: read(() => mergeQueueMode),
     cancelCi: read(() => cancelCiEnabled),

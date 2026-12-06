@@ -1069,6 +1069,7 @@ function renderPeers() {
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: p.name, title: p.name }),
           loadBadge(p),
+          peerReviewsBadge(p),
           peerDetailsToggle(p, detailsId, open)),
         el("span", { class: "peer-meta" },
           p.version ? `Proofkin v${p.version}` : "Version not reported",
@@ -1547,6 +1548,22 @@ async function submitChecksRun(e) {
     button.textContent = "Run checks";
     if (dialog.open && focusLost()) button.focus();
   }
+}
+
+/** A peer that reviews pull requests for this agent (#1127): "reviews PRs", with what it
+ * reviews, how and as whom in its title. */
+function peerReviewsBadge(p) {
+  if (!p.reviews?.length) return null;
+  const lines = p.reviews.map((r) => {
+    const how = [r.model, r.engine].filter(Boolean).join(", ");
+    const as = r.login ? ` as @${r.login}` : "";
+    return `${r.repo}${how ? ` (${how})` : ""}${as}${r.checks ? ", runs its checks" : ""}`;
+  });
+  return el("span", {
+    class: "badge peer-reviews",
+    title: `Reviews pull requests for this agent: ${lines.join("; ")}`,
+    text: "reviews PRs",
+  });
 }
 
 function resolvedRefusal(peer) {
@@ -2363,6 +2380,35 @@ function approvalsNode(a) {
   return el("p", { class: `task-progress approvals${a.ready ? " ready" : ""}` }, ...line);
 }
 
+/** How long, in whole minutes, for a peer review's line: "3 min", "under a minute". */
+function reviewMinutes(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  return minutes < 1 ? "under a minute" : minutes < 120 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`;
+}
+
+/** A peer's review of a pull request step's pull request (#1127): "belton-devbox reviewing
+ * (claude-opus-5.5, code-review), 3 min", then what it posted, with a link to its review. */
+function peerReviewNode(r) {
+  const what = [r.model, r.engine].filter(Boolean).join(", ");
+  const how = what ? ` (${what})` : "";
+  const comments = r.findings ? `, ${r.findings} comment${r.findings === 1 ? "" : "s"}` : "";
+  const again = r.round ? ` · re-review ${r.round}` : "";
+  const text = {
+    reviewing: `${r.peer} reviewing${how}, ${reviewMinutes(Date.now() - r.since_ms)}${again}`,
+    commented: `${r.peer} reviewed${how}: commented${comments}${again}`,
+    changes_requested: `${r.peer} reviewed${how}: changes requested${comments}${again}`,
+    copilot_requested: `${r.peer} asked GitHub's Copilot code review${again}`,
+    refused: `${r.peer} didn't review: ${r.error ?? "it doesn't review this repository for this agent"}`,
+    failed: `${r.peer} couldn't review${how}: ${r.error ?? "no reason given"}`,
+  }[r.state] ?? `${r.peer}: ${r.state}`;
+  const problem = r.state === "refused" || r.state === "failed";
+  return el("p", { class: `task-progress peer-review ${r.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(r.since_ms)}` },
+    text,
+    r.url ? " · " : null,
+    r.url ? externalLink(r.url, r.state === "copilot_requested" ? "pull request" : "review",
+      `${r.peer}'s review on GitHub`) : null);
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -2664,6 +2710,10 @@ function taskNode(t, planGoing = false) {
   // What its pull request still needs approved, and by whom (#1126).
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {
     node.append(approvalsNode(t.progress.approvals));
+  }
+  // The peers reviewing its pull request for this boss, and how each review stands (#1127).
+  if (t.status === "running" && t.pull_request && t.progress?.peer_reviews?.length) {
+    node.append(...t.progress.peer_reviews.map(peerReviewNode));
   }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {
@@ -4476,6 +4526,163 @@ async function resetBossLimits() {
       $("#agent-limits-save").focus();
     }
   }
+}
+
+// This agent › Pull request reviews (#1127): the repositories whose pull requests this agent
+// reviews for which peers, how, and the form that opts it in. It posts with its own GitHub
+// account, never approving.
+let peerReviews;
+let savingPeerReviews = false;
+const PEER_REVIEW_HOW = {
+  "code-review": { engine: () => "skill:code-review", name: null },
+  skill: { engine: (name) => `skill:${name}`, name: "Skill" },
+  agent: { engine: (name) => `agent:${name}`, name: "Agent role" },
+  "copilot-review": { engine: () => "copilot-review", name: null },
+};
+
+/** The setting's value in words: "ada/app for boss, carol", or "Off". */
+function peerReviewsValue(info) {
+  if (!info) return null;
+  if (!info.offers.length) return "Off";
+  return info.offers.map((o) => `${o.repo} for ${o.requesters.join(", ")}`).join(" · ");
+}
+
+/** An offer in words: "ada/app for boss, carol · code-review (gpt-5) · runs the folder's checks". */
+function peerReviewOfferText(o) {
+  const how = o.model ? `${o.engine_label} (${o.model})` : o.engine_label;
+  return `${o.repo} for ${o.requesters.join(", ")} · ${how}${o.folder ? " · runs the folder's checks" : ""}`;
+}
+
+/** The form's request, or what is wrong with it: { body } or { problem }. */
+function peerReviewsBody(typed) {
+  const repo = typed.repo.trim();
+  if (!repo) return { problem: "Name a shared folder or an owner/repo." };
+  if (!typed.requesters.length) return { problem: "Choose at least one peer to review for." };
+  const how = PEER_REVIEW_HOW[typed.how];
+  const name = typed.name.trim();
+  if (how.name && !name) return { problem: `Name the ${how.name.toLowerCase()} that reviews.` };
+  const body = { repo, on: true, requesters: typed.requesters, engine: how.engine(name) };
+  const model = typed.model.trim();
+  if (model && typed.how !== "copilot-review") body.model = model;
+  return { body };
+}
+
+function renderPeerReviewsHow() {
+  const how = PEER_REVIEW_HOW[$("#peer-reviews-engine").value];
+  $("#peer-reviews-name-field").hidden = !how.name;
+  $("#peer-reviews-name-label").textContent = how.name ?? "Skill";
+  $("#peer-reviews-model-field").hidden = $("#peer-reviews-engine").value === "copilot-review";
+  const names = how.name === "Agent role" ? peerReviews?.agents : peerReviews?.skills;
+  $("#peer-reviews-names").replaceChildren(...(names ?? []).map((value) => el("option", { value })));
+}
+
+function renderPeerReviews() {
+  const info = peerReviews;
+  $("#peer-reviews-account").textContent = !info ? "Loading…"
+    : !info.serving ? "This agent reviews only while it serves peers: start it with --serve."
+    : info.login ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes; never approvals.`
+    : "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.";
+  $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
+    el("span", { class: "small", text: peerReviewOfferText(o) }),
+    el("button", {
+      type: "button", class: "btn small", disabled: savingPeerReviews,
+      "aria-label": `Stop reviewing ${o.repo}'s pull requests`,
+      onclick: () => stopPeerReviews(o),
+    }, "Stop"))));
+  $("#peer-reviews-folders").replaceChildren(...(info?.folders ?? []).map((value) => el("option", { value })));
+  const checked = new Set([...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value));
+  $("#peer-reviews-peers").replaceChildren(...(info?.peers?.length ? info.peers.map((name) => el("label", { class: "check" },
+    el("input", { type: "checkbox", value: name, checked: checked.has(name) }), el("span", { text: name })))
+    : [el("span", { class: "muted small", text: "No peers on the allowlist yet." })]));
+  renderPeerReviewsHow();
+  renderPeerReviewsControls();
+}
+
+function renderPeerReviewsControls() {
+  const save = $("#peer-reviews-save");
+  save.disabled = savingPeerReviews || !peerReviews;
+  save.textContent = savingPeerReviews ? "Saving…" : "Review pull requests";
+  $("#peer-reviews-cancel").disabled = savingPeerReviews;
+}
+
+async function loadPeerReviews() {
+  try {
+    peerReviews = await api("/api/reviews");
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    if (!peerReviews) $("#peer-reviews-error").textContent = err.message;
+  }
+  renderPeerReviews();
+}
+
+async function savePeerReviews(event) {
+  event.preventDefault();
+  if (savingPeerReviews || !peerReviews) return;
+  const error = $("#peer-reviews-error");
+  error.textContent = "";
+  const { body, problem } = peerReviewsBody({
+    repo: $("#peer-reviews-repo").value,
+    requesters: [...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value),
+    how: $("#peer-reviews-engine").value,
+    name: $("#peer-reviews-name").value,
+    model: $("#peer-reviews-model").value,
+  });
+  if (!body) {
+    error.textContent = problem;
+    return;
+  }
+  savingPeerReviews = true;
+  renderPeerReviewsControls();
+  try {
+    peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
+    $("#peer-reviews-form").reset();
+    for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+    toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+  }
+}
+
+function cancelPeerReviews() {
+  $("#peer-reviews-form").reset();
+  for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+  $("#peer-reviews-error").textContent = "";
+  renderPeerReviewsHow();
+}
+
+async function stopPeerReviews(offer) {
+  const yes = await confirmDialog({
+    title: `Stop reviewing ${offer.repo}?`,
+    body: `${offer.requesters.join(", ")} can no longer ask this agent to review ${offer.repo}'s pull requests. Reviews it already posted stay on GitHub.`,
+    confirm: "Stop reviewing",
+    danger: true,
+    focusFallback: $("#peer-reviews-repo"),
+  });
+  if (!yes) return;
+  savingPeerReviews = true;
+  renderPeerReviews();
+  try {
+    peerReviews = await api("/api/reviews", {
+      method: "POST", body: JSON.stringify({ repo: offer.repo, on: false, requesters: offer.requesters }),
+    });
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    $("#peer-reviews-error").textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+    // Its Stop button left with it: focus goes on to the form.
+    if (focusLost()) $("#peer-reviews-repo").focus();
+  }
+}
+
+function initPeerReviews() {
+  $("#peer-reviews-form").addEventListener("submit", savePeerReviews);
+  $("#peer-reviews-cancel").addEventListener("click", cancelPeerReviews);
+  $("#peer-reviews-engine").addEventListener("change", renderPeerReviewsHow);
 }
 
 // ---------- schedules ----------
@@ -8128,6 +8335,15 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: this agent reviewed a peer's pull request with its GitHub account (#1127).
+    if (e.peer_review) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.peer_review_text ?? `Reviewed a pull request for ${e.requester}` }),
+        el("div", { class: "task-meta" }, stamp(e.ts_ms),
+          e.review_url ? " · " : null,
+          e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null)));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
@@ -8969,7 +9185,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -9141,6 +9357,8 @@ function applyEvent(msg) {
   }
   else if (msg.type === "tools") {
     loadTools().catch((err) => toast(err.message, "error"));
+    // A folder or the reviews this agent does for peers changed (#1127).
+    loadPeerReviews();
     // Skills and agents changed: a plan naming them is checked again.
     loadSkills().then(schedulePlanCheck).catch(() => {});
   }
@@ -9428,6 +9646,7 @@ function init() {
   $("#agent-limits-form").addEventListener("submit", saveAgentLimits);
   $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
   $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
+  initPeerReviews();
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);

@@ -15,7 +15,7 @@ use crate::protocol::DeclinedReview;
 use crate::pulls::maintenance::RetryRound;
 use crate::tracker::{Api, GhApi, Reply};
 
-const MAX_ROUNDS: usize = 3;
+pub(crate) const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
