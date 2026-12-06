@@ -62,8 +62,8 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     renderMe: () => seen.renders++,
     renderPlanDraftModels: noop, renderPeers: noop, renderFeed: noop, renderTasks: noop,
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
-    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadChecksSetting: noop,
-    loadUpgradeSettings: noop,
+    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
+    loadChecksSetting: noop, loadUpgradeSettings: noop,
     loadKeepAwake: noop, loadTools: noop, loadWorkers: noop, loadConnect: noop, loadFactory: noop,
     loadInvites: noop, toast: assert.fail,
   };
