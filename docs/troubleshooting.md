@@ -12,6 +12,7 @@ folder the worker shares. Use your own names.
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
+- [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [Slow work and overload](#slow-work-and-overload)
@@ -328,8 +329,10 @@ Run nothing else on the machine meanwhile, and note its processors and memory wi
 numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
 after it show how much came from the cache. Compare with the `Evidence (gates, tests, claims)`
 step of the pull request's `ci` run for Linux. For a Windows CI comparison, add the `windows`
-label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
-manually from Actions. It also runs on pushes to `main` and nightly at 03:00 UTC. The
+label to the pull request (ci then runs the Windows tests on each push, see
+[How long CI takes](#how-long-ci-takes)) or run the
+[`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
+pushes to `main` and nightly at 03:00 UTC. The
 **Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
 and lists their failing tests when an evidence report is available.
 
@@ -345,6 +348,62 @@ agents' work running too), Proofkin's `claims` check through the agent's checks 
 The tests take most of every run, and their time varies by up to a half with what else the
 machine runs (630 s to 1,000 s here), so measure more than once. Change a file's content to
 measure a warm build: setting its `LastWriteTime` alone rebuilt nothing here.
+
+## How long CI takes
+
+Every pull request, CI fix and merge waits for the slowest CI job, so CI is kept short. What
+each job does to stay short (issue #1120):
+
+- **A build cache.** Every job that installs Rust restores the compiled dependencies with
+  [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache), keyed by `Cargo.lock` and
+  the toolchain. Runs on `main` save it; pull requests only restore it, so the dependencies
+  compile once, not on every run. A change to `Cargo.lock` or a new stable Rust starts a new
+  cache. The release workflow, which runs only for tags, builds from scratch.
+- **Tests in parallel processes.** CI installs
+  [cargo-nextest](https://nexte.st/), and `scripts/evidence.py` runs the tests with it
+  (`cargo nextest run --profile evidence`, set in `.config/nextest.toml`): each test runs in a
+  process of its own, the test files in parallel, instead of one test file after another. The
+  gate reads each result and time from nextest's JUnit file with the same test ids as
+  `cargo test` gives, so the claims don't change. Where nextest isn't installed, as on
+  workers, it runs `cargo test` as before; `--cargo-test` does so anyway. Nextest doesn't run
+  doctests, and Proofkin has none.
+- **The slowest tests show.** The evidence report (the run's summary, `report.md` and
+  `report.json`'s `slowest_tests`) lists the 10 slowest tests under **Slowest tests**, so a
+  new slow test shows in its own pull request. A test that waits should wait on paused time
+  (`tokio::time::pause`) or a shorter wait the test injects, checking as much. The pull
+  request tests make a refused push wait 10 ms per second it reports
+  (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and 45 s, and the test of a worker run by
+  hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
+- **The image only when it can change.** The `image` job builds and smoke-tests the container
+  on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
+  `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
+  `ci.yml`; for other pull requests it shows as skipped. It builds with buildx and keeps its
+  layers in GitHub Actions' cache, and the Dockerfile builds the dependencies in a layer of
+  their own, so they compile again only when the manifest or lock file changes.
+- **One run per push.** Pull requests run the Windows tests inside the `ci` run, as its
+  `windows` job (a call of `windows.yml`), only when the pull request has the `windows`
+  label; without it the job shows as skipped. Adding the `windows` label starts a
+  **Windows tests: …** run at once; adding another label starts no Windows tests and cancels
+  none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its job
+  skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
+  also runs on `main`, nightly at 03:00 UTC and by hand.
+
+Before, measured on CI run 47608108023 for #1108 (2026-12-05), with no cache:
+
+| Job | Before | Target with a warm cache |
+| --- | --- | --- |
+| Linux `test` job | 11 min; its evidence step 660 s: `clippy` 2 min 29 s, the test build 4 min 10 s, 1,770 tests in 31 binaries one after another 4 min 12 s | under 6 min |
+| `image` job | 442 s, on every pull request | skipped for a change to Rust code alone; cached layers on the others |
+| Windows tests | 25 min or more | under 15 min |
+
+The slowest test binaries then: `pull_reviews` 77.5 s (49 tests; one test waited 65 s for a
+push's retries), `agents` 38.5 s, `ui` 32.3 s, `workers` 31.1 s (11 tests; one waited 31 s) and
+the library 26.3 s (1,001 tests).
+
+After: the numbers of this change's pull request run with a warm cache are in its
+description; the **Slowest tests** table of any run's evidence report shows where the test
+time goes now. To compare a run, open its `ci` run in Actions: each job's time is on the
+run's summary page.
 
 ## Commits the boss adds to a pull request
 

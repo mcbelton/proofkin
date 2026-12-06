@@ -15,13 +15,23 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+# The dependencies first, in a layer of their own: it changes only with the manifest, the lock
+# file, build.rs or vendor/, so a build with a layer cache (as CI's) compiles them once.
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY .cargo .cargo
+COPY vendor vendor
+RUN mkdir src \
+    && echo 'fn main() {}' > src/main.rs \
+    && touch src/lib.rs \
+    && cargo build --release --locked \
+    && rm -rf src
 COPY . .
 # The repository whose releases the binary names (as release.yml builds it).
 ARG PROOFKIN_RELEASE_REPO=mcbelton/proofkin
 ENV PROOFKIN_RELEASE_REPO=${PROOFKIN_RELEASE_REPO}
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked \
+# Touched, so Cargo builds Proofkin's own code instead of the empty stand-ins above.
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --locked \
     && cp target/release/proofkin /usr/local/bin/proofkin
 # The agent's folders, owned by the user it runs as: copied into the shell-less final image.
 RUN mkdir -p /data/home /data/workspace

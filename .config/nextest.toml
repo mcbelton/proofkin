@@ -1,0 +1,8 @@
+# cargo-nextest settings. scripts/evidence.py runs the tests with the `evidence` profile where
+# nextest is installed (as on CI), and reads each test's result and time from its JUnit file.
+
+[profile.evidence]
+fail-fast = false
+
+[profile.evidence.junit]
+path = "junit.xml"

@@ -364,11 +364,15 @@ the peers and run the batch's live checks on them (see
 [Releasing a batch](#releasing-a-batch)).
 
 On pushes to `main` and on pull requests, [.github/workflows/ci.yml](.github/workflows/ci.yml)
-runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image.
-[.github/workflows/windows.yml](.github/workflows/windows.yml) runs the same checks on Windows
-on pushes to `main`, nightly at 03:00 UTC, on manual dispatch, and on pull requests labeled
-`windows`. Failures on `main` or in the nightly run open or update the issue
-**Windows CI is failing on main**.
+runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image (on
+pull requests only when what it is built from changed). On pull requests labeled `windows`,
+the same `ci` run also runs the checks on Windows, so a push makes one run.
+[.github/workflows/windows.yml](.github/workflows/windows.yml) runs them on its own on pushes
+to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
+a pull request (runs named **Windows tests: …**). Failures on `main` or in the nightly run
+open or update the issue **Windows CI is failing on main**. CI caches the compiled
+dependencies and runs the tests with cargo-nextest; see
+[How long CI takes](docs/troubleshooting.md#how-long-ci-takes).
 
 ## Accounts and profiles
 
@@ -7682,8 +7686,13 @@ and git merges without a conflict) fail it with a `DUPLICATE CLAIM ID` line for 
 the id, its file and the start of the claim, and a claim with a missing or empty id fails it
 with `CLAIM WITHOUT ID`; renumber one and run it again. `python scripts/evidence.py --ids-only`
 runs only that check, and `--test-output FILE` matches the claims against a saved
-`cargo test` output instead of running the tests. When
-`cargo test` fails, the output also lists each failed test as `TEST FAILED` with its id and
+`cargo test` output, or a JUnit file of cargo-nextest, instead of running the tests. Where
+[cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
+(each test in a process of its own, the test files in parallel) and reads its results under
+the same test ids; elsewhere, or with `--cargo-test`, it runs `cargo test`. The report lists
+the 10 slowest tests (**Slowest tests**; `slowest_tests` in `report.json`) when nextest
+timed them. When
+a test fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
 log), and `report.json` (`failed_tests`) and `report.md` list them too. The Linux and Windows CI
 workflows publish the report in the run summary and keep it as the `evidence-report` or

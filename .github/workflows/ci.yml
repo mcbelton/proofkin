@@ -18,6 +18,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
+      # restored on pull requests (docs/troubleshooting.md, "How long CI takes").
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # evidence.py runs the tests with nextest where it's installed: each test in a process
+      # of its own, all binaries in parallel.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -40,14 +50,53 @@ jobs:
         if: always()
         run: test -f target/evidence/report.md && cat target/evidence/report.md >> "$GITHUB_STEP_SUMMARY"
 
-  # The container image (Dockerfile, docs/vps.md): built, smoke-tested, never pushed here.
+  # Whether the pull request changes what the image is built from.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      image: ${{ steps.filter.outputs.image }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            image:
+              - Dockerfile
+              - .dockerignore
+              - 'deploy/**'
+              - scripts/image-smoke.sh
+              - Cargo.toml
+              - Cargo.lock
+              - build.rs
+              - '.cargo/**'
+              - 'vendor/**'
+              - .github/workflows/ci.yml
+
+  # The container image (Dockerfile, docs/vps.md): built, smoke-tested, never pushed here. On
+  # main, and on pull requests that change what it's built from; its layers are cached.
   image:
+    needs: changes
+    if: >-
+      !cancelled()
+      && (github.event_name == 'push'
+      || needs.changes.outputs.image == 'true'
+      || needs.changes.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
       - name: Build the image
-        run: docker build -t proofkin:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: proofkin:ci
+          load: true
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,mode=max,scope=image
       - name: Smoke test
         run: bash scripts/image-smoke.sh proofkin:ci
       - name: Check the compose file
@@ -57,3 +106,13 @@ jobs:
           openssl rand -hex 32 > proofkin_identity
           docker compose config -q
           rm .env proofkin_identity
+
+  # The Windows tests (windows.yml) in this run, only for pull requests labeled `windows`:
+  # without the label the job shows as skipped, so a push makes one run.
+  windows:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'windows')
+    uses: ./.github/workflows/windows.yml
+    # What windows.yml's jobs ask for (issues: write for its failure report on main).
+    permissions:
+      contents: read
+      issues: write

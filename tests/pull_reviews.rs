@@ -1208,7 +1208,9 @@ exec node '{}' "$@"
         // Tries for a failed job's log wait 50 ms apart here, not 150 s.
         .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50")
         // And the boss tries a refused merge again 50 ms later, not 10 s.
-        .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50");
+        .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50")
+        // And a refused push waits 10 ms for each second it reports: 50 ms for "5 s".
+        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -3419,8 +3421,9 @@ fn a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_re
             assert_eq!(f.head(), f.signed);
             let attempts = push_attempts(gh);
             assert_eq!(attempts.len(), 2, "{attempts:?}");
+            // The wait it reports as 5 s, at 10 ms a second here.
             assert!(
-                Duration::from_nanos(attempts[1] - attempts[0]) >= Duration::from_secs(5),
+                Duration::from_nanos(attempts[1] - attempts[0]) >= Duration::from_millis(50),
                 "{attempts:?}"
             );
             let progress = f.finish(run, true).await;
@@ -3458,9 +3461,22 @@ fn an_exhausted_transient_push_is_reported_as_a_machine_stop() {
                 progress
                     .iter()
                     .filter(|p| p.text.contains("trying again in"))
-                    .count(),
-                3
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "GitHub refused the push (failed); trying again in 5 s",
+                    "GitHub refused the push (failed); trying again in 15 s",
+                    "GitHub refused the push (failed); trying again in 45 s",
+                ]
             );
+            // Growing waits, as reported, at 10 ms a second here.
+            let attempts = push_attempts(gh);
+            for (gap, secs) in attempts.windows(2).zip([5, 15, 45]) {
+                assert!(
+                    Duration::from_nanos(gap[1] - gap[0]) >= Duration::from_millis(10 * secs),
+                    "{attempts:?}"
+                );
+            }
             f.shutdown().await;
         },
     );

@@ -1,0 +1,56 @@
+{
+  "claims": [
+    {
+      "id": "CI-SPEED-1120-1",
+      "area": "evidence",
+      "claim": "The claims gate (scripts/evidence.py) runs the tests with cargo-nextest where it is installed (`cargo nextest run --locked --no-fail-fast --profile evidence`, each test in a process of its own), reads each test's result and time from nextest's JUnit file under the same test ids `cargo test` gives (lib::<module>::<test>, bin::<test>, <test file>::<test>), so the same claims pass, and reports a failed test as a `TEST FAILED <id>` line with its output. Without nextest, as on workers, or with --cargo-test, it runs `cargo test`. The report (console, report.md and report.json's slowest_tests) lists the 10 slowest tests, so new slow ones show (issue #1120).",
+      "tests": [
+        "evidence::the_gate_reads_nextests_junit_results_with_the_same_test_ids_and_lists_the_slowest",
+        "evidence::the_gate_runs_nextest_where_installed_and_falls_back_to_cargo_test"
+      ]
+    },
+    {
+      "id": "CI-SPEED-1120-2",
+      "area": "evidence",
+      "claim": "Every CI job that installs Rust (ci.yml's test, windows.yml's test-windows) restores the dependency cache (Swatinem/rust-cache, keyed by Cargo.lock and the toolchain), saved only from main, and installs cargo-nextest before it runs the claims gate; the gate's nextest profile writes the JUnit file it reads (issue #1120).",
+      "tests": [
+        "build_profiles::every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest"
+      ]
+    },
+    {
+      "id": "CI-SPEED-1120-3",
+      "area": "evidence",
+      "claim": "A push to a pull request makes one run: ci.yml calls windows.yml (workflow_call) as its `windows` job, only for pull requests labeled `windows`, and grants what its jobs ask for (contents: read, issues: write). windows.yml runs on its own on main, nightly, by hand and when a label is added (never for a push to a pull request), names its runs \"Windows tests: ...\", runs its tests for the `windows` label only, and has no workflow-wide concurrency group: a run for another label has a group of its own, so it cancels no Windows tests in progress (issue #1120).",
+      "tests": [
+        "build_profiles::a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci"
+      ]
+    },
+    {
+      "id": "CI-SPEED-1120-4",
+      "area": "evidence",
+      "claim": "CI builds and smoke-tests the container image on main and on pull requests that change what it is built from (the Dockerfile, .dockerignore, deploy/, scripts/image-smoke.sh, Cargo.toml, Cargo.lock, build.rs, .cargo/, vendor/ or ci.yml), not for a change to Rust code alone, with buildx and its layers in GitHub Actions' cache; the Dockerfile builds the dependencies in a layer of their own before it copies the sources, with no cache mount hiding them from that cache (issue #1120).",
+      "tests": [
+        "container::ci_builds_the_image_only_on_main_or_when_what_it_is_built_from_changes_with_a_layer_cache"
+      ]
+    },
+    {
+      "id": "CI-SPEED-1120-5",
+      "area": "evidence",
+      "claim": "Tests that waited real time wait shorter injected times and check as much: a refused push waits 10 ms per second it reports in tests (PROOFKIN_TEST_PUSH_RETRY_MS_PER_S), and its retries still report 5 s, 15 s and 45 s and wait in that proportion; a digital worker run by hand is checked against a 500 ms input-closed grace (PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS) instead of 30 s; a worker's restart waits still double up to the longest, from 250 ms to 1 s (issue #1120).",
+      "tests": [
+        "pull_reviews::an_exhausted_transient_push_is_reported_as_a_machine_stop",
+        "pull_reviews::a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_request",
+        "workers::a_digital_worker_started_by_hand_keeps_running_without_input",
+        "workers::a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_stopped"
+      ]
+    },
+    {
+      "id": "CI-SPEED-1120-6",
+      "area": "evidence",
+      "claim": "docs/troubleshooting.md's \"How long CI takes\", linked from its contents and the README, gives CI's times before (run 47608108023: the Linux test job 11 min, the image job 442 s) and the targets with a warm cache (the Linux test job under 6 min, the Windows workflow under 15 min), and says what makes it faster: the Rust cache, cargo-nextest (--cargo-test to do without), the slowest tests in the report, the image only when its inputs change, the `windows` label, and the test-only waits (issue #1120).",
+      "tests": [
+        "build_profiles::the_troubleshooting_guide_gives_cis_times_before_and_after_and_what_made_them_faster"
+      ]
+    }
+  ]
+}
