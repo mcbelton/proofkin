@@ -22,8 +22,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::channels::Thread;
 use super::{
-    DAY_SECS, Decision, Judgment, Posted, Question, Source, StandIn, duration_secs, indented,
+    DAY_SECS, Decision, Judgment, Posted, Question, Source, StandIn, answers, duration_secs,
+    indented,
 };
 use crate::audit::AuditLog;
 use crate::plan::timeout_text;
@@ -117,6 +119,15 @@ pub struct Entry {
     /// reply at most; none in entries logged before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
+    /// For a question in a watched channel, the ID of the channel's team, so the owner's answer
+    /// goes in the question's thread (see [`Entry::thread`]); none for a chat's or a peer's
+    /// question, and in entries logged before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// For a question in a watched channel, the ID of its thread's first message, which the
+    /// owner's answer replies to; none as for [`Entry::team_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
     /// The question.
     pub question: String,
     /// What the stand-in decided.
@@ -210,8 +221,9 @@ impl OwnerAnswer {
 }
 
 impl Entry {
-    /// The entry `id` for `question`, decided as `judged`, with secrets redacted from its text.
-    fn of(id: String, question: &Question, judged: &Judgment) -> Self {
+    /// The entry `id` for `question`, asked in `thread` of a watched channel if given, decided
+    /// as `judged`, with secrets redacted from its text.
+    fn of(id: String, question: &Question, thread: Option<&Thread>, judged: &Judgment) -> Self {
         Self {
             id,
             at: question.at,
@@ -221,6 +233,8 @@ impl Entry {
             },
             chat: redacted(&question.chat),
             question_id: Some(redacted(&question.id)),
+            team_id: thread.map(|thread| redacted(&thread.team)),
+            root_id: thread.map(|thread| redacted(&thread.root)),
             question: redacted(&question.text),
             decision: judged.decision,
             rule: judged.rule,
@@ -234,6 +248,16 @@ impl Entry {
             done: None,
             answers: Vec::new(),
         }
+    }
+
+    /// The thread of the watched channel the question was asked in, when the entry has both
+    /// its team's ID and its first message's: none for a chat's or a peer's question, and for
+    /// a channel's logged before the log kept its thread.
+    pub fn thread(&self) -> Option<Thread> {
+        Some(Thread {
+            team: self.team_id.clone()?,
+            root: self.root_id.clone()?,
+        })
     }
 
     /// Whether it waits in the queue at `now`: a taken message, or a reply whose posting
@@ -256,13 +280,20 @@ impl Entry {
     }
 
     /// The entry as `proofkin standin log` and `queue` print it: its ID and when it was asked,
-    /// then who asked, where, the question, the decision and its rule, why, the topic, the
-    /// sources, the model, the reply, whether it was posted, when it was marked done, and the
-    /// owner's answers.
+    /// then who asked, where (with the channel's thread), the question, the decision and its
+    /// rule, why, the topic, the sources, the model, the reply, whether it was posted, when it
+    /// was marked done, and the owner's answers.
     pub fn describe(&self) -> String {
+        let place = match self.thread() {
+            Some(thread) => format!(
+                "{} (the thread of message {}, team {})",
+                self.chat, thread.root, thread.team
+            ),
+            None => self.chat.clone(),
+        };
         let mut rows = vec![
             ("asker", format!("{} ({})", self.asker.name, self.asker.id)),
-            ("where", self.chat.clone()),
+            ("where", place),
             ("question", format!("{:?}", self.question)),
             (
                 "decision",
@@ -389,26 +420,39 @@ fn new_id(entries: &[Entry]) -> String {
     }
 }
 
-/// Logs `question`, decided as `judged`, in `profile`'s stand-in log, with secrets redacted,
-/// and notes in the audit log that the stand-in decided a question, with the kind of decision
-/// only. For the questions the stand-in gets from Teams and from peers: `proofkin standin ask`
-/// keeps nothing. Returns the entry as logged, whose ID [`record_posting`] takes. Fails for an
-/// answer candidate, which the model hasn't decided yet.
-pub fn record(profile: &Profile, question: &Question, judged: &Judgment) -> Result<Entry> {
-    log_entry(profile, question, judged, None)
+/// Logs `question`, asked in `thread` of a watched channel if given, decided as `judged`, in
+/// `profile`'s stand-in log, with secrets redacted, and notes in the audit log that the
+/// stand-in decided a question, with the kind of decision only. For the questions the stand-in
+/// gets from Teams and from peers: `proofkin standin ask` keeps nothing. Returns the entry as
+/// logged, whose ID [`record_posting`] takes. Fails for an answer candidate, which the model
+/// hasn't decided yet.
+pub fn record(
+    profile: &Profile,
+    question: &Question,
+    thread: Option<&Thread>,
+    judged: &Judgment,
+) -> Result<Entry> {
+    log_entry(profile, question, thread, judged, None)
 }
 
 /// Logs `question`, decided as `judged`, as [`record`] does, for a dry run that posts nothing:
 /// a reply the stand-in would post is marked [`Posting::DryRun`] at once.
-pub fn record_dry_run(profile: &Profile, question: &Question, judged: &Judgment) -> Result<Entry> {
+pub fn record_dry_run(
+    profile: &Profile,
+    question: &Question,
+    thread: Option<&Thread>,
+    judged: &Judgment,
+) -> Result<Entry> {
     let posting = judged.reply.as_ref().map(|_| Posting::DryRun);
-    log_entry(profile, question, judged, posting)
+    log_entry(profile, question, thread, judged, posting)
 }
 
-/// Logs `question`, decided as `judged`, with `posting` (see [`record`]).
+/// Logs `question`, asked in `thread` if given, decided as `judged`, with `posting` (see
+/// [`record`]).
 fn log_entry(
     profile: &Profile,
     question: &Question,
+    thread: Option<&Thread>,
     judged: &Judgment,
     posting: Option<Posting>,
 ) -> Result<Entry> {
@@ -421,7 +465,7 @@ fn log_entry(
         let mut entries = read(&path)?;
         let entry = Entry {
             posting,
-            ..Entry::of(new_id(&entries), question, judged)
+            ..Entry::of(new_id(&entries), question, thread, judged)
         };
         entries.push(entry.clone());
         write(&path, &entries)?;
@@ -656,7 +700,8 @@ pub fn describe_log(profile: &str, entries: &[Entry], since: Option<u64>) -> Str
 }
 
 /// What `proofkin standin queue` prints for the profile `profile`: how many questions wait
-/// for the owner, each of them, how to answer one, and how to mark one done.
+/// for the owner, each of them with where sending an answer posts it (see
+/// [`answers::send_to`]), how to answer one, and how to mark one done.
 pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
     let mut text = match entries.len() {
         0 => return format!("profile '{profile}': no questions wait for you\n"),
@@ -666,6 +711,11 @@ pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
     for entry in entries {
         text.push('\n');
         text.push_str(&entry.describe());
+        let send = match answers::send_to(entry) {
+            Ok(to) => format!("posts your answer in {}", to.describe()),
+            Err(why) => why,
+        };
+        text.push_str(&format!("  {:<9} {}\n", "send", indented(&send)));
     }
     text.push_str(&format!(
         "\nTo answer one, sending your answer to the asker, saving it to a topic, or both: \
@@ -733,7 +783,7 @@ mod tests {
     /// Logs a question in `profile`, asked `age` seconds before `now` and decided `decision`.
     fn logged(profile: &Profile, decision: Decision, now: u64, age: u64) -> Entry {
         let question = question("When is the offsite?", now, age);
-        record(profile, &question, &judged(decision)).unwrap()
+        record(profile, &question, None, &judged(decision)).unwrap()
     }
 
     /// The IDs of `entries`, in order.
@@ -780,7 +830,7 @@ mod tests {
             model: Some("copilot claude-sonnet-5".to_owned()),
         };
 
-        let entry = record(&profile, &question, &judgment).unwrap();
+        let entry = record(&profile, &question, None, &judgment).unwrap();
 
         let path = profile.standin_log_path();
         assert_eq!(path, profile.dir.join("standin").join("log.jsonl"));
@@ -873,7 +923,13 @@ mod tests {
         let profile = profile(&dir);
         let question = question("When is the offsite?", NOW, 60);
 
-        let error = record(&profile, &question, &judged(Decision::AnswerCandidate)).unwrap_err();
+        let error = record(
+            &profile,
+            &question,
+            None,
+            &judged(Decision::AnswerCandidate),
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("hasn't decided"), "{error}");
         assert!(!profile.standin_log_path().exists());

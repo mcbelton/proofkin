@@ -531,12 +531,17 @@ async function logCases() {
   assert.deepEqual(ids(log), ["a1a1a1a1", "b2b2b2b2", "d4d4d4d4", "c3c3c3c3", "e5e5e5e5"]);
   counted(2, "2 questions wait for you");
 
-  // The queue: each taken message with who asked, when, where and the question, and Done.
+  // The queue: each taken message with who asked, when, where and the question, where
+  // sending an answer posts it (or why it can't be sent), and Done.
   assert.deepEqual(shown("#standin-queue"), ids(queue));
+  const goes = {
+    c3c3c3c3: "The question wasn't asked in a Teams chat but in bob, so your answer can't be sent there: answer them there yourself, or only save it to a topic.",
+    b2b2b2b2: "Sending your answer posts it in the Teams chat 19:design@thread.v2, quoting their question.",
+  };
   for (const [i, li] of $("#standin-queue").children.entries()) {
     const entry = queue[i];
     const asker = entry.asker.id === entry.asker.name ? entry.asker.name : `${entry.asker.name} (${entry.asker.id})`;
-    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${entry.where} ${entry.question} Answer… Done`);
+    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${entry.where} ${entry.question} ${goes[entry.id]} Answer… Done`);
     const done = li.querySelector(".standin-done");
     assert.equal(done.getAttribute("type"), "button");
     assert.equal(done.getAttribute("aria-label"), `Done: ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
@@ -720,7 +725,7 @@ async function answerCases() {
   assert.equal(textOf("#standin-answer-h"), "Answer bob");
   assert.equal(textOf("#standin-answer-question"), "Who owns the billing service?");
   assert.ok(send.disabled && !send.checked, "a peer's question can't be sent");
-  assert.ok(textOf("#standin-answer-send-hint").startsWith("It was asked in bob, not in a Teams chat"));
+  assert.ok(textOf("#standin-answer-send-hint").startsWith("The question wasn't asked in a Teams chat but in bob"));
   assert.ok($("#standin-answer-topic-field").hidden, "the topic shows once Save to topic is ticked");
   await fire(document.activeElement, "keydown", { key: "Escape" });
   assert.ok(!answering.open);
@@ -730,6 +735,7 @@ async function answerCases() {
   await fire(answerOf("b2b2b2b2"), "click");
   assert.equal(textOf("#standin-answer-question"), "Can you review my design doc by Friday?");
   assert.ok(send.checked && !send.disabled);
+  assert.equal(textOf("#standin-answer-send-hint"), "Posts your answer as you in the Teams chat 19:design@thread.v2, quoting their question, without the stand-in's AI label.");
   assert.ok(!save.checked && !save.disabled);
   assert.equal(textOf("#standin-answer-submit"), "Send to asker");
 

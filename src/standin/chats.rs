@@ -23,8 +23,9 @@
 //! limits count it across restarts, then posted once with [`post_reply`], the only code that
 //! posts the stand-in's replies, quoting the question in its chat, and the result logged (see
 //! [`log::record_posting`]). The owner's own answers from the queue are posted the same way,
-//! without the label, by [`super::answers`]. Nothing is posted once the stand-in is off or the
-//! owner is back,
+//! without the label, by [`super::answers`]: in the chat quoting the question, or in a
+//! watched channel's thread, which the log keeps with the question. Nothing is posted once
+//! the stand-in is off or the owner is back,
 //! or without a stand-in agent release that passed its evals or a known owner tenant. Replies
 //! to outside askers also need Outlook automatic replies set to allow everyone. A reply that
 //! wasn't posted is never retried: it waits in the owner's queue. A post the tenant refuses
@@ -50,8 +51,9 @@ use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Week
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::answers::SendTo;
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
-use super::channels;
+use super::channels::{self, Thread};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
 use super::{Asker, Away, Decision, Judgment, Owner, Question, Reply, StandIn, stand_in_label};
@@ -311,6 +313,7 @@ impl Decider {
             return Ok(());
         }
         let question = asked.question();
+        let thread = asked.thread.as_ref();
         let judged = if asked.read {
             Judgment {
                 decision: Decision::Skip,
@@ -335,11 +338,11 @@ impl Decider {
         // The settings as they are now, after the model: the owner may have changed them.
         let standin = StandIn::load(&profile.standin_path())?;
         let Some(reply) = judged.reply.as_ref().filter(|_| standin.teams_replies) else {
-            let entry = log::record_dry_run(profile, &question, &judged)?;
+            let entry = log::record_dry_run(profile, &question, thread, &judged)?;
             (self.log)(&decided(&entry, asked));
             return Ok(());
         };
-        let entry = log::record(profile, &question, &judged)?;
+        let entry = log::record(profile, &question, thread, &judged)?;
         let now = poster.clock.now().timestamp();
         let at = u64::try_from(now).unwrap_or_default();
         let posting = match held(
@@ -478,23 +481,43 @@ pub async fn post_reply(
     let Some(thread) = &asked.thread else {
         return post_quoting(client, &context, &asked.chat, &asked.id, reply.text()).await;
     };
-    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
-    let change = channels::reply_in_thread(&asked.chat, thread, reply.text())
-        .ok_or(NotPosted::of(Failure::Failed))?;
-    post_change(client, &context, &change).await
+    post_in_thread(client, &context, &asked.chat, thread, reply.text()).await
 }
 
-/// Posts the owner's own answer `text` in the chat `chat`, quoting the question `message`
-/// there, as [`post_reply`] posts a reply, but as a command the owner gives (on the profile's
-/// budget) and without the stand-in's label: these are the owner's words (see
-/// [`super::answers`]). Returns the posted message's ID.
+/// Posts the owner's own answer `text` where `to` says, as [`post_reply`] posts a reply: in a
+/// chat, quoting the question; in a watched channel, in the question's thread. But as a
+/// command the owner gives (on the profile's budget) and without the stand-in's label: these
+/// are the owner's words (see [`super::answers`]). It is sent once and never retried. Returns
+/// the posted message's ID.
 pub(super) async fn post_owner_answer(
     client: Option<&Client>,
-    chat: &str,
-    message: &str,
+    to: &SendTo,
     text: &str,
 ) -> Result<String, NotPosted> {
-    post_quoting(client, &CallContext::command(), chat, message, text).await
+    let context = CallContext::command();
+    match to {
+        SendTo::Chat { chat, message } => post_quoting(client, &context, chat, message, text).await,
+        SendTo::Thread { channel, thread } => {
+            post_in_thread(client, &context, channel, thread, text).await
+        }
+    }
+}
+
+/// Posts `text` in `thread` of the channel `channel`, with Work IQ's `create_entity`
+/// `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies` through `client`, in
+/// `context` (see [`channels::reply_in_thread`]). It is sent once and never retried. Returns
+/// the posted message's ID.
+async fn post_in_thread(
+    client: Option<&Client>,
+    context: &CallContext,
+    channel: &str,
+    thread: &Thread,
+    text: &str,
+) -> Result<String, NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let change =
+        channels::reply_in_thread(channel, thread, text).ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, context, &change).await
 }
 
 /// Posts `text` in the chat `chat`, quoting its message `message`, with Work IQ's `do_action`
@@ -1563,6 +1586,7 @@ mod tests {
     use super::*;
     use crate::factory::release::tests::Fixture;
     use crate::llm::{LlmTask, Provider, Ran, TaskContext};
+    use crate::standin::answers::{self, Answer};
     use crate::standin::{Topic, TopicMode};
     use crate::workiq::audit::{Audit, DEFAULT_STANDIN_CALLS_PER_DAY};
     use crate::workiq::changes::ACTION_TOOL as ACTION;
@@ -3622,6 +3646,102 @@ mod tests {
         for text in [QUESTION, "4 June"] {
             assert!(!audit.contains(text), "{audit}");
         }
+    }
+
+    /// A guest's question in a watched channel, taken while Alice is away, keeps its thread in
+    /// the log; her answer from the queue is posted in that thread with `create_entity`, in
+    /// her own words without the stand-in's label, on the profile's budget, once, and never as
+    /// a `do_action` to a chat.
+    #[tokio::test]
+    async fn a_channel_question_taken_while_away_is_answered_from_the_queue_in_its_thread() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
+        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
+        let ask = format!("<p><at id=\"0\">Alice</at> {QUESTION} Can you send the contract?</p>");
+        let asked = root(
+            "1001",
+            guest,
+            "2026-12-15 09:00:30",
+            "2026-12-15 09:00:30",
+            &ask,
+            &[OWNER],
+        );
+        let delta = ok(json!({ "value": [asked] }));
+        alice.serve(&first_delta("2026-12-15 09:00"), delta);
+        alice.serve(&thread("1001"), list(Vec::new(), None));
+        alice.at("2026-12-15 09:00").await;
+
+        let entries = alice.entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.decision, Decision::TakeMessage, "{:?}", entry.reasons);
+        assert_eq!(entry.chat, RELEASES);
+        assert_eq!(entry.team_id.as_deref(), Some(TEAM));
+        assert_eq!(entry.root_id.as_deref(), Some("1001"));
+        assert!(alice.posts().is_empty(), "a dry run posts nothing");
+        let now = utc("2026-12-15 09:30") as u64;
+        let queue = log::queue(&alice.profile, now).unwrap();
+        assert_eq!(queue.len(), 1);
+        let shown = log::describe_queue("alice", &queue);
+        let goes = format!(
+            "  send      posts your answer in their question's thread in the Teams channel \
+             {RELEASES} (team {TEAM}, first message 1001)\n"
+        );
+        assert!(shown.contains(&goes), "{shown}");
+
+        let connect = || {
+            let audit = Audit::for_profile(&alice.profile).with_clock(alice.clock.clone());
+            let tokens = Arc::new(FixedToken("token".to_owned()));
+            let client = Client::with_transport(alice.work_iq.clone(), tokens)
+                .with_audit(Arc::new(audit))
+                .with_sleeper(Arc::new(NoWait));
+            Ok::<_, anyhow::Error>(client)
+        };
+        let words = "Yes: I'll send it on Monday.";
+        let sending = Answer {
+            text: words.to_owned(),
+            send: true,
+            save_to: None,
+        };
+        let replied = answers::answer(&alice.profile, &entry.id, &sending, connect, now)
+            .await
+            .unwrap();
+
+        let posts = alice.posts();
+        assert_eq!(
+            posts,
+            [json!({
+                "parentUrl": thread("1001"),
+                "jsonBody": { "body": { "contentType": "text", "content": words } },
+            })]
+        );
+        let tools = tools(&alice);
+        assert_eq!(tools.iter().filter(|t| *t == "create_entity").count(), 1);
+        assert!(!tools.iter().any(|t| t == ACTION), "{tools:?}");
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let calls = crate::workiq::audit::read(&audit).unwrap();
+        let posted = calls.last().unwrap();
+        assert_eq!(
+            (posted.tool.as_str(), posted.purpose.as_str()),
+            ("create_entity", "command")
+        );
+        let sent = Posting::Posted {
+            at: now,
+            id: "reply-1".to_owned(),
+        };
+        assert_eq!(replied.answers[0].sent, Some(sent));
+        assert_eq!(replied.done, Some(now));
+        assert!(log::queue(&alice.profile, now).unwrap().is_empty());
+        assert!(answers::describe_answered(&replied).starts_with(&format!(
+            "Sent your answer to Guest in their question's thread in the Teams channel \
+             {RELEASES} (team {TEAM}, first message 1001) (message reply-1).\n"
+        )));
+
+        // It was sent once: answering again is refused, and nothing more is posted.
+        let again = answers::answer(&alice.profile, &entry.id, &sending, connect, now);
+        assert!(again.await.is_err());
+        assert_eq!(alice.posts().len(), 1);
     }
 
     #[tokio::test]

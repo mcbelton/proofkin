@@ -332,14 +332,22 @@ the web UI's **Stand-in** card), or answer it
 ([#842](https://github.com/mcbelton/proofkin/issues/842)) with `proofkin standin queue answer
 <id> --text "<answer>"` and `--send`, `--save-to <topic>` or both, or **Answer…** on the card:
 
-- **Send to asker** posts the owner's answer in the question's own Teams chat as the owner,
-  through the same Work IQ action as the stand-in's replies
-  ([#838](https://github.com/mcbelton/proofkin/issues/838)): `do_action
-  /chats/{chatId}/messages/replyWithQuote`, quoting the question's message, in plain text.
-  It is the owner's own words, so it carries no AI label, and it is sent whether Teams
+- **Send to asker** posts the owner's answer as the owner where the question was asked,
+  through the same Work IQ actions as the stand-in's replies
+  ([#838](https://github.com/mcbelton/proofkin/issues/838),
+  [#839](https://github.com/mcbelton/proofkin/issues/839)): for a Teams chat's question,
+  `do_action /chats/{chatId}/messages/replyWithQuote`, quoting the question's message; for a
+  watched channel's, `create_entity
+  /teams/{teamId}/channels/{channelId}/messages/{rootId}/replies`, in the question's thread
+  ([#1028](https://github.com/mcbelton/proofkin/issues/1028)). Either way it is in plain
+  text, the owner's own words, so it carries no AI label, and it is sent once, whether Teams
   replies are on or off, through the owner's Work IQ account and its daily budget, not the
-  stand-in's. A question asked by a peer, or one logged without its Teams message, can't be
-  sent: the owner answers it there, or only saves it.
+  stand-in's. The log entry of a channel's question keeps its thread (`team_id`, the team's
+  ID, and `root_id`, the thread's first message's) for this. A question asked by a peer, one
+  logged without its Teams message, and a channel's question logged before the log kept its
+  thread can't be sent: the owner answers it there, or only saves it. The queue
+  (`proofkin standin queue` and the card) says for each question where sending the answer
+  posts it, or why it can't be sent.
 - **Save to topic** appends the question and answer to the first knowledge base topic of the
   chosen stand-in topic as an FAQ entry, which the stand-in answers from from then on:
 
@@ -358,7 +366,8 @@ Either one marks the question done. Every answer goes into the question's log en
 text, whether it was posted (with the message's ID) or failed and why, and the topic it was
 saved to; `proofkin standin log` shows it. Nothing changes when the answer is refused (a
 question not in the queue, an empty answer, neither send nor save, a send that can't go to a
-Teams chat, or a topic the stand-in doesn't have). A send that fails saves nothing and leaves
+Teams chat or a channel's thread, or a topic the stand-in doesn't have). A send that fails
+saves nothing and leaves
 the question waiting, with the failure in the log, so the owner can try again.
 
 ## Configuration
@@ -515,9 +524,9 @@ Each command below follows `proofkin standin`:
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`): with the model, the topic, the answer, its sources and the reasons. It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829) |
 | `model <model>\|default` | Sets the model that routes questions and answers them, which the profile must allow, or goes back to the profile's default model. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
-| `queue` | Lists the questions waiting for the owner: the taken messages not marked done, for at most 90 days. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
+| `queue` | Lists the questions waiting for the owner: the taken messages not marked done, for at most 90 days, each with where sending an answer posts it. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `queue done <id>` | Marks a waiting question done: it leaves the queue and stays in the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
-| `queue answer <id> --text "<answer>" [--send] [--save-to <topic>]` | Answers a waiting question: `--send` posts the answer in the asker's Teams chat as the owner, quoting the question, with no label; `--save-to` adds it to the topic's knowledge as an FAQ entry. Either marks it done. See [Answering from the queue](#answering-from-the-queue). | [#842](https://github.com/mcbelton/proofkin/issues/842) |
+| `queue answer <id> --text "<answer>" [--send] [--save-to <topic>]` | Answers a waiting question: `--send` posts the answer as the owner where it was asked (in the asker's Teams chat, quoting the question, or in a watched channel's thread), with no label; `--save-to` adds it to the topic's knowledge as an FAQ entry. Either marks it done. See [Answering from the queue](#answering-from-the-queue). | [#842](https://github.com/mcbelton/proofkin/issues/842) |
 | `log [--since <duration>]` | Shows the log, with `--since` only the questions asked within that time. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `retention <duration>` | Sets how long the log is kept, in whole days from `1d` to `90d` (30 days by default). | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `agent <name>` | Sets the stand-in agent, whose active release must have passed the stand-in template's evals; `default` goes back to the built-in instructions. `show` names the agent and its release. Teams replies need one. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
@@ -711,7 +720,7 @@ the stand-in uses from each reply and what it must not keep.
 | Watched channels | `call_function /teams/{teamId}/channels/{channelId}/messages/delta`, keeping the delta link as the checkpoint; the first call filters `lastModifiedDateTime gt` the start of the away period | The delta link, as the channel's checkpoint, and each new message that @mentions the owner: its ID, time, sender and body | The channel's other messages |
 | Mentions in channel thread replies | `fetch /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`, for each root message the channel delta returns | Each reply after the checkpoint that @mentions the owner: its ID, time, sender and body | The thread's other replies |
 | Reply in a chat | `do_action /chats/{chatId}/messages/replyWithQuote` (quotes the question) | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
-| Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies` | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
+| Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`; the owner's answer from the queue to a channel's question goes the same way, in the thread its log entry keeps | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | The owner's presence | `fetch /me/presence`, before setting the status message and when the owner is back | Whether the owner has a status message, and whether it is still the stand-in's own | The owner's availability and activity, and the owner's own status message |
 | Teams status message | `do_action /me/presence/setStatusMessage` with an expiry (the end of the absence, when it is known); empty content clears it | Whether it was set or cleared | Nothing more |
 | The digest by mail or Teams | Through the [sign-off notice setting](../README.md#sign-off-notices-in-teams-or-mail): `do_action /me/sendMail` to the owner's own address, or `create_entity /chats/{chatId}/messages` in the chosen chat; for the daily digest, `fetch /me/mailboxSettings` once a day ([#840](https://github.com/mcbelton/proofkin/issues/840)) | Whether it was sent; the working hours' days and start | Work IQ's answer and an error's text; the other mailbox settings |
@@ -1052,7 +1061,17 @@ What the unit tests prove:
   `the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_saving_it` and
   `the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it` in
   `tests/ui.rs` (the fake Work IQ CLI);
-- that peers and agents are identified by their peer name, and count toward the per-asker
+- that the owner's answer from the queue to a question from a watched channel is posted in
+  its thread with `create_entity`, once, with no label and never as a chat's `do_action`,
+  that a chat's still quotes the question, and that a channel's question logged without its
+  thread is refused, posting nothing, and can still be saved
+  ([#1028](https://github.com/mcbelton/proofkin/issues/1028)), with a fake Work IQ. The
+  claim STAND-ANSWER-THREAD names these tests:
+  `a_channel_question_taken_while_away_is_answered_from_the_queue_in_its_thread` in
+  `src/standin/chats.rs`, and
+  `send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label` and
+  `a_channel_question_logged_without_its_thread_is_refused_sending_but_can_be_saved` in
+  `src/standin/answers.rs`;
   limit ([#834](https://github.com/mcbelton/proofkin/issues/834));
 - away detection: each status and schedule (before, during and after it), the end date in the
   take-a-message reply, whether the fixed rules or the model take the message, reads at start
