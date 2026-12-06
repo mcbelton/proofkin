@@ -2837,10 +2837,11 @@ fn the_cli_saves_lists_and_clears_ignored_peers() {
     assert!(!peers(&["list"]).contains("ignored"));
 }
 
-/// Issue #1209: `share reviews --approve auto` for another person's agent (a peer whose GitHub
-/// login is set) needs `--confirm-person` with that login; `--comment-only` goes only with
-/// auto; `share approve-auto forbidden` turns every `auto` into `ask`, printing each change,
-/// and refuses auto after; the enterprise's `PROOFKIN_APPROVE_AUTO` or managed settings file
+/// Issue #1209: `share reviews --approve auto` for another person's agent (including a peer
+/// whose GitHub login is unset) needs `--confirm-person` with that login; with no login set,
+/// auto stays refused until it can name the person; `--comment-only` goes only with auto;
+/// `share approve-auto forbidden` turns every `auto` into `ask`, printing each change, and
+/// refuses auto after; the enterprise's `PROOFKIN_APPROVE_AUTO` or managed settings file
 /// refuses it though the profile allows it, and a managed settings file that can't be read
 /// refuses it too.
 #[test]
@@ -2886,9 +2887,21 @@ fn the_cli_forbids_auto_approvals_and_confirms_another_persons_agent() {
             .unwrap()
     };
     ok(&format!("peers allow {id} --name bob"));
-    ok("peers github bob bob-gh");
     let auto = "share reviews acme/app on --for bob --approve auto";
     let confirmed = format!("{auto} --confirm-person bob-gh");
+
+    // No GitHub login still means another person: auto is refused even if the peer's local
+    // name is supplied as a confirmation, because it doesn't name that person.
+    for line in [auto.to_owned(), format!("{auto} --confirm-person bob")] {
+        let error = refused(&line, &[]);
+        assert!(error.contains("has no GitHub login"), "{error}");
+        assert!(
+            error.contains("proofkin peers github bob <LOGIN>"),
+            "{error}"
+        );
+    }
+    assert!(profile.shares().unwrap().reviews.is_empty());
+    ok("peers github bob bob-gh");
 
     // bob is @bob-gh's agent: auto needs that person's login, and nothing is saved before.
     for line in [auto.to_owned(), format!("{auto} --confirm-person eve")] {

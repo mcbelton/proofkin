@@ -955,7 +955,7 @@ fn reviews_json(s: &Shared) -> Value {
     let people: serde_json::Map<String, Value> = saved_peers(s)
         .iter()
         .filter_map(|peer| {
-            let person = crate::pulls::peer_approve::other_person(peer, login.as_deref())?;
+            let person = peer.other_person(login.as_deref())?;
             Some((peer.name.clone(), Value::String(person)))
         })
         .collect();

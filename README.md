@@ -3066,11 +3066,13 @@ ship after ok pr @alice:shop
     Requests then wait in the owner's **Approvals**, which say that automatic approvals
     are forbidden and by what.
   - **Another person's agent**: a peer whose GitHub login you set (`proofkin peers github`)
-    is that person's agent, unless the login is your own. Approving its pull requests
-    automatically posts approvals of that person's changes with your account, which can
-    meet a two-person review rule though no person read the change. So turning `auto` on
-    for it needs a confirmation that names that person: `--confirm-person <login>` in the
-    CLI, **Approve automatically for @login's agent?** in the web UI, and
+    is that person's agent, unless the login is your own. With no login set, it is also
+    treated as another person's agent rather than as your own, and `auto` stays refused
+    until `proofkin peers github <peer> <login>` identifies that person. Approving its pull
+    requests automatically posts approvals of that person's changes with your account,
+    which can meet a two-person review rule though no person read the change. So turning
+    `auto` on for it needs a confirmation that names that person: `--confirm-person <login>`
+    in the CLI, **Approve automatically for @login's agent?** in the web UI, and
     `"confirm_person": ["<login>"]` in its API. Without it the change is refused, naming
     the person and how to confirm.
 

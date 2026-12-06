@@ -38,7 +38,7 @@
     {
       "id": "APPROVE-AUTO-OTHER-PERSON-1209",
       "area": "pull-requests",
-      "claim": "Turning auto on for another person's agent (a peer whose GitHub login is set and isn't the owner's own) needs a confirmation that names that person: --confirm-person <login> in the CLI, a confirmation titled \"Approve automatically for @<login>'s agent?\" in the web UI (Cancel sends nothing and keeps what was typed), and confirm_person in its API. Without it, or naming someone else, the change is refused, naming the person and how to confirm, and nothing is saved; a peer already approving automatically needs no new confirmation.",
+      "claim": "Turning auto on for another person's agent needs a confirmation that names that person: --confirm-person <login> in the CLI, a confirmation titled \"Approve automatically for @<login>'s agent?\" in the web UI (Cancel sends nothing and keeps what was typed), and confirm_person in its API. A peer is the owner's own only when its allowlist GitHub login names the owner's account; an unset or blank login is treated as another person's agent, and auto stays refused, even if the peer's local name is supplied, until a login identifies that person. Without the confirmation, or naming someone else, the change is refused, naming the person and how to confirm, and nothing is saved; a peer already approving automatically needs no new confirmation.",
       "tests": [
         "lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them",
         "ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent",

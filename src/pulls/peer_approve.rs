@@ -463,34 +463,41 @@ impl ShareStore {
                 let peer = peers.iter().find(|p| same(&p.name, name))?;
                 Some(OtherPerson {
                     requester: peer.name.clone(),
-                    login: other_person(peer, own_login)?,
+                    login: peer.other_person(own_login)?,
                 })
             })
             .collect()
     }
 }
 
-/// A requester that is another person's agent: its name, and that person's GitHub login.
+/// A requester that is another person's agent: its name, and that person's GitHub login when
+/// known (empty when the allowlist doesn't name one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtherPerson {
     pub requester: String,
     pub login: String,
 }
 
-/// The GitHub login of the person whose agent `peer` is, as this agent's allowlist knows it,
-/// when that is someone other than this agent's owner (`own_login`; when unknown, anyone
-/// is). None when the allowlist doesn't know whose it is.
+/// Compatibility entry point; the allowlist entry owns the other-person definition.
 pub fn other_person(peer: &TrustedPeer, own_login: Option<&str>) -> Option<String> {
-    let login = peer.github.as_deref()?.trim().trim_start_matches('@');
-    let own = own_login.is_some_and(|own| same(own.trim().trim_start_matches('@'), login));
-    (!login.is_empty() && !own).then(|| login.to_owned())
+    peer.other_person(own_login)
 }
 
 /// Refuses approving automatically for another person's agent unless `confirmed` names that
 /// person's GitHub login (#1209): such approvals of their pull requests, posted with this
 /// agent's account, can meet a two-person review rule though no person read the change.
-/// `how` says how to confirm, `{login}` standing for the login.
+/// Without a known login, confirmation is refused rather than failing open. `how` says how
+/// to confirm, `{login}` standing for the login.
 pub fn confirm_people(people: &[OtherPerson], confirmed: &[String], how: &str) -> Result<()> {
+    if let Some(person) = people.iter().find(|p| p.login.is_empty()) {
+        bail!(
+            "{}'s allowlist entry has no GitHub login, so it is treated as another person's \
+             agent and automatic approval can't be confirmed until that person can be named. \
+             Set the login with `proofkin peers github {} <LOGIN>` before turning auto on",
+            person.requester,
+            person.requester
+        );
+    }
     let named = |login: &str| {
         confirmed
             .iter()
@@ -2778,8 +2785,31 @@ pub(crate) mod tests {
                 .auto_for_other_people("acme/app", &requesters, &peers, Some("ada-bot"))
                 .is_empty()
         );
-        // A peer without a GitHub login is not known as anyone else's.
-        assert!(other_person(&peer("x", None), Some("ada-bot")).is_none());
+        // No GitHub login fails closed: the peer is another person's, but no confirmation
+        // can name that person until the allowlist identifies them.
+        let unknown = peer("x", None);
+        assert_eq!(unknown.other_person(Some("ada-bot")).as_deref(), Some(""));
+        let unknown_people = store.auto_for_other_people(
+            "acme/app",
+            &names(&["x"]),
+            std::slice::from_ref(&unknown),
+            Some("ada-bot"),
+        );
+        assert_eq!(
+            unknown_people,
+            [OtherPerson {
+                requester: "x".into(),
+                login: String::new(),
+            }]
+        );
+        let people = [OtherPerson {
+            requester: "x".into(),
+            login: String::new(),
+        }];
+        for confirmed in [Vec::new(), names(&["x"])] {
+            let error = confirm_people(&people, &confirmed, how).unwrap_err();
+            assert!(error.to_string().contains("has no GitHub login"), "{error}");
+        }
     }
 
     #[tokio::test]
