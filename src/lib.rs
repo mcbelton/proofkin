@@ -25,6 +25,7 @@ pub mod evidence;
 pub mod factory;
 pub mod gh_auth;
 pub mod github;
+pub mod idea;
 pub mod invite;
 pub mod join;
 pub mod keep_awake;

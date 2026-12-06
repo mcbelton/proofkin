@@ -12954,6 +12954,14 @@ async fn the_page_follows_the_ux_guidelines() {
         "docs-findings",
         "docs-findings-list",
         "docs-improve",
+        "ideas-panel",
+        "ideas-list",
+        "idea-new-btn",
+        "idea-new-dialog",
+        "idea-dialog",
+        "idea-stages",
+        "idea-graph",
+        "idea-pause",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
     }
@@ -12963,6 +12971,8 @@ async fn the_page_follows_the_ux_guidelines() {
         "invite-list-error",
         "docs-error",
         "docs-review-error",
+        "idea-new-error",
+        "idea-error",
     ] {
         assert!(page.contains(&format!(r#"class="form-error" id="{id}" role="alert""#)));
     }
@@ -13044,6 +13054,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/settings.js",
         "/develop.js",
         "/docs.js",
+        "/idea.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(

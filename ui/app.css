@@ -928,6 +928,28 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .develop-after-panel > p, .develop-after-panel > .card-body > p { margin: 0 0 8px; }
 .develop-waiting details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
 .develop-waiting .form-error:empty { display: none; }
+/* From an idea (idea.js): the flows above Tasks, and a flow's page with its stages. */
+.ideas-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
+.ideas-panel > p { margin: 0 0 8px; }
+.ideas-panel .task-list:empty { display: none; }
+.idea-where { display: flex; flex-direction: column; gap: 4px; }
+.idea-more summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.idea-more[open] { display: flex; flex-direction: column; gap: 10px; }
+.idea-fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0 0; font-size: 13px; }
+.idea-fields dt { font-weight: 600; }
+.idea-fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.idea-text summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.idea-stages { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.idea-stage { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface); }
+.idea-stage.current { border-inline-start: 4px solid var(--accent); }
+.idea-stage h3 { margin: 0; font-size: 14px; }
+.idea-stage p { margin: 0; overflow-wrap: anywhere; }
+.idea-runs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.idea-run { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.idea-approval, .idea-redo { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+.idea-approval details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.idea-approval textarea, .idea-redo textarea { width: 100%; resize: vertical; }
+.idea-approval .form-error:empty, .idea-redo .form-error:empty { display: none; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 .task.approval .md-box { margin-top: 8px; }
 /* Write / Preview (md-preview.js): Write | Preview at the top left of a Markdown text box, the
