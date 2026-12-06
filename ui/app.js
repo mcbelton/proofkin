@@ -1047,6 +1047,7 @@ function renderPeers() {
       peerAvailabilityMenu(p),
       p.can_control && p.paused ? peerPauseButton(p, true) : null,
       p.can_control ? peerLimitsButton(p) : null,
+      p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
       p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
@@ -1384,6 +1385,81 @@ function peerLimitsButton(peer) {
     title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
     onclick: () => openPeerLimits(peer, id),
   }, "Machine limits…");
+}
+
+/** A peer's folders whose checks can run on demand: those with checks of their own. */
+function checkRunShares(peer) {
+  return (peer.shares ?? []).filter((s) => s.checks?.length);
+}
+
+/** The peer the Run checks dialog runs them on: { id, name, opener }. */
+let checksRunPeer = null;
+
+function checksRunButton(peer) {
+  const id = `checks-run-${peer.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Run checks on ${peer.name}`,
+    title: "Run its folders' checks now, with no model, on the default branch or a pull request's branch",
+    onclick: () => openChecksRun(peer, id),
+  }, "Run checks…");
+}
+
+/** Opens Run checks for a peer: its folders with checks, the first one's checks to pick. */
+function openChecksRun(peer, opener) {
+  checksRunPeer = { id: peer.id, name: peer.name, opener };
+  $("#checks-run-h").textContent = `Run checks on ${peer.name}`;
+  $("#checks-run-error").textContent = "";
+  $("#checks-run-branch").value = "";
+  const select = $("#checks-run-share");
+  select.replaceChildren(...checkRunShares(peer).map((s) => el("option", { value: s.name, text: s.name })));
+  renderChecksRunList();
+  $("#checks-run-dialog").showModal();
+  select.focus();
+}
+
+/** The chosen folder's checks, as boxes to tick. */
+function renderChecksRunList() {
+  const peer = state.peers.find((p) => p.id === checksRunPeer?.id);
+  const share = (peer?.shares ?? []).find((s) => s.name === $("#checks-run-share").value);
+  $("#checks-run-list").replaceChildren(...(share?.checks ?? []).map((name) =>
+    el("label", { class: "mcp-chip" },
+      el("input", { type: "checkbox", value: name }),
+      el("span", { class: "mono", text: name }))));
+}
+
+/** Asks the peer to run the ticked checks now; its task card shows their output as it comes. */
+async function submitChecksRun(e) {
+  e.preventDefault();
+  const button = $("#checks-run-submit");
+  const peer = checksRunPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#checks-run-dialog");
+  const error = $("#checks-run-error");
+  error.textContent = "";
+  const checks = [...$("#checks-run-list").querySelectorAll("input:checked")].map((i) => i.value);
+  if (!checks.length) {
+    error.textContent = "Pick at least one check to run.";
+    $("#checks-run-list input")?.focus();
+    return;
+  }
+  const branch = $("#checks-run-branch").value.trim();
+  button.disabled = true;
+  button.textContent = "Starting…";
+  try {
+    const task = await api("/api/checks/run", {
+      method: "POST",
+      body: JSON.stringify({ peer: peer.id, share: $("#checks-run-share").value, checks, branch: branch || null }),
+    });
+    if (dialog.open) dialog.close();
+    toast(`${peer.name} is running ${checks.join(", ")}: task #${task.id} shows their output`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Run checks";
+    if (dialog.open && focusLost()) button.focus();
+  }
 }
 
 function resolvedRefusal(peer) {
@@ -2454,6 +2530,12 @@ function taskNode(t, planGoing = false) {
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+  }
+  // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
+  if (t.status === "running" && t.progress?.output) {
+    const live = el("pre", { class: "check-live", tabindex: "0", "aria-label": `Output of task #${t.id} so far`, text: t.progress.output });
+    node.append(live);
+    requestAnimationFrame(() => { live.scrollTop = live.scrollHeight; });
   }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
@@ -4409,6 +4491,7 @@ async function openRun(id) {
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
     renderRunGraph(run.graph ?? []);
+    await renderRunE2e(id, run.e2e ?? 0);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
     // Already open when another run is opened from it (the run it resumes, or resumes it).
     if (!$("#run-dialog").open) $("#run-dialog").showModal();
@@ -4422,6 +4505,102 @@ async function openRun(id) {
 function renderRunGraph(steps) {
   $("#run-graph").hidden = !steps.length;
   if (steps.length) planGraph.show($("#run-graph-view"), planGraph.fromSteps(steps), { label: "The run's steps" });
+}
+
+/** A file's size, rounded: "820 KiB", "3.4 MiB". */
+function bytesText(bytes) {
+  if (bytes >= 2 ** 20) return `${(bytes / 2 ** 20).toFixed(1)} MiB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
+
+const E2E_STATUS = { failed: "✗ Failed", flaky: "! Flaky", passed: "✓ Passed", skipped: "– Skipped" };
+
+/** The end-to-end tests run `id`'s e2e checks kept (`count` reports): each check's tally, then
+ * its tests, failures first, with their error, screenshots inline and a failure's trace and
+ * video to download, then the accessibility violations axe found. */
+async function renderRunE2e(id, count) {
+  const section = $("#run-e2e");
+  const view = $("#run-e2e-view");
+  section.hidden = !count;
+  view.replaceChildren();
+  if (!count) return;
+  let reports;
+  try {
+    reports = (await api(`/api/runs/${encodeURIComponent(id)}/e2e`)).reports ?? [];
+  } catch (err) {
+    view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the end-to-end tests: ${err.message}` }));
+    return;
+  }
+  for (const report of reports) {
+    const failing = report.tests.filter((t) => t.status === "failed" || t.status === "flaky").length;
+    view.append(el("p", { class: `e2e-tally${failing ? " bad" : ""}` },
+      el("strong", { class: "mono", text: report.check }), `: ${report.tally}`));
+    for (const error of report.errors ?? []) view.append(el("pre", { class: "e2e-error", tabindex: "0", text: error }));
+    if (report.truncated || report.omitted) {
+      view.append(el("p", { class: "muted small", text: [
+        report.truncated ? "More tests or violations than a run keeps: the rest are left out." : "",
+        report.omitted ? `${nOf(report.omitted, "large file")} left out (screenshots or recordings).` : "",
+      ].filter(Boolean).join(" ") }));
+    }
+    view.append(el("ul", { class: "e2e-tests", "aria-label": `Tests of ${report.check}, failures first` },
+      ...report.tests.map((t) => e2eTestNode(id, t))));
+    if (report.violations?.length) {
+      view.append(el("h4", { text: "Accessibility violations" }),
+        el("ul", { class: "e2e-violations" }, ...report.violations.map((v) => el("li", {},
+          el("strong", { class: "mono", text: v.id }),
+          v.impact ? ` (${v.impact})` : "",
+          `: ${v.help} · ${nOf(v.nodes, "element")} · in ${v.test}`))));
+    }
+  }
+}
+
+/** One end-to-end test: how it ended, its title and theme or browser, its error, its
+ * screenshots and, for a failure, its trace and video to download. */
+function e2eTestNode(runId, t) {
+  const files = [t.trace && ["Trace", t.trace], t.video && ["Video", t.video]].filter(Boolean);
+  return el("li", { class: `e2e-test ${t.status}` },
+    el("p", { class: "e2e-head" },
+      el("span", { class: `e2e-status ${t.status}`, text: E2E_STATUS[t.status] ?? t.status }),
+      el("span", { class: "e2e-title", text: t.title }),
+      t.project ? el("span", { class: "badge neutral", text: t.project }) : null,
+      el("span", { class: "muted small", text: `${t.file} · ${duration(t.millis)}` })),
+    t.error ? el("pre", { class: "e2e-error", tabindex: "0", "aria-label": `Error of ${t.title}`, text: t.error }) : null,
+    t.screenshots?.length ? el("div", { class: "e2e-shots" }, ...t.screenshots.map((s) => s.src
+      ? el("figure", {},
+        el("img", { src: s.src, alt: `Screenshot ${s.name} of ${t.title}${t.project ? ` (${t.project})` : ""}`, loading: "lazy" }),
+        el("figcaption", { class: "muted small", text: s.name }))
+      : el("button", { type: "button", class: "btn small", onclick: (e) => downloadE2eFile(runId, s, e.currentTarget) },
+        `Download screenshot ${s.name}`))) : null,
+    files.length ? el("div", { class: "task-actions" }, ...files.map(([what, f]) => el("button", {
+      type: "button", class: "btn small", "aria-label": `Download the ${what.toLowerCase()} of ${t.title}`,
+      onclick: (e) => downloadE2eFile(runId, f, e.currentTarget),
+    }, `${what} (${bytesText(f.bytes)})`))) : null);
+}
+
+/** Saves a screenshot, trace or video an e2e check kept with run `runId`. */
+async function downloadE2eFile(runId, file, button) {
+  button.disabled = true;
+  try {
+    if (authLost) throw new Error(SESSION_ENDED);
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/e2e/${encodeURIComponent(file.sha256)}`,
+      { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) {
+      showAuthError();
+      throw new Error(SESSION_ENDED);
+    }
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `${res.status} ${res.statusText}`);
+    const url = URL.createObjectURL(await res.blob());
+    const link = el("a", { href: url, download: file.name, hidden: true });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(`Saved ${file.name}`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 /** Saves run `id`'s run.json: anyone can re-check its signatures with
@@ -5935,6 +6114,8 @@ function runDialogFor(title) {
   $("#run-workiq").hidden = true;
   $("#run-workiq").replaceChildren();
   $("#run-graph").hidden = true;
+  $("#run-e2e").hidden = true;
+  $("#run-e2e-view").replaceChildren();
   $("#run-download").hidden = true;
 }
 
@@ -8605,6 +8786,13 @@ function init() {
     const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
     if (opener && focusLost()) opener.focus();
   });
+  $("#checks-run-form").addEventListener("submit", submitChecksRun);
+  $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
+  $("#checks-run-share").addEventListener("change", renderChecksRunList);
+  $("#checks-run-dialog").addEventListener("close", () => {
+    const opener = checksRunPeer && document.getElementById(checksRunPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
   for (const id of Object.values(peerLimitsInputs())) {
     $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   }
@@ -8733,7 +8921,7 @@ function init() {
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog",
+    "#peer-limits-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
     "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog"]) guardDialog($(id));
   initDevelop();

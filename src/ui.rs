@@ -40,6 +40,7 @@ use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
 use crate::workiq::notice::Notifier;
 
 mod chat;
+mod checks;
 mod connect;
 mod develop;
 mod factory;
@@ -890,6 +891,7 @@ impl Shared {
         let exact_effort = self.agent.exact_effort_peers();
         let chat_context = self.agent.chat_context_peers();
         let chat_workiq = self.agent.chat_workiq_peers();
+        let check_runs = self.agent.check_run_peers();
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -916,6 +918,8 @@ impl Shared {
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
                     "chat_workiq": chat_context.contains(&p.id) && chat_workiq.contains(&p.id),
+                    // It runs its folders' checks on demand (Run checks…).
+                    "check_runs": check_runs.contains(&p.id),
                     "capabilities": p.capabilities,
                     "owner": p.owner,
                     "role": p.role,
@@ -2079,6 +2083,9 @@ async fn start_inner(
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/file", get(run_file))
+        .route("/api/runs/{id}/e2e", get(checks::run_e2e))
+        .route("/api/runs/{id}/e2e/{sha}", get(checks::run_e2e_file))
+        .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/plans/{id}/pause", post(pause_plan_route))
@@ -8623,6 +8630,8 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
         "resume": run_resume_json(s, id),
+        // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
+        "e2e": run.e2e_reports().count(),
     }))
 }
 

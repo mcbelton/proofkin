@@ -148,6 +148,9 @@ enum Command {
     /// Ask a plan's pull request step to try again.
     #[command(subcommand)]
     Pr(PrCommand),
+    /// Run a peer folder's checks now, with no model: its tests, lint or end-to-end tests.
+    #[command(subcommand)]
+    Checks(ChecksCommand),
     /// The knowledge base: what agents learned about your systems (topics, TSGs).
     #[command(subcommand)]
     Kb(KbCommand),
@@ -2528,6 +2531,35 @@ enum OpsCommand {
 }
 
 #[derive(Subcommand)]
+enum ChecksCommand {
+    /// Run checks of a peer's folder on that peer now, on its default branch or a pull
+    /// request's branch: their output shows as it comes, and the result is kept as an
+    /// evidence run (proofkin runs show <id>). Exits 1 if a check fails.
+    #[command(after_help = "\
+Through the profile's web UI if it is running, else with its agent for the time being:
+  proofkin checks run alice:app test lint --profile bob
+  proofkin checks run alice:app e2e --branch fix-sign-in --profile bob")]
+    Run {
+        /// Where: <peer>:<folder>.
+        target: String,
+        /// The checks to run, by name (the folder's own, or built-in ones).
+        #[arg(required = true)]
+        checks: Vec<String>,
+        /// Run them on this branch (a pull request's), not the folder's default branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Seconds to wait for the peer to connect (without a running web UI).
+        #[arg(long, default_value_t = 10)]
+        wait: u64,
+        /// How to reach the peer: over the internet or direct IPs only.
+        #[arg(long, value_enum, default_value_t = Network::Internet)]
+        network: Network,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
 enum RunsCommand {
     /// List saved runs, newest first.
     List {
@@ -3594,6 +3626,27 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Squad(command)) => run_squad(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
+        Some(Command::Checks(ChecksCommand::Run {
+            target,
+            checks,
+            branch,
+            wait,
+            network,
+            profile,
+        })) => {
+            let profile = Profile::open(&profile.name)?;
+            let run = proofkin::check_run::CliRun {
+                target,
+                checks,
+                branch,
+                wait,
+                network,
+            };
+            if !proofkin::check_run::run_cli(&profile, run).await? {
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(())
+        }
         Some(Command::Kb(command)) => run_kb(command).await,
         Some(Command::Playbook(command)) => run_playbook(command),
         Some(Command::Skill(command)) => run_skill(command),

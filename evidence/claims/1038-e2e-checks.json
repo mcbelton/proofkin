@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "CHECKS-ON-DEMAND-1038",
+      "area": "checks",
+      "claim": "Any of a folder's checks runs on demand on its peer (issue #1038), with no model: from the peer's Run checks… dialog in the web UI, POST /api/checks/run, or proofkin checks run <peer>:<folder> <check>… [--branch B]. It runs on the folder's default branch or on a pull request's branch (checked out apart), waits for a check slot like other checks, streams its output as it comes (live on the task's card; one JSON object a line with stream:true), and is kept as an evidence run whose signed result claims the checks pass on <peer>:<folder>. Peers, folders, checks, deps and branch names that can't run are refused in words.",
+      "tests": [
+        "agents::checks_run_on_demand_on_a_branch_stream_their_output_and_sign_the_result",
+        "ui::checks_run_on_demand_from_the_page_stream_their_output_and_keep_a_run",
+        "lib::check_run::a_check_runs_live_output_keeps_its_latest_part",
+        "lib::check_run::a_check_run_names_its_peer_folder_and_checks"
+      ]
+    },
+    {
+      "id": "E2E-REPORT-1038",
+      "area": "checks",
+      "claim": "An e2e check (a bare `e2e` runs npx playwright test) runs a folder's Playwright tests headless and keeps, from Playwright's JSON report, each test's result and screenshots, a failure's trace and video, and the accessibility violations axe found. The files' hashes are signed with the result and their bytes kept with the run apart from it; the run dialog shows the tests failures first, with screenshots inline (PNG, JPEG and WebP only) and the traces and videos to download.",
+      "tests": [
+        "ui::an_e2e_checks_results_screenshots_and_failures_are_kept_and_shown",
+        "lib::e2e::a_playwright_report_gives_each_tests_result_screenshots_and_failure_recordings",
+        "lib::e2e::saved_e2e_files_are_kept_apart_by_hash_and_only_if_they_match",
+        "lib::shares::a_bare_e2e_check_runs_the_folders_playwright_tests"
+      ]
+    },
+    {
+      "id": "E2E-PLAYBOOK-1038",
+      "area": "playbooks",
+      "claim": "The built-in e2e skill and e2e playbook have a model write Playwright tests for a folder's web app from its spec's user stories and acceptance criteria and its test plan: each user flow used with the keyboard, both themes, accessibility with axe, and screenshots; the step is verified by the folder's e2e check.",
+      "tests": [
+        "lib::playbooks::the_e2e_playbook_writes_playwright_tests_under_the_e2e_check"
+      ]
+    },
+    {
+      "id": "DOCTOR-E2E-1038",
+      "area": "setup",
+      "claim": "proofkin doctor checks for Node (18 or later) and Playwright's browsers (in PLAYWRIGHT_BROWSERS_PATH or Playwright's default folder) and says how to install what is missing.",
+      "tests": [
+        "lib::setup::doctor_says_how_to_get_node_and_playwrights_browsers_for_e2e_checks"
+      ]
+    }
+  ]
+}

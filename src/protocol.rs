@@ -74,6 +74,10 @@ pub enum Message {
         /// with `lead_call` (older peers don't, and aren't offered them).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lead_turns: bool,
+        /// The sender runs its folders' checks on demand (`check_run` tasks); older peers
+        /// don't, and aren't sent them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check_runs: bool,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -910,6 +914,10 @@ pub struct Progress {
     /// repository, e.g. "2nd in the merge queue for acme/app, after #5". Set by the boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<String>,
+    /// For checks run on demand: the check's output since the last progress message,
+    /// redacted. Sent once, never kept for a reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     /// For a ready pull request step: the boss left its merge to its owner, who may ask it to
     /// try the merge again (#1132). Set by the boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1682,6 +1690,7 @@ mod tests {
             can_upgrade: true,
             can_control: true,
             lead_turns: true,
+            check_runs: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -1699,6 +1708,7 @@ mod tests {
             .replace(r#","can_upgrade":true"#, "")
             .replace(r#","can_control":true"#, "")
             .replace(r#","lead_turns":true"#, "")
+            .replace(r#","check_runs":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -1714,6 +1724,7 @@ mod tests {
             can_upgrade,
             can_control,
             lead_turns,
+            check_runs,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -1730,6 +1741,7 @@ mod tests {
                 && !can_upgrade
                 && !can_control
                 && !lead_turns
+                && !check_runs
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

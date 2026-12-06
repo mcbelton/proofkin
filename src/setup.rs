@@ -804,6 +804,115 @@ fn rust_toolchains_ready(profile: &Profile, tools: &dyn RustTools) -> Result<boo
     Ok(ready)
 }
 
+/// Where Playwright keeps its browsers, with `var` reading the environment:
+/// PLAYWRIGHT_BROWSERS_PATH, else its cache folder for this system. `None`: inside each
+/// project's node_modules (PLAYWRIGHT_BROWSERS_PATH=0), or no home folder.
+pub fn playwright_browsers_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
+    if let Some(path) = set("PLAYWRIGHT_BROWSERS_PATH") {
+        return (path != "0").then(|| PathBuf::from(path));
+    }
+    if cfg!(windows) {
+        return set("LOCALAPPDATA").map(|d| Path::new(&d).join("ms-playwright"));
+    }
+    let home = set("HOME")?;
+    if cfg!(target_os = "macos") {
+        return Some(Path::new(&home).join("Library/Caches/ms-playwright"));
+    }
+    let cache = set("XDG_CACHE_HOME").unwrap_or_else(|| format!("{home}/.cache"));
+    Some(Path::new(&cache).join("ms-playwright"))
+}
+
+/// The browsers installed in Playwright's folder `dir`, e.g. `chromium-1140`, sorted.
+pub fn playwright_browsers(dir: &Path) -> Vec<String> {
+    let mut browsers: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            ["chromium", "firefox", "webkit"]
+                .iter()
+                .any(|b| name.starts_with(&format!("{b}-")))
+        })
+        .collect();
+    browsers.sort();
+    browsers
+}
+
+/// Whether `e2e` checks can run here, and what to do if not: Node.js 18+ (`node`, its
+/// `--version`) and a browser installed in Playwright's folder `browsers` (see
+/// [`playwright_browsers_dir`]).
+pub fn e2e_readiness(node: Option<&str>, browsers: Option<&Path>) -> (bool, String) {
+    let major = node.and_then(|v| {
+        v.trim()
+            .trim_start_matches('v')
+            .split('.')
+            .next()?
+            .parse()
+            .ok()
+    });
+    let Some(version) = node.filter(|_| major.is_some_and(|m: u32| m >= 18)) else {
+        let found = node.map(|v| format!(" (found {v})")).unwrap_or_default();
+        return (
+            false,
+            format!(
+                "Node.js 18+ is needed{found}: install it from nodejs.org, then: npx playwright install --with-deps chromium"
+            ),
+        );
+    };
+    let Some(dir) = browsers else {
+        return (
+            true,
+            format!("node {version}; browsers in each project's node_modules"),
+        );
+    };
+    let installed = playwright_browsers(dir);
+    if installed.is_empty() {
+        return (
+            false,
+            format!(
+                "node {version}; no Playwright browser in {}: run npx playwright install --with-deps chromium",
+                dir.display()
+            ),
+        );
+    }
+    (
+        true,
+        format!("node {version}; browsers: {}", installed.join(", ")),
+    )
+}
+
+/// Reports whether `e2e` checks (Playwright tests) can run here. Optional unless a folder of
+/// `profile` (or of any profile, without one) has an `e2e` check.
+fn e2e_ready(profile: Option<&Profile>) -> bool {
+    let has_e2e = |profile: &Profile| {
+        profile.shares().is_ok_and(|store| {
+            store
+                .shares
+                .iter()
+                .any(|s| s.checks.contains_key(crate::e2e::CHECK))
+        })
+    };
+    let needed = match profile {
+        Some(profile) => has_e2e(profile),
+        None => Profile::list()
+            .unwrap_or_default()
+            .iter()
+            .any(|name| Profile::open(name).is_ok_and(|p| has_e2e(&p))),
+    };
+    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
+    let browsers = playwright_browsers_dir(|name| std::env::var(name).ok());
+    let (ok, detail) = e2e_readiness(node.as_deref(), browsers.as_deref());
+    let detail = if ok || needed {
+        detail
+    } else {
+        format!("optional; for e2e checks: {detail}")
+    };
+    report(ok, "e2e (Playwright)", detail) || !needed
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo.
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
@@ -854,6 +963,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         ),
     };
     azure_data_explorer_ready().await;
+    ready &= e2e_ready(profile.as_ref());
     let bridge_ok = bridge.is_file()
         && bridge
             .parent()
@@ -931,6 +1041,39 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_says_how_to_get_node_and_playwrights_browsers_for_e2e_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let browsers = home.path().join("ms-playwright");
+        let set = |dir: String| {
+            move |name: &str| (name == "PLAYWRIGHT_BROWSERS_PATH").then(|| dir.clone())
+        };
+        assert_eq!(
+            playwright_browsers_dir(set(browsers.display().to_string())),
+            Some(browsers.clone())
+        );
+        assert_eq!(playwright_browsers_dir(set("0".into())), None);
+
+        let (ok, said) = e2e_readiness(None, Some(&browsers));
+        assert!(!ok);
+        assert!(said.contains("install it from nodejs.org"), "{said}");
+        let (ok, said) = e2e_readiness(Some("v16.20.0"), Some(&browsers));
+        assert!(!ok && said.contains("found v16.20.0"), "{said}");
+        let (ok, said) = e2e_readiness(Some("v20.11.1"), Some(&browsers));
+        assert!(!ok);
+        assert!(
+            said.contains("npx playwright install --with-deps chromium"),
+            "{said}"
+        );
+
+        std::fs::create_dir_all(browsers.join("chromium-1140")).unwrap();
+        std::fs::create_dir_all(browsers.join("ffmpeg-1010")).unwrap();
+        let (ok, said) = e2e_readiness(Some("v20.11.1"), Some(&browsers));
+        assert!(ok, "{said}");
+        assert_eq!(said, "node v20.11.1; browsers: chromium-1140");
+        assert!(e2e_readiness(Some("v20.11.1"), None).0);
+    }
 
     /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.
     struct FakeRust<F>(F);

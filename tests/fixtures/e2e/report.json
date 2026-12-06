@@ -1,0 +1,186 @@
+{
+  "config": {
+    "version": "1.48.0"
+  },
+  "suites": [
+    {
+      "title": "app.spec.ts",
+      "file": "app.spec.ts",
+      "specs": [],
+      "suites": [
+        {
+          "title": "sign in",
+          "file": "app.spec.ts",
+          "specs": [
+            {
+              "title": "rejects a wrong password",
+              "file": "app.spec.ts",
+              "tests": [
+                {
+                  "projectName": "chromium-dark",
+                  "expectedStatus": "passed",
+                  "status": "unexpected",
+                  "results": [
+                    {
+                      "status": "failed",
+                      "duration": 900,
+                      "error": {
+                        "message": "first try"
+                      },
+                      "attachments": []
+                    },
+                    {
+                      "status": "failed",
+                      "duration": 1200,
+                      "error": {
+                        "message": "\u001b[31mError: expect(locator).toBeVisible() failed\u001b[39m\n\nLocator: getByRole('alert')"
+                      },
+                      "attachments": [
+                        {
+                          "name": "screenshot",
+                          "contentType": "image/png",
+                          "path": "test-results/sign-in-failed.png"
+                        },
+                        {
+                          "name": "trace",
+                          "contentType": "application/zip",
+                          "path": "test-results/trace.zip"
+                        },
+                        {
+                          "name": "video",
+                          "contentType": "video/webm",
+                          "path": "test-results/video.webm"
+                        },
+                        {
+                          "name": "screenshot",
+                          "contentType": "image/png",
+                          "path": "../args_mcp.mjs"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "signs in with the keyboard",
+              "file": "app.spec.ts",
+              "tests": [
+                {
+                  "projectName": "chromium-light",
+                  "expectedStatus": "passed",
+                  "status": "flaky",
+                  "results": [
+                    {
+                      "status": "timedOut",
+                      "duration": 30000,
+                      "error": {
+                        "message": "Test timeout of 30000ms exceeded."
+                      },
+                      "attachments": [
+                        {
+                          "name": "trace",
+                          "contentType": "application/zip",
+                          "path": "test-results/trace.zip"
+                        }
+                      ]
+                    },
+                    {
+                      "status": "passed",
+                      "duration": 800,
+                      "attachments": []
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "title": "home",
+          "file": "app.spec.ts",
+          "specs": [
+            {
+              "title": "shows the dashboard",
+              "file": "app.spec.ts",
+              "tests": [
+                {
+                  "projectName": "chromium-light",
+                  "expectedStatus": "passed",
+                  "status": "expected",
+                  "results": [
+                    {
+                      "status": "passed",
+                      "duration": 500,
+                      "attachments": [
+                        {
+                          "name": "home",
+                          "contentType": "image/png",
+                          "path": "test-results/home-light.png"
+                        },
+                        {
+                          "name": "accessibility",
+                          "contentType": "application/json",
+                          "body": "eyJ2aW9sYXRpb25zIjogW3siaWQiOiAiY29sb3ItY29udHJhc3QiLCAiaW1wYWN0IjogInNlcmlvdXMiLCAiaGVscCI6ICJFbGVtZW50cyBtdXN0IG1lZXQgbWluaW11bSBjb2xvciBjb250cmFzdCByYXRpbyB0aHJlc2hvbGRzIiwgIm5vZGVzIjogW3sidGFyZ2V0IjogWyIubXV0ZWQiXX0sIHsidGFyZ2V0IjogWyIuaGludCJdfV19XX0="
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "has no accessibility violations in dark",
+              "file": "app.spec.ts",
+              "tests": [
+                {
+                  "projectName": "chromium-dark",
+                  "expectedStatus": "passed",
+                  "status": "expected",
+                  "results": [
+                    {
+                      "status": "passed",
+                      "duration": 400,
+                      "attachments": [
+                        {
+                          "name": "accessibility",
+                          "contentType": "application/json",
+                          "body": "W10="
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "exports a report",
+              "file": "app.spec.ts",
+              "tests": [
+                {
+                  "projectName": "chromium-light",
+                  "expectedStatus": "skipped",
+                  "status": "skipped",
+                  "results": [
+                    {
+                      "status": "skipped",
+                      "duration": 0,
+                      "attachments": []
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "stats": {
+    "expected": 2,
+    "unexpected": 1,
+    "flaky": 1,
+    "skipped": 1
+  }
+}

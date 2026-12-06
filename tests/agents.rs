@@ -3430,6 +3430,94 @@ async fn checks_run_by_the_worker_prove_results_and_failures_are_retried() {
     assert!(format!("{err}").contains("need full access"), "{err}");
 }
 
+/// Issue #1038: a requester runs a folder's checks now on its peer, with no model: on a
+/// pull request's branch or on the folder as it is. Their output reaches it as it comes, and
+/// the result is signed evidence a run is kept of.
+#[tokio::test]
+async fn checks_run_on_demand_on_a_branch_stream_their_output_and_sign_the_result() {
+    let repo = git_repo();
+    git(repo.path(), &["checkout", "-q", "-b", "fix-1"]);
+    commit_file(repo.path(), "feature.txt", "made on the branch\n");
+    git(repo.path(), &["checkout", "-q", "-"]);
+    // A worker that serves no model at all still runs its folder's checks.
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let checks = parse_checks(&[format!("show={}", exists_check("feature.txt"))]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, false)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start_with(|config| config.serve_checks = true).await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    assert!(boss.check_run_peers().contains(&worker.id()));
+
+    let task = LlmTask::check_run("app", vec!["show".into()], Some("fix-1".into()));
+    let (chunks, mut seen) = mpsc::unbounded_channel();
+    let delegation = boss.send_task(worker.id(), task.clone(), None).unwrap();
+    let done = timeout(
+        wait(),
+        delegation.finish(move |p| {
+            if let Some(output) = p.output {
+                let _ = chunks.send(output);
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut streamed = String::new();
+    while let Ok(chunk) = seen.try_recv() {
+        streamed += &chunk;
+    }
+    assert!(streamed.contains("made on the branch"), "{streamed:?}");
+    assert!(done.ok && done.verified, "{done:?}");
+    assert!(
+        done.output.starts_with("Ran on branch `fix-1` at commit `"),
+        "{}",
+        done.output
+    );
+    let evidence = done.evidence.as_ref().unwrap();
+    evidence.verify(&worker.id(), &done.output).unwrap();
+    assert_eq!(evidence.share.as_deref(), Some("app"));
+    assert!(evidence.checks_passed(), "{evidence:?}");
+    // The branch was checked out apart: the folder itself is as it was.
+    assert!(!repo.path().join("feature.txt").exists());
+
+    let run = RunRecord::for_task("boss", "id", "worker", &task, done, 1);
+    let runs = tempfile::tempdir().unwrap();
+    run.save(runs.path()).unwrap();
+    let kept = RunRecord::load(runs.path(), &run.id).unwrap();
+    let claims = kept.claim_results();
+    assert_eq!(
+        claims[0].claim.text,
+        "show passes on worker:app, branch fix-1"
+    );
+    assert_eq!(claims[0].verdict, Verdict::Proven, "{kept:?}");
+
+    // On the folder as it is, the same check fails, and says so.
+    let task = LlmTask::check_run("app", vec!["show".into()], None);
+    let failed = boss.delegate_verified(worker.id(), task).await.unwrap();
+    assert!(!failed.ok && failed.verified, "{failed:?}");
+    assert!(
+        failed
+            .output
+            .starts_with("Ran in folder 'app' on its default branch"),
+        "{}",
+        failed.output
+    );
+    // Updating the folder's Cargo.lock is a model step's work, never a run on demand.
+    let deps = LlmTask::check_run("app", vec![proofkin::spec::DEPS.into()], None);
+    let err = boss.delegate(worker.id(), deps).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("only in a model's step"),
+        "{err:#}"
+    );
+}
+
 #[tokio::test]
 async fn a_step_without_a_pull_request_still_fails_on_a_baseline_failure() {
     check_baseline_failure(1).await;
