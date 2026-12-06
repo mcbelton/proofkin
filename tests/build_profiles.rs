@@ -1,5 +1,6 @@
 //! Debug builds and tests link fast and keep readable backtraces: the profiles in Cargo.toml,
-//! and the guide to setting up a Windows worker for faster builds.
+//! and the guide to setting up a Windows worker for faster builds. CI's builds are cached and
+//! its tests run in parallel processes, and a push to a pull request makes one run (#1120).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -100,6 +101,194 @@ fn the_troubleshooting_guide_sets_up_a_faster_windows_worker_and_says_how_to_mea
     assert!(
         repo_file("README.md")
             .contains("docs/troubleshooting.md#faster-builds-on-a-windows-worker"),
+        "the README links the section",
+    );
+}
+
+/// A workflow under .github/workflows, with LF line endings whatever the checkout's.
+fn workflow(name: &str) -> String {
+    repo_file(&format!(".github/workflows/{name}")).replace("\r\n", "\n")
+}
+
+/// The part of a workflow before its jobs: its name, triggers and settings.
+fn workflow_header(workflow: &str) -> &str {
+    &workflow[..workflow.find("\njobs:\n").expect("a jobs section")]
+}
+
+/// The lines of the job `name` in `workflow`, up to the next job or its comments.
+fn job<'a>(workflow: &'a str, name: &str) -> &'a str {
+    let jobs = &workflow[workflow_header(workflow).len()..];
+    let start = jobs
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("a job {name}"))
+        + 1;
+    let rest = &jobs[start..];
+    let mut offset = rest.find('\n').map_or(rest.len(), |i| i + 1);
+    while offset < rest.len() {
+        let line_end = rest[offset..]
+            .find('\n')
+            .map_or(rest.len(), |i| offset + i + 1);
+        let line = &rest[offset..line_end];
+        if !line.trim().is_empty() && !line.starts_with("    ") {
+            return &rest[..offset];
+        }
+        offset = line_end;
+    }
+    rest
+}
+
+#[test]
+fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest() {
+    for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows")] {
+        let text = workflow(file);
+        // Every job that installs Rust caches what it compiles.
+        assert_eq!(
+            text.matches("uses: dtolnay/rust-toolchain@").count(),
+            text.matches("uses: Swatinem/rust-cache@v2").count(),
+            "{file}"
+        );
+        let steps = job(&text, name);
+        let toolchain = steps.find("uses: dtolnay/rust-toolchain@").unwrap();
+        let cache = steps
+            .find("uses: Swatinem/rust-cache@v2")
+            .unwrap_or_else(|| panic!("{file} {name} caches the build"));
+        let nextest = steps
+            .find("tool: cargo-nextest")
+            .unwrap_or_else(|| panic!("{file} {name} installs cargo-nextest"));
+        let evidence = steps.find("scripts/evidence.py").unwrap();
+        assert!(
+            toolchain < cache && cache < evidence && nextest < evidence,
+            "{steps}"
+        );
+        // Saved from main only, restored everywhere.
+        assert!(
+            steps[cache..].contains("save-if: ${{ github.ref == 'refs/heads/main' }}"),
+            "{steps}"
+        );
+    }
+    // The profile evidence.py runs writes the JUnit file it reads.
+    let nextest = repo_file(".config/nextest.toml").replace("\r\n", "\n");
+    assert!(
+        nextest.contains("[profile.evidence]\nfail-fast = false\n"),
+        "{nextest}"
+    );
+    assert!(
+        nextest.contains("[profile.evidence.junit]\npath = \"junit.xml\"\n"),
+        "{nextest}"
+    );
+}
+
+#[test]
+fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() {
+    let ci = workflow("ci.yml");
+    let windows = workflow("windows.yml");
+
+    // ci runs for pushes to a pull request (not for labels), and calls the Windows tests only
+    // for pull requests labeled `windows`.
+    let ci_triggers = workflow_header(&ci);
+    assert!(ci_triggers.contains("\n  pull_request:\n"), "{ci_triggers}");
+    assert!(!ci_triggers.contains("labeled"), "{ci_triggers}");
+    let call = job(&ci, "windows");
+    assert!(
+        call.contains("    uses: ./.github/workflows/windows.yml\n"),
+        "{call}"
+    );
+    assert!(
+        call.contains(
+            "if: github.event_name == 'pull_request' \
+             && contains(github.event.pull_request.labels.*.name, 'windows')"
+        ),
+        "{call}"
+    );
+    // The caller grants every permission the called jobs ask for.
+    for name in ["test-windows", "report-failure"] {
+        let Some((_, permissions)) = job(&windows, name).split_once("    permissions:\n") else {
+            continue;
+        };
+        for permission in permissions
+            .lines()
+            .take_while(|line| line.starts_with("      "))
+        {
+            assert!(
+                call.contains(&format!("{permission}\n")),
+                "ci's windows job lacks {permission:?}: {call}"
+            );
+        }
+    }
+    assert!(call.contains("      issues: write\n"), "{call}");
+
+    // windows.yml runs on its own on main, nightly, by hand and when a label is added, never
+    // for a push to a pull request; its runs are named apart from ci's.
+    let header = workflow_header(&windows);
+    for trigger in [
+        "\n  push:\n    branches: [main]\n",
+        "\n  schedule:\n    - cron: ",
+        "\n  workflow_dispatch:\n",
+        "\n  pull_request:\n    types: [labeled]\n",
+        "\n  workflow_call:\n",
+    ] {
+        assert!(header.contains(trigger), "{trigger:?} in {header}");
+    }
+    assert!(!header.contains("synchronize"), "{header}");
+    assert!(
+        header.contains("\nrun-name: >-\n  Windows tests: ${{"),
+        "{header}"
+    );
+    // A workflow-wide group would let a run for another label cancel the tests in progress.
+    assert!(!header.contains("\nconcurrency:"), "{header}");
+
+    let tests = job(&windows, "test-windows");
+    for condition in [
+        "github.event_name != 'pull_request'",
+        "(github.event.action == 'labeled' && github.event.label.name == 'windows')",
+        "(github.event.action != 'labeled'\n      && contains(github.event.pull_request.labels.*.name, 'windows'))",
+    ] {
+        assert!(tests.contains(condition), "{condition:?} in {tests}");
+    }
+    // A run for another label gets a group of its own (its run id), so it cancels nothing.
+    assert!(
+        tests.contains("github.event.label.name != 'windows'\n        && github.run_id ||"),
+        "{tests}"
+    );
+    assert!(
+        tests.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+        "{tests}"
+    );
+}
+
+#[test]
+fn the_troubleshooting_guide_gives_cis_times_before_and_after_and_what_made_them_faster() {
+    let guide = repo_file("docs/troubleshooting.md").replace("\r\n", "\n");
+    assert!(
+        guide.contains("- [How long CI takes](#how-long-ci-takes)"),
+        "the guide's contents list the section",
+    );
+    let start = guide
+        .find("\n## How long CI takes\n")
+        .expect("a section on CI's times")
+        + 1;
+    let section = &guide[start..];
+    let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+    for needle in [
+        // Before: run 47608108023 for #1108.
+        "47608108023",
+        "| Linux `test` job | 11 min",
+        "| `image` job | 442 s",
+        // The targets with a warm cache.
+        "under 6 min",
+        "under 15 min",
+        // What changed.
+        "Swatinem/rust-cache",
+        "cargo-nextest",
+        "--cargo-test",
+        "Slowest tests",
+        "`windows` label",
+        "PROOFKIN_TEST_PUSH_RETRY_MS_PER_S",
+    ] {
+        assert!(section.contains(needle), "the section lacks {needle:?}");
+    }
+    assert!(
+        repo_file("README.md").contains("docs/troubleshooting.md#how-long-ci-takes"),
         "the README links the section",
     );
 }

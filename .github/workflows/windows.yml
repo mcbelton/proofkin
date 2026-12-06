@@ -1,4 +1,13 @@
 name: windows
+# Not ci's runs: pull requests run these tests inside ci's run (its `windows` job, which calls
+# this workflow), so a push makes one run. This workflow runs on its own on main, nightly, by
+# hand and when a pull request gets the `windows` label.
+run-name: >-
+  Windows tests: ${{ github.event_name == 'pull_request'
+  && format('{0} (#{1})', github.event.pull_request.title, github.event.pull_request.number)
+  || github.event_name == 'schedule' && 'nightly'
+  || github.event_name == 'workflow_dispatch' && format('by hand on {0}', github.ref_name)
+  || github.ref_name }}
 
 on:
   push:
@@ -6,16 +15,27 @@ on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
+  # Only when a label is added: the job below runs for the `windows` label and is skipped for
+  # any other, without touching the Windows tests in progress.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
-
-concurrency:
-  group: windows-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    types: [labeled]
+  # From ci.yml on pull requests labeled `windows`. A called workflow sees the caller's event.
+  workflow_call:
 
 jobs:
   test-windows:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'windows')
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action == 'labeled' && github.event.label.name == 'windows')
+      || (github.event.action != 'labeled'
+      && contains(github.event.pull_request.labels.*.name, 'windows'))
+    # One Windows run per pull request: a push cancels the run for the commit before it. A
+    # run for another label has a group of its own, so it cancels nothing.
+    concurrency:
+      group: >-
+        windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
+        && github.run_id || github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions:
       contents: read
     runs-on: windows-latest
@@ -23,11 +43,22 @@ jobs:
     defaults:
       run:
         shell: bash
+    # Cargo's usual target/, which the cache below keeps, instead of evidence.py's split one.
+    env:
+      CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
+      # restored on pull requests (docs/troubleshooting.md, "How long CI takes").
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -43,7 +74,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: evidence-report-windows
-          # Not target/evidence/cargo-target: the test executables evidence.py builds there.
+          # The report and logs, not the build.
           path: |
             target/evidence/report.*
             target/evidence/logs/

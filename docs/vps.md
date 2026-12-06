@@ -230,7 +230,8 @@ installs from `install.ps1` and `install.sh`. Read the release notes for changes
 
 ## What the tests check
 
-CI builds the image on every pull request and runs
+CI builds the image on main and on every pull request that changes what it is built from
+(the Dockerfile, deploy/, scripts/image-smoke.sh, Cargo.toml or Cargo.lock), and runs
 [scripts/image-smoke.sh](../scripts/image-smoke.sh) on it: the container starts and its
 health check passes, `/api/state` refuses requests without a token (through a proxy at an
 allowed host, and straight to the container), the image runs as 65532 without a shell, the

@@ -86,6 +86,18 @@ static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PUSH_RETRY_DELAYS: &[u64] = &[5, 15, 45];
 
+/// How long a push waits before it tries again after `secs` of [`PUSH_RETRY_DELAYS`]:
+/// `PROOFKIN_TEST_PUSH_RETRY_MS_PER_S` milliseconds per second in tests, which keeps the waits'
+/// proportions and what the push reports.
+fn push_retry_wait(secs: u64) -> Duration {
+    std::env::var("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .map_or(Duration::from_secs(secs), |ms| {
+            Duration::from_millis(secs.saturating_mul(ms))
+        })
+}
+
 /// A transient push refusal that lasted through all the push's own retries.
 #[derive(Debug)]
 pub(crate) struct PushRefused {
@@ -282,7 +294,7 @@ impl GithubCredentials {
                     "GitHub refused the push ({reason}); trying again in {secs} s"
                 ));
             });
-            tokio::time::sleep(Duration::from_secs(secs)).await;
+            tokio::time::sleep(push_retry_wait(secs)).await;
         }
     }
 

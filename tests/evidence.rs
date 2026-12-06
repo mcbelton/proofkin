@@ -21,6 +21,42 @@ fn gate(claims: &str, args: &[&str]) -> Option<Output> {
 
 /// [`gate`], in a temporary repository holding `files` (path, content).
 fn gate_with(files: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+    gate_in(files, args, None).map(|(out, _)| out)
+}
+
+/// A stand-in for cargo, run through PROOFKIN_CARGO: it logs its arguments to cargo-args.log,
+/// has nextest only when FAKE_NEXTEST is `installed`, writes junit.xml where nextest writes its
+/// JUnit file, and prints cargo-test.log for `cargo test`.
+const FAKE_CARGO: &str = r#"import os, shutil, sys
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+with open(os.path.join(here, "cargo-args.log"), "a") as log:
+    print(" ".join(args), file=log)
+if args[:1] == ["nextest"]:
+    if os.environ.get("FAKE_NEXTEST") != "installed":
+        print("error: no such command: `nextest`", file=sys.stderr)
+        sys.exit(101)
+    if args[1:] == ["--version"]:
+        print("cargo-nextest 0.9.100")
+        sys.exit(0)
+    junit = os.path.join(os.environ.get("CARGO_TARGET_DIR") or "target", "nextest", "evidence")
+    os.makedirs(junit, exist_ok=True)
+    shutil.copy(os.path.join(here, "junit.xml"), os.path.join(junit, "junit.xml"))
+    print("Summary [  40.000s] 4 tests run: 4 passed")
+elif args[:1] == ["test"]:
+    with open(os.path.join(here, "cargo-test.log")) as out:
+        sys.stdout.write(out.read())
+else:
+    sys.exit(2)
+"#;
+
+/// [`gate_with`], also returning the repository. With `nextest` set, the gate runs the
+/// [`FAKE_CARGO`] instead of cargo, with nextest installed or not.
+fn gate_in(
+    files: &[(&str, &str)],
+    args: &[&str],
+    nextest: Option<bool>,
+) -> Option<(Output, tempfile::TempDir)> {
     let Some(python) = python() else {
         eprintln!("skipping: no python3 or python on PATH to run scripts/evidence.py");
         return None;
@@ -35,17 +71,217 @@ fn gate_with(files: &[(&str, &str)], args: &[&str]) -> Option<Output> {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
-    let out = Command::new(python)
+    let mut command = Command::new(python);
+    command
         .arg("scripts/evidence.py")
         .args(args)
-        .current_dir(repo.path())
-        .output()
-        .unwrap();
-    Some(out)
+        .current_dir(repo.path());
+    if let Some(nextest) = nextest {
+        std::fs::write(repo.path().join("fake_cargo.py"), FAKE_CARGO).unwrap();
+        let launcher = if cfg!(windows) {
+            let launcher = repo.path().join("cargo.cmd");
+            let body = format!("@{python} \"%~dp0fake_cargo.py\" %*\r\n");
+            std::fs::write(&launcher, body).unwrap();
+            launcher
+        } else {
+            let launcher = repo.path().join("cargo");
+            let body =
+                format!("#!/bin/sh\nexec {python} \"$(dirname \"$0\")/fake_cargo.py\" \"$@\"\n");
+            std::fs::write(&launcher, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            launcher
+        };
+        command
+            .env("PROOFKIN_CARGO", launcher)
+            .env(
+                "FAKE_NEXTEST",
+                if nextest { "installed" } else { "missing" },
+            )
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+    }
+    Some((command.output().unwrap(), repo))
 }
 
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The same four tests as `cargo test` prints them and as nextest's JUnit file has them.
+const CARGO_TEST_OUTPUT: &str = "     Running unittests src/lib.rs (target/debug/deps/proofkin-01)\n\n\
+    running 1 test\n\
+    test shares::tests::a_share_is_listed ... ok\n\n\
+    test result: ok. 1 passed; 0 failed\n\n\
+    \x20    Running unittests src/main.rs (target/debug/deps/proofkin-23)\n\n\
+    running 1 test\n\
+    test tests::parses_args ... ok\n\n\
+    test result: ok. 1 passed; 0 failed\n\n\
+    \x20    Running tests/agents.rs (target/debug/deps/agents-45)\n\n\
+    running 2 tests\n\
+    test a_quick_one ... ok\n\
+    test a_slow_one ... ok\n\n\
+    test result: ok. 2 passed; 0 failed\n";
+
+const NEXTEST_JUNIT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="4" failures="0" errors="0" time="38.9">
+  <testsuite name="proofkin" tests="1" disabled="0" errors="0" failures="0">
+    <testcase name="shares::tests::a_share_is_listed" classname="proofkin" time="0.120"/>
+  </testsuite>
+  <testsuite name="proofkin::bin/proofkin" tests="1" disabled="0" errors="0" failures="0">
+    <testcase name="tests::parses_args" classname="proofkin::bin/proofkin" time="0.010"/>
+  </testsuite>
+  <testsuite name="proofkin::agents" tests="2" disabled="0" errors="0" failures="0">
+    <testcase name="a_quick_one" classname="proofkin::agents" time="0.250"/>
+    <testcase name="a_slow_one" classname="proofkin::agents" time="38.500"/>
+  </testsuite>
+</testsuites>
+"#;
+
+const FOUR_TESTS_CLAIM: &str = r#"{"claims": [{"id": "RUN-1", "area": "a", "claim": "Four tests.",
+    "tests": ["lib::shares::a_share_is_listed", "bin::parses_args",
+              "agents::a_quick_one", "agents::a_slow_one"]}]}"#;
+
+fn report(repo: &Path) -> serde_json::Value {
+    let report = std::fs::read_to_string(repo.join("target/evidence/report.json")).unwrap();
+    serde_json::from_str(&report).unwrap()
+}
+
+fn cargo_args(repo: &Path) -> Vec<String> {
+    std::fs::read_to_string(repo.join("cargo-args.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_gate_reads_nextests_junit_results_with_the_same_test_ids_and_lists_the_slowest() {
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", NEXTEST_JUNIT),
+        ("cargo-test.log", CARGO_TEST_OUTPUT),
+    ];
+    let Some((out, repo)) = gate_in(&files, &["--no-gates"], Some(true)) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(
+        cargo_args(repo.path()),
+        [
+            "nextest --version",
+            "nextest run --locked --no-fail-fast --profile evidence --color never",
+        ],
+        "{text}"
+    );
+    // The claim names the ids `cargo test` gives, and every test proves it.
+    assert!(
+        text.contains("PASS: 1/1 claims proven, 4/4 tests passed"),
+        "{text}"
+    );
+    assert!(!text.contains("ORPHAN"), "{text}");
+    let report = report(repo.path());
+    assert_eq!(report["meta"]["test_runner"], "cargo-nextest 0.9.100");
+    let slowest: Vec<&str> = report["slowest_tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|test| test["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        slowest,
+        [
+            "agents::a_slow_one",
+            "agents::a_quick_one",
+            "lib::shares::a_share_is_listed",
+            "bin::parses_args",
+        ]
+    );
+    assert_eq!(report["slowest_tests"][0]["seconds"], 38.5);
+    assert!(text.contains("The 4 slowest tests:"), "{text}");
+    assert!(text.contains("38.50 s  agents::a_slow_one"), "{text}");
+    let markdown = std::fs::read_to_string(repo.path().join("target/evidence/report.md")).unwrap();
+    assert!(markdown.contains("## Slowest tests"), "{markdown}");
+    assert!(
+        markdown.contains("| `agents::a_slow_one` | 38.50 |"),
+        "{markdown}"
+    );
+
+    // A failed test in a saved JUnit file is a TEST FAILED line with its id and output.
+    let failing = NEXTEST_JUNIT.replace(
+        r#"<testcase name="a_slow_one" classname="proofkin::agents" time="38.500"/>"#,
+        r#"<testcase name="a_slow_one" classname="proofkin::agents" time="38.500">
+      <failure type="test failure">thread 'a_slow_one' panicked at tests/agents.rs:9:5</failure>
+      <system-err>left: 1, right: 2</system-err>
+    </testcase>"#,
+    );
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", failing.as_str()),
+    ];
+    let args = ["--no-gates", "--test-output", "junit.xml"];
+    let Some(out) = gate_with(&files, &args) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("TEST FAILED            agents::a_slow_one"),
+        "{text}"
+    );
+    assert!(text.contains("---- a_slow_one stdout ----"), "{text}");
+    assert!(
+        text.contains("thread 'a_slow_one' panicked at tests/agents.rs:9:5"),
+        "{text}"
+    );
+    assert!(text.contains("left: 1, right: 2"), "{text}");
+    assert!(text.contains("3/4 tests passed"), "{text}");
+}
+
+#[test]
+fn the_gate_runs_nextest_where_installed_and_falls_back_to_cargo_test() {
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", NEXTEST_JUNIT),
+        ("cargo-test.log", CARGO_TEST_OUTPUT),
+    ];
+    let cargo_test = "test --locked --no-fail-fast --color never";
+    let Some((out, repo)) = gate_in(&files, &["--no-gates"], Some(false)) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(
+        cargo_args(repo.path()),
+        ["nextest --version", cargo_test],
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS: 1/1 claims proven, 4/4 tests passed"),
+        "{text}"
+    );
+    assert!(!text.contains("slowest tests"), "{text}");
+    assert_eq!(report(repo.path())["meta"]["test_runner"], "cargo test");
+    let markdown = std::fs::read_to_string(repo.path().join("target/evidence/report.md")).unwrap();
+    assert!(
+        markdown.contains("Not timed: `cargo test` doesn't time each test"),
+        "{markdown}"
+    );
+
+    // --cargo-test runs `cargo test` even where nextest is installed.
+    let (out, repo) = gate_in(&files, &["--no-gates", "--cargo-test"], Some(true)).unwrap();
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(cargo_args(repo.path()), [cargo_test], "{text}");
+    assert!(
+        text.contains("PASS: 1/1 claims proven, 4/4 tests passed"),
+        "{text}"
+    );
 }
 
 #[test]

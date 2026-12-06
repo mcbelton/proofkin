@@ -1159,13 +1159,22 @@ fn end_recorded(recorded: InstanceProcess) -> Result<()> {
 /// that agent stops or ends, and the worker then stops; should it still run
 /// [`INPUT_CLOSED_GRACE`] later, it ends itself, so it never runs on unsupervised.
 pub fn owner_input() -> mpsc::UnboundedReceiver<io::Result<String>> {
-    read_owner_input(io::stdin(), INPUT_CLOSED_GRACE, || {
+    let grace = input_closed_grace();
+    read_owner_input(io::stdin(), grace, move || {
         crate::watchdog::say(&format!(
             "the owner's agent closed this digital worker's input {} s ago, and it hasn't stopped since: ending it",
-            INPUT_CLOSED_GRACE.as_secs()
+            grace.as_secs()
         ));
         std::process::exit(1);
     })
+}
+
+/// [`INPUT_CLOSED_GRACE`], or `PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS` milliseconds in tests.
+fn input_closed_grace() -> Duration {
+    std::env::var("PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(INPUT_CLOSED_GRACE, Duration::from_millis)
 }
 
 /// Reads `input` line by line on a thread of its own. Once it closes, or can't be read,

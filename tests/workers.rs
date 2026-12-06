@@ -936,6 +936,16 @@ fn worker_starting_with(agent: &Agent, name: &str) -> (Profile, EndpointId) {
 
 /// Runs agent `name` as one does by hand; with `peer`, a ticket, it connects to that agent.
 fn run_by_hand(name: &str, peer: Option<String>, input: Stdio) -> tokio::process::Child {
+    run_by_hand_with(name, peer, input, &[])
+}
+
+/// [`run_by_hand`], with the environment variables `envs` set.
+fn run_by_hand_with(
+    name: &str,
+    peer: Option<String>,
+    input: Stdio,
+    envs: &[(&str, &str)],
+) -> tokio::process::Child {
     let mut command = tokio::process::Command::new(EXE);
     command.args([
         "--name",
@@ -949,6 +959,7 @@ fn run_by_hand(name: &str, peer: Option<String>, input: Stdio) -> tokio::process
         command.arg("--peer").arg(ticket);
     }
     command
+        .envs(envs.iter().copied())
         .stdin(input)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1025,17 +1036,21 @@ async fn a_digital_worker_started_by_hand_keeps_running_without_input() {
     let owner = Profile::open("caretaker").unwrap();
     owner.save().unwrap();
     let worker = owner.create_digital_worker("freelancer", None).unwrap();
-    let mut outside = run_by_hand(&worker.name, None, Stdio::null());
+    // A worker run by its owner's agent would end itself this long after its input closed
+    // (30 s outside tests).
+    let grace = Duration::from_millis(500);
+    let mut outside = run_by_hand_with(
+        &worker.name,
+        None,
+        Stdio::null(),
+        &[("PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS", "500")],
+    );
     until("freelancer starts", || {
         assert!(outside.try_wait().unwrap().is_none(), "freelancer ended");
         worker.is_running()
     })
     .await;
-    let exited = tokio::time::timeout(
-        workers::INPUT_CLOSED_GRACE + Duration::from_secs(1),
-        outside.wait(),
-    )
-    .await;
+    let exited = tokio::time::timeout(grace + Duration::from_secs(1), outside.wait()).await;
     assert!(exited.is_err(), "freelancer exited: {exited:?}");
     outside.kill().await.unwrap();
 }
@@ -1155,8 +1170,8 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
     let ms = Duration::from_millis;
     let waits = Waits {
         restart: Retry {
-            initial: ms(500),
-            max: ms(2000),
+            initial: ms(250),
+            max: ms(1000),
             reset_after: Duration::from_secs(60),
         },
         ..Waits::default()
@@ -1188,7 +1203,7 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
     .await
     .unwrap_or_else(|_| panic!("flaky didn't stop on its own 4 times: {stops:?}"));
     let waited: Vec<u128> = stops.iter().map(|&(at, _, again)| again - at).collect();
-    assert_eq!(waited, [500, 1000, 2000, 2000]);
+    assert_eq!(waited, [250, 500, 1000, 1000]);
     assert!(
         stops.iter().all(|&(_, code, _)| code == Some(3)),
         "{stops:?}"
@@ -1205,8 +1220,8 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
         supervisor.process(&flaky),
         Process::Stopped { .. }
     ));
-    // Past when it was due to start again, it hasn't.
-    tokio::time::sleep(ms(3000)).await;
+    // Past when it was due to start again (at most 1000 ms after it stopped), it hasn't.
+    tokio::time::sleep(ms(1500)).await;
     assert!(matches!(
         supervisor.process(&flaky),
         Process::Stopped { .. }

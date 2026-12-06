@@ -131,7 +131,7 @@ fn the_compose_file_publishes_only_tls_and_the_peer_port_and_mounts_the_identity
 #[test]
 fn ci_smoke_tests_the_image_and_a_release_pushes_it_tagged_with_its_version() {
     let ci = repo_file(".github/workflows/ci.yml");
-    assert!(ci.contains("docker build -t proofkin:ci ."));
+    assert!(ci.contains("          tags: proofkin:ci\n          load: true\n"));
     assert!(ci.contains("bash scripts/image-smoke.sh proofkin:ci"));
     assert!(ci.contains("docker compose config -q"));
 
@@ -164,6 +164,92 @@ fn ci_smoke_tests_the_image_and_a_release_pushes_it_tagged_with_its_version() {
         !raw_repo_file("scripts/image-smoke.sh").contains('\r'),
         "scripts run in bash: LF line endings"
     );
+}
+
+#[test]
+fn ci_builds_the_image_only_on_main_or_when_what_it_is_built_from_changes_with_a_layer_cache() {
+    let ci = repo_file(".github/workflows/ci.yml");
+    let section = |name: &str| {
+        let start = ci
+            .find(&format!("\n  {name}:\n"))
+            .unwrap_or_else(|| panic!("a job {name}"));
+        let rest = &ci[start + 1..];
+        let end = rest[1..].find("\n\n  ").map_or(rest.len(), |end| end + 1);
+        rest[..end].to_owned()
+    };
+
+    // Pull requests check which files they change; a Rust-only change leaves the image alone.
+    let changes = section("changes");
+    assert!(
+        changes.contains("    if: github.event_name == 'pull_request'\n"),
+        "{changes}"
+    );
+    assert!(changes.contains("uses: dorny/paths-filter@"), "{changes}");
+    let filter = &changes[changes
+        .find("            image:\n")
+        .expect("an image filter")..];
+    for input in [
+        "Dockerfile",
+        "'deploy/**'",
+        "scripts/image-smoke.sh",
+        "Cargo.toml",
+        "Cargo.lock",
+    ] {
+        assert!(
+            filter.contains(&format!("              - {input}\n")),
+            "{input} in {filter}"
+        );
+    }
+    for rust_only in ["src", "tests", "ui", "docs", "README.md"] {
+        assert!(!filter.contains(&format!("- {rust_only}")), "{filter}");
+        assert!(!filter.contains(&format!("- '{rust_only}")), "{filter}");
+    }
+
+    // The image: on main, or when the filter says so (or couldn't say).
+    let image = section("image");
+    assert!(image.contains("    needs: changes\n"), "{image}");
+    for condition in [
+        "!cancelled()",
+        "github.event_name == 'push'",
+        "needs.changes.outputs.image == 'true'",
+    ] {
+        assert!(image.contains(condition), "{condition} in {image}");
+    }
+    // Built with buildx, its layers in GitHub Actions' cache.
+    assert!(
+        image.contains("uses: docker/setup-buildx-action@"),
+        "{image}"
+    );
+    assert!(image.contains("uses: docker/build-push-action@"), "{image}");
+    assert!(
+        image.contains("cache-from: type=gha,scope=image\n"),
+        "{image}"
+    );
+    assert!(
+        image.contains("cache-to: type=gha,mode=max,scope=image\n"),
+        "{image}"
+    );
+    assert!(!image.contains("push: true"), "never pushed here: {image}");
+
+    // The dependencies build in a layer of their own, before the sources are copied, and no
+    // cache mount hides the build from the layer cache.
+    let dockerfile = repo_file("Dockerfile");
+    let manifest = dockerfile
+        .find("COPY Cargo.toml Cargo.lock build.rs ./\n")
+        .expect("the manifest copied first");
+    let sources = dockerfile.find("\nCOPY . .\n").expect("the sources copied");
+    let builds: Vec<usize> = dockerfile
+        .match_indices("cargo build --release --locked")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(builds.len(), 2, "{dockerfile}");
+    assert!(manifest < builds[0] && builds[0] < sources && sources < builds[1]);
+    assert!(dockerfile.contains("COPY vendor vendor\n"), "{dockerfile}");
+    assert!(
+        dockerfile.contains("RUN touch src/main.rs src/lib.rs \\\n"),
+        "{dockerfile}"
+    );
+    assert!(!dockerfile.contains("--mount=type=cache"), "{dockerfile}");
 }
 
 #[test]
