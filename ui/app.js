@@ -935,7 +935,7 @@ function peerPauseButton(peer, connected) {
     type: "button", class: "btn small", disabled: peerPausePending.has(peer.id),
     "aria-label": `${action} ${peer.name} for this agent`,
     title: peer.paused ? "Send this peer new work again if its owner allows it"
-      : "Stop sending this peer new work from this agent, without telling it",
+      : "Only stops this boss from sending it new work. The peer isn't told, and its own availability doesn't change.",
     onclick: (event) => changePeerPause(peer, event.currentTarget.id),
   }, peerPausePending.has(peer.id) ? "Saving…" : action);
 }
@@ -1149,7 +1149,8 @@ function renderPeers() {
                 boss ? "." : ", with this boss's name for BOSS."]
               : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
             : null,
-          actions.length ? el("div", { class: "peer-actions" }, actions) : null),
+          actions.length ? el("div", { class: "peer-actions" }, actions) : null,
+          peerControlHint(p, boss)),
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
           text: peerUpgradeErrors.get(p.id) }) : null)));
   }
@@ -1202,6 +1203,29 @@ function renderPeers() {
   renderTaskOptions();
   syncEditorModels();
   if (typeof layoutCounts === "function") layoutCounts();
+}
+
+/** Why a connected peer's card has no Availability or Machine limits… (#1216): the peer doesn't
+ * let this boss (named `boss`) set them, in its hello. Says which, and the command on the peer
+ * that allows it; null once it allows both. */
+function peerControlHint(peer, boss) {
+  const availability = !!peer.can_control && peer.control_scope?.availability !== false;
+  const limits = !!peer.can_control && peer.control_scope?.limits !== false;
+  if (availability && limits) return null;
+  const command = el("code", {
+    text: `proofkin peers control ${boss || "<this boss>"} on --profile <its profile>`,
+  });
+  const hint = { class: "peer-about peer-control-hint" };
+  if (!availability && !limits) {
+    return el("span", hint,
+      `${peer.name} doesn't let this boss set its availability or its limits. To allow it, run `,
+      command, " on it (add ", el("code", { text: "--limits" }), " or ",
+      el("code", { text: "--availability" }), " for only one).");
+  }
+  const [missing, allowed] = availability ? ["limits", "availability"] : ["availability", "limits"];
+  return el("span", hint,
+    `${peer.name} doesn't let this boss set its ${missing}, only its ${allowed}. To allow both, run `,
+    command, " on it.");
 }
 
 /** The connected peers whose cards show their details. */
