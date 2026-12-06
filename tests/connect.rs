@@ -451,12 +451,14 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
     );
     // Each peer's capacity, in numbers and no names beyond the peers' (#1114).
     let capacity = &peers["result"]["structuredContent"]["peers"][0]["capacity"];
-    let keys: Vec<&str> = capacity
+    // Its fields, in any order: a dependency may keep serde_json's insertion order.
+    let mut keys: Vec<&str> = capacity
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
+    keys.sort_unstable();
     assert_eq!(
         keys,
         [
