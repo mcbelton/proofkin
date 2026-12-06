@@ -173,6 +173,11 @@ impl MachineHistory {
     }
 }
 
+/// What a peer leaves out of `proofkin machines` when its owner withholds its machine's
+/// readings from this agent (#1214).
+pub const WITHHELD_NOTE: &str = "machine readings not shared with this agent: it sends only \
+     its free slots and whether it has room";
+
 /// What a peer on a release that reports less leaves out, and the release to upgrade to:
 /// "resources not reported: v0.52.0; upgrade to report them". None for a peer that reports
 /// it all, or whose release can't be compared.
@@ -302,6 +307,10 @@ pub struct MachinePeer {
     pub running: u32,
     #[serde(default)]
     pub slots: u32,
+    /// Its owner withholds its machine's readings from this agent (#1214): it reports its
+    /// slots and whether it has room, and no machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld: bool,
     /// What its checks typically cost it, by folder (filled in from the boss's runs).
     #[serde(default)]
     pub costs: Vec<TypicalCost>,
@@ -433,10 +442,13 @@ fn work_text(info: &MachineInfo, reports: &[&MachineInfo], peers: &[&MachinePeer
     work.join(", ")
 }
 
-/// A line for each of `peers` on a release that reports less.
+/// A line for each of `peers` that withholds its machine's readings from this agent, or is
+/// on a release that reports less.
 fn notes(out: &mut String, peers: &[&MachinePeer]) {
     for peer in peers {
-        if let Some(note) = upgrade_note(peer.version.as_deref()) {
+        if peer.withheld {
+            *out += &format!("  {}: {WITHHELD_NOTE}\n", peer.name);
+        } else if let Some(note) = upgrade_note(peer.version.as_deref()) {
             let on = peer
                 .version
                 .as_deref()
@@ -631,6 +643,7 @@ mod tests {
                     machine: Some(info(id)),
                     running: 2,
                     slots: 2,
+                    withheld: false,
                     costs: vec![TypicalCost {
                         folder: "app".into(),
                         check: "claims".into(),

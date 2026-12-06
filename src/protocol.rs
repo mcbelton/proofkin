@@ -162,6 +162,15 @@ pub enum Message {
         /// Older agents omit it (and queue without a limit).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_limit: Option<u32>,
+        /// Whether it can take a task now, sent with `machine_withheld` in place of its
+        /// machine's readings (#1214). Older agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<bool>,
+        /// Its owner shares its machine's readings only with the owner's own peers, and with
+        /// other people's that the owner opts in (#1214): the receiver gets its slots and
+        /// `room`, and no `machine`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        machine_withheld: bool,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -2085,6 +2094,8 @@ mod tests {
                 paused: false,
                 machine: None,
                 queue_limit: None,
+                room: None,
+                machine_withheld: false,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -2103,6 +2114,8 @@ mod tests {
             paused: false,
             machine: None,
             queue_limit: Some(10),
+            room: None,
+            machine_withheld: false,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(

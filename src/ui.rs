@@ -1110,16 +1110,23 @@ impl Shared {
                     "connected": peers.iter().any(|p| p.id == t.id),
                     // Another person's machine, which gets least privilege by default.
                     "other_person": allowlist.is_other_person(&t.id),
+                    // Another person's peer the owner shares this machine's readings with.
+                    "machine_readings": allowlist.machine_readings.contains(&t.id),
                 })
             })
             .collect();
         let saved = self.squads.lock().unwrap();
         let mut times = self.check_times.lock().unwrap();
         let history = times.now(&self.info.profile.runs_dir());
-        // What each check typically costs each peer, by folder, and what an older peer
-        // leaves out of its machine report (issue #1112).
+        // What each check typically costs each peer, by folder, and what an older peer, or one
+        // that withholds its machine's readings (#1214), leaves out of its machine report
+        // (issue #1112).
         for (entry, peer) in peers_json.iter_mut().zip(&peers) {
-            let note = crate::telemetry::upgrade_note(peer.version.as_deref());
+            let note = if peer.load.is_some_and(|load| load.machine_withheld) {
+                Some(crate::telemetry::WITHHELD_NOTE.to_owned())
+            } else {
+                crate::telemetry::upgrade_note(peer.version.as_deref())
+            };
             entry["check_costs"] = json!(history.costs(&peer.name));
             entry["telemetry_note"] = json!(note);
             entry["capacity_proposal"] = self.capacity.shown(&peer.name);
@@ -9993,6 +10000,9 @@ struct AllowBody {
     access: Option<Access>,
     /// Whether it is another person's peer; absent keeps what the entry this replaces had.
     other_person: Option<bool>,
+    /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
+    /// the entry this replaces had.
+    machine_readings: Option<bool>,
     /// The owner's explicit choice that another person's peer may run shell commands here,
     /// which its full access needs.
     #[serde(default)]
@@ -10117,12 +10127,16 @@ async fn allow_peer(
     .await?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let (peer, other) = s
+    let (peer, other, readings) = s
         .edit_trust(
             |trust| {
                 let other = body
                     .other_person
                     .unwrap_or_else(|| trust.other_person_of(&ticket.addr.id, &name));
+                let readings = other
+                    && body
+                        .machine_readings
+                        .unwrap_or_else(|| trust.machine_readings_of(&ticket.addr.id, &name));
                 // Another person's peer gets least privilege unless chosen otherwise.
                 let defaults = DefaultGrant::for_peer(other);
                 let access = body.access.unwrap_or(defaults.access);
@@ -10150,17 +10164,22 @@ async fn allow_peer(
                 };
                 trust.allow(peer.clone());
                 trust.set_other_person(peer.id, other);
-                Ok((peer, other))
+                trust.set_machine_readings(peer.id, readings);
+                Ok((peer, other, readings))
             },
-            |agent, (peer, other)| {
+            |agent, (peer, other, readings)| {
                 agent.allow(peer.clone());
                 agent.set_other_person(peer.id, *other);
+                agent.set_machine_readings(peer.id, *readings);
             },
         )
         .map_err(trust_edit_error)?;
     let mut words = grant_words(&peer);
     if other {
         words.insert(0, "another person's peer".to_owned());
+        if readings {
+            words.insert(1, "gets this machine's readings".to_owned());
+        }
     }
     words.extend(repo_notes);
     s.system(
@@ -10307,6 +10326,9 @@ struct PeerGrantBody {
     github: Option<String>,
     /// Whether it is another person's peer; absent keeps what is set.
     other_person: Option<bool>,
+    /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
+    /// is set.
+    machine_readings: Option<bool>,
     /// The owner's explicit choice that another person's peer may run shell commands here.
     #[serde(default)]
     allow_shell: bool,
@@ -10339,7 +10361,7 @@ async fn change_peer(
         }
         Err(_) => Vec::new(),
     };
-    let (peer, scope, other) = s
+    let (peer, scope, other, readings) = s
         .edit_trust(
             |trust| {
                 let found = trust
@@ -10351,6 +10373,10 @@ async fn change_peer(
                 let other = body
                     .other_person
                     .unwrap_or_else(|| trust.is_other_person(&found));
+                let readings = other
+                    && body
+                        .machine_readings
+                        .unwrap_or_else(|| trust.machine_readings.contains(&found));
                 if body.delegate && needs_shell_consent(body.access, other) && !body.allow_shell {
                     return Err(ShellConsentNeeded.into());
                 }
@@ -10358,6 +10384,7 @@ async fn change_peer(
                     trust.set_control_scope(&found, scope);
                 }
                 trust.set_other_person(found, other);
+                trust.set_machine_readings(found, readings);
                 let peer = trust
                     .peers
                     .iter_mut()
@@ -10387,11 +10414,12 @@ async fn change_peer(
                 peer.shares = shares;
                 let peer = peer.clone();
                 let scope = trust.control_scope(&peer.id);
-                Ok((peer, scope, other))
+                Ok((peer, scope, other, readings))
             },
-            |agent, (peer, _, other)| {
+            |agent, (peer, _, other, readings)| {
                 agent.allow(peer.clone());
                 agent.set_other_person(peer.id, *other);
+                agent.set_machine_readings(peer.id, *readings);
             },
         )
         .map_err(trust_edit_error)?;
@@ -10427,6 +10455,9 @@ async fn change_peer(
     }
     if other {
         words.insert(0, "another person's peer".to_owned());
+        if readings {
+            words.insert(1, "gets this machine's readings".to_owned());
+        }
     }
     words.extend(repo_notes);
     s.system(

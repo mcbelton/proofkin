@@ -140,4 +140,17 @@ assert.deepEqual(
   [["old (an older release): resources not reported: v0.52.0; upgrade to report them"], "old"],
 );
 
+// A peer whose owner withholds its machine's readings from this agent (#1214) is named with
+// why, not with a release to upgrade to.
+const withheld = {
+  name: "carol-pc",
+  version: "0.60.0",
+  load: { slots: 2, room: true, machine_withheld: true },
+  telemetry_note: "machine readings not shared with this agent: it sends only its free slots and whether it has room",
+};
+assert.deepEqual(
+  plain(vmApi.peerRows([withheld], {}, now)).map((r) => (r.peer ? r.peer.name : r.notes)),
+  [[`carol-pc: ${withheld.telemetry_note}`], "carol-pc"],
+);
+
 console.log("ok: machine charts, check costs and upgrade notes");

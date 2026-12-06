@@ -1064,6 +1064,13 @@
         </label>
         <span class="muted small" id="other-hint">Another person's peer starts with least privilege: its tasks may edit files but not run shell commands, at most 5 an hour, and it may not upgrade this agent or set its availability.</span>
       </div>
+      <div class="field" id="readings-field" hidden>
+        <label class="check">
+          <input id="add-readings" type="checkbox" aria-describedby="readings-hint">
+          <span>Share this machine's readings with it</span>
+        </label>
+        <span class="muted small" id="readings-hint">Without this, it gets only this agent's free task slots and whether it has room. With it, it also gets this machine's processor, memory and disk readings and their last hour, which can show when someone is at this machine.</span>
+      </div>
       <label class="field">
         <span>GitHub account <span class="muted">(optional)</span></span>
         <input id="add-github" type="text" maxlength="39" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="octocat…" aria-describedby="github-hint">
