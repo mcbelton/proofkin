@@ -798,6 +798,12 @@ pub struct AgentConfig {
     pub shares: ShareStore,
     /// The profile's repository links, if any, to describe those folders to peers.
     pub repos_path: Option<PathBuf>,
+    /// The owner's GitHub account: a peer whose allowlist entry names another account is
+    /// another person's, and gets the owner's MCP servers only where an offer names it (see
+    /// [`crate::shares::mcp_usable_by`]).
+    pub owner_login: Option<String>,
+    /// The owner's squads, for MCP offers that name a `#squad`.
+    pub squads_path: Option<PathBuf>,
     /// The Proofkin home shared by check slots and machine load reports. None for agents
     /// that don't use a Proofkin home.
     pub machine_home: Option<PathBuf>,
@@ -883,6 +889,8 @@ impl AgentConfig {
             audit: None,
             shares: ShareStore::default(),
             repos_path: None,
+            owner_login: None,
+            squads_path: None,
             machine_home: None,
             owner: None,
             role: None,
@@ -2133,6 +2141,8 @@ struct Inner {
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
     repos_path: Option<PathBuf>,
+    owner_login: Option<String>,
+    squads_path: Option<PathBuf>,
     /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
     rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
     toolchains: Mutex<crate::setup::Toolchains>,
@@ -2342,6 +2352,8 @@ impl Agent {
             audit: config.audit,
             shares: Mutex::new(config.shares),
             repos_path: config.repos_path,
+            owner_login: config.owner_login,
+            squads_path: config.squads_path,
             rust_tools: config.rust_tools,
             toolchains: Mutex::default(),
             github_policy: config.github_policy,
@@ -4497,6 +4509,7 @@ impl Inner {
         if !self.serve_checks {
             return Vec::new();
         }
+        let squads = self.squads();
         let trust = self.trust.lock().unwrap();
         let Some(p) = trust
             .get(peer)
@@ -4514,11 +4527,12 @@ impl Inner {
                 None
             })
             .unwrap_or_default();
-        let mut shares =
-            self.shares
-                .lock()
-                .unwrap()
-                .visible_with_repos(&p.shares, p.access, &repos.repos);
+        let mut shares = self.shares.lock().unwrap().visible_with_repos(
+            &p.shares,
+            p.access,
+            &repos.repos,
+            |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
+        );
         drop(trust);
         let toolchains = self.toolchains.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
@@ -5510,10 +5524,32 @@ impl Inner {
             .filter(|gateway| gateway.owner_workiq_enabled())
     }
 
+    /// The owner's squads, for MCP offers that name a `#squad` (none without a squads file).
+    fn squads(&self) -> crate::plan::SquadStore {
+        let Some(path) = self.squads_path.as_deref() else {
+            return crate::plan::SquadStore::default();
+        };
+        crate::plan::SquadStore::load(path).unwrap_or_else(|err| {
+            eprintln!("could not read the squads MCP offers name: {err:#}");
+            crate::plan::SquadStore::default()
+        })
+    }
+
+    /// The GitHub account of the person behind peer `id`, if it is another person's peer
+    /// (see [`crate::trust::TrustedPeer::other_person`]).
+    fn other_person(&self, id: &EndpointId) -> Option<String> {
+        self.trust
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|p| p.other_person(self.owner_login.as_deref()))
+            .map(str::to_owned)
+    }
+
     /// Who Work IQ results through the gateway are for in a task from `id` (`name` on the
     /// allowlist): its owner's own tasks see what Work IQ allows, a peer its owner granted
     /// `--m365-tools` only its labels. Anyone else is refused, with the grant that would let
-    /// it.
+    /// it. Another person's peer's calls are audited with their account.
     fn workiq_audience(
         &self,
         id: &EndpointId,
@@ -5531,7 +5567,8 @@ impl Inner {
             .and_then(|p| p.m365.clone());
         match grant {
             Some(grant) if grant.tools => {
-                Ok(CallContext::peer(name, grant.labels, Purpose::Gateway))
+                let call = CallContext::peer(name, grant.labels, Purpose::Gateway);
+                Ok(call.for_account(self.other_person(id)))
             }
             _ => bail!(
                 "{} gives Work IQ (mcp=workiq) only to its owner's own tasks and to peers granted \
@@ -5567,7 +5604,7 @@ impl Inner {
     /// Checks the allowlist permission, the shared folder and the hourly quota for
     /// a task from `id`; returns where and with what access it may run.
     fn admit_task(&self, id: &EndpointId, task: &LlmTask) -> Result<(TaskContext, Share)> {
-        let (name, can_delegate, per_hour, grant, granted_shares) = {
+        let (name, can_delegate, per_hour, grant, granted_shares, entry) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
@@ -5578,6 +5615,7 @@ impl Inner {
                 peer.tasks_per_hour,
                 peer.access,
                 peer.shares.clone(),
+                peer.clone(),
             )
         };
         if !can_delegate {
@@ -5657,6 +5695,11 @@ impl Inner {
             bail!("{} refused the task: {e:#}", self.name);
         }
         let mut mcp = BTreeMap::new();
+        let squads = if task.mcp.is_empty() {
+            crate::plan::SquadStore::default()
+        } else {
+            self.squads()
+        };
         for server in &task.mcp {
             let Some(def) = share.mcp.get(server) else {
                 bail!(
@@ -5665,6 +5708,18 @@ impl Inner {
                     self.name
                 );
             };
+            // It runs with the owner's credentials: another person's peer must be named.
+            if !crate::shares::mcp_usable_by(def, &entry, self.owner_login.as_deref(), &squads) {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
+                     owner hasn't named {name} ({}) among the peers that may use it: they can \
+                     with `proofkin mcp peers {} {server} {name} --add`",
+                    share.name,
+                    self.name,
+                    entry.github.as_deref().unwrap_or_default(),
+                    share.name
+                );
+            }
             if !def.allows(access) {
                 bail!(
                     "MCP server '{server}' in '{}' on {} needs {} access; {name} has {access}",
@@ -5874,6 +5929,11 @@ impl Inner {
         }
         if let Err(e) = &result {
             entry.refused_by = crate::audit::refused_by(e).map(str::to_owned);
+        }
+        // Another person's peer acting with the owner's MCP servers: audited with its account.
+        entry.account = self.other_person(id);
+        if entry.access.is_some() {
+            entry.mcp = task.mcp.clone();
         }
         if let Some(audit) = &self.audit {
             audit.record(&entry);

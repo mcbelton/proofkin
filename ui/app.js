@@ -401,6 +401,24 @@ async function api(path, options = {}) {
   return body;
 }
 
+/// Sends a change with `send(confirm)`. If it would let another person's peer act with your
+/// accounts, the agent answers 409 with what each would get (`confirm`): the page asks, in
+/// those words, and sends it again confirmed. Resolves null when the owner says no.
+async function confirmAsYou(send) {
+  try {
+    return await send(false);
+  } catch (err) {
+    const sentences = err.status === 409 && Array.isArray(err.body?.confirm) ? err.body.confirm : null;
+    if (!sentences) throw err;
+    const ok = await confirmDialog({
+      title: "Let another person's peer act as you?",
+      body: `${sentences.join(". ")}. Its tasks act with your sign-ins, which that person's own account might not reach. Each use is audited with their account.`,
+      confirm: "Allow as me",
+    });
+    return ok ? send(true) : null;
+  }
+}
+
 // ---------- state ----------
 const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
 
@@ -7174,6 +7192,14 @@ async function loadOps() {
     ? `evidence runs: ${counts([[r.passed, "passed"], [r.failed, "failed"], [r.unclaimed, "without claims"]])}`
     : "no evidence runs";
   health.append(el("p", { class: "task-meta", text: `Last 24 h: ${tasks} · ${runs}` }));
+  // Other people whose peers acted with your accounts, by person (#1210).
+  if (ops.people?.length) {
+    health.append(el("details", {},
+      el("summary", { text: `Other people's peers that acted as you (${ops.people.length})` }),
+      el("ul", { class: "task-meta" }, ...ops.people.map((p) => el("li", {},
+        el("strong", { text: p.account }),
+        ` through ${p.peers.join(", ")}: ${counts([[p.mcp_tasks, p.mcp_tasks === 1 ? "task with your MCP servers" : "tasks with your MCP servers"], [p.workiq_calls, p.workiq_calls === 1 ? "Work IQ call" : "Work IQ calls"]])}${p.servers.length ? ` (${p.servers.join(", ")})` : ""}`)))));
+  }
   if (ops.incidents.length) {
     health.append(el("details", {}, el("summary", { text: `Incident log (${ops.incidents.length})` }),
       el("ol", { class: "incident-log" }, ...ops.incidents.map((e) => el("li", { class: `incident ${e.kind}` },
@@ -9476,23 +9502,25 @@ async function submitAdd(e) {
         limits: !!peer.can_control && peer.control_scope?.limits !== false,
       };
       const scopeChanged = availability !== had.availability || limits !== had.limits;
-      await api(`/api/trust/${encodeURIComponent(peer.id)}`, {
+      const saved = await confirmAsYou((confirm) => api(`/api/trust/${encodeURIComponent(peer.id)}`, {
         method: "PUT",
         body: JSON.stringify({
-          ...grant, m365, github,
+          ...grant, m365, github, confirm,
           // Don't overwrite a CLI change to a permission that wasn't edited here.
           can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
           can_control: control !== !!peer.can_control ? control : undefined,
           control_scope: control && scopeChanged ? { availability, limits } : undefined,
         }),
-      });
+      }));
+      if (!saved) return;
       if (dialog.open) dialog.close();
       toast(`Saved what ${peer.name} may do`);
     } else {
-      const res = await api("/api/trust", {
+      const res = await confirmAsYou((confirm) => api("/api/trust", {
         method: "POST",
-        body: JSON.stringify({ ticket, name: $("#add-name").value.trim() || null, github: github || null, m365, ...grant }),
-      });
+        body: JSON.stringify({ ticket, name: $("#add-name").value.trim() || null, github: github || null, m365, confirm, ...grant }),
+      }));
+      if (!res) return;
       if (dialog.open) dialog.close();
       toast(`${res.name} added to the allowlist`);
     }

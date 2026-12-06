@@ -89,6 +89,14 @@ pub struct AuditEntry {
     /// Not a task: the boss merged a plan's pull request for its owner (`origin` says which).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic_merge: bool,
+    /// The requester is another person's peer: their GitHub account, as this agent's
+    /// allowlist names it for the peer whose key the connection proved (see
+    /// [`crate::trust::TrustedPeer::other_person`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The owner's MCP servers the task was given, which run with the owner's credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 
 /// How many of a task's checks passed.
@@ -245,6 +253,8 @@ impl AuditEntry {
             refused_by: None,
             approval_note: None,
             automatic_merge: false,
+            account: None,
+            mcp: Vec::new(),
         }
     }
 
@@ -292,6 +302,61 @@ pub fn usage_totals(entries: &[AuditEntry]) -> Vec<UsageTotal> {
             usage,
         })
         .collect()
+}
+
+/// Another person whose peers acted with this owner's accounts (#1210), for the Health
+/// card: their account, which of their peers did, the tasks given the owner's MCP servers
+/// and the Work IQ calls made for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PersonAsYou {
+    pub account: String,
+    pub peers: Vec<String>,
+    pub mcp_tasks: usize,
+    pub servers: Vec<String>,
+    pub workiq_calls: usize,
+}
+
+/// The people in `tasks` (given MCP servers) and `workiq` (Work IQ calls) audited with an
+/// account, by account (the same whatever its case).
+pub fn people_as_you(
+    tasks: &[AuditEntry],
+    workiq: &[crate::workiq::audit::Entry],
+) -> Vec<PersonAsYou> {
+    fn add(list: &mut Vec<String>, item: &str) {
+        if !list.iter().any(|i| i == item) {
+            list.push(item.to_owned());
+        }
+    }
+    fn person<'a>(
+        people: &'a mut BTreeMap<String, PersonAsYou>,
+        account: &str,
+        peer: &str,
+    ) -> &'a mut PersonAsYou {
+        let person = people
+            .entry(account.to_lowercase())
+            .or_insert_with(|| PersonAsYou {
+                account: account.to_owned(),
+                ..PersonAsYou::default()
+            });
+        add(&mut person.peers, peer);
+        person
+    }
+    let mut people: BTreeMap<String, PersonAsYou> = BTreeMap::new();
+    for entry in tasks.iter().filter(|e| !e.mcp.is_empty()) {
+        if let Some(account) = &entry.account {
+            let person = person(&mut people, account, &entry.peer);
+            person.mcp_tasks += 1;
+            for server in &entry.mcp {
+                add(&mut person.servers, server);
+            }
+        }
+    }
+    for entry in workiq {
+        if let Some(account) = &entry.account {
+            person(&mut people, account, &entry.audience).workiq_calls += 1;
+        }
+    }
+    people.into_values().collect()
 }
 
 /// Append-only audit log file.

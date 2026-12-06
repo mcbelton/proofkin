@@ -825,6 +825,8 @@ pub fn record(profile: &Profile, drafted: &Drafted, by: &str, own_id: &str, star
         refused_by: None,
         approval_note: None,
         automatic_merge: false,
+        account: None,
+        mcp: Vec::new(),
     });
 }
 

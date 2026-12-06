@@ -174,6 +174,7 @@ fn server_json(name: &str, d: &McpServer) -> Value {
         })),
         "preset": d.preset.as_ref().map(|p| p.to_string()),
         "rules": d.arg_rules.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+        "peers": d.peers,
     })
 }
 
@@ -517,10 +518,46 @@ pub(super) struct OfferBody {
     env: BTreeMap<String, String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Other people's peers (allowlist names or `#squad`s) that may use it as the owner.
+    #[serde(default)]
+    peers: Vec<String>,
+    /// The owner confirmed what those peers get as them (see [`super::ConfirmAsYou`]).
+    #[serde(default)]
+    confirm: bool,
 }
 
 fn nonblank(text: &Option<String>) -> Option<&str> {
     text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// Refuses, until the request says `confirm`, a change that lets other people's peers use
+/// MCP server `name` in `share` as the owner: `peers` in place of the ones it names now.
+fn confirm_mcp_peers(
+    s: &Shared,
+    share: &str,
+    name: &str,
+    peers: &[String],
+    confirm: bool,
+) -> Result<(), ApiError> {
+    let before = s
+        .info
+        .profile
+        .shares()
+        .ok()
+        .and_then(|shares| {
+            shares
+                .get(share)
+                .and_then(|sh| sh.mcp.get(name))
+                .map(|server| server.peers.clone())
+        })
+        .unwrap_or_default();
+    let as_you =
+        crate::shares::profile_mcp_as_you(&s.info.profile, name, peers, &before).map_err(err400)?;
+    if as_you.is_empty() || confirm {
+        Ok(())
+    } else {
+        Err(super::ConfirmAsYou(as_you).answer())
+    }
 }
 
 /// Offers an MCP server in a shared folder.
@@ -553,7 +590,9 @@ pub(super) async fn offer_mcp(
         description: body.description.clone(),
         arg_rules: Vec::new(),
         replace: body.replace,
+        peers: body.peers.clone(),
     };
+    confirm_mcp_peers(&s, &offer.share, &offer.name, &offer.peers, body.confirm)?;
     let values = filled(&body.values);
     let result = if body.workiq {
         if [
@@ -1080,6 +1119,13 @@ pub(super) struct OfferEdit {
     /// New values for a plugin's server (blank: keep the current one).
     #[serde(default)]
     values: BTreeMap<String, String>,
+    /// Other people's peers (allowlist names or `#squad`s) that may use it as the owner,
+    /// in place of the ones it names; absent keeps them.
+    #[serde(default)]
+    peers: Option<Vec<String>>,
+    /// The owner confirmed what newly named peers get as them.
+    #[serde(default)]
+    confirm: bool,
 }
 
 /// Changes an offered server: its access, tools, description, paused state or (a
@@ -1092,6 +1138,15 @@ pub(super) async fn edit_mcp(
     let profile = &s.info.profile;
     let store = profile.plugins();
     let values = filled(&body.values);
+    let peers = body
+        .peers
+        .as_deref()
+        .map(crate::shares::parse_mcp_peers)
+        .transpose()
+        .map_err(err400)?;
+    if let Some(peers) = &peers {
+        confirm_mcp_peers(&s, &share, &name, peers, body.confirm)?;
+    }
     let (server, shares) = profile
         .update_shares(|shares| {
             let folder = shares
@@ -1132,6 +1187,9 @@ pub(super) async fn edit_mcp(
                 }
                 if let Some(paused) = body.paused {
                     server.paused = paused;
+                }
+                if let Some(peers) = peers {
+                    server.peers = peers;
                 }
                 Ok(())
             })?;

@@ -1599,6 +1599,21 @@
       ]
     },
     {
+      "id": "MCP-8",
+      "area": "security",
+      "claim": "MCP servers and Microsoft 365 content act as their owner (issue #1210). A peer is another person's when its allowlist entry names a GitHub account other than the owner's. An MCP offer names the peers or #squads that may use it on top of its folder (mcp add --for, mcp peers, the web UI's offer and edit forms); with none named only the owner's own peers use it, and another person's unnamed peer is refused with a hint to name it. Naming another person's peer for an MCP server, granting it Microsoft 365 content, or giving a peer with a grant another person's account says in words what it gets as the owner (\"PEER (LOGIN) can use SERVER as you\", \"PEER (LOGIN) can receive your Microsoft 365 content labeled ...\") and changes nothing until confirmed: --yes in the CLI, a confirmation in the web UI (the API answers 409 with the sentences until the request says confirm). Each task such a peer runs with MCP servers, and each Work IQ call for it, is audited with its account, and the Health card lists them by person. After the upgrade, existing offers keep working for the owner's own peers and stop for other people's, once, with a feed item naming them and how to name them again.",
+      "tests": [
+        "lib::shares::an_mcp_offer_naming_no_peers_is_used_by_the_owners_own_peers_only",
+        "lib::shares::naming_another_persons_peer_for_an_mcp_server_says_it_runs_as_them",
+        "lib::shares::after_the_upgrade_existing_mcp_offers_stop_for_other_peoples_peers_once_with_a_notice",
+        "lib::trust::a_microsoft_365_grant_to_another_persons_peer_says_whose_account_gets_what",
+        "workiq_gateway::another_persons_peer_uses_an_mcp_server_only_when_named_and_is_audited_by_account",
+        "agents::the_cli_asks_to_confirm_before_another_persons_peer_acts_as_the_owner",
+        "ui::granting_another_persons_peer_microsoft_365_or_an_mcp_server_needs_a_confirmation",
+        "ui::after_the_upgrade_existing_mcp_offers_stop_for_other_peoples_peers_with_a_feed_item"
+      ]
+    },
+    {
       "id": "SCH-1",
       "area": "squads",
       "claim": "Plans and playbooks run on their own at set times (every N minutes, hours or days, daily, on weekdays or given days, in local time) while the agent runs: due schedules start without overlapping themselves, a run missed while the agent was off runs once when it starts (when its peers are back), and each run is a saved evidence run whose verdict is recorded; schedules are managed from the CLI and the web UI (add, pause, resume, run now, delete).",

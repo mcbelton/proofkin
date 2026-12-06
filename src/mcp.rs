@@ -93,6 +93,12 @@ pub struct McpServer {
     /// stay what the preset makes (see [`McpPreset::check`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<McpPreset>,
+    /// Other people's peers that may use it too, by allowlist name or `#squad`: the
+    /// server runs with its owner's credentials, so it reaches only the owner's own peers
+    /// (those with no GitHub account, or the owner's) unless named here (see
+    /// [`crate::shares::mcp_usable_by`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
 }
 
 /// A rule on one argument of one of a server's tools, checked before a call reaches the
@@ -378,6 +384,7 @@ impl McpServer {
             timeout_secs: None,
             arg_rules: Vec::new(),
             preset: None,
+            peers: Vec::new(),
         }
     }
 
@@ -1048,6 +1055,7 @@ impl McpTemplate {
             timeout_secs: None,
             arg_rules: self.arg_rules.clone(),
             preset: None,
+            peers: Vec::new(),
         })
     }
 }

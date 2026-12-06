@@ -32,6 +32,10 @@ const splitList = (text) => text.split(/[,\s]+/).map((t) => t.trim()).filter(Boo
 const accessText = (a) => (ACCESS_SHORT[a] ?? a).toLowerCase();
 
 let fieldSeq = 0;
+/** What the "Other people's peers that may use it as you" field takes. */
+const PEERS_HINT = "Allowlist names or #squads, separated with commas. The server runs with your sign-ins, so only your own peers use it unless you name another person's peer here; you confirm what each gets.";
+/** Who may use offered server `s`, in words. */
+const peersText = (s) => (s.peers?.length ? `Your own peers, and as you: ${s.peers.join(", ")}` : "Your own peers only");
 /** A form field: its label names the control, its hint (if any) describes it. */
 function field(label, control, hint) {
   if (!control.id) control.id = `tf-${++fieldSeq}`;
@@ -398,6 +402,7 @@ function offeredItem(sh, s) {
       class: "task-meta",
       text: `Needs ${accessText(s.access)} access · tools: ${s.tools.length ? s.tools.join(", ") : "all"}${s.plugin ? ` · from plugin ${s.plugin.plugin}` : ""}`,
     }),
+    el("div", { class: "task-meta", text: `Used by: ${peersText(s)}` }),
     unusable ? el("div", {
       class: "task-meta warn-text",
       text: `No task can use it: this folder gives peers' tasks at most ${accessText(sh.max_access)} access. Lower the access it needs.`,
@@ -461,6 +466,7 @@ function editServer(item, sh, s, path) {
   const toolList = el("input", { type: "text", value: s.tools.join(", "), spellcheck: "false", autocomplete: "off", placeholder: "all of its tools…" });
   const workiqTools = s.workiq ? workiqPicker(s.tools, s.changes) : null;
   const description = el("input", { type: "text", value: s.description, maxlength: "200", autocomplete: "off" });
+  const peers = el("input", { type: "text", value: (s.peers ?? []).join(", "), spellcheck: "false", autocomplete: "off", placeholder: "none: your own peers only…" });
   const inputs = templateOf(s)?.inputs ?? [];
   const values = (s.plugin?.values ?? []).map((name) => {
     const secret = inputs.find((i) => i.name === name)?.secret ?? true;
@@ -477,7 +483,7 @@ function editServer(item, sh, s, path) {
     onsubmit: async (e) => {
       e.preventDefault();
       error.textContent = "";
-      const body = { access: access.value, tools: splitList(toolList.value), description: description.value };
+      const body = { access: access.value, tools: splitList(toolList.value), description: description.value, peers: splitList(peers.value) };
       if (workiqTools) {
         try {
           Object.assign(body, workiqTools.selection());
@@ -490,7 +496,12 @@ function editServer(item, sh, s, path) {
       save.disabled = true;
       save.textContent = "Saving…";
       try {
-        await api(path, { method: "PATCH", body: JSON.stringify(body) });
+        const saved = await confirmAsYou((confirm) => api(path, { method: "PATCH", body: JSON.stringify({ ...body, confirm }) }));
+        if (!saved) {
+          save.disabled = false;
+          save.textContent = "Save changes";
+          return;
+        }
         tools.editing = null;
         toast(`Saved ${s.name}`);
         await loadTools();
@@ -504,6 +515,7 @@ function editServer(item, sh, s, path) {
   field("Least access a peer's task needs to use it", access),
   workiqTools?.node ?? field("Tools tasks may call", toolList, "Separate with commas; blank allows all of its tools."),
   field("What it is for (peers see this)", description),
+  field("Other people's peers that may use it as you", peers, PEERS_HINT),
   ...values.map(([name, input]) => field(name, input, "Leave blank to keep the current value.")),
   error,
   el("div", { class: "dialog-actions" },
@@ -630,6 +642,7 @@ function buildOfferForm() {
   f.toolField = field("Tools tasks may call", f.tools, "Separate with commas; blank allows all of its tools.");
   f.workiqBox = el("div", { class: "offer-from", hidden: true });
   f.description = el("input", { type: "text", maxlength: "200", autocomplete: "off", placeholder: "e.g. A headless browser for checking pages…" });
+  f.peers = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "none: your own peers only…" });
   f.error = el("p", { class: "form-error", role: "alert" });
   f.submit = el("button", { type: "submit", class: "btn primary" }, "Offer server");
   const form = el("form", { id: "offer-form", class: "tool-form", novalidate: true, onsubmit: submitOffer },
@@ -642,6 +655,7 @@ function buildOfferForm() {
       "A server runs with your rights and may reach the network: Full lets only the tasks you trust most use it."),
     f.toolField, f.workiqBox,
     field("What it is for", f.description, "One line. Peers see it next to the name."),
+    field("Other people's peers that may use it as you", f.peers, PEERS_HINT),
     f.error,
     el("div", { class: "form-actions" }, f.submit));
   syncOfferFrom();
@@ -821,6 +835,7 @@ async function submitOffer(e) {
     access: f.access.value,
     tools: splitList(f.tools.value),
     description: f.description.value.trim(),
+    peers: splitList(f.peers.value),
   };
   const fail = (message, field) => {
     f.error.textContent = message;
@@ -854,10 +869,11 @@ async function submitOffer(e) {
   f.submit.disabled = true;
   f.submit.textContent = "Offering…";
   try {
-    await api("/api/mcp", { method: "POST", body: JSON.stringify(body) });
+    const offered = await confirmAsYou((confirm) => api("/api/mcp", { method: "POST", body: JSON.stringify({ ...body, confirm }) }));
+    if (!offered) return;
     toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
     if (body.workiq) f.workiqPicker = null;
-    for (const field of [f.name, f.tools, f.description, f.command, f.url, f.clusterUri, f.adxVersion]) field.value = "";
+    for (const field of [f.name, f.tools, f.description, f.peers, f.command, f.url, f.clusterUri, f.adxVersion]) field.value = "";
     f.pairs.replaceChildren();
     addPairRow(false);
     for (const box of [f.pluginInputs, f.configInputs]) for (const input of box.querySelectorAll("input")) input.value = "";

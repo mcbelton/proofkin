@@ -182,6 +182,46 @@ impl TrustedPeer {
     pub fn addr(&self) -> EndpointAddr {
         EndpointAddr::from_parts(self.id, self.addrs.iter().cloned())
     }
+
+    /// The GitHub account of the other person this peer is, if it is another person's: its
+    /// allowlist entry names an account other than the owner's (`own_login`, regardless of
+    /// case; with none, any account). A peer whose entry names no account (the owner's own
+    /// machines joined by invite, their digital workers) is the owner's own. The peer itself
+    /// is proven by its key in the connection's handshake.
+    pub fn other_person(&self, own_login: Option<&str>) -> Option<&str> {
+        let login = self.github.as_deref()?;
+        match own_login {
+            Some(own) if own.eq_ignore_ascii_case(login) => None,
+            _ => Some(login),
+        }
+    }
+
+    /// What the owner confirms before this entry is saved in place of `before` (the entry it
+    /// replaces, if any): when it is another person's peer and gets a Microsoft 365 grant it
+    /// didn't have (a new grant, other labels or tools, or the peer became another person's),
+    /// says what that account gets as the owner. None: nothing new reaches another person.
+    pub fn m365_as_you(
+        &self,
+        before: Option<&TrustedPeer>,
+        own_login: Option<&str>,
+    ) -> Option<String> {
+        let grant = self.m365.as_ref()?;
+        let login = self.other_person(own_login)?;
+        let had = before.filter(|b| b.other_person(own_login) == Some(login));
+        if had.and_then(|b| b.m365.as_ref()) == Some(grant) {
+            return None;
+        }
+        Some(format!(
+            "{} ({login}) can receive your Microsoft 365 content labeled {}{}",
+            self.name,
+            grant.labels.join(", "),
+            if grant.tools {
+                ", and use Work IQ as you"
+            } else {
+                ""
+            }
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,7 +313,7 @@ impl TrustStore {
     }
 
     /// The entry `allow` would replace: the one with id `id`, else the one named `name`.
-    fn replaced(&self, id: &EndpointId, name: &str) -> Option<&TrustedPeer> {
+    pub fn replaced(&self, id: &EndpointId, name: &str) -> Option<&TrustedPeer> {
         self.peers
             .iter()
             .find(|p| &p.id == id)
@@ -387,6 +427,39 @@ mod tests {
             github: None,
             agents: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_microsoft_365_grant_to_another_persons_peer_says_whose_account_gets_what() {
+        let grant = M365Grant::from_labels(["General", "Public"], true).unwrap();
+        let mut own = peer("laptop");
+        own.m365 = Some(grant.clone());
+        // No account, or the owner's own (whatever its case): nothing to confirm.
+        assert_eq!(own.m365_as_you(None, Some("alice")), None);
+        own.github = Some("Alice".into());
+        assert_eq!(own.m365_as_you(None, Some("alice")), None);
+
+        let mut bob = peer("bob-laptop");
+        bob.github = Some("bob".into());
+        assert_eq!(bob.m365_as_you(None, Some("alice")), None, "no grant");
+        bob.m365 = Some(grant.clone());
+        let said = "bob-laptop (bob) can receive your Microsoft 365 content labeled General, \
+                    Public, and use Work IQ as you";
+        assert_eq!(bob.m365_as_you(None, Some("alice")).as_deref(), Some(said));
+        // The same grant again isn't asked again; other labels, or a new person, are.
+        assert_eq!(bob.m365_as_you(Some(&bob.clone()), Some("alice")), None);
+        let mut narrower = bob.clone();
+        narrower.m365 = Some(M365Grant::from_labels(["General"], false).unwrap());
+        assert_eq!(
+            narrower.m365_as_you(Some(&bob), Some("alice")).as_deref(),
+            Some("bob-laptop (bob) can receive your Microsoft 365 content labeled General")
+        );
+        let mut before = bob.clone();
+        before.github = None;
+        assert_eq!(
+            bob.m365_as_you(Some(&before), Some("alice")).as_deref(),
+            Some(said)
+        );
     }
 
     #[test]

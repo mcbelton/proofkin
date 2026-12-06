@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::github::{Repo, default_host, valid_repo_slug};
 use crate::llm::Access;
 use crate::mcp::{ArgRule, McpServer};
+use crate::plan::SquadStore;
 use crate::profile::validate_name;
+use crate::trust::{TrustStore, TrustedPeer};
 
 /// Name of the built-in share (the profile's `.proofkin-data` folder).
 pub const DATA_SHARE: &str = "data";
@@ -193,6 +195,9 @@ pub struct McpOffer {
     pub arg_rules: Vec<ArgRule>,
     /// Replace a server the share offers under that name.
     pub replace: bool,
+    /// Other people's peers that may use it too, by allowlist name or `#squad` (see
+    /// [`McpServer::peers`]); the owner's own peers always may.
+    pub peers: Vec<String>,
 }
 
 /// Parses `name=command` check definitions. A bare `e2e` runs the folder's Playwright tests
@@ -248,6 +253,10 @@ pub struct ShareStore {
     /// unless its owner opts in, per requester and repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<crate::pulls::peer_review::ReviewOffer>,
+    /// The owner was told which MCP offers stopped for other people's peers when offers
+    /// became per peer (see [`ShareStore::upgrade_mcp_offers`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_per_peer: bool,
 }
 
 impl ShareStore {
@@ -271,6 +280,7 @@ impl ShareStore {
                 ci_checks: Vec::new(),
             }],
             reviews: Vec::new(),
+            mcp_per_peer: false,
         }
     }
 
@@ -288,6 +298,7 @@ impl ShareStore {
             .shares
             .extend(saved.shares.into_iter().filter(|s| s.name != DATA_SHARE));
         store.reviews = saved.reviews;
+        store.mcp_per_peer = saved.mcp_per_peer;
         // A built-in server saved before its preset needed more rules gets them.
         for server in store.shares.iter_mut().flat_map(|s| s.mcp.values_mut()) {
             if let Some(preset) = server.preset.clone() {
@@ -307,6 +318,7 @@ impl ShareStore {
                 .cloned()
                 .collect(),
             reviews: self.reviews.clone(),
+            mcp_per_peer: self.mcp_per_peer,
         };
         crate::store::write_atomic(path, &serde_json::to_vec_pretty(&owned)?)
     }
@@ -551,8 +563,13 @@ impl ShareStore {
         }
         server.description = offer.description.trim().to_owned();
         server.add_rules(&offer.arg_rules);
+        server.peers = parse_mcp_peers(&offer.peers)?;
         server.validate(&offer.name)?;
         server.check_rules_on_allowed_tools(&offer.name)?;
+        // The first offer of a store has no older offers to tell the owner about.
+        if self.shares.iter().all(|s| s.mcp.is_empty()) {
+            self.mcp_per_peer = true;
+        }
         self.add_mcp(&offer.share, &offer.name, server.clone())?;
         Ok(server)
     }
@@ -584,6 +601,49 @@ impl ShareStore {
         Ok(())
     }
 
+    /// Sets the other people's peers (allowlist names or `#squad`s) that may use MCP server
+    /// `name` in `share`, besides the owner's own peers; none: only the owner's own.
+    pub fn set_mcp_peers(&mut self, share: &str, name: &str, peers: &[String]) -> Result<()> {
+        let peers = parse_mcp_peers(peers)?;
+        self.edit_mcp(share, name, |server| {
+            server.peers = peers;
+            Ok(())
+        })
+    }
+
+    /// The first time it runs since MCP offers became per peer (#1210): marks the shares as
+    /// told, and says which offers stopped for other people's peers, one line each
+    /// (`share/server: peer (login), …`). Afterwards, or when none stopped, nothing.
+    pub fn upgrade_mcp_offers(
+        &mut self,
+        trust: &TrustStore,
+        own_login: Option<&str>,
+    ) -> Vec<String> {
+        if self.mcp_per_peer {
+            return Vec::new();
+        }
+        self.mcp_per_peer = true;
+        let mut stopped = Vec::new();
+        for share in &self.shares {
+            for (name, server) in share.mcp.iter().filter(|(_, s)| s.peers.is_empty()) {
+                let people: Vec<String> = trust
+                    .peers
+                    .iter()
+                    .filter(|p| p.can_delegate && p.shares.contains(&share.name))
+                    .filter(|p| server.offered(effective_access(p.access, share.max_access)))
+                    .filter_map(|p| {
+                        p.other_person(own_login)
+                            .map(|login| format!("{} ({login})", p.name))
+                    })
+                    .collect();
+                if !people.is_empty() {
+                    stopped.push(format!("{}/{name}: {}", share.name, people.join(", ")));
+                }
+            }
+        }
+        stopped
+    }
+
     /// Stops offering MCP server `name` in share `share`; whether it was offered.
     pub fn remove_mcp(&mut self, share: &str, name: &str) -> Result<bool> {
         let share = self
@@ -609,14 +669,17 @@ impl ShareStore {
 
     /// Shares among `granted` names, with the access a peer granted `grant` gets.
     pub fn visible(&self, granted: &[String], grant: Access) -> Vec<ShareInfo> {
-        self.visible_with_repos(granted, grant, &[])
+        self.visible_with_repos(granted, grant, &[], |_| true)
     }
 
+    /// [`ShareStore::visible`] with the folders' linked repositories, listing only the MCP
+    /// servers `uses` lets the peer use (see [`mcp_usable_by`]).
     pub(crate) fn visible_with_repos(
         &self,
         granted: &[String],
         grant: Access,
         repos: &[Repo],
+        uses: impl Fn(&McpServer) -> bool,
     ) -> Vec<ShareInfo> {
         self.shares
             .iter()
@@ -626,7 +689,7 @@ impl ShareStore {
                 let offered: Vec<(&String, &McpServer)> = s
                     .mcp
                     .iter()
-                    .filter(|(_, server)| server.offered(access))
+                    .filter(|(_, server)| server.offered(access) && uses(server))
                     .collect();
                 let repo = repos
                     .iter()
@@ -672,10 +735,138 @@ impl ShareStore {
     }
 }
 
+/// [`mcp_as_you`] with `profile`'s allowlist, squads and GitHub account.
+pub fn profile_mcp_as_you(
+    profile: &crate::profile::Profile,
+    server: &str,
+    peers: &[String],
+    before: &[String],
+) -> Result<Vec<String>> {
+    let squads = SquadStore::load(&profile.squads_path())?;
+    let own = profile.github_user();
+    mcp_as_you(
+        server,
+        peers,
+        before,
+        &profile.trust()?,
+        own.as_deref(),
+        &squads,
+    )
+}
+
+/// Runs [`ShareStore::upgrade_mcp_offers`] on `profile`'s shares, once: what the feed says
+/// of the offers that stopped for other people's peers, if any did.
+pub fn upgrade_profile_mcp_offers(profile: &crate::profile::Profile) -> Result<Option<String>> {
+    if !profile.shares_path().exists() || profile.shares()?.mcp_per_peer {
+        return Ok(None);
+    }
+    let trust = profile.trust()?;
+    let own = profile.github_user();
+    let (stopped, _) =
+        profile.update_shares(|shares| Ok(shares.upgrade_mcp_offers(&trust, own.as_deref())))?;
+    if stopped.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "MCP servers run with your accounts, so they now reach other people's peers only where \
+         you name them. These stopped for other people's peers: {}. To let one use a server \
+         again, name it: proofkin mcp peers <folder> <server> <peer> --add --profile {}, or \
+         under the folder's MCP servers in the web UI.",
+        stopped.join("; "),
+        profile.name
+    )))
+}
+
 /// Whether a folder with owner-defined `checks` offers check `name` (its own, or a
 /// built-in one).
 fn offers_check(checks: &BTreeMap<String, String>, name: &str) -> bool {
     checks.contains_key(name) || crate::spec::is_built_in(name)
+}
+
+/// The other people's peers an MCP offer names (see [`McpServer::peers`]): allowlist names
+/// or `#squad`s, each trimmed and once; blanks are left out. `#any` is refused: every peer
+/// would get the owner's credentials without the owner naming them.
+pub fn parse_mcp_peers(names: &[String]) -> Result<Vec<String>> {
+    let mut peers: Vec<String> = Vec::new();
+    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        match name.strip_prefix('#') {
+            Some(squad) if squad == crate::plan::ANY_SQUAD => bail!(
+                "#{squad} can't use an MCP server: it runs as you, so name the peers or squads \
+                 that may use it"
+            ),
+            Some(squad) if !crate::profile::name_ok(squad) => bail!(
+                "{name:?} isn't a squad's name: squad names use letters, digits, '-', '_' \
+                 or '.'"
+            ),
+            None if !crate::profile::name_ok(name) => bail!(
+                "{name:?} isn't a peer's name: peer names use letters, digits, '-', '_' or '.'"
+            ),
+            _ => {}
+        }
+        if !peers.iter().any(|p| p == name) {
+            peers.push(name.to_owned());
+        }
+    }
+    Ok(peers)
+}
+
+/// Whether `names` (allowlist names or `#squad`s) name peer `peer`, itself or through one of
+/// `squads`.
+fn names_peer(names: &[String], peer: &str, squads: &SquadStore) -> bool {
+    names.iter().any(|name| match name.strip_prefix('#') {
+        Some(squad) => squads
+            .get(squad)
+            .is_some_and(|s| s.members.iter().any(|m| m == peer)),
+        None => name == peer,
+    })
+}
+
+/// Whether `peer`'s tasks may use MCP server `server`, which runs with its owner's
+/// credentials: the owner's own peers (no GitHub account on the allowlist, or the owner's,
+/// `own_login`) may; another person's peer only when the offer names it, or a squad it is in.
+pub fn mcp_usable_by(
+    server: &McpServer,
+    peer: &TrustedPeer,
+    own_login: Option<&str>,
+    squads: &SquadStore,
+) -> bool {
+    peer.other_person(own_login).is_none() || names_peer(&server.peers, &peer.name, squads)
+}
+
+/// What the owner confirms before MCP server `server` names `peers` (as [`parse_mcp_peers`]
+/// takes them) in place of `before`: one sentence for each other person's peer it would newly
+/// reach, `<peer> (<login>) can use <server> as you`. None: it reaches no one new but the
+/// owner's own peers. A newly named name that is neither a peer on the allowlist nor a squad
+/// is refused.
+pub fn mcp_as_you(
+    server: &str,
+    peers: &[String],
+    before: &[String],
+    trust: &TrustStore,
+    own_login: Option<&str>,
+    squads: &SquadStore,
+) -> Result<Vec<String>> {
+    let peers = parse_mcp_peers(peers)?;
+    for name in peers.iter().filter(|n| !before.contains(n)) {
+        match name.strip_prefix('#') {
+            Some(squad) if squads.get(squad).is_none() => {
+                bail!("there is no squad named #{squad} (proofkin squad list)")
+            }
+            None if trust.get_by_name(name).is_none() => {
+                bail!("there is no peer named '{name}' on your allowlist")
+            }
+            _ => {}
+        }
+    }
+    Ok(trust
+        .peers
+        .iter()
+        .filter(|p| names_peer(&peers, &p.name, squads) && !names_peer(before, &p.name, squads))
+        .filter_map(|p| {
+            p.other_person(own_login)
+                .map(|login| format!("{} ({login}) can use {server} as you", p.name))
+        })
+        .collect())
 }
 
 /// `checks`, trimmed and each once, if `share` offers each of them.
@@ -1088,5 +1279,192 @@ mod tests {
             loaded.get("repo").unwrap().mcp,
             store.get("repo").unwrap().mcp
         );
+    }
+
+    fn person_peer(name: &str, github: Option<&str>) -> TrustedPeer {
+        TrustedPeer {
+            name: name.into(),
+            id: iroh::SecretKey::generate().public(),
+            addrs: Default::default(),
+            can_delegate: true,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: crate::trust::DEFAULT_TASKS_PER_HOUR,
+            access: Access::Full,
+            shares: vec!["repo".into()],
+            m365: None,
+            github: github.map(str::to_owned),
+            agents: Vec::new(),
+        }
+    }
+
+    fn squads(name: &str, members: &[&str]) -> SquadStore {
+        SquadStore {
+            squads: vec![crate::plan::Squad {
+                name: name.into(),
+                members: members.iter().map(|m| (*m).to_owned()).collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn an_mcp_offer_naming_no_peers_is_used_by_the_owners_own_peers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store.add("repo", dir.path(), Access::Full).unwrap();
+        let offer = |name: &str, peers: &[&str]| McpOffer {
+            share: "repo".into(),
+            name: name.into(),
+            access: Access::ReadOnly,
+            tools: Vec::new(),
+            description: String::new(),
+            arg_rules: Vec::new(),
+            replace: false,
+            peers: peers.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let remote = |_: &Path| -> Result<McpServer> {
+            Ok(McpServer::remote("https://t.example/mcp", false))
+        };
+        store.offer_mcp(&offer("tickets", &[]), remote).unwrap();
+        store
+            .offer_mcp(&offer("wiki", &["bob-laptop", "#carols"]), remote)
+            .unwrap();
+        // A new store's first offer has no older offers to tell its owner about.
+        assert!(store.mcp_per_peer);
+
+        let squads = squads("carols", &["carol-laptop"]);
+        let own = Some("alice");
+        let uses = |store: &ShareStore, peer: &TrustedPeer| {
+            let visible = store.visible_with_repos(&["repo".into()], Access::Full, &[], |server| {
+                mcp_usable_by(server, peer, own, &squads)
+            });
+            visible[0].mcp.clone()
+        };
+        // The owner's own peers: no account on the allowlist, or the owner's.
+        assert_eq!(
+            uses(&store, &person_peer("laptop", None)),
+            ["tickets", "wiki"]
+        );
+        assert_eq!(
+            uses(&store, &person_peer("desk", Some("ALICE"))),
+            ["tickets", "wiki"]
+        );
+        // Another person's peer, named itself or through a squad: only what names it.
+        assert_eq!(
+            uses(&store, &person_peer("bob-laptop", Some("bob"))),
+            ["wiki"]
+        );
+        assert_eq!(
+            uses(&store, &person_peer("carol-laptop", Some("carol"))),
+            ["wiki"]
+        );
+        // Another person's peer the offer doesn't name: none of them.
+        let dave = person_peer("dave-laptop", Some("dave"));
+        assert!(uses(&store, &dave).is_empty());
+
+        // Naming the peers is checked, and `#any` is refused: it would name no one.
+        assert!(
+            store
+                .set_mcp_peers("repo", "tickets", &["#any".into()])
+                .is_err()
+        );
+        assert!(
+            store
+                .set_mcp_peers("repo", "tickets", &["no spaces".into()])
+                .is_err()
+        );
+        store
+            .set_mcp_peers(
+                "repo",
+                "tickets",
+                &[" dave-laptop ".into(), "dave-laptop".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get("repo").unwrap().mcp["tickets"].peers,
+            ["dave-laptop"]
+        );
+        assert_eq!(uses(&store, &dave), ["tickets"]);
+    }
+
+    #[test]
+    fn naming_another_persons_peer_for_an_mcp_server_says_it_runs_as_them() {
+        let trust = TrustStore {
+            peers: vec![
+                person_peer("laptop", None),
+                person_peer("bob-laptop", Some("bob")),
+                person_peer("carol-laptop", Some("carol")),
+            ],
+            ..Default::default()
+        };
+        let squads = squads("carols", &["carol-laptop", "laptop"]);
+        let as_you = |peers: &[&str], before: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+            mcp_as_you(
+                "tickets",
+                &owned(peers),
+                &owned(before),
+                &trust,
+                Some("alice"),
+                &squads,
+            )
+        };
+        assert_eq!(
+            as_you(&["bob-laptop", "#carols"], &[]).unwrap(),
+            [
+                "bob-laptop (bob) can use tickets as you",
+                "carol-laptop (carol) can use tickets as you",
+            ]
+        );
+        // The owner's own peer, or a peer named before: nothing new to confirm.
+        assert!(as_you(&["laptop"], &[]).unwrap().is_empty());
+        assert_eq!(
+            as_you(&["bob-laptop", "#carols"], &["bob-laptop"]).unwrap(),
+            ["carol-laptop (carol) can use tickets as you"]
+        );
+        // A name that is neither on the allowlist nor a squad is refused.
+        let error = as_you(&["eve"], &[]).unwrap_err().to_string();
+        assert!(error.contains("no peer named 'eve'"), "{error}");
+        assert!(as_you(&["#nobody"], &[]).is_err());
+        assert!(as_you(&["#any"], &[]).is_err());
+    }
+
+    #[test]
+    fn after_the_upgrade_existing_mcp_offers_stop_for_other_peoples_peers_once_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store.add("repo", dir.path(), Access::Full).unwrap();
+        // Offers saved before MCP offers were per peer: no marker, no names.
+        let mut tickets = McpServer::remote("https://t.example/mcp", false);
+        tickets.access = Access::ReadOnly;
+        store.add_mcp("repo", "tickets", tickets).unwrap();
+        let mut full = McpServer::local("x", vec![]);
+        full.access = Access::Full;
+        store.add_mcp("repo", "shell", full).unwrap();
+        assert!(!store.mcp_per_peer);
+        let mut read_only = person_peer("carol-laptop", Some("carol"));
+        read_only.access = Access::ReadOnly;
+        let trust = TrustStore {
+            peers: vec![
+                person_peer("laptop", None),
+                person_peer("bob-laptop", Some("bob")),
+                read_only,
+            ],
+            ..Default::default()
+        };
+        // What stopped: only what another person's peer could use before.
+        assert_eq!(
+            store.upgrade_mcp_offers(&trust, Some("alice")),
+            [
+                "repo/shell: bob-laptop (bob)",
+                "repo/tickets: bob-laptop (bob), carol-laptop (carol)",
+            ]
+        );
+        let file = dir.path().join("shares.json");
+        store.save(&file).unwrap();
+        let mut loaded = ShareStore::load(&file, dir.path().join("data")).unwrap();
+        assert!(loaded.mcp_per_peer);
+        assert!(loaded.upgrade_mcp_offers(&trust, Some("alice")).is_empty());
     }
 }
