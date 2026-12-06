@@ -67,6 +67,7 @@ const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
 const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
 const PLAN_SUGGEST_JS: &str = include_str!("../ui/plan-suggest.js");
 const PLAN_TREE_JS: &str = include_str!("../ui/plan-tree.js");
+const PLAN_GRAPH_JS: &str = include_str!("../ui/plan-graph.js");
 const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MD_PREVIEW_JS: &str = include_str!("../ui/md-preview.js");
@@ -205,6 +206,40 @@ struct TaskView {
     /// For a step of a run that resumes a stopped one: that run (see [`crate::resume`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+    /// For a plan step: what its node in the plan's graph shows beyond its card.
+    #[serde(skip_serializing_if = "StepShape::is_empty")]
+    shape: StepShape,
+}
+
+/// What a plan step's node in the page's graph (ui/plan-graph.js) shows beyond its card:
+/// the step whose work it applies, the checks it asks for and the model it asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StepShape {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apply: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
+
+impl StepShape {
+    /// Plan step `step`'s; `plan_model` is the model its plan asks for (`model:`), which a
+    /// step that runs a model and names none of its own uses.
+    fn of(step: &crate::plan::Step, plan_model: Option<&str>) -> Self {
+        Self {
+            apply: step.apply.clone(),
+            checks: step.checks.clone(),
+            model: step
+                .model
+                .clone()
+                .or_else(|| plan_model.filter(|_| step.runs_model()).map(str::to_owned)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The review that sent a step's earlier result back, independent of its live progress.
@@ -318,6 +353,8 @@ struct StoredTask {
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+    #[serde(default, skip_serializing_if = "StepShape::is_empty")]
+    shape: StepShape,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -368,6 +405,7 @@ impl From<&TaskView> for StoredTask {
             squad: t.squad.clone(),
             note: t.note.clone(),
             resumes: t.resumes.clone(),
+            shape: t.shape.clone(),
         }
     }
 }
@@ -426,6 +464,7 @@ impl StoredTask {
             squad: self.squad,
             note: self.note,
             resumes: self.resumes,
+            shape: self.shape,
         }
     }
 }
@@ -2053,6 +2092,10 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
         )
         .route(
+            "/plan-graph.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
+        )
+        .route(
             "/chat-audience.js",
             get(|| async { asset("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
         )
@@ -2896,6 +2939,7 @@ fn standalone_task(
         squad: None,
         note: None,
         resumes: None,
+        shape: StepShape::default(),
     }
 }
 
@@ -3626,6 +3670,7 @@ fn step_view(
         squad: None,
         note: None,
         resumes: None,
+        shape: StepShape::of(step, None),
     }
 }
 
@@ -3671,7 +3716,8 @@ fn start_plan(
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
-        let view = step_view(id, plan_id, step, via);
+        let mut view = step_view(id, plan_id, step, via);
+        view.shape = StepShape::of(step, plan.model.as_deref());
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
@@ -4159,6 +4205,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     }
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
+        view.shape = StepShape::of(step, resumed.plan.model.as_deref());
         view.resumes = Some(earlier.clone());
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
@@ -6245,6 +6292,10 @@ async fn skill_text(
 }
 
 async fn list_playbooks() -> Result<Json<Value>, ApiError> {
+    let texts: HashMap<&str, &str> = crate::playbooks::templates()
+        .into_iter()
+        .map(|(name, _, text)| (name, text))
+        .collect();
     let mut list = Vec::new();
     for (name, description) in crate::playbooks::list() {
         let vars: Vec<Value> = crate::playbooks::variables(name)
@@ -6257,6 +6308,8 @@ async fn list_playbooks() -> Result<Json<Value>, ApiError> {
             "description": description,
             "vars": vars,
             "outline": crate::playbooks::outline(name).map_err(internal)?,
+            // Its plan with {{var}} where a value goes: the page draws its graph from it.
+            "text": texts.get(name).copied().unwrap_or_default(),
         }));
     }
     Ok(Json(json!({ "playbooks": list })))
@@ -6643,6 +6696,7 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "summary": summary,
         "verdict": run.verdict_line(),
         "report": run.render_markdown(),
+        "graph": run.graph(),
         "signatures": checks,
         "previews": previews,
         "tracked": run.tracked,
@@ -6847,6 +6901,7 @@ async fn open_run_pull_request(
         squad: None,
         note: None,
         resumes: None,
+        shape: StepShape::default(),
     };
     s.add_task(&view);
     s.system(
@@ -7668,7 +7723,50 @@ mod tests {
             squad: None,
             note: None,
             resumes: None,
+            shape: StepShape::default(),
         }
+    }
+
+    #[test]
+    fn a_plan_steps_card_carries_what_its_graph_node_shows_and_keeps_it_saved() {
+        let plan = Plan::parse(
+            "model: gpt-5.1\n\
+             impl @worker:app verify=test,lint Fix it\n\
+             review after impl #qa:app apply=impl model=claude-sonnet-5.5 Check it\n\
+             ok after review approve @me Sign it off",
+        )
+        .unwrap();
+        let cards: Vec<TaskView> = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let mut card = step_view(1, 1, step, None);
+                card.shape = StepShape::of(step, plan.model.as_deref());
+                card.status = "done";
+                card
+            })
+            .collect();
+        for card in &cards {
+            let saved = serde_json::to_value(StoredTask::from(card)).unwrap();
+            let restored = serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view();
+            assert_eq!(restored.shape, card.shape);
+        }
+        let views: Vec<Value> = cards
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap())
+            .collect();
+        assert_eq!(
+            views[0]["shape"],
+            json!({ "checks": ["test", "lint"], "model": "gpt-5.1" })
+        );
+        assert_eq!(
+            views[1]["shape"],
+            json!({ "apply": "impl", "model": "claude-sonnet-5.5" })
+        );
+        // A sign-off runs no model: its card has nothing more for the graph.
+        assert!(views[2].get("shape").is_none(), "{}", views[2]);
     }
 
     #[test]

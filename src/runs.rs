@@ -51,6 +51,48 @@ pub struct StepRecord {
     pub state: StepState,
 }
 
+/// A step of a run as the page's graph draws it (see [`RunRecord::graph`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GraphStep {
+    pub id: String,
+    /// What runs it: "model", "squad", "approval", "pr", "team", "availability" or "workiq".
+    pub kind: &'static str,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply: Option<String>,
+    /// "waiting", "paused", "running", "done", "failed", "skipped" or "cancelled".
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<crate::tracker::IssueRef>,
+}
+
+/// What runs plan step `step`, as the page's graph names its kinds (ui/plan-graph.js).
+pub fn step_kind(step: &Step) -> &'static str {
+    if step.approve {
+        "approval"
+    } else if step.pr {
+        "pr"
+    } else if step.team.is_some() {
+        "team"
+    } else if step.availability.is_some() {
+        "availability"
+    } else if step.is_workiq() {
+        "workiq"
+    } else if matches!(step.target, crate::plan::Target::Squad(_)) {
+        "squad"
+    } else {
+        "model"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
@@ -467,6 +509,70 @@ impl RunRecord {
             plan: self.plan,
             resumes_plan: self.resumes_plan,
         }
+    }
+
+    /// The run's steps as the page's graph draws them (ui/plan-graph.js): in plan order, each
+    /// with its kind, where it ran, the steps it waits for and applies, and how it ended.
+    pub fn graph(&self) -> Vec<GraphStep> {
+        self.steps
+            .iter()
+            .map(|s| {
+                let step = &s.step;
+                let (status, activity) = match &s.state {
+                    StepState::Waiting => ("waiting", None),
+                    StepState::WaitingForPeer { progress } => (
+                        if progress.phase == crate::protocol::Phase::PeerPaused {
+                            "paused"
+                        } else {
+                            "waiting"
+                        },
+                        Some(progress.text.clone()),
+                    ),
+                    // Underway but only waiting (for GitHub, a slot...): waiting, as its card says.
+                    StepState::Running { progress, .. } => (
+                        if progress.as_ref().is_some_and(|p| {
+                            p.waiting.is_some() || p.phase == crate::protocol::Phase::Queued
+                        }) {
+                            "waiting"
+                        } else {
+                            "running"
+                        },
+                        progress.as_ref().map(|p| p.text.clone()),
+                    ),
+                    StepState::Done { .. } => ("done", None),
+                    StepState::Failed { .. } => ("failed", None),
+                    StepState::Skipped { .. } => ("skipped", None),
+                    StepState::Cancelled { .. } => ("cancelled", None),
+                };
+                GraphStep {
+                    id: step.id.clone(),
+                    kind: step_kind(step),
+                    target: format!(
+                        "{}{}",
+                        step.target,
+                        step.share
+                            .as_ref()
+                            .map(|f| format!(":{f}"))
+                            .unwrap_or_default()
+                    ),
+                    model: s
+                        .state
+                        .model()
+                        .map(str::to_owned)
+                        .or_else(|| step.model.clone()),
+                    checks: step.checks.clone(),
+                    after: step.after.clone(),
+                    apply: step.apply.clone(),
+                    status,
+                    activity: activity.filter(|a| !a.is_empty()),
+                    issue: self
+                        .tracked
+                        .as_ref()
+                        .and_then(|t| t.steps.get(&step.id))
+                        .cloned(),
+                }
+            })
+            .collect()
     }
 
     /// What the run was about, in a line: its first claim, else its first step's task.
@@ -1555,6 +1661,85 @@ mod tests {
         later.finished_unix += 3_600;
         let err = later.verify(None)[0].1.as_ref().unwrap_err().to_string();
         assert!(err.contains("outside this run"), "{err}");
+    }
+
+    #[test]
+    fn a_runs_graph_gives_each_step_its_kind_links_model_checks_and_status() {
+        let text = "model: gpt-5.1\n\
+                    impl @worker:app model=claude-sonnet-5.5 verify=test Fix it\n\
+                    review after impl #qa:app apply=impl verify=test Check it\n\
+                    lead after impl team @alice Hand it down\n\
+                    ok after review approve @me Sign it off\n\
+                    ship after ok pr @worker:app Open it\n\
+                    late after ship @worker Write it up";
+        let plan = Plan::parse(text).unwrap();
+        let mut states = BTreeMap::new();
+        states.insert("impl".to_owned(), done("fixed", None, false));
+        states.insert(
+            "review".to_owned(),
+            StepState::Running {
+                peer: "qa1".into(),
+                progress: Some(crate::protocol::Progress {
+                    text: "running the tests".into(),
+                    ..Default::default()
+                }),
+            },
+        );
+        states.insert(
+            "lead".to_owned(),
+            StepState::WaitingForPeer {
+                progress: crate::protocol::Progress {
+                    phase: crate::protocol::Phase::PeerPaused,
+                    text: "alice is paused".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        states.insert(
+            "ship".to_owned(),
+            StepState::failed(Some("worker".into()), "boom".into()),
+        );
+        states.insert(
+            "late".to_owned(),
+            StepState::Skipped {
+                reason: "ship failed".into(),
+            },
+        );
+        let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+        let graph = run.graph();
+        let shape: Vec<String> = graph
+            .iter()
+            .map(|g| {
+                format!(
+                    "{} {} {} after={} apply={}",
+                    g.id,
+                    g.kind,
+                    g.status,
+                    g.after.join(","),
+                    g.apply.as_deref().unwrap_or("-"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "impl model done after= apply=-",
+                "review squad running after=impl apply=impl",
+                "lead team paused after=impl apply=-",
+                "ok approval waiting after=review apply=-",
+                "ship pr failed after=ok apply=-",
+                "late model skipped after=ship apply=-",
+            ]
+        );
+        assert_eq!(graph[0].target, "@worker:app");
+        assert_eq!(graph[0].model.as_deref(), Some("claude-sonnet-5.5"));
+        assert_eq!(graph[0].checks, ["test"]);
+        assert_eq!(graph[1].activity.as_deref(), Some("running the tests"));
+        assert_eq!(graph[2].activity.as_deref(), Some("alice is paused"));
+        let json = serde_json::to_value(&graph[1]).unwrap();
+        assert_eq!(json["kind"], "squad");
+        assert_eq!(json["apply"], "impl");
+        assert_eq!(json["checks"], serde_json::json!(["test"]));
     }
 
     #[test]

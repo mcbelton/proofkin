@@ -10,6 +10,7 @@
   <link rel="icon" id="favicon" href="data:,">
   <link rel="stylesheet" href="/app.css?v={{version}}">
   <script src="/plan-text.js?v={{version}}" defer></script>
+  <script src="/plan-graph.js?v={{version}}" defer></script>
   <script src="/plan-colors.js?v={{version}}" defer></script>
   <script src="/plan-suggest.js?v={{version}}" defer></script>
   <script src="/plan-tree.js?v={{version}}" defer></script>
@@ -837,6 +838,7 @@
           <button type="button" role="radio" data-view="builder" aria-checked="true">Builder</button>
           <button type="button" role="radio" data-view="text" aria-checked="false" tabindex="-1">Text</button>
           <button type="button" role="radio" data-view="describe" aria-checked="false" tabindex="-1">Describe</button>
+          <button type="button" role="radio" data-view="graph" aria-checked="false" tabindex="-1">Graph</button>
         </div>
         <span class="muted small" id="plan-editor-tip">Fill in the cards · the plan is checked as you go · Ctrl+Enter runs it</span>
         <button type="button" class="btn small" id="plan-editor-close">Done</button>
@@ -847,6 +849,7 @@
           <label for="plan-editor-text" class="visually-hidden">Plan</label>
           <textarea id="plan-editor-text" class="mono" spellcheck="false" autocomplete="off"></textarea>
           <p class="muted small plan-hint" id="plan-editor-text-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
+          <div id="plan-editor-graph" class="pg-view"></div>
           <div id="plan-editor-check" class="plan-problems" role="status" aria-live="polite"></div>
         </div>
         <aside class="palette" aria-labelledby="palette-h">
@@ -1505,7 +1508,24 @@
       <div id="run-prototypes" class="task-actions"></div>
       <div id="run-pulls" class="run-pulls" hidden></div>
       <div id="run-workiq" class="run-workiq" tabindex="0" hidden></div>
+      <section id="run-graph" class="run-graph" aria-labelledby="run-graph-h" hidden>
+        <h3 id="run-graph-h">Steps</h3>
+        <div id="run-graph-view"></div>
+      </section>
       <div id="run-report" class="result" tabindex="0"></div>
+    </div>
+  </dialog>
+
+  <dialog id="graph-dialog" class="wide" aria-labelledby="graph-dialog-h" aria-describedby="graph-dialog-desc">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="graph-dialog-h">Plan graph</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="graph-close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="graph-dialog-desc">Each step is a box, each arrow goes to a step from one it runs after, and a dashed arrow labeled apply to one that builds on that step's work. The steps in a column can run at once.</p>
+      <div id="graph-dialog-graph"></div>
     </div>
   </dialog>
 

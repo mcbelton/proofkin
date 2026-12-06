@@ -2513,6 +2513,10 @@ function planNode(planId, steps, plans = null) {
     el("span", { class: "head-actions" },
       planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
+      el("button", {
+        type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
+        onclick: (e) => openPlanGraph(planId, e.currentTarget),
+      }, "View graph"),
       ...resumeParts.actions,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
@@ -2568,6 +2572,82 @@ function renderTasks() {
   renderSquads();
   // A lead session's plan chips show their plan's status (ui/develop.js).
   if (typeof renderDevelopMade === "function") renderDevelopMade();
+  // A plan's graph, open, shows its steps as they run.
+  if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+}
+
+// ---------- a plan's graph (ui/plan-graph.js) ----------
+/// What the graph dialog shows: a plan of the Tasks list (`plan`), drawn again as it runs,
+/// or a fixed `graph` (a playbook's) titled `title`; focus goes back to `opener` when it closes.
+let graphShown = null;
+
+/// Opens the graph dialog on plan `planId`'s steps, live.
+function openPlanGraph(planId, opener) {
+  graphShown = { plan: planId, opener };
+  openGraphDialog();
+}
+
+/// Opens the graph dialog on `graph`, titled `title`.
+function openGraph(graph, title, opener) {
+  graphShown = { graph, title, opener };
+  openGraphDialog();
+}
+
+function openGraphDialog() {
+  drawGraphDialog();
+  const dialog = $("#graph-dialog");
+  if (!dialog.open) dialog.showModal();
+  planGraph.fit($("#graph-dialog-graph"));
+  if (!planGraph.focusFirst($("#graph-dialog-graph"))) $("#graph-close").focus();
+}
+
+/// Draws the graph dialog's graph, again as a plan's steps change: each step with its
+/// status, linked to its task, issue and pull request; a step that a later run did again
+/// says which plan resumed it.
+function drawGraphDialog() {
+  const shown = graphShown;
+  if (!shown) return;
+  const box = $("#graph-dialog-graph");
+  if (shown.graph) {
+    $("#graph-dialog-h").textContent = shown.title;
+    planGraph.show(box, shown.graph, { label: shown.title });
+    return;
+  }
+  const plans = planFamilies(state.tasks, state.runLinks ?? []);
+  const fam = plans.get(shown.plan);
+  if (!fam?.steps.length) {
+    $("#graph-dialog-h").textContent = `Plan ${shown.plan}`;
+    planGraph.show(box, { nodes: [], edges: [] }, { label: `Plan ${shown.plan}`, caption: "Its steps were cleared from Tasks." });
+    return;
+  }
+  const later = fam.children.at(-1) ?? null;
+  const resumedIn = (t) => (later != null && planFamilyStatus(t, fam, shownStatus) === "resumed" ? later : null);
+  const title = fam.parent != null ? planFamilyTitle(fam) : `Plan · started ${stamp(fam.steps[0].started_ms)}`;
+  const caption = [
+    fam.parent != null ? `It resumes plan ${fam.parent}.` : "",
+    later != null ? `Plan ${later} resumes it: the steps it runs again say so.` : "",
+  ].filter(Boolean).join(" ");
+  $("#graph-dialog-h").textContent = title;
+  planGraph.show(box, planGraph.fromTasks(fam.steps, { resumedIn }), {
+    label: title,
+    caption,
+    actionLabel: "Show its task",
+    onActivate: (n) => {
+      shown.opener = null;
+      $("#graph-dialog").close();
+      showStep(n.task);
+    },
+  });
+}
+
+/// Back to the button that opened the graph (a plan card's, drawn again since).
+function closedGraphDialog() {
+  const shown = graphShown;
+  graphShown = null;
+  if (!shown?.opener) return;
+  const back = shown.opener.isConnected ? shown.opener
+    : shown.plan != null ? document.getElementById(`plan-graph-btn-${shown.plan}`) : null;
+  back?.focus();
 }
 async function clearTasks() {
   const ok = await confirmDialog({
@@ -3719,6 +3799,7 @@ async function openRun(id) {
         `${previewText(p.label)} of step ${p.step}`)));
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
+    renderRunGraph(run.graph ?? []);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
     // Already open when another run is opened from it (the run it resumes, or resumes it).
     if (!$("#run-dialog").open) $("#run-dialog").showModal();
@@ -3726,6 +3807,12 @@ async function openRun(id) {
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+/// The run's steps as a graph, over its report: each with how it ended, and its issue.
+function renderRunGraph(steps) {
+  $("#run-graph").hidden = !steps.length;
+  if (steps.length) planGraph.show($("#run-graph-view"), planGraph.fromSteps(steps), { label: "The run's steps" });
 }
 
 /** Saves run `id`'s run.json: anyone can re-check its signatures with
@@ -4004,7 +4091,18 @@ function showPlaybookDetail(name) {
     el("h4", { text: "What it proves" }),
     el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
     el("h4", { text: "What you need" }),
-    el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))));
+    el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
+    p.text ? el("p", {}, el("button", {
+      type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
+      onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
+    }, "View graph")) : null);
+}
+
+/// Playbook `p`'s plan with each {{var}} as its default, else its name: who and where are
+/// asked next.
+function playbookPlanText(p) {
+  const value = (name) => p.vars?.find((v) => v.name === name)?.default || name;
+  return p.text.replace(/\{\{(\w+)\}\}/g, (_, name) => value(name));
 }
 
 /// Opens the playbook picker: every playbook with what it is for, and the details of
@@ -4261,15 +4359,19 @@ function fixButton(f, input, box) {
 /// the fixes the check offers (in the plan builder, on the cards); true if it can run.
 async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
   const building = input.id === "plan-editor-text" && planBuilder.active();
+  const graphing = input.id === "plan-editor-text";
   if (!text.trim()) {
     box.hidden = true;
     planLayer()?.checked(input, text, []);
     if (building) planBuilder.checked(null);
+    if (graphing) planBuilder.graphChecked?.(null);
     return false;
   }
   const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
   // Each problem is underlined on its line of the plan's text, too.
   planLayer()?.checked(input, text, res.problems);
+  // And marked on its step in the Graph view.
+  if (graphing) planBuilder.graphChecked?.(res);
   if (building) {
     planBuilder.checked(res);
     return res.ok;
@@ -5155,6 +5257,7 @@ function runDialogFor(title) {
   $("#run-prototypes").replaceChildren();
   $("#run-workiq").hidden = true;
   $("#run-workiq").replaceChildren();
+  $("#run-graph").hidden = true;
   $("#run-download").hidden = true;
 }
 
@@ -7732,6 +7835,8 @@ function init() {
     if (typeof loadStandinLog === "function") loadStandinLog();
   }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
+  $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
+  $("#graph-dialog").addEventListener("close", closedGraphDialog);
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
   $("#pull-form").addEventListener("submit", submitPull);
   $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
@@ -7830,7 +7935,7 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog"]) guardDialog($(id));
   initDevelop();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();

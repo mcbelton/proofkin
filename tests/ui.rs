@@ -7295,6 +7295,21 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(runs[0]["steps_done"], 1, "{runs:?}");
     let id = runs[0]["id"].as_str().unwrap().to_owned();
     let details = get(format!("/api/runs/{id}")).await;
+    // Its graph: each step with how it ended, the review applying impl's work.
+    let graph = details["graph"].as_array().unwrap();
+    let shape: Vec<Value> = graph
+        .iter()
+        .map(|s| json!([s["id"], s["kind"], s["status"], s["apply"]]))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            json!(["impl", "model", "done", null]),
+            json!(["review", "model", "failed", "impl"]),
+        ],
+        "{details}"
+    );
+    assert_eq!(graph[1]["after"], json!(["impl"]), "{details}");
     let resume = &details["resume"];
     assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{details}");
     assert_eq!(resume["runs"], serde_json::json!(["review"]), "{details}");
@@ -8747,6 +8762,11 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             .contains("the peer you pick")
     );
     assert_eq!(discover["claims"].as_array().unwrap().len(), 4);
+    // Each gives its plan, with its {{var}} parts, for its graph in the picker.
+    assert_eq!(
+        books["playbooks"][2]["text"],
+        include_str!("../playbooks/sdlc.plan")
+    );
     let post = |path: &str, body: &str| {
         let (host, token, path, body) = (
             host.clone(),
@@ -11765,6 +11785,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/avatars.js",
         "/tools.js",
         "/plan-text.js",
+        "/plan-graph.js",
         "/plan-colors.js",
         "/plan-suggest.js",
         "/plan-tree.js",
@@ -12001,6 +12022,59 @@ fn the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the plan graph's cases (tests/plan_graph.test.cjs) in node, which
+/// loads ui/plan-text.js and ui/plan-graph.js as the page does, on the small fake page of
+/// tests/fake-page.cjs.
+fn plan_graph_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_graph.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan graph's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A plan's text gives its graph: a node per step with its kind (model, squad, approval,
+/// pull request, team, availability, Microsoft 365), where it runs, its model (its own or
+/// the plan's, none for a sign-off, team or pull request step) and checks; an arrow per
+/// `after`, and an `apply` as one dashed "apply" arrow; layers left to right, the steps
+/// that can run at once in one column. A playbook's plan draws too.
+#[test]
+fn the_plan_graph_draws_after_apply_approval_team_and_pull_request_steps_from_the_plan_text() {
+    plan_graph_cases("text");
+}
+
+/// A 30-step plan, with a wide fan-out, joins and applies, lays out with no two nodes
+/// overlapping, every node inside the drawing and every arrow going to a later column.
+#[test]
+fn the_plan_graph_lays_out_a_30_step_plan_without_overlapping_nodes() {
+    plan_graph_cases("large");
+}
+
+/// A running plan's steps (as GET /api/tasks gives them) show their status on their nodes
+/// and in their accessible names: waiting, running with its activity, paused, done, failed,
+/// skipped, cancelled, and resumed in the plan that runs it again; with links to their
+/// issue and pull request, and Enter or a click showing the step's task. Drawn again as
+/// the steps move on, focus stays on its step.
+#[test]
+fn a_running_plans_statuses_show_on_its_graph_nodes() {
+    plan_graph_cases("live");
+}
+
+/// Tab goes through the graph's nodes in plan order and the arrow keys follow its arrows;
+/// the zoom keys zoom and fit; the plan check's problems mark their steps; the table view
+/// lists the same steps and stays chosen when the graph is drawn again.
+#[test]
+fn the_plan_graph_is_keyboard_navigable_and_has_a_table_view() {
+    plan_graph_cases("keys");
 }
 
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads

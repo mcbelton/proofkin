@@ -907,6 +907,13 @@ const planBuilder = (() => {
       showPlanDescribe({ focus });
       return;
     }
+    if (view === "graph") {
+      $("#plan-editor-tip").textContent = "Each step and what it runs after, drawn from the plan's text · Enter on a step goes to its line";
+      drawGraph();
+      if (focus && !planGraph.focusFirst($("#plan-editor-graph"))) $('#plan-view [data-view="graph"]').focus();
+      checkPlan(editor().value, $("#plan-editor-check"), editor()).catch(() => {});
+      return;
+    }
     $("#plan-editor-tip").textContent = view === "builder"
       ? "Fill in the cards · the plan is checked as you go · Ctrl+Enter runs it"
       : "Plan settings, then claims and one step per line · Ctrl+Enter runs the plan";
@@ -967,15 +974,75 @@ const planBuilder = (() => {
     marks();
   }
 
+  // ---------- the Graph view ----------
+  let graphCheck = null;
+
+  /// The step (its index) whose line is line `n` (from 1) of `text`, or a line of its text.
+  function stepAtLine(text, n) {
+    const kinds = planText.lineKinds(text);
+    const line = kinds[n - 1];
+    const head = line?.kind === "text" ? line.head : n - 1;
+    if (kinds[head]?.kind !== "step") return -1;
+    return kinds.slice(0, head).filter((k) => k.kind === "step").length;
+  }
+
+  /// The plan check's problems, each on the step it names or whose line it is on.
+  function graphProblems(text, parsed) {
+    return problemsOf(graphCheck).map((p) => {
+      const line = /^line (\d+): /.exec(p.message);
+      const step = p.step ?? (line ? parsed.steps[stepAtLine(text, Number(line[1]))]?.id : null) ?? null;
+      return { step, error: Boolean(p.error), message: p.message };
+    });
+  }
+
+  /// Draws the Graph view from the plan's text, with the plan check's problems on their steps.
+  function drawGraph() {
+    const text = editor().value;
+    const parsed = planText.parsePlan(text);
+    planGraph.show($("#plan-editor-graph"), planGraph.fromPlan(parsed), {
+      label: "The plan's steps",
+      problems: graphProblems(text, parsed),
+      onActivate: (n) => goToStep(n.index),
+      actionLabel: "Go to its line",
+    });
+  }
+
+  /// Opens the Text view on the line of step `index` (from 0), selected.
+  function goToStep(index) {
+    const kinds = planText.lineKinds(editor().value);
+    const rows = editor().value.split("\n");
+    let seen = -1;
+    let start = 0;
+    for (const [i, row] of rows.entries()) {
+      if (kinds[i]?.kind === "step" && ++seen === index) {
+        setView("text");
+        editor().setSelectionRange(start, start + row.length);
+        return;
+      }
+      start += row.length + 1;
+    }
+  }
+
+  /// The plan check's result, for the Graph view: drawn again with its problems.
+  function graphChecked(res) {
+    graphCheck = res;
+    if ($("#plan-editor-body").dataset.view === "graph") drawGraph();
+  }
+
   function reset() {
     fresh = new WeakMap();
     showAll = false;
     check = null;
+    graphCheck = null;
     workiqAgents = null;
   }
 
   function init() {
     radioGroup($("#plan-view"), (btn) => setView(btn.dataset.view));
+    // A fix or a draft changes the text: the Graph view draws it again.
+    editor().addEventListener("input", () => {
+      if ($("#plan-editor-body").dataset.view === "graph") drawGraph();
+    });
     // Leaving a field of a card added here: what it still needs shows from now on.
     root().addEventListener("focusout", (e) => {
       const m = /^([cs])(\d+)-(\w+)$/.exec(e.target.dataset?.key ?? "");
@@ -994,8 +1061,8 @@ const planBuilder = (() => {
   }
 
   return {
-    init, load, ready, checked, reset, active, folderOf,
-    view: () => (localStorage.getItem(VIEW_KEY) === "text" ? "text" : "builder"),
+    init, load, ready, checked, graphChecked, reset, active, folderOf,
+    view: () => (["text", "graph"].includes(localStorage.getItem(VIEW_KEY)) ? localStorage.getItem(VIEW_KEY) : "builder"),
     setView,
   };
 })();
