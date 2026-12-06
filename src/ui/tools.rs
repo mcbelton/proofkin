@@ -893,6 +893,115 @@ pub(super) async fn set_pull_requests(
     ))
 }
 
+/// The pull request reviews this agent does for peers (#1127): what it reviews, for whom
+/// and with what, and what the form offers (linked folders, peers, skills, agent roles).
+fn reviews_json(s: &Shared) -> Value {
+    use crate::pulls::peer_review::{PeerReviewer as _, ProfileReviewer};
+    let profile = &s.info.profile;
+    let shares = s.agent.shares();
+    let repos = crate::github::RepoStore::load(&profile.repos_path())
+        .map(|store| store.repos)
+        .unwrap_or_default();
+    let folders: Vec<&str> = shares
+        .shares
+        .iter()
+        .filter(|share| share.name != DATA_SHARE && repos.iter().any(|r| r.name == share.name))
+        .map(|share| share.name.as_str())
+        .collect();
+    let offers: Vec<Value> = shares
+        .reviews
+        .iter()
+        .map(|offer| {
+            json!({
+                "repo": offer.repo,
+                "folder": offer.is_folder(),
+                "requesters": offer.requesters,
+                "engine": offer.engine.to_string(),
+                "engine_label": offer.engine.label(),
+                "model": offer.model,
+            })
+        })
+        .collect();
+    let peers: Vec<String> = s
+        .agent
+        .trusted()
+        .peers
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    let skills = profile.skills();
+    let account = ProfileReviewer::new(profile.clone(), None).account();
+    json!({
+        "offers": offers,
+        "folders": folders,
+        "peers": peers,
+        "login": account.map(|(_, login)| login),
+        "skills": skills.list().into_iter().map(|skill| skill.name).collect::<Vec<_>>(),
+        "agents": skills.agents().into_iter().map(|agent| agent.name).collect::<Vec<_>>(),
+        "serving": s.info.serving,
+    })
+}
+
+pub(super) async fn reviews(State(s): State<AppState>) -> Json<Value> {
+    Json(reviews_json(&s))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReviewsBody {
+    /// A shared folder linked to the repository, or `owner/repo`.
+    repo: String,
+    on: bool,
+    #[serde(default)]
+    requesters: Vec<String>,
+    /// `skill:<name>`, `agent:<role>` or `copilot-review`; absent keeps how it is.
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// Opts this agent in or out of reviewing a repository's pull requests for peers.
+pub(super) async fn set_reviews(
+    State(s): State<AppState>,
+    body: Result<Json<ReviewsBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|_| {
+        bad_request("send the repository, on, and the peers it reviews for (requesters)")
+    })?;
+    let engine = body
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|engine| !engine.is_empty())
+        .map(crate::pulls::peer_review::ReviewEngine::parse)
+        .transpose()
+        .map_err(err400)?;
+    let requesters: Vec<String> = body
+        .requesters
+        .iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let (_, shares) = s
+        .info
+        .profile
+        .update_shares(|shares| {
+            shares.set_reviews(&body.repo, body.on, &requesters, engine, body.model.clone())
+        })
+        .map_err(err400)?;
+    let (repo, who) = (body.repo.trim(), requesters.join(", "));
+    shares_changed(
+        &s,
+        shares,
+        if body.on {
+            format!("Reviews {repo}'s pull requests for {who}")
+        } else {
+            format!("No longer reviews {repo}'s pull requests for {who}")
+        },
+    );
+    Ok(Json(reviews_json(&s)))
+}
+
 #[derive(Deserialize)]
 pub(super) struct OfferEdit {
     #[serde(default)]

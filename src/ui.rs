@@ -904,9 +904,27 @@ impl Shared {
         let chat_context = self.agent.chat_context_peers();
         let chat_workiq = self.agent.chat_workiq_peers();
         let check_runs = self.agent.check_run_peers();
+        let reviewing = self.agent.review_peers();
         let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
+                // The repositories whose pull requests it reviews for this agent (#1127).
+                let reviews: Vec<Value> = reviewing
+                    .iter()
+                    .filter(|(id, _, _)| *id == p.id)
+                    .flat_map(|(_, _, infos)| infos)
+                    .map(|info| {
+                        json!({
+                            "host": info.host,
+                            "repo": info.repo,
+                            "engine": info.engine_label(),
+                            "model": info.model,
+                            "login": info.login,
+                            "label": info.label(),
+                            "checks": info.checks,
+                        })
+                    })
+                    .collect();
                 // Its folders whose Rust toolchain will fail their Cargo checks, and why.
                 let toolchain_warnings: Vec<Value> = p
                     .shares
@@ -938,6 +956,7 @@ impl Shared {
                     // For a deployed factory agent: the release it runs (name@version).
                     "agent": p.agent,
                     "shares": p.shares,
+                    "reviews": reviews,
                     "toolchain_warnings": toolchain_warnings,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
@@ -1908,6 +1927,10 @@ async fn start_inner(
                 }
                 Event::ModelsChanged => pump.broadcast_me(),
                 Event::MachineNotice { text } => pump.system("info", text),
+                Event::PeerReview { warn, text } => {
+                    pump.system(if warn { "warn" } else { "info" }, text);
+                    pump.send(json!({ "type": "audit" }));
+                }
                 Event::PeerControl { warn, text } => {
                     pump.system(if warn { "warn" } else { "info" }, text);
                     pump.broadcast_me();
@@ -2264,6 +2287,7 @@ async fn start_inner(
             "/api/shares/{name}/pull-requests",
             put(tools::set_pull_requests),
         )
+        .route("/api/reviews", get(tools::reviews).post(tools::set_reviews))
         .route("/api/squads", post(save_squad))
         .route("/api/squads/{name}", delete(remove_squad))
         .route("/api/workers", get(workers::list).post(workers::create))
@@ -9231,12 +9255,17 @@ async fn audit(
         .into_iter()
         .map(|record| {
             let text = match &record {
-                crate::audit::AuditRecord::Limits(limits) => Some(limits.describe()),
+                crate::audit::AuditRecord::Limits(limits) => {
+                    Some(("limits_text", limits.describe()))
+                }
+                crate::audit::AuditRecord::PeerReview(review) => {
+                    Some(("peer_review_text", review.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);
-            if let (Some(text), Some(object)) = (text, value.as_object_mut()) {
-                object.insert("limits_text".into(), text.into());
+            if let (Some((key, text)), Some(object)) = (text, value.as_object_mut()) {
+                object.insert(key.into(), text.into());
             }
             value
         })

@@ -1617,6 +1617,11 @@ a.btn { text-decoration: none; }
 .confirm-body { margin: 0; color: var(--muted); }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .form-actions.start { justify-content: flex-start; }
+/* This agent › Pull request reviews (#1127): what it reviews, each with Stop, and whom for. */
+.peer-reviews-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+.peer-reviews-list:empty { display: none; }
+.peer-reviews-offer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.peer-reviews-peers { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .file-btn { position: relative; }
 .file-btn input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }

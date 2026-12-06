@@ -27,6 +27,7 @@ pub(crate) mod ci;
 pub(crate) mod claims;
 mod copilot;
 pub(crate) mod maintenance;
+pub mod peer_review;
 pub mod retry;
 pub(crate) mod reviews;
 pub use ci::FailedCheck;

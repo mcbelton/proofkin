@@ -115,7 +115,7 @@ function page() {
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,
-    loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadAgentLimits: noop, loadTools: noop, loadWorkers: noop,
+    loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadAgentLimits: noop, loadPeerReviews: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop, loadPlaybooks: async () => {},
     loadSkills: async () => {}, loadGithub: async () => {}, loadWorkiq: async () => {},
     loadTracker: async () => {},

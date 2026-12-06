@@ -15072,6 +15072,56 @@ fn the_limits_setting_shows_the_bosss_change_within_the_owners_range_and_resets_
     settings_cases("limits");
 }
 
+/// This agent › Pull request reviews (#1127) lists the repositories this agent reviews, for
+/// whom and how, and the GitHub account it posts with (never approving); it opts in per
+/// repository and allowlisted peer (none checked: off by default) with a skill and model, an
+/// agent role or Copilot code review, names what's missing inline, says "Saving…" while it
+/// saves, shows the agent's refusal inline keeping what was typed, and Stop asks first.
+#[test]
+fn the_pull_request_reviews_setting_opts_in_per_repository_and_peer() {
+    settings_cases("reviews");
+}
+
+/// Runs one part of the peer review cases (tests/peer-reviews.test.cjs) in node, on
+/// ui/app.js's own functions.
+fn peer_review_ui_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-reviews.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the peer review tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A running pull request step's card has a line per peer reviewing it (#1127):
+/// "belton-devbox reviewing (claude-opus-5.5, code-review), 3 min", then what it posted
+/// (comments or changes requested, never an approval) with a link to its review, a
+/// re-review's round, or why it couldn't.
+#[test]
+fn the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state() {
+    peer_review_ui_cases("card");
+}
+
+/// The Peers card badges a peer that reviews pull requests for this agent (#1127), with the
+/// repositories, engine, model and GitHub login in its title; other peers have no badge.
+#[test]
+fn the_peers_card_badges_peers_that_review_pull_requests() {
+    peer_review_ui_cases("badge");
+}
+
+/// The reviewing peer's audit log shows each review it did for a peer (#1127), in words,
+/// with a link to the review when one was posted.
+#[test]
+fn the_audit_log_shows_each_review_done_for_a_peer() {
+    peer_review_ui_cases("audit");
+}
+
 /// Runs one part of the capacity limits' cases (tests/capacity-limits.test.cjs) in node.
 fn capacity_cases(part: &str) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

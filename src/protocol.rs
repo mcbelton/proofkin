@@ -78,6 +78,10 @@ pub enum Message {
         /// don't, and aren't sent them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         check_runs: bool,
+        /// The repositories whose pull requests the sender reviews for the receiver, as
+        /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -301,6 +305,23 @@ pub enum Message {
         result: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// The repositories whose pull requests the sender now reviews for the receiver, as
+    /// its hello says them (sent when its owner's opt-in changes; empty: none any more).
+    Reviews {
+        #[serde(default)]
+        reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
+    },
+    /// Asks the receiver to review a pull request with its own GitHub account (#1127);
+    /// answered with `review_answer`.
+    ReviewRequest {
+        request_id: u64,
+        ask: Box<crate::pulls::peer_review::ReviewAsk>,
+    },
+    /// The outcome of a `review_request`: the review's link, or why there is none.
+    ReviewAnswer {
+        request_id: u64,
+        answer: Box<crate::pulls::peer_review::ReviewAnswer>,
     },
     /// The connection is closing deliberately, not waiting on a network recovery.
     Goodbye,
@@ -1319,6 +1340,10 @@ pub struct Progress {
     /// How long the check the text says runs now usually takes its member. Set by the boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usual: Option<Box<UsualTime>>,
+    /// For a pull request step: the peers reviewing its pull request for the boss, and how
+    /// each review stands (#1127). Set by the boss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_reviews: Vec<crate::pulls::peer_review::PeerReviewLine>,
 }
 
 /// How long a check usually takes a member: the median of its last passing runs there (see
@@ -2168,6 +2193,7 @@ mod tests {
             can_control: true,
             lead_turns: true,
             check_runs: true,
+            reviews: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);

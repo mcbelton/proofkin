@@ -77,6 +77,7 @@ use crate::workiq::notice::{Notifier, SignOff};
 
 pub mod merge_queue;
 mod merges;
+mod peer_reviews;
 pub mod waits;
 
 pub use waits::{Overlap, Wait, WaitOn};
@@ -323,7 +324,8 @@ pub struct Step {
     pub availability: Option<AvailabilityStep>,
     /// Who a pull request step asks to review (`reviewers=me,carol,octocat`): `me` is this
     /// profile's GitHub account, an allowlisted peer is the account the allowlist has for
-    /// it, any other name is a GitHub login. Empty (`reviewers=none`): no one. None: those
+    /// it, any other name is a GitHub login; a `#squad` asks its members that review pull
+    /// requests (#1127). Empty (`reviewers=none`): no one. None: those
     /// who signed off before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
@@ -1765,13 +1767,16 @@ makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets yo
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
 the member that commits the branch opens it. \
 `reviewers=` (or `reviewer=`; at most 10, or `none`): who is asked to \
-review it (default: those who signed off before it). `comments=off` leaves \
+review it (default: those who signed off before it). Peers that review the repository's pull \
+requests for you review it with their own GitHub account: those `reviewers=` names (a \
+`#squad` names its members), else one, a code owner of the changed paths if any, never the \
+one whose work it is while another can. `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
@@ -2444,16 +2449,19 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     Ok(step)
 }
 
-/// Checks the reviewers a step names (see [`Step::reviewers`]): GitHub logins, peer names
-/// or `me`, at most [`MAX_REVIEWERS`], or `none` alone, which leaves `list` empty.
+/// Checks the reviewers a step names (see [`Step::reviewers`]): GitHub logins, peer names,
+/// `#squad`s (whose members that review pull requests are asked to, #1127) or `me`, at most
+/// [`MAX_REVIEWERS`], or `none` alone, which leaves `list` empty.
 fn check_reviewers(list: &mut Vec<String>) -> Result<()> {
     if list.is_empty() {
-        bail!("reviewers= needs GitHub logins, peer names, me or none");
+        bail!("reviewers= needs GitHub logins, peer names, #squads, me or none");
     }
-    if let Some(bad) = list
-        .iter()
-        .find(|r| validate_name(r).is_err() && !crate::github::login_ok(r))
-    {
+    if let Some(bad) = list.iter().find(|r| {
+        let squad = r
+            .strip_prefix('#')
+            .is_some_and(|name| SquadStore::check_name(name).is_ok() || name == ANY_SQUAD);
+        !squad && validate_name(r).is_err() && !crate::github::login_ok(r)
+    }) {
         bail!("reviewers= needs GitHub logins, peer names, me or none, got {bad:?}");
     }
     if list.iter().any(|r| r.eq_ignore_ascii_case("none")) {
@@ -4848,6 +4856,10 @@ fn reviewer_problems(plan: &Plan, step: &Step, recipients: &Recipients) -> Vec<(
     match &step.reviewers {
         Some(names) => {
             for name in names {
+                if name.starts_with('#') {
+                    // A squad: its members that review pull requests are asked (#1127).
+                    continue;
+                }
                 if name == "me" {
                     if recipients.github.is_none() {
                         problems.push((false, not_signed_in("reviewers= names me")));
@@ -7360,6 +7372,8 @@ pub(crate) async fn run_plan_reporting(
     // The work it was waiting for before the restart, waited for again (once).
     let mut sent_before = ctx.resume.sent.clone();
     let mut merges = merges::Merges::default();
+    // Peers that review pull requests for this agent review the plan's (#1127).
+    let mut peer_reviewing = peer_reviews::PeerReviews::default();
     let (approvals, approved) = tokio::sync::watch::channel(false);
     let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
@@ -8410,6 +8424,7 @@ pub(crate) async fn run_plan_reporting(
                 let routed_step = routed(plan, original, &targets, &states);
                 let step = &*routed_step;
                 merges.stop(&id);
+                peer_reviewing.stop(&id);
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).
                 if result.as_ref().is_err_and(|e| e.is::<StepStopped>()) {
                     ctx.retro.moved(&id);
@@ -8589,6 +8604,13 @@ pub(crate) async fn run_plan_reporting(
                     on_update(&id, &states[&id], None);
                 }
             }
+            job = peer_reviewing.jobs.join_next(), if !peer_reviewing.jobs.is_empty() => {
+                if let Some(Ok(job)) = job
+                    && let Some(id) = peer_reviewing.complete(agent, ctx, &mut states, job)
+                {
+                    on_update(&id, &states[&id], None);
+                }
+            }
             Some((id, mut progress)) = progress_rx.recv() => {
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
@@ -8613,6 +8635,9 @@ pub(crate) async fn run_plan_reporting(
                     }
                     merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);
+                    if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
+                        peer_reviewing.observe(agent, ctx, plan, &states, step, &mut progress);
+                    }
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         let before = match states.get(&id) {
                             Some(StepState::Running {
@@ -8663,6 +8688,7 @@ pub(crate) async fn run_plan_reporting(
         }
     }
     merges.finish().await;
+    peer_reviewing.finish().await;
     for (id, state) in &states {
         if let StepState::Failed { error, .. } = state
             && !ctx.resume.finished.contains_key(id)

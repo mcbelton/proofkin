@@ -1,0 +1,53 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-OPT-IN-1127",
+      "area": "pull-requests",
+      "claim": "A peer reviews a repository's pull requests only once its owner opts in, per requester and repository (a shared folder linked to it or an owner/repo), with `proofkin share reviews` or This agent > Pull request reviews; it is off by default, and turning it off stops it for the requesters named. The peer announces to each requester it allows the repositories it reviews, its engine and its GitHub login, never a token.",
+      "tests": [
+        "lib::pulls::peer_review::review_opt_in_is_off_by_default_and_per_requester_and_repository",
+        "lib::pulls::peer_review::announcement_carries_login_never_token",
+        "ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-REQUEST-1127",
+      "area": "pull-requests",
+      "claim": "The boss picks a pull request's reviewer peers among those that review its repository: the plan's reviewers= (peers, or a #squad's members), or by default one, a code owner of the changed paths if any, leaving out the agents whose work it is while another can review. It sends a review request carrying the pull request, base, head commit, paths, owners, the plan's evidence summary and a deadline, and the peer answers with the outcome and the review's link.",
+      "tests": [
+        "lib::pulls::peer_review::selection_prefers_code_owner_and_leaves_out_the_works_agent",
+        "lib::plan::peer_reviews::reviewers_take_squads_expanded_to_their_members",
+        "lib::pulls::peer_review::request_and_answer_messages_round_trip"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-ENGINES-1127",
+      "area": "pull-requests",
+      "claim": "A reviewing peer reviews the exact head with its engine: a model with the built-in code-review skill or a custom skill, an agent role, or GitHub's Copilot code review requested with its account, with the diff and texts as untrusted content. It posts the review with its own GitHub account, a comment per finding as review threads, with COMMENT or REQUEST_CHANGES and never APPROVE, even when the model or the request asks for it.",
+      "tests": [
+        "lib::pulls::peer_review::review_is_posted_with_threads_never_approve",
+        "lib::pulls::peer_review::skill_engine_reviews_with_model_and_code_review_skill",
+        "lib::pulls::peer_review::agent_role_engine_reviews_in_its_role",
+        "lib::pulls::peer_review::copilot_engine_requests_copilot_review"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-REREVIEW-1127",
+      "area": "pull-requests",
+      "claim": "After a pull request step's review round pushes, the boss asks the same reviewer peer to review the new head, once per round and within the rounds' limit.",
+      "tests": [
+        "lib::plan::peer_reviews::rereview_after_a_rounds_push_once_per_round"
+      ]
+    },
+    {
+      "id": "UI-PEER-REVIEW-1127",
+      "area": "web-ui",
+      "claim": "The web UI shows peer reviews: a running pull request step's card has a line per reviewer peer with its engine, model, state and time (e.g. reviewing for 3 min, changes requested with its comments) and a link to the review; the Peers card badges peers that review pull requests; and the audit log records each review done for a peer with its link.",
+      "tests": [
+        "ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state",
+        "ui::the_peers_card_badges_peers_that_review_pull_requests",
+        "ui::the_audit_log_shows_each_review_done_for_a_peer"
+      ]
+    }
+  ]
+}
