@@ -36,6 +36,7 @@
   <script src="/factory.js?v={{version}}" defer></script>
   <script src="/factory-share.js?v={{version}}" defer></script>
   <script src="/connect.js?v={{version}}" defer></script>
+  <script src="/tunnel.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
 </head>
@@ -762,6 +763,12 @@
             <div class="setting-about"></div>
             <p class="muted small">At a host added without <code>--no-github-sign-in</code>, a tab signs in with GitHub as this profile's own account or one you allow. Set the GitHub app with <code>proofkin ui github-app CLIENT_ID --profile {{profile}}</code>, and allow another account with <code>proofkin ui github-users add LOGIN --profile {{profile}}</code>.</p>
           </section>
+                      <section class="card setting" aria-labelledby="setting-tunnel-h" data-setting="tunnel">
+                        <div class="card-head"><h3 id="setting-tunnel-h">Remote access (Dev Tunnel)</h3></div>
+                        <div class="setting-about"></div>
+                        <div id="tunnel"></div>
+                        <p class="form-error" id="tunnel-error" role="alert"></p>
+                      </section>
         </section>
         <section class="settings-section" id="settings-tools" aria-labelledby="settings-tools-h">
           <h2 id="settings-tools-h" tabindex="-1">Tools and MCP servers</h2>

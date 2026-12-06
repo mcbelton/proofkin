@@ -334,6 +334,71 @@ examples:
         #[arg(long)]
         port: u16,
     },
+    /// Remote access through a private Microsoft Dev Tunnel the running agent sets up, hosts,
+    /// checks, replaces and removes, as the Remote access card in Settings does.
+    #[command(subcommand)]
+    Tunnel(UiTunnelCommand),
+}
+
+#[derive(Subcommand)]
+#[command(after_help = "\
+Install the devtunnel CLI and sign in to it once on this computer (Proofkin never signs in for
+you): https://aka.ms/devtunnels/cli, then devtunnel user login -g. Start the agent with a fixed
+web UI port, such as proofkin --name boss --ui --ui-port 7420. The tunnel needs a GitHub app
+for the sign-in at its host (proofkin ui github-app --help).
+examples:
+  proofkin ui tunnel status --profile boss
+  proofkin ui tunnel setup --profile boss
+  proofkin ui tunnel start --profile boss
+  proofkin ui tunnel replace --yes --profile boss   (when its live stream is wedged)
+The manual steps still work: see proofkin ui hosts add --help.")]
+enum UiTunnelCommand {
+    /// Whether the devtunnel CLI is installed and signed in, the tunnel, whether it is hosted,
+    /// and its last check.
+    Status {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Make a private tunnel whose port forwards the web UI's port with the Host and Origin
+    /// headers unchanged, and let the web UI answer at its host with a GitHub sign-in.
+    Setup {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Host the tunnel (devtunnel host, restarted after a crash), now and whenever the agent
+    /// starts, and check it.
+    Start {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop hosting the tunnel, also when the agent starts again.
+    Stop {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Check the tunnel end to end: the page loads, the API asks for a sign-in, MCP is
+    /// refused, and a live stream carries an event.
+    Check {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Replace the tunnel with a new private one (when the relay wedged its live stream): adds
+    /// the new host, removes the old one, and stops and deletes the old tunnel.
+    Replace {
+        /// Go ahead: without it, says what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop the tunnel, remove its host and delete it.
+    Remove {
+        /// Go ahead: without it, says what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -429,7 +494,28 @@ async fn run_ui(command: UiCommand) -> Result<()> {
             println!("the web UI answers at 127.0.0.1:{port}");
             Ok(())
         }
+        UiCommand::Tunnel(command) => run_ui_tunnel(command).await,
     }
+}
+
+async fn run_ui_tunnel(command: UiTunnelCommand) -> Result<()> {
+    use proofkin::ui::TunnelAction;
+
+    let (action, yes, profile) = match command {
+        UiTunnelCommand::Status { profile } => (TunnelAction::Status, false, profile),
+        UiTunnelCommand::Setup { profile } => (TunnelAction::Setup, false, profile),
+        UiTunnelCommand::Start { profile } => (TunnelAction::Start, false, profile),
+        UiTunnelCommand::Stop { profile } => (TunnelAction::Stop, false, profile),
+        UiTunnelCommand::Check { profile } => (TunnelAction::Check, false, profile),
+        UiTunnelCommand::Replace { yes, profile } => (TunnelAction::Replace, yes, profile),
+        UiTunnelCommand::Remove { yes, profile } => (TunnelAction::Remove, yes, profile),
+    };
+    let profile = Profile::open(&profile.name)?;
+    print!(
+        "{}",
+        proofkin::ui::tunnel_command(&profile, action, yes).await?
+    );
+    Ok(())
 }
 
 fn run_ui_hosts(command: UiHostsCommand) -> Result<()> {

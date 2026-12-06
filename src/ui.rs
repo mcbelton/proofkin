@@ -54,10 +54,12 @@ mod sessions;
 mod sharing;
 mod standin;
 mod tools;
+mod tunnel;
 mod workers;
 mod workiq;
 
 pub use sessions::sign_out_sessions;
+pub use tunnel::{TunnelAction, tunnel_command};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
@@ -90,6 +92,7 @@ const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
+const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
 const FEED_LIMIT: usize = 500;
 /// Most tasks kept for the page (and for other agents' lookups), besides running ones:
 /// the oldest finished ones go first, failed ones last, a plan's steps together once the
@@ -655,6 +658,8 @@ struct Shared {
     proxy_refusals: Mutex<HashSet<String>>,
     /// Lead sessions' running turns and their tools (see [`develop`]).
     develop: develop::Leads,
+    /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
+    tunnel: tunnel::Tunnel,
 }
 
 #[derive(Clone)]
@@ -1598,6 +1603,7 @@ async fn start_inner(
         github_sign_ins: github_sign_in::SignIns::default(),
         proxy_refusals: Mutex::new(HashSet::new()),
         develop: develop::Leads::default(),
+        tunnel: tunnel::Tunnel::new(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -2179,6 +2185,8 @@ async fn start_inner(
             "/api/develop/settings",
             get(develop::settings).post(develop::set_settings),
         )
+        // Remote access: for this computer alone, never through an allowed host.
+        .merge(tunnel::routes(&shared))
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             sessions::require_token,
@@ -2333,6 +2341,10 @@ async fn start_inner(
             "/factory-share.js",
             get(|| async { asset("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
         )
+        .route(
+            "/tunnel.js",
+            get(|| async { asset("text/javascript; charset=utf-8", TUNNEL_JS) }),
+        )
         // Outside the token check: the unguessable capability in the path is the
         // authorization, and the content runs in a CSP sandbox (see crate::preview).
         .route("/preview/{cap}", get(preview_root))
@@ -2372,6 +2384,7 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
+    tunnel::resume(&shared);
     if shared.listens_wide {
         shared.system(
             "warn",

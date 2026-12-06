@@ -189,6 +189,12 @@ answer("GET /api/workers?accounts=true", { ...workers, gh_accounts: [] });
 answer("POST /api/workers", { started: true });
 answer("DELETE /api/ui-hosts/tunnel.example", { ui_hosts: [], ui_hosts_link_only: [] });
 answer("GET /api/connect", { on: false, worker: false, mcp: "http://127.0.0.1:7420/mcp", card: "http://127.0.0.1:7420/a2a", port: 7420, fixed_port: true });
+answer("GET /api/tunnel", {
+  profile: "boss", ready: "ready", login: "ada", why: null, install: "winget install Microsoft.devtunnel",
+  sign_in: "devtunnel user login -g", docs: "https://learn.microsoft.com/azure/developer/dev-tunnels/", missing: [],
+  port: 7420, fixed_port: true, tunnel: null, hosted: false, hosting: { running: false, restarts: 0 }, check: null,
+  log: "C:/boss/devtunnel-host.log",
+});
 answer("POST /api/connect", { on: true, worker: false, token: "t0k", mcp: "http://127.0.0.1:7420/mcp", card: "http://127.0.0.1:7420/a2a", port: 7420, fixed_port: true });
 
 // ---------- the scripts ----------
@@ -244,8 +250,8 @@ run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge"
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
-for (const file of ["standin.js", "workers.js", "connect.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadWorkiq, loadStandin, loadWorkers, loadConnect })", "test");
+for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -271,7 +277,7 @@ function confirmWith(yes) {
 async function loadAll() {
   S.renderMe();
   await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
-    S.loadKeepAwake(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect()]);
+    S.loadKeepAwake(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
   S.settingsRefresh();
 }
 
@@ -318,7 +324,7 @@ async function sectionsCases() {
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
-    "github-signin": "Set", connect: "Off", "standin-retention": "30 days",
+    "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",
   };
   for (const [id, value] of Object.entries(expected)) assert.equal(nowValue(id), value, id);
   assert.match(nowValue("data-folder"), /^Profile boss · data in C:\/data · your tasks in C:\/work$/);
