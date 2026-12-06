@@ -1001,10 +1001,16 @@ For a peer reporting **restarts on its own**, a sign-in service keeps its agent 
 the process or remove the service. Only the owner on that machine can install or remove
 the service. There's no listener that lets the boss start a stopped process remotely.
 
-Without control permission, a peer card offers **Pause** only if the peer serves a
-provider, shares a folder with you, or can answer your chat questions. **Paused by you**
-means only that your agent won't send it new work; the peer isn't told. The card keeps
-**Resume** for a peer you paused this way, even if it no longer offers work.
+Without control permission, a peer card has no **Availability** menu or **Machine limits…**,
+and a line under its actions says why and how to allow them, for example: "belton-devbox2
+doesn't let this boss set its availability or its limits. To allow it, run
+`proofkin peers control boss on --profile <its profile>` on it (add `--limits` or
+`--availability` for only one)." The card fills in your boss's name. When a grant covers
+only one of them, the line names the one it doesn't cover. The card offers **Pause** only if
+the peer serves a provider, shares a folder with you, or can answer your chat questions. As
+its title says, **Pause** only stops your agent from sending it new work: the peer isn't
+told, and its own availability doesn't change. **Paused by you** means just that. The card
+keeps **Resume** for a peer you paused this way, even if it no longer offers work.
 
 ### Connect two machines
 

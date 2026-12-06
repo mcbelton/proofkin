@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEER-CONTROL-HINT-1216-1",
+      "area": "web-ui",
+      "claim": "A connected peer's card in the web UI says why Availability and Machine limits… are missing. When the peer doesn't let this boss control it, a line under its actions says so (\"belton-devbox2 doesn't let this boss set its availability or its limits\") and gives the command to run on the peer (proofkin peers control <this boss> on --profile <its profile>, with --limits or --availability for only one). A grant for only its limits, or only its availability, names the one it doesn't cover. A peer with control shows Availability and Machine limits… and no hint. The boss's own Pause says in its title that it only stops this boss from sending new work: the peer isn't told, and its own availability doesn't change (issue #1216).",
+      "tests": [
+        "ui::a_peer_card_says_why_availability_or_machine_limits_are_missing_and_what_pause_does"
+      ]
+    }
+  ]
+}

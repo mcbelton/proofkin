@@ -15442,6 +15442,27 @@ fn peer_cards_offer_local_pause_only_for_work_and_keep_resume() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A peer card without control (#1216) says, under its actions, that the peer doesn't let this
+/// boss set its availability or its limits, with the command on the peer that allows it, beside
+/// the boss's own Pause, whose title says it only stops this boss's new work; a peer with
+/// control shows Availability and Machine limits… and no hint; a grant for its limits only (or
+/// its availability only) names the one missing (tests/peer-control-hint.test.cjs, run in node
+/// on ui/index.html's peers card).
+#[test]
+fn a_peer_card_says_why_availability_or_machine_limits_are_missing_and_what_pause_does() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-control-hint.test.cjs"))
+        .output()
+        .expect("node must be installed to run the peer control hint tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 #[test]
 fn peer_cards_and_local_settings_show_the_sign_in_service() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

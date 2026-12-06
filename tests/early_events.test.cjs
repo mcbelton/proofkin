@@ -29,6 +29,8 @@ const list = () => ({
 const text = (n) => typeof n === "string" ? n : (n.attrs.text ?? "") + n.children.map(text).join("");
 const find = (n, tag) => typeof n === "string" ? [] :
   [...(n.tag === tag ? [text(n)] : []), ...n.children.flatMap((c) => find(c, tag))];
+// The upgrade commands on a card, less the control hint's (tests/peer-control-hint.test.cjs).
+const upgradeCommands = (card) => find(card, "code").filter((c) => c.includes("upgrade"));
 
 // A v0.50 peer behind this v0.51 boss: it takes upgrade requests but this boss may not ask.
 const olderPeer = {
@@ -110,7 +112,7 @@ async function earlyPeers() {
   assert.deepEqual(Array.from(state.peers, (p) => p.id), ["worker"]);
   const cards = nodes["#peer-list"].rows;
   assert.equal(cards.length, 1);
-  assert.deepEqual(find(cards[0], "code"), ["proofkin peers upgrades release-boss on"]);
+  assert.deepEqual(upgradeCommands(cards[0]), ["proofkin peers upgrades release-boss on"]);
   assert(text(cards[0]).includes("Turn on “Let release-boss upgrade this agent” and save."),
     text(cards[0]));
 
@@ -152,7 +154,7 @@ function cardsWithoutMe() {
     state.me = me;
     assert.doesNotThrow(renderPeers);
     const [card] = nodes["#peer-list"].rows;
-    assert.deepEqual(find(card, "code"), ["proofkin peers upgrades BOSS on"]);
+    assert.deepEqual(upgradeCommands(card), ["proofkin peers upgrades BOSS on"]);
     assert(text(card).includes("Turn on the setting that lets this boss upgrade the agent and save. " +
       "Or, on its machine, run proofkin peers upgrades BOSS on, with this boss's name for BOSS."),
     text(card));
