@@ -45,6 +45,7 @@ pub const BUILT_IN_CHECKS: &[&str] = &[
     "design:ops",
     "review:decks",
     "review:rehearsal",
+    "review:findings",
     "agent:blueprint",
     "agent:evals",
     "agent:report",
@@ -101,6 +102,9 @@ pub fn about(check: &str) -> &'static str {
         "design:ops" => "design/operations.md has rollout, rollback, SLOs, alerts and runbooks",
         "review:decks" => "review/ has a document for each review audience in its own form",
         "review:rehearsal" => "review/rehearsal.md has each audience's likely verdict and answers",
+        "review:findings" => {
+            "review/ai-review.md: findings with severity, place and suggestion; diagrams checked"
+        }
         "agent:blueprint" => "agent/blueprint.json is a valid agent blueprint, its skills there",
         "agent:evals" => {
             "agent/evals.json proves every requirement deterministically, with its fixtures"

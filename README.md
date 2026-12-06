@@ -3008,6 +3008,8 @@ where, and the plan is filled in and checked.
 | `implement-spec` | The accepted spec (and design) built as specified, with a test proving each acceptance criterion (`test`, `lint`, `spec:api`, `spec:trace`), verified by a reviewer squad, then signed off |
 | `implement-speckit` | A Spec Kit feature, OpenSpec change or spec document on SharePoint or OneDrive built as specified: a claim per user story, requirement and success criterion, a test per claim (`test`), verified by a reviewer squad, then signed off ([Spec Kit and OpenSpec](#spec-kit-and-openspec)) |
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
+| `review-docs` | A model's review of documents (one, several or `all`), read with the code and the spec: `review/ai-review.md`, with findings (wrong, missing, inconsistent, unclear) that say where they are and suggest a change, and the diagrams checked against the code (`review:findings`). See [Review documents with a model](#review-documents-with-a-model) |
+| `improve-docs` | The findings of a review you picked, applied after your approval to the documents, or to the code where a finding says the product should change, under the design checks, then a pull request. See [Review documents with a model](#review-documents-with-a-model) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 | `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
@@ -4238,7 +4240,9 @@ shows Mermaid's error with its source under it.
   opens it on its own.
 
 `POST /api/documents` answers the sandbox's address and the documents' paths. The documents'
-text never reaches the page itself: in the sandbox it is inert JSON data that
+text never reaches the page itself, except the findings of `review/ai-review.md` (see
+[Review documents with a model](#review-documents-with-a-model)), which the page shows as
+text to pick from: in the sandbox it is inert JSON data that
 [ui/docs-reader.js](ui/docs-reader.js) draws with [ui/markdown.js](ui/markdown.js), so
 markup stays text and links show their address as text. Mermaid, vendored in
 [vendor/mermaid/](vendor/mermaid/) (pinned, with its MIT license and how to update it in
@@ -4279,6 +4283,64 @@ It says how to write one when it meets any of these:
 
 A use case diagram doesn't count as the workflows' activity diagram. The design starter's
 `workflows.md` has one.
+
+#### Review documents with a model
+
+**Review with a model**, under the Documents view, starts the `review-docs` playbook on all
+the documents or the one you choose. Next you choose the peer and its folder (shared with
+edit access). The peer's model reads the documents with the code and `spec/SPEC.md`, using
+the `design-doc` and `code-review` skills. It writes `review/ai-review.md`:
+
+```markdown
+# Review of the documents
+
+Reviewed: spec/SPEC.md, design/architecture.md, design/workflows.md
+
+## Findings
+
+### F1: The component diagram has a Cache the code doesn't have
+- Severity: inconsistent
+- Where: design/architecture.md › Components
+- Change: document
+- Suggestion: Remove the Cache, or name the module that caches.
+
+## Diagrams
+
+- design/architecture.md: every component exists in src/, except the Cache (F1).
+```
+
+- **Severity**: `wrong`, `missing`, `inconsistent` (with the code or another document) or
+  `unclear`.
+- **Where**: the document's path, then `›` and its section.
+- **Change**: `document`, or `product` where the code should change instead.
+- **Diagrams**: a line per reviewed document with Mermaid diagrams, saying whether each
+  component and flow exists in the code. A missing or extra one is a finding too.
+
+The built-in check `review:findings` (`proofkin spec check review:findings`) proves the form:
+each finding has all four lines and a known severity, and is about a document the review
+read (unless the document is missing). It also needs every reviewed document with diagrams
+to appear under **Diagrams**. Its note counts the findings by severity. It is in the `all`
+group once `review/ai-review.md` exists. `proofkin design init` writes an example.
+
+**Findings beside their documents.** When the folder has a review, the Documents view shows
+each document's findings beside it: severity, place, suggestion and **Go to the section**.
+The tree counts them, and `review/ai-review.md` lists them all with **Open** buttons.
+
+**Improve.** Under the view, the findings are checkboxes (**Pick all** picks every one).
+**Improve…** fills in the `improve-docs` playbook in Plan mode with the picked findings and the
+checks of the documents they name (`design:*`, or `spec:*` for the spec), so you can check
+the plan before you start it:
+
+1. `ok`: your approval of the findings it names. Nothing changes before it; if you reject,
+   no later step runs.
+2. `improve`: the peer applies them, to the documents, or to the code (with a test) where a
+   finding says the product should change, under those checks.
+3. `ship`: a pull request.
+
+Run it on a folder shared with `--worktrees`, so the change lands on a branch.
+
+The controls work from the keyboard. A finding's text is set with `textContent`. Improve with
+nothing picked says so under the list and moves focus to the first finding.
 
 #### Rehearse the reviews first
 
@@ -7163,6 +7225,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
+- [src/docs_review.rs](src/docs_review.rs), [playbooks/review-docs.plan](playbooks/review-docs.plan) and [playbooks/improve-docs.plan](playbooks/improve-docs.plan): [reviewing documents with a model](#review-documents-with-a-model), the `review:findings` check and improving from picked findings
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)
 - [src/docs.rs](src/docs.rs), [ui/docs.js](ui/docs.js), [ui/docs-reader.js](ui/docs-reader.js) and [ui/docs-reader.css](ui/docs-reader.css): [the Documents view](#the-documents-view): a run's, a shared folder's or a linked repository's Markdown documents and Mermaid diagrams, drawn in the sandbox

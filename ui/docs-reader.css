@@ -98,11 +98,31 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
 }
 .reader-main:focus { outline: none; }
 .reader-main:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.reader-toc {
+.reader-right {
   grid-area: toc; overflow: auto; overscroll-behavior: contain; padding: 12px;
   border-left: 1px solid var(--border); background: var(--surface);
 }
 .side-head { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+
+/* A model's review: its findings beside their document. The severity is a word, its color
+   a hint only; each pair of colors meets WCAG AA in both themes. */
+.reader-findings { margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.reader-findings > p { margin: 0 0 6px; }
+.findings-list { list-style: none; margin: 0; padding: 0; }
+.finding { margin: 0 0 10px; padding: 6px 8px; border-left: 3px solid var(--border); border-radius: 4px; background: var(--surface-2); }
+.finding p { margin: 0 0 4px; overflow-wrap: anywhere; }
+.finding .btn { margin: 2px 4px 0 0; }
+.finding-head { font-size: 13px; }
+.finding-suggestion { font-size: 13px; }
+.finding-severity {
+  display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  background: var(--surface-3); color: var(--text);
+}
+.finding[data-severity="wrong"] { border-left-color: var(--danger); }
+.finding[data-severity="wrong"] .finding-severity { background: var(--danger-soft); color: var(--danger); }
+.finding:is([data-severity="missing"], [data-severity="inconsistent"]) { border-left-color: var(--warn); }
+.finding:is([data-severity="missing"], [data-severity="inconsistent"]) .finding-severity { background: var(--warn-soft); color: var(--warn); }
+.doc-link-findings { font-size: 11.5px; color: var(--warn); font-weight: 400; }
 
 /* Search */
 .search { margin-bottom: 12px; }
@@ -205,12 +225,12 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
     grid-template-rows: auto minmax(0, 1fr) minmax(0, 35%);
     grid-template-areas: "head head" "side main" "toc main";
   }
-  .reader-toc { border-left: 0; border-right: 1px solid var(--border); border-top: 1px solid var(--border); }
+  .reader-right { border-left: 0; border-right: 1px solid var(--border); border-top: 1px solid var(--border); }
 }
 @media (max-width: 640px) {
   #docs-root { display: block; height: auto; }
-  .reader-side, .reader-main, .reader-toc { overflow: visible; border: 0; }
-  .reader-side, .reader-toc { border-bottom: 1px solid var(--border); }
+  .reader-side, .reader-main, .reader-right { overflow: visible; border: 0; }
+  .reader-side, .reader-right { border-bottom: 1px solid var(--border); }
   .reader-main { padding: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {

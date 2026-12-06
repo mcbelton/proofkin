@@ -12,6 +12,10 @@
 const docsView = (() => {
   let opener = null;
   let url = "";
+  /// What the view shows: its documents' paths and the review's findings (as text).
+  let shown = null;
+  /// The folder to suggest to the playbook: the shared folder's or the repository's name.
+  let folderHint = null;
 
   const dialog = () => $("#docs-dialog");
 
@@ -71,6 +75,102 @@ const docsView = (() => {
     frame.removeAttribute("src");
     $("#docs-tab").hidden = true;
     $("#docs-status").textContent = "";
+    shown = null;
+    $("#docs-review").hidden = true;
+    $("#docs-findings").hidden = true;
+    $("#docs-findings-list").replaceChildren();
+    $("#docs-review-error").textContent = "";
+  }
+
+  // ---------- a model's review (#1041) ----------
+
+  const severityClass = { wrong: "danger", missing: "warn", inconsistent: "warn" };
+
+  /// Under the documents: what to review with a model, and the review's findings to pick.
+  function showReview(res, kind, value) {
+    shown = {
+      documents: res.documents ?? [],
+      findings: Array.isArray(res.findings) ? res.findings : [],
+      review: Boolean(res.review),
+    };
+    folderHint = kind === "share" || kind === "repo" ? value : null;
+    const reviewPath = "review/ai-review.md";
+    options($("#docs-review-docs"), [["all", "All the documents"],
+      ...shown.documents.filter((p) => p !== reviewPath).map((p) => [p, p])], "all");
+    $("#docs-review").hidden = false;
+    $("#docs-review-error").textContent = "";
+    $("#docs-findings").hidden = !shown.review;
+    const list = $("#docs-findings-list");
+    const any = shown.findings.length > 0;
+    $("#docs-improve").hidden = !any;
+    $("#docs-findings-all").hidden = !any;
+    if (!any) {
+      list.replaceChildren(el("li", { class: "muted small", text: `${reviewPath} has no findings: nothing to improve.` }));
+      return;
+    }
+    list.replaceChildren(...shown.findings.map((f, i) => {
+      const id = `docs-finding-${i}`;
+      const severity = typeof f.severity === "string" ? f.severity : "unrated";
+      const where = f.place ? `${f.document} › ${f.place}` : f.document;
+      const product = f.product ? " · the product should change" : "";
+      return el("li", { class: "docs-finding" },
+        el("input", { type: "checkbox", id, value: String(i), "aria-describedby": `${id}-more` }),
+        el("label", { for: id },
+          el("span", { class: `badge ${severityClass[severity] ?? "neutral"}`, text: severity }), " ",
+          el("strong", { text: `${f.id}: ` }), String(f.title ?? "")),
+        el("p", { class: "muted small", id: `${id}-more`,
+          text: `${where}${product} · Suggestion: ${f.suggestion ?? ""}` }));
+    }));
+  }
+
+  function pickedFindings() {
+    return [...document.querySelectorAll("#docs-findings-list input[type=checkbox]")]
+      .filter((c) => c.checked)
+      .map((c) => shown?.findings[Number(c.value)])
+      .filter(Boolean);
+  }
+
+  /// The improve-docs playbook's values for `picked`: the findings in a line each joined by
+  /// "; ", and the built-in checks of the documents they change (else the playbook's own).
+  function improveValues(picked) {
+    const values = { findings: picked.map((f) => f.named).join("; ") };
+    const checks = [...new Set(picked.flatMap((f) => (Array.isArray(f.checks) ? f.checks : [])))].sort();
+    if (checks.length) values.checks = checks.join(",");
+    return values;
+  }
+
+  /// Opens playbook `name`'s fill step with `values`, in place of this view.
+  function startPlaybook(name, values) {
+    const error = $("#docs-review-error");
+    const preset = { ...(folderHint ? { folder: folderHint } : {}), ...values };
+    error.textContent = "";
+    // The playbook's dialog takes the focus: closing this one mustn't hand it back.
+    const problem = openPlaybookFill(name, preset, {
+      before: () => {
+        opener = null;
+        dialog().close();
+      },
+    });
+    if (problem) error.textContent = problem;
+  }
+
+  function reviewWithModel() {
+    startPlaybook("review-docs", { docs: $("#docs-review-docs").value || "all" });
+  }
+
+  function improve() {
+    const picked = pickedFindings();
+    if (!picked.length) {
+      $("#docs-review-error").textContent = "Pick the findings to apply first.";
+      document.querySelector("#docs-findings-list input[type=checkbox]")?.focus();
+      return;
+    }
+    startPlaybook("improve-docs", improveValues(picked));
+  }
+
+  function pickAll() {
+    for (const c of document.querySelectorAll("#docs-findings-list input[type=checkbox]")) c.checked = true;
+    $("#docs-review-error").textContent = "";
   }
 
   /// Opens the view; with a run, a share or a repo in `preset`, shows its documents at once.
@@ -116,6 +216,8 @@ const docsView = (() => {
       $("#docs-tab").hidden = false;
       $("#docs-status").textContent =
         `${res.documents.length} document${res.documents.length === 1 ? "" : "s"} of ${res.source}`;
+      const kind = Object.keys(body).find((k) => k !== "branch" && k !== "pull");
+      showReview(res, kind, body[kind]);
       frame.focus();
     } catch (err) {
       error.textContent = err.message;
@@ -150,6 +252,12 @@ const docsView = (() => {
     $("#docs-cancel").addEventListener("click", () => dialog().close());
     $("#docs-close").addEventListener("click", () => dialog().close());
     $("#docs-tab").addEventListener("click", openTab);
+    $("#docs-review-start").addEventListener("click", reviewWithModel);
+    $("#docs-improve").addEventListener("click", improve);
+    $("#docs-findings-all").addEventListener("click", pickAll);
+    $("#docs-findings-list").addEventListener("change", () => {
+      $("#docs-review-error").textContent = "";
+    });
     dialog().addEventListener("close", () => {
       clearFrame();
       if (opener?.isConnected) opener.focus();
@@ -159,5 +267,5 @@ const docsView = (() => {
       .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
-  return { open, init, parseAt };
+  return { open, init, parseAt, improveValues };
 })();

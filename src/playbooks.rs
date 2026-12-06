@@ -25,7 +25,12 @@
 //! - `develop-sdlc`: the flow Proofkin is developed with: a change's issue, model steps on
 //!   chosen agents under the quick checks, the last one under all of CI's checks, the
 //!   owner's acceptance, the pull request (review, conflict and CI rounds), then a release
-//!   once a batch is in.
+//!   once a batch is in;
+//! - `review-docs`: a folder's documents reviewed by a model with the code and the spec:
+//!   `review/ai-review.md`, its findings and the diagrams checked against the code, proven
+//!   by the built-in `review:findings` check (see [`crate::docs_review`]);
+//! - `improve-docs`: the findings picked in the Documents view applied after an approval,
+//!   to the documents or the code, under the design checks, then a pull request.
 //!
 //! A profile also keeps playbooks of its own ([`Saved`], saved from the web UI's graph view):
 //! plans with `{{var}}` placeholders and a description, offered with the built-in ones.
@@ -102,6 +107,16 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         "The flow Proofkin is developed with: an issue built on chosen agents under the quick checks, finished under all of CI's checks, accepted, its pull request through review, conflict and CI rounds, then a release once a batch is in",
         include_str!("../playbooks/develop-sdlc.plan"),
     ),
+    (
+        crate::docs_review::REVIEW_PLAYBOOK,
+        "Review documents with a model: findings (wrong, missing, inconsistent, unclear) with where they are and a suggested change, and the diagrams checked against the code",
+        include_str!("../playbooks/review-docs.plan"),
+    ),
+    (
+        crate::docs_review::IMPROVE_PLAYBOOK,
+        "Improve documents from their review: the findings you picked applied after your approval, to the documents or the code, under the design checks, then a pull request",
+        include_str!("../playbooks/improve-docs.plan"),
+    ),
 ];
 
 /// Names and descriptions of the playbooks.
@@ -147,6 +162,10 @@ fn default(playbook: &str, var: &str) -> Option<&'static str> {
         "list" => RELEASE_LIST,
         "quick" if playbook == "develop-sdlc" => "fmt,clippy",
         "ci" if playbook == "develop-sdlc" => "fmt,clippy,test,claims",
+        "docs" => "all",
+        "checks" if playbook == crate::docs_review::IMPROVE_PLAYBOOK => {
+            "design:arch,design:data,design:threats,design:tests,design:ops"
+        }
         _ => return None,
     })
 }
@@ -202,6 +221,7 @@ pub fn outline_of(name: &str, text: &str, given: &BTreeMap<String, String>) -> R
             "project" => "your project".to_owned(),
             "subject" => "the subject you describe".to_owned(),
             "audience" => "the audience you name".to_owned(),
+            "findings" => "the findings you pick".to_owned(),
             _ if default.is_some() => continue,
             _ => var.clone(),
         };
@@ -492,7 +512,7 @@ fn values_in(
         }
         if !matches!(
             var.as_str(),
-            "audience" | "change" | "project" | "spec" | "subject"
+            "audience" | "change" | "findings" | "project" | "spec" | "subject"
         ) && value.contains(char::is_whitespace)
         {
             bail!("{var} must be a single word, got {value:?}");
@@ -798,6 +818,10 @@ mod tests {
             ("subject", "Q4 priorities and risks"),
             ("audience", "the leadership team"),
             ("issue", "#7"),
+            (
+                "findings",
+                "F1 (wrong, design/architecture.md › Components): No cache. Suggestion: Drop it.",
+            ),
         ]);
         for (name, _) in list() {
             let text = render(name, &all).unwrap_or_else(|e| panic!("{name}: {e:#}"));
@@ -1370,6 +1394,71 @@ mod tests {
             ),
             "{:?}",
             outline.steps
+        );
+    }
+
+    /// The documents' review (#1041): review-docs has a model write review/ai-review.md with
+    /// the design-doc and code-review skills, under the built-in review:findings check; the
+    /// improve-docs plan made from the picked findings names them, asks the owner first, and
+    /// only then changes anything under the documents' checks and opens the pull request.
+    #[test]
+    fn the_docs_review_playbooks_review_under_the_findings_check_and_improve_after_approval() {
+        let review = render(
+            crate::docs_review::REVIEW_PLAYBOOK,
+            &vars(&[("peer", "alice")]),
+        )
+        .unwrap();
+        let plan = Plan::parse(&review).unwrap();
+        let [step] = &plan.steps[..] else {
+            panic!("{review}")
+        };
+        assert_eq!(step.checks, [crate::docs_review::CHECK]);
+        assert_eq!(step.skills, ["design-doc", "code-review"]);
+        assert!(
+            step.prompt
+                .contains("these documents with the code and the spec: all")
+        );
+        assert!(step.prompt.contains(crate::docs_review::REVIEW));
+
+        let findings =
+            crate::docs_review::parse(include_str!("../design-starter/review/ai-review.md"))
+                .findings;
+        let mut picked = crate::docs_review::improve_vars(&findings, &["F1", "F3"]).unwrap();
+        picked.insert("peer".into(), "alice".into());
+        let text = render(crate::docs_review::IMPROVE_PLAYBOOK, &picked).unwrap();
+        let plan = Plan::parse(&text).unwrap();
+        let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["ok", "improve", "ship"]);
+        let (ok, improve, ship) = (&plan.steps[0], &plan.steps[1], &plan.steps[2]);
+        assert!(ok.approve && ok.after.is_empty());
+        assert_eq!(improve.after, ["ok"]);
+        assert_eq!(improve.checks, ["design:arch", "spec:spec"]);
+        assert!(ship.pr && ship.after == ["improve"]);
+        for step in [ok, improve] {
+            assert!(
+                step.prompt.contains(&findings[0].named()),
+                "{}",
+                step.prompt
+            );
+            assert!(
+                step.prompt.contains(&findings[2].named()),
+                "{}",
+                step.prompt
+            );
+            assert!(!step.prompt.contains("F2 ("), "{}", step.prompt);
+        }
+        // Without picked checks, every design check.
+        let defaults = render(
+            crate::docs_review::IMPROVE_PLAYBOOK,
+            &vars(&[
+                ("peer", "alice"),
+                ("findings", "F1 (unclear, README.md): x"),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            defaults
+                .contains("verify=design:arch,design:data,design:threats,design:tests,design:ops")
         );
     }
 

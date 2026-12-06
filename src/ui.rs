@@ -2705,7 +2705,8 @@ struct DocumentsBody {
 
 /// Opens the Documents view of a run's result, a shared folder or a linked repository
 /// (see [`crate::docs`]): returns its sandbox's address, what it shows and the documents'
-/// paths. Their text goes only to the sandbox.
+/// paths, with the findings of a model's review among them. The documents' text goes only
+/// to the sandbox.
 async fn open_documents(
     State(s): State<AppState>,
     Json(body): Json<DocumentsBody>,
@@ -2783,11 +2784,18 @@ async fn open_documents(
         .previews
         .add_with_policy(site, crate::docs::DOCS_CSP)
         .ok_or_else(|| internal("the documents' page is missing"))?;
+    // A model's review (#1041): its findings, as text, for the owner to pick from.
+    let findings: Vec<Value> = crate::docs_review::findings_in(&docs)
+        .iter()
+        .map(crate::docs_review::Finding::json)
+        .collect();
     Ok(Json(json!({
         "url": format!("/preview/{cap}/"),
         "title": title,
         "source": source,
         "documents": paths,
+        "review": docs.contains_key(crate::docs_review::REVIEW),
+        "findings": findings,
     })))
 }
 
