@@ -2257,6 +2257,7 @@ mod tests {
                 allowed: vec!["claude-sonnet-5.5".into(), "claude-opus-5.5".into()],
                 effort: Some("max".into()),
                 efforts: vec!["high".into(), "max".into()],
+                ..Default::default()
             },
         );
         let offers = crate::models::Offers::from([(

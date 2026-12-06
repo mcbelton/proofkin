@@ -75,10 +75,11 @@ const planSuggest = (() => {
     "ci", "draft", "merge", "move-after",
   ];
   // The header lines in the order they are offered; claim: and wait: may be given more than
-  // once, the others once, and kind:, about:, model: and effort: only before the claims and steps.
-  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks", "wait"];
+  // once, the others once, and kind:, about:, model:, effort: and context: only before the
+  // claims and steps.
+  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "context", "tracker", "retro", "resume", "delegate", "checks", "wait"];
   const REPEATED_HEADERS = new Set(["claim", "wait"]);
-  const EARLY_HEADERS = new Set(["kind", "about", "model", "effort"]);
+  const EARLY_HEADERS = new Set(["kind", "about", "model", "effort", "context"]);
 
   /// Who can run a plan's step, as choices for the suggestions after @ and #, from what the
   /// page knows (`known`): each peer (connected ones first, from `peers`, then the others on your

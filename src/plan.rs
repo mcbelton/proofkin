@@ -28,8 +28,10 @@
 //! others are given once. `approve @person` (or `@me`) asks a
 //! team member to sign off instead of running a model. See [`crate::runs`] for the
 //! verdicts.
-//! `model:` and `effort:` set defaults for the steps a model runs. Each step's
-//! `model=` or `effort=` wins, and `model:` needs all model steps to use one provider.
+//! `model:`, `effort:` and `context:` set defaults for the steps a model runs. Each step's
+//! `model=`, `effort=` or `context=max|default` wins, and `model:` needs all model steps to
+//! use one provider. Among a step's `context=` items, `max` and `default` name its context
+//! window (see [`crate::models::CONTEXTS`]); every other item names a knowledge topic.
 //!
 //! With a tracker linked (see [`crate::tracker`]), each run is tracked as a GitHub
 //! issue and each step as a sub-issue: `track: #12` works on issue 12, `track: <title>`
@@ -315,6 +317,11 @@ pub struct Step {
     /// [`crate::models::EFFORTS`]). None: the peer's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The context window its task runs on (`context=max` or `context=default`, see
+    /// [`crate::models::CONTEXTS`]): among `context=`'s items these two name it, every
+    /// other item a knowledge topic. None: the peer's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
     /// A pull request step (`pr @peer:folder` or `pr #squad:folder`): the agent that
     /// committed the branch opens its pull request and follows it until it is merged.
     /// See [`crate::pulls`].
@@ -818,6 +825,9 @@ pub struct Plan {
     /// The reasoning effort for model steps that don't set `effort=`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The context window for model steps that don't name one in `context=` (`context:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
     /// What kind of work it is (`kind:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
@@ -851,6 +861,7 @@ impl Plan {
         let mut delegate_off = false;
         let mut model = None;
         let mut effort = None;
+        let mut context_window = None;
         let mut kind = None;
         let mut about = None;
         let mut checks = None;
@@ -923,6 +934,14 @@ impl Plan {
                     crate::models::check_effort(level)
                         .map(|()| effort = Some(level.to_ascii_lowercase()))
                 }
+            } else if let Some(rest) = line.strip_prefix("context:") {
+                if context_window.is_some() {
+                    Err(anyhow!("context: is given twice; a plan has one"))
+                } else {
+                    let window = rest.trim();
+                    crate::models::check_context(window)
+                        .map(|()| context_window = Some(window.to_ascii_lowercase()))
+                }
             } else if let Some(rest) = line.strip_prefix("kind:") {
                 if kind.is_some() {
                     Err(anyhow!("kind: is given twice; a plan has one"))
@@ -977,6 +996,7 @@ impl Plan {
             resume_off,
             model,
             effort,
+            context_window,
             kind,
             about,
             checks,
@@ -992,6 +1012,9 @@ impl Plan {
             }
             if step.effort.is_none() {
                 step.effort.clone_from(&self.effort);
+            }
+            if step.context_window.is_none() {
+                step.context_window.clone_from(&self.context_window);
             }
         }
     }
@@ -1725,11 +1748,11 @@ decision or an event). The issues a tracked run makes get its type and label.
 steps. Lines indented under it continue it, kept as written; at most 6,000 characters in \
 all. Its first line is its summary: the title of the run's new issue unless `track:` names \
 one. The run's issue holds the whole description.
-- `model: name` and `effort: minimal|low|medium|high|xhigh|max`: before the claims and steps, \
-at most one of each. They set defaults for the steps a model runs, not `approve`, `pr`, \
-`team` or `@workiq` steps. A step's own `model=` or `effort=` wins. `model:` needs all model \
-steps to use the same provider; otherwise give each step its own `model=`. Model names use \
-letters, digits and -._:/@+.
+- `model: name`, `effort: minimal|low|medium|high|xhigh|max` and `context: max|default`: before \
+the claims and steps, at most one of each. They set defaults for the steps a model runs, not \
+`approve`, `pr`, `team` or `@workiq` steps. A step's own `model=`, `effort=` or \
+`context=max|default` wins. `model:` needs all model steps to use the same provider; otherwise \
+give each step its own `model=`. Model names use letters, digits and -._:/@+.
 - `claim: ID what must be true`: a claim the plan proves (ID: letters, digits, '-', '_' or \
 '.'). Only passing checks (`verify=` on a step with `claims=ID`) or a sign-off (`approve` \
 with `claims=ID`) prove it.
@@ -1793,11 +1816,17 @@ not with `apply=`, and it needs a folder.
 - `model=name` and `effort=minimal|low|medium|high|xhigh|max`: the model and reasoning \
 effort its task runs at (the peer must allow them). Without these, use the plan's \
 defaults if set, then the named agent's model if set, then the peer's defaults.
+- `context=max` or `context=default`: the context window its task runs on: `max` the largest \
+its model offers on its provider, `default` the provider's normal one. Windows vary by model \
+and provider. Without it, the plan's `context:` if set, then the peer's default (`max` unless \
+its owner says otherwise); a window the peer's owner refuses runs on the largest allowed.
 - `skill=a,b` (or `skills=a,b`): skills its model follows.
 - `agent=name` (or `agent=name@version`, a factory agent's release): it acts as that agent: \
 the agent's instructions first, its skills and MCP servers added.
 - `mcp=a,b`: MCP servers of the folder its model may use.
-- `context=topic,topic` (or `context=all`): knowledge topics put in its prompt.
+- `context=topic,topic` (or `context=all`): knowledge topics put in its prompt. Among \
+`context=`'s items, `max` and `default` name the context window and every other item a topic \
+(`context=max,arch` is both); a topic named max or default is put in only by `context=all`.
 - `save=topic`: its verified result is saved as that knowledge topic.
 - `workiq=all` (or `workiq=email,meetings,files,teams,people,connectors`): its own words \
 are searched in Microsoft 365 with Work IQ first, and what is found goes in front of its \
@@ -1814,7 +1843,7 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
-`save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
+`save=`, `workiq=`, `agent=`, `model=`, `effort=` or `context=max|default`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
@@ -1838,8 +1867,8 @@ merges it only once you release the hold. \
 Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
-may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=` or \
-`effort=`.
+may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=`, \
+`effort=` or `context=max|default`.
 - `id [after x] @workiq [agent=id] [save=topic] question`: asks Microsoft 365 through Work \
 IQ (it must be signed in), with the results of the steps it runs after; `agent=` names a \
 Work IQ agent. Its answer is context for the steps after it, never proof: it has no folder, \
@@ -2120,7 +2149,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut context, mut save, mut skills, mut mcp) = (Vec::new(), None, Vec::new(), Vec::new());
     let mut agent = None;
     let mut workiq = Vec::new();
-    let (mut model, mut effort) = (None, None);
+    let (mut model, mut effort, mut context_window) = (None, None, None::<String>);
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
     let mut approvers = None;
@@ -2226,7 +2255,23 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "claims" | "claim" => add(&mut claims, value),
                     "apply" => apply = Some(value.to_owned()).filter(|v| !v.is_empty()),
-                    "context" => add(&mut context, value),
+                    // `max` and `default` name the step's context window; the rest are topics.
+                    "context" => {
+                        for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                            if !crate::models::is_context(item) {
+                                add(&mut context, item);
+                                continue;
+                            }
+                            let window = item.to_ascii_lowercase();
+                            if context_window.as_ref().is_some_and(|have| *have != window) {
+                                bail!(
+                                    "context= names one context window ({}) per step",
+                                    crate::models::CONTEXTS.join(" or ")
+                                );
+                            }
+                            context_window = Some(window);
+                        }
+                    }
                     "skill" | "skills" => add(&mut skills, value),
                     "workiq" => add_workiq(&mut workiq, value)?,
                     "mcp" => {
@@ -2389,7 +2434,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             ("attempts=", attempts.is_some()),
             ("claims=", !claims.is_empty()),
             ("apply=", apply.is_some()),
-            ("context=", !context.is_empty()),
+            ("context=", !context.is_empty() || context_window.is_some()),
             ("save=", save.is_some()),
             ("skill=", !skills.is_empty()),
             ("mcp=", !mcp.is_empty()),
@@ -2455,10 +2500,20 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if levels.is_some() && !team {
         bail!("levels= is for team steps (name team @lead ...)");
     }
-    if (model.is_some() || effort.is_some()) && (approve || team || target == Target::Workiq) {
+    let model_option = if model.is_some() {
+        Some("model=".to_owned())
+    } else if effort.is_some() {
+        Some("effort=".to_owned())
+    } else {
+        context_window
+            .as_ref()
+            .map(|window| format!("context={window}"))
+    };
+    if let Some(option) = model_option
+        && (approve || team || target == Target::Workiq)
+    {
         bail!(
-            "{}= is for steps a model runs; step '{id}' {}",
-            if model.is_some() { "model" } else { "effort" },
+            "{option} is for steps a model runs; step '{id}' {}",
             if approve {
                 "is a person's sign-off"
             } else if team {
@@ -2494,6 +2549,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         workiq,
         model,
         effort,
+        context_window,
         pr,
         availability,
         reviewers,
@@ -3301,6 +3357,18 @@ pub fn preflight(
             None,
             false,
             "effort: has no model step without its own effort=".into(),
+        );
+    }
+    if plan.context_window.is_some()
+        && !plan
+            .steps
+            .iter()
+            .any(|s| s.runs_model() && s.context_window.is_none())
+    {
+        report(
+            None,
+            false,
+            "context: has no model step without its own context=max or context=default".into(),
         );
     }
     for own in &marked.steps {
@@ -5404,6 +5472,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         resume_off: false,
         model: None,
         effort: None,
+        context_window: None,
         kind: None,
         about: None,
         checks: None,
@@ -7734,7 +7803,8 @@ pub(crate) async fn run_plan_reporting(
         .any(|s| {
             s.runs_model()
                 && ((plan.model.is_some() && s.model.is_none())
-                    || (plan.effort.is_some() && s.effort.is_none()))
+                    || (plan.effort.is_some() && s.effort.is_none())
+                    || (plan.context_window.is_some() && s.context_window.is_none()))
         })
         .then(|| {
             let mut resolved = plan.clone();
@@ -8512,6 +8582,7 @@ pub(crate) async fn run_plan_reporting(
                     task.mcp = step.mcp.clone();
                     task.model = step.model.clone();
                     task.effort = step.effort.clone();
+                    task.context_window = step.context_window.clone();
                     task.title = Some(crate::llm::title_of(step.own_text()));
                     // A step working on an issue commits with the issue's title.
                     task.subject = ctx
@@ -10438,6 +10509,81 @@ send after ok @workiq apply=work",
         let error = Plan::parse(&format!("model: a\n{mixed}")).unwrap_err();
         assert!(error.to_string().contains("give each step its own model="));
         assert!(Plan::parse(&format!("effort: low\n{mixed}")).is_ok());
+    }
+
+    #[test]
+    fn steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path());
+        let skills = Skills::new(dir.path().join("skills"));
+        kb.write("arch", "Three services.", "").unwrap();
+        kb.write("max", "A topic named like a window.", "").unwrap();
+        let plan = Plan::parse(
+            "context: DEFAULT
+a @x context=max Build it
+b @x context=arch,Max,arch Design it
+c @x context=all Read it
+d @x effort=low Check it
+ok approve @me Approve it",
+        )
+        .unwrap();
+        assert_eq!(plan.context_window.as_deref(), Some("default"));
+        assert_eq!(plan.steps[1].context, ["arch"]);
+        let ready = plan.prepare(&kb, &skills).unwrap();
+        let windows: Vec<&str> = ready
+            .steps
+            .iter()
+            .map(|s| s.context_window.as_deref().unwrap_or("none"))
+            .collect();
+        assert_eq!(windows, ["max", "max", "default", "default", "none"]);
+        // `max` and `default` name the window, never a topic: a topic named so is put in
+        // only by context=all.
+        assert!(ready.steps[1].prompt.contains("### Knowledge: arch"));
+        assert!(!ready.steps[1].prompt.contains("### Knowledge: max"));
+        assert!(ready.steps[2].prompt.contains("### Knowledge: max"));
+        let fails = |text: &str, expected: &str| {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        };
+        fails(
+            "a @x context=max,default Do it",
+            "context= names one context window (max or default) per step",
+        );
+        fails(
+            "a @x context=max context=DEFAULT Do it",
+            "one context window",
+        );
+        fails(
+            "ok approve @me context=max Fine",
+            "context=max is for steps a model runs",
+        );
+        fails("t team @lead:app context=default Do", "is a team step");
+        fails("w @workiq context=max Ask", "is answered by Work IQ");
+        fails(
+            "a @x:app Do it\ns after a pr @x:app context=max",
+            "can't have context=",
+        );
+        fails(
+            "context: max\ncontext: max\na @x Do it",
+            "line 2: context: is given twice",
+        );
+        fails("context: huge\na @x Do it", "isn't a context window");
+        // A plan's context: that no model step takes is flagged when the plan is checked.
+        let unused = Plan::parse("context: max\na @x context=default Do it").unwrap();
+        let problems = preflight(
+            &unused,
+            &[],
+            &SquadStore::default(),
+            &kb,
+            &skills,
+            &Recipients::default(),
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| !p.error && p.message.starts_with("context: has no model step")),
+            "{problems:?}"
+        );
     }
 
     #[test]
@@ -15192,6 +15338,8 @@ p after a pr @bob:app {option}"
             format!("`workiq={}`", sources.join(",")),
             format!("effort={}`", crate::models::EFFORTS.join("|")),
             format!("`effort: {}`", crate::models::EFFORTS.join("|")),
+            format!("`context: {}`", crate::models::CONTEXTS.join("|")),
+            "`context=max` or `context=default`".to_owned(),
             format!("`attempts=N` (1 to {})", crate::evidence::MAX_ATTEMPTS),
             format!("`levels=N` (1 to {})", crate::team::MAX_LEVELS),
             format!("(0 to {MAX_CHANGE_ROUNDS}, default {DEFAULT_CHANGE_ROUNDS})"),

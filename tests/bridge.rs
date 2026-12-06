@@ -72,6 +72,8 @@ async fn sends_task_fields_and_returns_text() {
             output_tokens: Some(80),
             premium_requests: None,
             cost_usd: Some(0.0123),
+            context_window: None,
+            context_tier: None,
         })
     );
     let bad = bridge
@@ -83,6 +85,42 @@ async fn sends_task_fields_and_returns_text() {
         .await
         .unwrap();
     assert_eq!((bad.output.as_str(), bad.usage), ("used", None));
+}
+
+#[tokio::test]
+async fn bridge_tasks_ask_for_their_context_window_and_say_the_one_they_ran_on() {
+    let bridge = fake_bridge();
+    let mut task = LlmTask::new(Provider::Claude, "context");
+    task.model = Some("claude-opus-5.5".into());
+    let out = bridge
+        .run(&task, Path::new("."), Access::ReadOnly)
+        .await
+        .unwrap();
+    assert_eq!(out.output, "none", "no window asked for: none sent");
+    task.context_window = Some("max".into());
+    let out = bridge
+        .run(&task, Path::new("."), Access::ReadOnly)
+        .await
+        .unwrap();
+    assert_eq!(out.output, "max");
+    assert_eq!(
+        out.shown_model().as_deref(),
+        Some("claude-opus-5.5 (1M context)")
+    );
+    assert_eq!(
+        out.usage.and_then(|u| u.context_window),
+        Some(1_000_000),
+        "the usage records the window"
+    );
+    // A window the bridge says that isn't one is dropped, and never fails the task.
+    let mut bad = LlmTask::new(Provider::Codex, "bad context");
+    bad.model = Some("gpt-9".into());
+    let out = bridge
+        .run(&bad, Path::new("."), Access::ReadOnly)
+        .await
+        .unwrap();
+    assert_eq!((out.output.as_str(), out.context.as_ref()), ("ran", None));
+    assert_eq!(out.shown_model().as_deref(), Some("gpt-9"));
 }
 
 #[tokio::test]
@@ -164,6 +202,21 @@ fn codex_questions_ignore_user_config_without_changing_tasks() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = std::process::Command::new("node")
         .arg(root.join("tests/fixtures/bridge_codex.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn claude_and_codex_ask_for_a_larger_context_window_only_where_their_sdk_offers_one() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_context.mjs"))
         .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
         .output()
         .expect("node must be installed to run bridge tests");

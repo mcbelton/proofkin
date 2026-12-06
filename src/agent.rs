@@ -6042,12 +6042,15 @@ impl Inner {
             bail!("Codex tasks can't use MCP servers; ask for copilot or claude");
         }
         // The model it asks for must be one this agent's owner allows, and its effort a
-        // reasoning effort it allows (team and PR steps cannot select a model).
+        // reasoning effort it allows (team and PR steps cannot select a model). A context
+        // window it doesn't allow isn't refused (the task runs on the largest allowed), but
+        // one that isn't a context window is.
         if task.runs_model() {
             let choice = crate::models::choice(&self.models.lock().unwrap(), task.provider);
             if let Err(error) = choice
                 .pick(task.model.as_deref())
                 .and_then(|_| choice.pick_effort(task.effort.as_deref()))
+                .and_then(|_| choice.pick_context(task.context_window.as_deref()))
             {
                 let why = format!("{} refused the task: {error:#}", self.name);
                 if task.question_only {
@@ -10423,6 +10426,10 @@ Your task:
         prompt.exact_effort |= task.question_only && task.effort.is_some();
         prompt.model = choice.pick(task.model.as_deref())?;
         prompt.effort = choice.pick_effort(task.effort.as_deref())?;
+        // The context window too: one this agent's owner doesn't allow runs on the largest
+        // allowed, and the result says so. What it is for the model is the provider's.
+        let (window, mut refused_window) = choice.pick_context(task.context_window.as_deref())?;
+        prompt.context_window = Some(window);
         use crate::retro::{AttemptEnd, Observation};
 
         let routes: &[Route] = pinned.as_ref().map_or(&[], |p| &p.routes);
@@ -10446,9 +10453,10 @@ Your task:
         // The last attempt ended because the model's run stopped, not because checks failed.
         let mut stopped_before = false;
         let mut stopped = None;
-        // The model that did the work, and its effort: the latest attempt's, as its
-        // provider says. What the attempts used, added up.
+        // The model that did the work, its effort and its context window: the latest
+        // attempt's, as its provider says. What the attempts used, added up.
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
+        let mut window_used = None;
         let mut updates = Vec::new();
         let mut resolving_update = false;
         let mut fallback_progress = None;
@@ -10549,6 +10557,14 @@ Your task:
                     prompt.provider = next.provider;
                     prompt.model.clone_from(&next.model);
                     prompt.effort.clone_from(&next.effort);
+                    // The window it asked for, as the next route's provider allows: the
+                    // backend resolves it for the next model.
+                    let next_choice =
+                        crate::models::choice(&self.models.lock().unwrap(), next.provider);
+                    let (window, refused) =
+                        next_choice.pick_context(task.context_window.as_deref())?;
+                    prompt.context_window = Some(window);
+                    refused_window = refused;
                     tried.push(next.clone());
                     prompt.prompt = self
                         .resume_after_stop(
@@ -10615,9 +10631,11 @@ Your task:
                 // A new route's answer must not inherit another model's details.
                 model = None;
                 effort = None;
+                window_used = None;
             }
             model = ran.model.or(model);
             effort = ran.effort.or(effort);
+            window_used = ran.context.or(window_used);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
             reports.push(ran.output);
             // Nothing is committed with conflict markers: an attempt that leaves any fails, and
@@ -10975,18 +10993,24 @@ Your task:
         }
         // Results leave this machine: secrets the model or a check printed stay here.
         output = crate::redact::redact_with_note(&output, &self.name);
-        // The model is named in the signed output, with its reasoning effort, so the
-        // record vouches for them too (older requesters verify it as before: it is part
-        // of the output's hash).
+        // The model is named in the signed output, with its reasoning effort and context
+        // window, so the record vouches for them too (older requesters verify it as
+        // before: it is part of the output's hash).
+        let window_used = crate::models::ContextUsed::with_refused(window_used, refused_window);
         let mut summary = model
             .as_deref()
             .map(|m| {
                 format!(
-                    "**Model** `{m}` ({}){}\n",
+                    "**Model** `{m}` ({}){}{}\n",
                     fallback.as_ref().map_or(task.provider, |f| f.to.provider),
                     effort
                         .as_deref()
                         .map(|e| format!(", {e} reasoning"))
+                        .unwrap_or_default(),
+                    window_used
+                        .as_ref()
+                        .and_then(crate::models::ContextUsed::describe)
+                        .map(|w| format!(", {w}"))
                         .unwrap_or_default()
                 )
             })
@@ -11018,8 +11042,9 @@ Your task:
             evidence,
             patch,
             stopped: stopped.map(|why| clean_stop_reason(&why)),
-            // Results name the model with its effort: every version shows it as it is.
-            model: crate::models::with_effort(model, effort.as_deref()),
+            // Results name the model with its effort and context window: every version
+            // shows it as it is.
+            model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
             fallback,
             usage,
         })
@@ -11163,6 +11188,30 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
                 .filter(effort_ok)
                 .map(|e| e.to_ascii_lowercase())
                 .filter(|e| efforts.is_empty() || efforts.contains(e));
+            // Its context windows: known names only, `default` always among them.
+            let mut contexts: Vec<String> = Vec::new();
+            for context in choice
+                .contexts
+                .iter()
+                .filter(|c| crate::models::is_context(c))
+            {
+                let context = context.trim().to_ascii_lowercase();
+                if !contexts.contains(&context) {
+                    contexts.push(context);
+                }
+            }
+            if !contexts.is_empty() && !contexts.iter().any(|c| c == "default") {
+                contexts.push("default".to_owned());
+            }
+            if contexts.len() == crate::models::CONTEXTS.len() {
+                contexts.clear();
+            }
+            contexts.sort_by_key(|c| crate::models::CONTEXTS.iter().position(|x| x == c));
+            let context = choice
+                .context
+                .filter(|c| crate::models::is_context(c))
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| contexts.is_empty() || contexts.contains(c));
             (
                 provider,
                 crate::models::ModelChoice {
@@ -11170,6 +11219,8 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
                     allowed,
                     effort,
                     efforts,
+                    context,
+                    contexts,
                 },
             )
         })

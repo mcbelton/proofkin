@@ -1699,6 +1699,7 @@ async fn model_chat_page(
             ],
             effort: Some("low".into()),
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            ..Default::default()
         },
     );
     let (agent, events) = Agent::bind(config).await.unwrap();

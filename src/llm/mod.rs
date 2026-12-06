@@ -107,6 +107,12 @@ pub struct LlmTask {
     /// An explicit chat effort must not be fitted or retried at the default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_effort: bool,
+    /// The context window it runs on (one of [`crate::models::CONTEXTS`]; default: the
+    /// worker's for the provider, else the largest the model offers). The worker resolves
+    /// it for the model the task runs on, as its provider describes that model, and runs
+    /// a window it doesn't allow on the largest it does. Older workers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
     /// A chat question is dispatched without a share workspace, memory, or tools.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub question_only: bool,
@@ -267,6 +273,7 @@ impl LlmTask {
             model: None,
             effort: None,
             exact_effort: false,
+            context_window: None,
             question_only: false,
             share: None,
             refresh_before_start: false,
@@ -368,12 +375,14 @@ impl std::error::Error for ModelTimeout {}
 
 /// What a model run gave back: its answer, the model that gave it, if the provider
 /// says (several, comma-separated, if the run used more than one), the reasoning
-/// effort it worked at, if known, and what it used, if the provider reports it.
+/// effort it worked at, if known, the context window it ran on, as far as the provider
+/// says, and what it used, if the provider reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ran {
     pub output: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub context: Option<crate::models::ContextUsed>,
     pub usage: Option<Usage>,
 }
 
@@ -383,6 +392,7 @@ impl Ran {
             output: output.into(),
             model: model.map(|m| clean_model(&m)).filter(|m| !m.is_empty()),
             effort: None,
+            context: None,
             usage: None,
         }
     }
@@ -395,16 +405,27 @@ impl Ran {
         self
     }
 
+    /// The run, saying the context window it ran on (see
+    /// [`crate::models::ContextUsed::of`]).
+    pub fn with_context(mut self, context: Option<crate::models::ContextUsed>) -> Self {
+        self.context = context;
+        self
+    }
+
     /// The run, saying what it used (none if that says nothing; see [`Usage::checked`]).
     pub fn with_usage(mut self, usage: Option<Usage>) -> Self {
         self.usage = usage.and_then(Usage::checked);
         self
     }
 
-    /// The model as results name it: with the effort it worked at (see
-    /// [`crate::models::with_effort`]).
+    /// The model as results name it: with the effort it worked at and the context window
+    /// it ran on (see [`crate::models::shown_model`]).
     pub fn shown_model(&self) -> Option<String> {
-        crate::models::with_effort(self.model.clone(), self.effort.as_deref())
+        crate::models::shown_model(
+            self.model.clone(),
+            self.effort.as_deref(),
+            self.context.as_ref(),
+        )
     }
 }
 
@@ -447,6 +468,13 @@ pub struct Usage {
     /// What the provider estimates it cost, in US dollars (the Claude Agent SDK does).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// The context window the run had, in tokens, as its provider reported it (the
+    /// largest of several runs'), so reports can tell runs on larger windows apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// The provider's context tier the run asked for (Copilot's, e.g. `long_context`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tier: Option<String>,
 }
 
 // Its amounts are numbers: JSON has no NaN, and `from_json` keeps only finite ones.
@@ -472,12 +500,24 @@ impl Usage {
                 (a, b) => a.or(b),
             }
         }
+        // The larger window, with its tier.
+        let (context_window, context_tier) = if other.context_window > self.context_window {
+            (other.context_window, other.context_tier.clone())
+        } else {
+            let tier = self.context_tier.clone();
+            (
+                self.context_window,
+                tier.or_else(|| other.context_tier.clone()),
+            )
+        };
         Usage {
             input_tokens: tokens(self.input_tokens, other.input_tokens),
             cached_input_tokens: tokens(self.cached_input_tokens, other.cached_input_tokens),
             output_tokens: tokens(self.output_tokens, other.output_tokens),
             premium_requests: amount(self.premium_requests, other.premium_requests),
             cost_usd: amount(self.cost_usd, other.cost_usd),
+            context_window,
+            context_tier,
         }
     }
 
@@ -496,29 +536,41 @@ impl Usage {
     pub fn from_json(value: &serde_json::Value) -> Option<Usage> {
         let tokens = |key: &str| value.get(key).and_then(serde_json::Value::as_u64);
         let amount = |key: &str| value.get(key).and_then(serde_json::Value::as_f64);
+        let tier = value
+            .get("context_tier")
+            .and_then(serde_json::Value::as_str);
         Usage {
             input_tokens: tokens("input_tokens"),
             cached_input_tokens: tokens("cached_input_tokens"),
             output_tokens: tokens("output_tokens"),
             premium_requests: amount("premium_requests"),
             cost_usd: amount("cost_usd"),
+            context_window: tokens("context_window"),
+            context_tier: tier.map(str::to_owned),
         }
         .checked()
     }
 
     /// The usage with only amounts that are finite and not negative (token counts are
-    /// whole numbers already); none if nothing is left. For what peers and SDKs say.
+    /// whole numbers already), and a context window and tier that make sense; none if
+    /// nothing is left. For what peers and SDKs say.
     pub fn checked(mut self) -> Option<Usage> {
         for amount in [&mut self.premium_requests, &mut self.cost_usd] {
             if amount.is_some_and(|n| !n.is_finite() || n < 0.0) {
                 *amount = None;
             }
         }
+        let context = crate::models::ContextUsed::of(self.context_tier, self.context_window);
+        (self.context_tier, self.context_window) = match context {
+            Some(context) => (context.tier, context.tokens),
+            None => (None, None),
+        };
         Some(self).filter(|u| !u.is_empty())
     }
 
     /// For people, with only what it reports: "12,345 tokens in (10,000 cached),
-    /// 678 tokens out, 1 premium request, $0.0123".
+    /// 678 tokens out, 1 premium request, $0.0123, 1,000,000-token context window
+    /// (long_context)".
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
         match (self.input_tokens, self.cached_input_tokens) {
@@ -546,6 +598,14 @@ impl Usage {
             } else {
                 format!("${usd:.2}")
             });
+        }
+        match (self.context_window, &self.context_tier) {
+            (Some(n), Some(tier)) => {
+                parts.push(format!("{}-token context window ({tier})", thousands(n)))
+            }
+            (Some(n), None) => parts.push(format!("{}-token context window", thousands(n))),
+            (None, Some(tier)) => parts.push(format!("{tier} context tier")),
+            (None, None) => {}
         }
         parts.join(", ")
     }
@@ -734,10 +794,13 @@ impl Executor for SdkExecutor {
             with_role(self.role.as_deref(), task)
         };
         // The model it asked for, if this agent's owner allows it; else the default. The
-        // same for the reasoning effort.
+        // same for the reasoning effort. A context window the owner doesn't allow runs on
+        // the largest allowed, and the result says so.
         let choice = crate::models::choice(&self.models.read().unwrap(), task.provider);
         task.model = choice.pick(task.model.as_deref())?;
         task.effort = choice.pick_effort(task.effort.as_deref())?;
+        let (window, refused) = choice.pick_context(task.context_window.as_deref())?;
+        task.context_window = Some(window);
         if task.exact_effort
             && let Some(effort) = &task.effort
         {
@@ -758,7 +821,7 @@ impl Executor for SdkExecutor {
             );
         }
         let task = &task;
-        let (mut model, mut effort, mut usage) = (None, None, None);
+        let (mut model, mut effort, mut context, mut usage) = (None, None, None, None);
         let run = async {
             let ran = match task.provider {
                 Provider::Copilot => {
@@ -785,12 +848,14 @@ impl Executor for SdkExecutor {
             }?;
             model = ran.model;
             effort = ran.effort;
+            context = ran.context;
             usage = ran.usage;
             Ok(ran.output)
         };
         let output = changes::track_changes(&ctx.workspace, ctx.access, run).await?;
         Ok(Ran::new(output, model)
             .with_effort(effort)
+            .with_context(crate::models::ContextUsed::with_refused(context, refused))
             .with_usage(usage))
     }
 }
@@ -904,6 +969,41 @@ mod tests {
             serde_json::to_string(&copilot).unwrap(),
             r#"{"input_tokens":1000,"output_tokens":22,"premium_requests":1.0}"#
         );
+    }
+
+    #[test]
+    fn a_tasks_usage_records_the_context_window_and_tier_it_ran_on() {
+        // As a bridge or a Copilot session reports it, so cost reports can tell runs on
+        // larger windows apart.
+        let long = Usage::from_json(&serde_json::json!({
+            "input_tokens": 10, "context_window": 1_000_000, "context_tier": "long_context"
+        }))
+        .unwrap();
+        assert_eq!(
+            long.describe(),
+            "10 tokens in, 1,000,000-token context window (long_context)"
+        );
+        assert_eq!(
+            serde_json::to_string(&long).unwrap(),
+            r#"{"input_tokens":10,"context_window":1000000,"context_tier":"long_context"}"#
+        );
+        // Runs added up keep the largest window, with its tier.
+        let normal = Usage {
+            output_tokens: Some(5),
+            context_window: Some(200_000),
+            context_tier: Some("default".into()),
+            ..Usage::default()
+        };
+        let total = Usage::sum([&normal, &long, &normal]).unwrap();
+        assert_eq!(
+            (total.context_window, total.context_tier.as_deref()),
+            (Some(1_000_000), Some("long_context"))
+        );
+        // A tier alone is kept; a window or tier that makes no sense isn't.
+        let tier = Usage::from_json(&serde_json::json!({ "context_tier": "long_context" }));
+        assert_eq!(tier.unwrap().describe(), "long_context context tier");
+        let nonsense = serde_json::json!({ "context_window": 0, "context_tier": "<b>" });
+        assert_eq!(Usage::from_json(&nonsense), None);
     }
 
     #[test]
