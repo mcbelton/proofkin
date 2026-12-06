@@ -4802,14 +4802,18 @@ fn step_body(step: &Step, run_id: &str, agent: &str) -> String {
     md
 }
 
-/// "Signed by worker (verified): ✓ fmt, ✗ test; 2 attempts."
-fn evidence_line(e: &Evidence, verified: bool) -> String {
+/// "Signed by worker (verified): ✓ fmt, ✗ test; 2 attempts.", with why a check that fails
+/// without the change too is a warning (`deferred`: it didn't block a done step).
+fn evidence_line(e: &Evidence, verified: bool, deferred: bool) -> String {
     let checks = if e.checks.is_empty() {
         "no checks ran".to_owned()
     } else {
         e.checks
             .iter()
-            .map(|c| format!("{} `{}`", if c.passed { "✓" } else { "✗" }, c.name))
+            .map(|c| {
+                let why = c.warning(deferred).map(|why| format!(" ({why})"));
+                format!("{} `{}`{}", c.short_mark(), c.name, why.unwrap_or_default())
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -4858,7 +4862,7 @@ fn done_comment(
         noted(note)
     );
     if let Some(e) = evidence {
-        md += &format!("\n\n{}", evidence_line(e, verified));
+        md += &format!("\n\n{}", evidence_line(e, verified, true));
     }
     match evidence.and_then(|e| e.git.as_ref().map(|g| (e, g))) {
         Some((e, g)) if g.commit.is_some() => {
@@ -4938,7 +4942,7 @@ fn failed_comment(
     };
     md += &noted(note);
     if let Some(e) = evidence {
-        md += &format!("\n\n{}", evidence_line(e, verified));
+        md += &format!("\n\n{}", evidence_line(e, verified, false));
     }
     md += &match kept_by {
         Some(agent) => format!(

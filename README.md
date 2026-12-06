@@ -2430,7 +2430,13 @@ A failing owner-defined check is rerun on a clean checkout of the starting commi
 available. The comparison runs once per task or pull request round for that check and
 starting commit. Later attempts reuse its result and note. If the check fails there too,
 a step feeding a pull request or a review round leaves it to the pull request's CI;
-otherwise failed checks still block the work.
+otherwise failed checks still block the work. Such a check shows as ⚠️ with its reason, in the
+same words in the pull request's Proof, the run report (`report.md`, `proofkin runs show`) and
+the step's result on the plan card: "⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker
+without the change too, so the pull request's CI decides" (without "so the pull request's CI
+decides" when it blocked its step). A check that passed keeps ✅, and a failure the change
+caused keeps ❌. When the pull request step sees the pull request merged, its result (kept in
+the run's record) says which of the merged head's CI checks decided and whether they passed.
 
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options
 go before the task text (the plan check warns about one typed after it, but not text in
@@ -3221,7 +3227,8 @@ commit and for whom (the name your allowlist has for the requester, with its key
 start), what the work was part of if your audit log has the task (for example "as step
 `ui` of boss's evidence run ..."; ask that agent for the run and re-check it with
 `proofkin runs verify --file`), its key, and the checks its runtime ran on the change with
-their results (never their commands). If your profile has the evidence run that holds the
+their results (never their commands; see [checks that fail without the
+change](#checks-that-fail-without-the-change) for ⚠️). If your profile has the evidence run that holds the
 record (a plan or task you ran), its verdict and claims are added. The web UI's pull
 request form shows the proof before you open it (**Add the proof**, on by default);
 `repo pr ... --no-proof` leaves it out. Opening the pull request also publishes its head

@@ -2057,7 +2057,10 @@ pub async fn branch_proof(
         evidence
             .checks
             .iter()
-            .map(|c| format!("{} {}", if c.passed { "✓" } else { "✗" }, c.name))
+            .map(|c| {
+                let why = c.warning(true).map(|why| format!(" ({why})"));
+                format!("{} {}{}", c.short_mark(), c.name, why.unwrap_or_default())
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -2150,16 +2153,9 @@ fn proof_markdown(
             e.attempts,
             plural(e.attempts as usize)
         );
+        // The pull request's CI decides on a check that fails without the change too.
         for c in &e.checks {
-            md += &format!(
-                "- {} `{}`: {} in {:.1}s\n",
-                if c.passed { "✅" } else { "❌" },
-                code(&c.name),
-                c.exit_code
-                    .map(|code| format!("exit {code}"))
-                    .unwrap_or_else(|| "no exit code".into()),
-                c.millis as f64 / 1000.0
-            );
+            md += &format!("- {}\n", c.line(true));
         }
     }
     if let Some(run) = run {
@@ -2382,6 +2378,36 @@ mod tests {
             left_out: Vec::new(),
         };
         (e, git)
+    }
+
+    #[test]
+    fn the_proof_warns_about_a_check_that_fails_without_the_change_and_says_ci_decides() {
+        let (mut e, git) = record();
+        let check =
+            |name: &str, passed: bool, fails_without_change: bool| crate::evidence::CheckResult {
+                name: name.into(),
+                command: format!("run {name}"),
+                exit_code: Some(if passed { 0 } else { 1 }),
+                passed,
+                fails_without_change,
+                millis: 1_230_300,
+                output: String::new(),
+            };
+        e.checks = vec![
+            check("fmt", true, false),
+            check("claims", false, true),
+            check("clippy", false, false),
+        ];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(md.contains("- ✅ `fmt`: exit 0 in 1230.3s\n"), "{md}");
+        assert!(
+            md.contains(
+                "- ⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker without the change \
+                 too, so the pull request's CI decides\n"
+            ),
+            "{md}"
+        );
+        assert!(md.contains("- ❌ `clippy`: exit 1 in 1230.3s\n"), "{md}");
     }
 
     #[test]

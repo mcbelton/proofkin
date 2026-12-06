@@ -984,16 +984,18 @@ impl RunRecord {
                 if e.checks.is_empty() {
                     md += "  - none requested (the result rests on the model's word)\n";
                 }
+                // A done step's failed check didn't block it: the pull request's CI decides.
+                let deferred = matches!(s.state, StepState::Done { .. });
                 for c in &e.checks {
                     md += &format!(
-                        "  - {} `{}` (`{}`): {} in {:.1}s\n",
-                        if c.passed { "✅" } else { "❌" },
+                        "  - {} `{}` (`{}`): {}{}\n",
+                        c.mark(),
                         c.name,
                         c.command,
-                        c.exit_code
-                            .map(|code| format!("exit {code}"))
-                            .unwrap_or_else(|| "no exit code".into()),
-                        c.millis as f64 / 1000.0
+                        c.outcome(),
+                        c.warning(deferred)
+                            .map(|why| format!("; {why}"))
+                            .unwrap_or_default()
                     );
                 }
             }
@@ -1348,6 +1350,91 @@ mod tests {
         );
         let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
+    }
+
+    #[test]
+    fn the_run_report_and_the_card_warn_about_a_check_that_fails_without_the_change_alike() {
+        let text = "impl @worker verify=fmt,claims,clippy Fix it";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let check = |name: &str, passed: bool, fails_without_change: bool| CheckResult {
+            name: name.into(),
+            command: format!("run {name}"),
+            exit_code: Some(if passed { 0 } else { 1 }),
+            passed,
+            fails_without_change,
+            millis: 1_230_300,
+            output: "boom".into(),
+        };
+        let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+        e.attempts = 1;
+        e.checks = vec![
+            check("fmt", true, false),
+            check("claims", false, true),
+            check("clippy", false, false),
+        ];
+        let why = "it fails on this worker without the change too, so the pull request's CI \
+                   decides";
+        // The card shows the step's result, which ends with the worker's summary.
+        let card = format!("Fixed.\n\n---\n{}", e.summary_deferring(true));
+        assert!(
+            card.contains("- ✅ `fmt`: passed (exit 0, 1230.3s)\n"),
+            "{card}"
+        );
+        assert!(
+            card.contains(&format!("- ⚠️ `claims`: failed (exit 1, 1230.3s); {why}\n")),
+            "{card}"
+        );
+        assert!(
+            card.contains("- ❌ `clippy`: FAILED (exit 1, 1230.3s)\n"),
+            "{card}"
+        );
+
+        let mut states = BTreeMap::new();
+        let signed = e.clone().sign(&card, &key);
+        states.insert("impl".to_owned(), done(&card, Some(signed), true));
+        let report = RunRecord::new("boss", "x", text, &plan, &states, 0).render_markdown();
+        assert!(
+            report.contains("  - ✅ `fmt` (`run fmt`): exit 0 in 1230.3s\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!(
+                "  - ⚠️ `claims` (`run claims`): exit 1 in 1230.3s; {why}\n"
+            )),
+            "{report}"
+        );
+        assert!(
+            report.contains("  - ❌ `clippy` (`run clippy`): exit 1 in 1230.3s\n"),
+            "{report}"
+        );
+
+        // A failed step's check blocked it: no CI decided, on the card or in the report.
+        let card = e.summary_deferring(false);
+        let signed = e.sign(&card, &key);
+        states.insert(
+            "impl".to_owned(),
+            StepState::Failed {
+                peer: Some("worker".into()),
+                error: card.clone(),
+                evidence: Some(signed),
+                verified: true,
+                model: None,
+                note: None,
+                machine_stop: None,
+            },
+        );
+        let report = RunRecord::new("boss", "x", text, &plan, &states, 0).render_markdown();
+        let alone = "; it fails on this worker without the change too\n";
+        assert!(
+            card.contains(&format!("(exit 1, 1230.3s){alone}")),
+            "{card}"
+        );
+        assert!(
+            report.contains(&format!("exit 1 in 1230.3s{alone}")),
+            "{report}"
+        );
+        assert!(!report.contains("CI decides"), "{report}");
     }
 
     #[test]

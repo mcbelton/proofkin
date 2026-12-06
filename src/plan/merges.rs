@@ -793,11 +793,25 @@ pub(super) async fn watch_without_peer(
         sent.task_id,
     );
     evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
-    if merged && record_checks {
-        match crate::pulls::ci::merged_evidence(&GhApi::new(creds), slug, pr.number, &git.branch)
+    let deferred: Vec<String> = pull
+        .request
+        .signed
+        .checks
+        .iter()
+        .filter(|check| check.fails_anyway())
+        .map(|check| check.name.clone())
+        .collect();
+    if merged && (record_checks || !deferred.is_empty()) {
+        match crate::pulls::ci::merged_checks(&GhApi::new(creds), slug, pr.number, &git.branch)
             .await
         {
-            Ok(checks) => evidence.pull_request = checks,
+            Ok(checks) => {
+                if !deferred.is_empty() {
+                    output += &format!(". {}", crate::pulls::ci_decided(&deferred, &checks));
+                }
+                evidence.pull_request =
+                    Some(checks).filter(|checks| record_checks && checks.has_passing_checks());
+            }
             Err(error) => {
                 output += &format!(
                     ". Couldn't verify the merged head's checks: {}",

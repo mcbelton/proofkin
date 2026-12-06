@@ -2008,6 +2008,17 @@ open-pr-control after review-control pr @worker:app reviewers=none update=off co
             )),
             "{output}"
         );
+        // The step's result on the plan card warns with the reason, as the run report does.
+        let warning = output
+            .lines()
+            .find(|line| line.starts_with("- ⚠️ `local-check`: failed (exit 1, "))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(
+            warning.ends_with(
+                "s); it fails on this worker without the change too, so the pull request's CI decides"
+            ),
+            "{warning}"
+        );
         assert!(
             progress.iter().any(|text| {
                 text.contains("checking whether local-check fails without the change")

@@ -5453,12 +5453,27 @@ impl Inner {
             );
             evidence.share = Some(share.name.clone());
             evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
-            if merged && task.record_pull_request_checks {
+            // The work's checks that fail without the change too left the decision to CI.
+            let deferred: Vec<String> = signed
+                .checks
+                .iter()
+                .filter(|check| check.fails_anyway())
+                .map(|check| check.name.clone())
+                .collect();
+            if merged && (task.record_pull_request_checks || !deferred.is_empty()) {
                 match pulls
                     .merged_evidence(&share.name, opened.number, &ask.branch)
                     .await
                 {
-                    Ok(pull) => evidence.pull_request = pull,
+                    Ok(pull) => {
+                        if let Some(pull) = pull.as_ref().filter(|_| !deferred.is_empty()) {
+                            let decided = crate::pulls::ci_decided(&deferred, pull);
+                            output += &format!("\n\n{decided}");
+                        }
+                        evidence.pull_request = pull.filter(|pull| {
+                            task.record_pull_request_checks && pull.has_passing_checks()
+                        });
+                    }
                     Err(error) => {
                         let detail = crate::redact::redact(&format!("{error:#}")).0;
                         output += &format!(
@@ -8839,7 +8854,7 @@ Your task:
                 )
             })
             .unwrap_or_default();
-        summary += &evidence.summary();
+        summary += &evidence.summary_deferring(defer_to_ci);
         for used in &plain {
             summary += &crate::evidence::context_line(&self.name, used);
         }
