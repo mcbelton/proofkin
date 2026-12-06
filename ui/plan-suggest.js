@@ -76,7 +76,7 @@ const planSuggest = (() => {
   ];
   // The header lines in the order they are offered; claim: may be given more than once, the
   // others once, and kind:, about:, model: and effort: only before the claims and steps.
-  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate"];
+  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks"];
   const EARLY_HEADERS = new Set(["kind", "about", "model", "effort"]);
 
   /// Who can run a plan's step, as choices for the suggestions after @ and #, from what the

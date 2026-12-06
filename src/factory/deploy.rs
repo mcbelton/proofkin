@@ -624,6 +624,7 @@ fn place(
                 pull_requests: false,
                 pull_request_approval: false,
                 pull_request_checks: Vec::new(),
+                ci_checks: Vec::new(),
             });
         }
         Ok(())

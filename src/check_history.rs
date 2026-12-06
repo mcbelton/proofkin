@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::plan::{Step, StepState};
+use crate::profile::PlanChecks;
 use crate::runs::RunRecord;
 use crate::shares::DATA_SHARE;
 
@@ -38,11 +39,14 @@ struct Ran {
     at: u64,
     signature: String,
     checks: Vec<Check>,
+    /// For a pull request step: its pull request's CI checks that passed on the merged head,
+    /// with how long each took, as its evidence says.
+    ci: Vec<(String, u64)>,
 }
 
 impl Ran {
     /// What the checks of `step` did, as its state says: only evidence its peer signed, with
-    /// checks in it, counts.
+    /// checks in it (or, for a pull request step, timed CI checks), counts.
     fn of(step: &Step, state: &StepState) -> Option<Self> {
         let (peer, evidence) = match state {
             StepState::Done {
@@ -59,7 +63,15 @@ impl Ran {
             } => (peer, evidence),
             _ => return None,
         };
-        if evidence.checks.is_empty() {
+        let ci: Vec<(String, u64)> = evidence
+            .pull_request
+            .iter()
+            .filter(|pull| pull.has_passing_checks())
+            .flat_map(|pull| &pull.checks)
+            .filter(|check| check.result == "SUCCESS")
+            .filter_map(|check| Some((check.name.clone(), check.millis?)))
+            .collect();
+        if evidence.checks.is_empty() && ci.is_empty() {
             return None;
         }
         Some(Self {
@@ -81,6 +93,7 @@ impl Ran {
                     millis: c.millis,
                 })
                 .collect(),
+            ci,
         })
     }
 
@@ -95,6 +108,18 @@ impl Ran {
             .iter()
             .map(|name| self.check(name).filter(|c| c.passed).map(|c| c.millis))
             .sum()
+    }
+
+    /// How long its pull request's CI took to run check `name`: the CI job named like it
+    /// (GitHub can name an Actions job `workflow / job`), else its longest job, which ran
+    /// the check if any did. None for a step without timed CI checks.
+    fn ci_time(&self, name: &str) -> Option<u64> {
+        let job = |ci: &str| ci.rsplit_once(" / ").map_or(ci, |(_, job)| job).to_owned();
+        self.ci
+            .iter()
+            .find(|(ci, _)| ci == name || job(ci) == name)
+            .or_else(|| self.ci.iter().max_by_key(|(_, millis)| *millis))
+            .map(|(_, millis)| *millis)
     }
 }
 
@@ -266,6 +291,50 @@ impl CheckHistory {
         median(&totals)
     }
 
+    /// How long check `name` typically takes `peer` in `folder`, in milliseconds: the median
+    /// of its last [`TYPICAL_OF`] passing runs. None without such a run.
+    pub fn check_typical(&self, peer: &str, folder: &str, name: &str) -> Option<u64> {
+        let times: Vec<u64> = self
+            .runs(peer, folder)
+            .filter_map(|ran| ran.check(name).filter(|c| c.passed).map(|c| c.millis))
+            .take(TYPICAL_OF)
+            .collect();
+        median(&times)
+    }
+
+    /// How long the pull request CI of `folder` typically takes to run check `name`, in
+    /// milliseconds: the median, over its last [`TYPICAL_OF`] merged pull requests whose CI
+    /// passed, of the time its job took (see [`Ran::ci_time`]). None without such a run.
+    pub fn ci_typical(&self, folder: &str, name: &str) -> Option<u64> {
+        let times: Vec<u64> = self
+            .recent
+            .iter()
+            .filter(|ran| ran.folder == folder)
+            .filter_map(|ran| ran.ci_time(name))
+            .take(TYPICAL_OF)
+            .collect();
+        median(&times)
+    }
+
+    /// Where a step's check its folder's pull request CI also runs goes, in `mode`, when
+    /// `peer` would run it in `folder` (see [`place`]), and the times that decided it.
+    pub fn place(
+        &self,
+        mode: PlanChecks,
+        peer: &str,
+        folder: &str,
+        name: &str,
+    ) -> (Place, Option<u64>, Option<u64>) {
+        let (worker, ci) = match mode {
+            PlanChecks::Auto => (
+                self.check_typical(peer, folder, name),
+                self.ci_typical(folder, name),
+            ),
+            _ => (None, None),
+        };
+        (place(mode, worker, ci), worker, ci)
+    }
+
     /// How long `peer`'s checks typically take, by folder: for each check, the median of its
     /// last [`TYPICAL_OF`] passing runs, and whether its last run timed out, as in `in app:
     /// lint 3.1 s, test 4 min (last run timed out)`. None when no run says.
@@ -305,6 +374,25 @@ impl CheckHistory {
             })
             .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// Where a check that a folder's pull request CI also runs goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The worker runs it before the pull request.
+    Worker,
+    /// It is left to the pull request's CI.
+    Ci,
+}
+
+/// Where `mode` puts such a check: `local` on the worker, `ci` to CI, and `auto` where it
+/// typically finished faster, `worker` and `ci` milliseconds; CI while either is unknown.
+pub fn place(mode: PlanChecks, worker: Option<u64>, ci: Option<u64>) -> Place {
+    match (mode, worker, ci) {
+        (PlanChecks::Local, ..) => Place::Worker,
+        (PlanChecks::Auto, Some(worker), Some(ci)) if worker < ci => Place::Worker,
+        _ => Place::Ci,
     }
 }
 
@@ -466,6 +554,33 @@ pub(crate) mod testing {
         StepRecord { step, state }
     }
 
+    /// A pull request step `peer` followed in `folder`, finished at `at`, whose merged
+    /// head's CI `jobs` passed, as (name, seconds), in evidence it signed.
+    pub(crate) fn merged(peer: &str, folder: &str, at: u64, jobs: &[(&str, u64)]) -> StepRecord {
+        let mut record = step(peer, folder, at, &[("build", 1, Some(0))]);
+        if let StepState::Done {
+            evidence: Some(evidence),
+            ..
+        } = &mut record.state
+        {
+            evidence.checks.clear();
+            evidence.pull_request = Some(crate::pulls::MergedPullRequest {
+                number: 1,
+                head: "abc".into(),
+                checks: jobs
+                    .iter()
+                    .map(|&(name, secs)| crate::pulls::PullRequestCheck {
+                        name: name.to_owned(),
+                        required: false,
+                        result: "SUCCESS".into(),
+                        millis: Some(secs * 1000),
+                    })
+                    .collect(),
+            });
+        }
+        record
+    }
+
     /// A run of `steps`.
     pub(crate) fn run(steps: Vec<StepRecord>) -> RunRecord {
         let text = "s @x do it";
@@ -623,5 +738,93 @@ mod tests {
         history.with_run(&[ongoing.step], &states);
         assert_eq!(history.timed_out("w1", &test), ["test"]);
         assert_eq!(history.typical("w1", &test), Some(60_000));
+    }
+
+    /// Issue #1049: `local` runs a check its folder's pull request CI also runs on the
+    /// worker, `ci` leaves it to that CI, and `auto` puts it where it typically finished
+    /// faster: the worker's passing runs of it against the CI job named like it (else the
+    /// longest job) on merged pull requests of that folder, CI while either is unknown.
+    #[test]
+    fn auto_puts_a_check_where_its_recorded_times_say_it_finished_faster() {
+        use super::testing::merged;
+        let now = crate::runs::unix_now();
+        let steps = vec![
+            step(
+                "slow",
+                "app",
+                now - HOUR,
+                &[("claims", 1200, Some(0)), ("fmt", 60, Some(0))],
+            ),
+            step("slow", "app", now - HOUR * 2, &[("claims", 1300, Some(0))]),
+            step(
+                "quick",
+                "app",
+                now - HOUR,
+                &[("claims", 300, Some(0)), ("fmt", 10, Some(0))],
+            ),
+            // A failed run isn't a time.
+            step("failing", "app", now - HOUR, &[("claims", 5, Some(1))]),
+            step("slow", "web", now - HOUR, &[("claims", 100, Some(0))]),
+            merged(
+                "pr",
+                "app",
+                now - HOUR,
+                &[("CI / test", 600), ("CI / fmt", 30)],
+            ),
+            merged(
+                "pr",
+                "app",
+                now - HOUR * 2,
+                &[("CI / test", 700), ("CI / fmt", 30)],
+            ),
+        ];
+        let history = CheckHistory::of_runs(&[run(steps)], now);
+        let at = |mode, peer, folder, name| history.place(mode, peer, folder, name);
+
+        assert_eq!(
+            history.ci_typical("app", "claims"),
+            Some(650_000),
+            "the longest job"
+        );
+        assert_eq!(
+            history.ci_typical("app", "fmt"),
+            Some(30_000),
+            "the job named like it"
+        );
+        assert_eq!(history.ci_typical("web", "claims"), None);
+        for (peer, folder) in [("slow", "app"), ("quick", "app"), ("new", "web")] {
+            assert_eq!(
+                at(PlanChecks::Local, peer, folder, "claims").0,
+                Place::Worker
+            );
+            assert_eq!(at(PlanChecks::Ci, peer, folder, "claims").0, Place::Ci);
+        }
+        assert_eq!(
+            at(PlanChecks::Auto, "slow", "app", "claims"),
+            (Place::Ci, Some(1_250_000), Some(650_000)),
+            "CI is faster"
+        );
+        assert_eq!(
+            at(PlanChecks::Auto, "quick", "app", "claims"),
+            (Place::Worker, Some(300_000), Some(650_000)),
+            "the worker is faster"
+        );
+        assert_eq!(at(PlanChecks::Auto, "slow", "app", "fmt").0, Place::Ci);
+        assert_eq!(at(PlanChecks::Auto, "quick", "app", "fmt").0, Place::Worker);
+        assert_eq!(
+            at(PlanChecks::Auto, "failing", "app", "claims"),
+            (Place::Ci, None, Some(650_000)),
+            "no passing run on the worker"
+        );
+        assert_eq!(
+            at(PlanChecks::Auto, "slow", "web", "claims"),
+            (Place::Ci, Some(100_000), None),
+            "no CI time"
+        );
+        assert_eq!(
+            place(PlanChecks::Auto, Some(5), Some(5)),
+            Place::Ci,
+            "a tie"
+        );
     }
 }

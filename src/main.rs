@@ -2105,6 +2105,15 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Where the checks a folder's pull request CI also runs go (`share checks --ci`): on
+    /// the worker (local), left to the pull request's CI (ci), or whichever typically
+    /// finished faster (auto). A plan's `checks:` line overrides it.
+    Checks {
+        #[arg(value_enum)]
+        setting: proofkin::profile::PlanChecks,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Ask older peers that allow upgrades to install this agent's release.
     UpgradePeers {
         #[arg(value_enum)]
@@ -2529,6 +2538,29 @@ examples:
         /// them; left out, they stay as they are).
         #[arg(long, value_name = "NAMES", conflicts_with = "off")]
         checks: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Name the folder's checks its pull requests' CI also runs, so the boss may leave them
+    /// to that CI (see `proofkin plan checks`).
+    #[command(after_help = "\
+A step whose work goes to a pull request of this folder then runs those checks on the
+worker, or leaves them to the pull request's CI, as the boss's plan says (`checks:
+local|ci|auto`, or `proofkin plan checks`). A check left to CI shows in the step's
+evidence as left to the pull request's CI, not as passed: the pull request's CI is its
+gate. A CI fix round runs the folder's other checks, and just the tests CI's log names
+as failing, not those checks whole. Peers see the setting with the folder's checks.
+--ci \"\" clears it. The folder must take pull request steps (share pull-requests).
+examples:
+  proofkin share checks app --ci claims,test --profile alice
+  proofkin share checks app --ci \"\" --profile alice")]
+    Checks {
+        /// The shared folder.
+        name: String,
+        /// The folder's checks its pull requests' CI also runs, comma-separated ("" clears
+        /// them).
+        #[arg(long, value_name = "NAMES")]
+        ci: String,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -4625,6 +4657,12 @@ fn share_extras(share: &proofkin::shares::Share) -> String {
                 share.pull_request_checks.join(", ")
             );
         }
+        if !share.ci_checks.is_empty() {
+            extras += &format!(
+                "; its pull requests' CI also runs: {}",
+                share.ci_checks.join(", ")
+            );
+        }
     }
     if !share.mcp.is_empty() {
         extras += &format!(
@@ -6003,6 +6041,21 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
+        PlanCommand::Checks { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            profile.set_plan_checks(setting)?;
+            let place = match setting {
+                proofkin::profile::PlanChecks::Local => "run on the worker",
+                proofkin::profile::PlanChecks::Ci => "are left to the pull request's CI",
+                proofkin::profile::PlanChecks::Auto => {
+                    "go where they typically finished faster (CI while either time is unknown)"
+                }
+            };
+            println!(
+                "For '{}', checks a folder's pull request CI also runs {place}.",
+                profile.name
+            );
+        }
         PlanCommand::UpgradePeers { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
@@ -7232,6 +7285,36 @@ fn run_share(command: ShareCommand) -> Result<()> {
                         round_checks.join(", ")
                     );
                 }
+            }
+        }
+        ShareCommand::Checks { name, ci, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let data = profile.data_folder();
+            let names: Vec<String> = ci
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let (ci_checks, _) =
+                proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
+                    shares.set_ci_checks(&name, &names)?;
+                    Ok(shares
+                        .get(&name)
+                        .map(|s| s.ci_checks.clone())
+                        .unwrap_or_default())
+                })?;
+            if ci_checks.is_empty() {
+                println!(
+                    "profile '{}': '{name}' names no checks its pull requests' CI also runs; steps run all their checks on the worker",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "profile '{}': '{name}' pull requests' CI also runs: {}; the boss's `plan checks` says whether steps leave them to it",
+                    profile.name,
+                    ci_checks.join(", ")
+                );
             }
         }
         ShareCommand::Remove { name, profile } => {

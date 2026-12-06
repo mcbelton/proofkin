@@ -879,7 +879,7 @@ with `/ticket`.
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
-| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
+| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off --profile P` | Let this peer set P's availability, or withdraw that permission (off by default) |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -1026,6 +1026,7 @@ In terminal 2, once `+ worker` appears:
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
+| `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
@@ -2249,6 +2250,38 @@ ship after ok pr @alice:shop
   once. Without them, a CI fix also runs the folder's check named like the failed CI
   check, if there is one: a failed job `test` (or `ci / test`) adds the folder's check
   `test`. The round's progress and comment name every check it ran, and which passed.
+- **Checks left to the pull request's CI.** A folder's owner can say
+  which of its checks its pull requests' CI also runs:
+  `proofkin share checks shop --ci claims,test` (each must be one of the folder's checks,
+  and the folder must take pull request steps; `--ci ""` clears them). Peers see them with
+  the folder's checks (`share list` and the folder choices in the web UI say "its pull
+  requests' CI also runs"). The boss then chooses where a step runs those checks, when the
+  step's work goes to a pull request step:
+  - `local` (the default): on the worker, before the pull request, as without this setting.
+  - `ci`: left to the pull request's CI. The worker doesn't run them.
+  - `auto`: whichever finished them faster in the last runs. It compares the median of the
+    worker's last passing runs of the check in that folder with the median time of the CI
+    job named like the check (else the longest job) on that folder's last merged pull
+    requests whose CI passed. While either time is unknown, it picks `ci`.
+
+  Set it per profile with `proofkin plan checks local|ci|auto` or the **CI's checks** menu
+  next to **Tasks** in the web UI (`GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
+  and per plan with a `checks: local|ci|auto` line, which overrides the profile. The step's
+  task note says which checks were left, for example `claims left to the pull request's
+  CI`, and its evidence and card list each one as **left to the pull request's CI**, not
+  as passed. The pull request step's CI is then the gate: its result says the checks were
+  left to it and what CI said on the merged head, and the step records the head's CI
+  checks, with how long each job took, in its evidence. A claim of a step that left checks
+  to CI is pending while that pull request step runs, and proven only once the step
+  records that CI passed. Older workers run every check, and older bosses never leave one.
+- **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
+  also runs: CI runs those again on the fix. When CI's log names failing tests, the round
+  also runs just those on the worker, as a check named `failing tests`: Rust tests (cargo's
+  `test <name> ... FAILED` and the claims gate's `TEST FAILED <id>`) through the folder's
+  `cargo test` check (or plain `cargo test`), as `cargo test --locked -- <name>…`, and Node
+  test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
+  names and relative file paths are taken from the log, at most 30 of each. This needs
+  `full` access in the folder.
 - GitHub's CI builds a pull request's head merged into its current base. So when the base
   has commits the head lacks, a review round or CI fix first merges the fetched base into
   its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
@@ -2437,6 +2470,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `delegate: off` | Keeps this plan's sign-offs and declined pull request comments for people, even if delegated sign-offs are on. |
+| `checks: local`, `ci` or `auto` | Says where steps whose work goes to a `pr` step run the checks their folder's pull request CI also runs: on the worker, [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster. Overrides the profile's `plan checks`. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |

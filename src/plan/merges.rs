@@ -801,6 +801,9 @@ pub(super) async fn watch_without_peer(
         .filter(|check| check.fails_anyway())
         .map(|check| check.name.clone())
         .collect();
+    // The work's checks this boss left to the pull request's CI: that CI is their gate.
+    let left = &pull.request.signed.left_to_ci;
+    let record_checks = record_checks || !left.is_empty();
     if merged && (record_checks || !deferred.is_empty()) {
         match crate::pulls::ci::merged_checks(&GhApi::new(creds), slug, pr.number, &git.branch)
             .await
@@ -808,6 +811,10 @@ pub(super) async fn watch_without_peer(
             Ok(checks) => {
                 if !deferred.is_empty() {
                     output += &format!(". {}", crate::pulls::ci_decided(&deferred, &checks));
+                }
+                if !left.is_empty() {
+                    let after = if deferred.is_empty() { ". " } else { " " };
+                    output += &format!("{after}{}", crate::pulls::ci_left(left, &checks));
                 }
                 evidence.pull_request =
                     Some(checks).filter(|checks| record_checks && checks.has_passing_checks());

@@ -64,6 +64,11 @@ pub struct Share {
     /// (review, conflict and CI-fix rounds) runs, besides those its signed work ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_request_checks: Vec<String>,
+    /// The folder's checks its pull requests' CI also runs (`proofkin share checks --ci`): a
+    /// plan step whose work goes to a pull request may leave them to that CI, and CI-fix
+    /// rounds run the folder's other checks and the failing tests CI's log names instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_checks: Vec<String>,
 }
 
 impl Share {
@@ -138,6 +143,9 @@ pub struct ShareInfo {
     /// Its owner approves each pull request before it is opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_approval: bool,
+    /// Its checks its pull requests' CI also runs (see [`Share::ci_checks`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_checks: Vec<String>,
 }
 
 impl ShareInfo {
@@ -236,6 +244,7 @@ impl ShareStore {
                 pull_requests: false,
                 pull_request_approval: false,
                 pull_request_checks: Vec::new(),
+                ci_checks: Vec::new(),
             }],
         }
     }
@@ -330,17 +339,18 @@ impl ShareStore {
         let pull_request_approval =
             pull_requests && self.get(name).is_some_and(|s| s.pull_request_approval);
         // Only the pull request checks the folder still offers.
-        let pull_request_checks = self
-            .get(name)
-            .filter(|_| pull_requests)
-            .map(|s| {
-                s.pull_request_checks
-                    .iter()
-                    .filter(|check| offers_check(&checks, check))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let kept = |list: Option<&Vec<String>>| -> Vec<String> {
+            list.filter(|_| pull_requests)
+                .map(|list| {
+                    list.iter()
+                        .filter(|check| offers_check(&checks, check))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let pull_request_checks = kept(self.get(name).map(|s| &s.pull_request_checks));
+        let ci_checks = kept(self.get(name).map(|s| &s.ci_checks));
         self.shares.retain(|s| s.name != name);
         self.shares.push(Share {
             name: name.to_owned(),
@@ -356,6 +366,7 @@ impl ShareStore {
             pull_requests,
             pull_request_approval,
             pull_request_checks,
+            ci_checks,
         });
         Ok(self.shares.last().expect("just pushed"))
     }
@@ -397,6 +408,7 @@ impl ShareStore {
         share.pull_request_approval = on && approval;
         if !on {
             share.pull_request_checks.clear();
+            share.ci_checks.clear();
         }
         Ok(())
     }
@@ -412,25 +424,22 @@ impl ShareStore {
         if !share.pull_requests && !checks.is_empty() {
             bail!("'{}' doesn't take pull request steps", share.name);
         }
-        let mut named: Vec<String> = Vec::new();
-        for check in checks.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
-            if !offers_check(&share.checks, check) {
-                let offered = share.checks.keys().cloned().collect::<Vec<_>>();
-                bail!(
-                    "'{}' has no check named '{check}' (its checks: {})",
-                    share.name,
-                    if offered.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        offered.join(", ")
-                    }
-                );
-            }
-            if !named.iter().any(|n| n == check) {
-                named.push(check.to_owned());
-            }
+        share.pull_request_checks = offered_checks(share, checks)?;
+        Ok(())
+    }
+
+    /// Sets the checks of share `share` its pull requests' CI also runs (see
+    /// [`Share::ci_checks`]); each must be one of the folder's checks. None clears them.
+    pub fn set_ci_checks(&mut self, share: &str, checks: &[String]) -> Result<()> {
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        if !share.pull_requests && !checks.is_empty() {
+            bail!("'{}' doesn't take pull request steps", share.name);
         }
-        share.pull_request_checks = named;
+        share.ci_checks = offered_checks(share, checks)?;
         Ok(())
     }
 
@@ -621,6 +630,11 @@ impl ShareStore {
                     pull_request_approval: s.pull_requests
                         && s.worktrees
                         && s.pull_request_approval,
+                    ci_checks: if s.pull_requests && s.worktrees {
+                        s.ci_checks.clone()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect()
@@ -631,6 +645,29 @@ impl ShareStore {
 /// built-in one).
 fn offers_check(checks: &BTreeMap<String, String>, name: &str) -> bool {
     checks.contains_key(name) || crate::spec::is_built_in(name)
+}
+
+/// `checks`, trimmed and each once, if `share` offers each of them.
+fn offered_checks(share: &Share, checks: &[String]) -> Result<Vec<String>> {
+    let mut named: Vec<String> = Vec::new();
+    for check in checks.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        if !offers_check(&share.checks, check) {
+            let offered = share.checks.keys().cloned().collect::<Vec<_>>();
+            bail!(
+                "'{}' has no check named '{check}' (its checks: {})",
+                share.name,
+                if offered.is_empty() {
+                    "none".to_owned()
+                } else {
+                    offered.join(", ")
+                }
+            );
+        }
+        if !named.iter().any(|n| n == check) {
+            named.push(check.to_owned());
+        }
+    }
+    Ok(named)
 }
 
 /// `C:\x` instead of Windows' verbatim `\\?\C:\x` from `canonicalize`, for display.
@@ -750,6 +787,46 @@ mod tests {
             .unwrap();
         store.set_pull_requests("repo", false, false).unwrap();
         assert!(store.get("repo").unwrap().pull_request_checks.is_empty());
+    }
+
+    #[test]
+    fn a_folders_ci_checks_are_its_own_shown_to_peers_and_kept_when_shared_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        let checks: BTreeMap<String, String> = ["fmt", "test", "claims"]
+            .into_iter()
+            .map(|name| (name.to_owned(), format!("run {name}")))
+            .collect();
+        store
+            .add_with("repo", &repo, Access::Full, checks.clone(), true)
+            .unwrap();
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        // Only a folder taking pull request steps has a CI that runs them.
+        assert!(store.set_ci_checks("repo", &names(&["claims"])).is_err());
+        store.set_pull_requests("repo", true, false).unwrap();
+        store
+            .set_ci_checks("repo", &names(&["claims", " test", "claims"]))
+            .unwrap();
+        assert_eq!(store.get("repo").unwrap().ci_checks, ["claims", "test"]);
+        let refused = store.set_ci_checks("repo", &names(&["lint"])).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "'repo' has no check named 'lint' (its checks: claims, fmt, test)"
+        );
+        // Peers see them with the folder's checks.
+        let seen = &store.visible(&["repo".to_owned()], Access::Full)[0];
+        assert_eq!(seen.checks, ["claims", "fmt", "test"]);
+        assert_eq!(seen.ci_checks, ["claims", "test"]);
+        // Sharing it again keeps those it still offers.
+        let fewer: BTreeMap<_, _> = checks.into_iter().filter(|(n, _)| n != "test").collect();
+        store
+            .add_with("repo", &repo, Access::Full, fewer, true)
+            .unwrap();
+        assert_eq!(store.get("repo").unwrap().ci_checks, ["claims"]);
+        store.set_pull_requests("repo", false, false).unwrap();
+        assert!(store.get("repo").unwrap().ci_checks.is_empty());
     }
 
     #[test]
