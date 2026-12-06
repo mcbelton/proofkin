@@ -7731,6 +7731,133 @@ mod tests {
         assert_eq!(fake.calls("createIssue").len(), 1);
     }
 
+    /// The perf check and its analysis (#1039) with a fake model and a fake GitHub: the
+    /// check measures the fixture's k6 summary; the fake model reads the check's output and
+    /// writes `perf/analysis.md` naming the endpoint it says is slowest; the analysis check
+    /// passes and keeps the analysis with the report. A model that names another endpoint
+    /// fails it. No issue is filed until asked; then the fix chosen, and only it, becomes an
+    /// enhancement labeled `performance`, saying what is slow, why, where and the fix.
+    #[tokio::test]
+    async fn a_perf_analysis_by_a_fake_model_names_the_slowest_endpoint_and_files_its_fixes_on_request()
+     {
+        let folder = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("perf")
+            .join("k6-summary.json");
+        let command = if cfg!(windows) {
+            format!(
+                r#"copy /y "{}" "%PROOFKIN_PERF_DIR%\k6-summary.json" >nul"#,
+                fixture.display()
+            )
+        } else {
+            format!(
+                r#"cp "{}" "$PROOFKIN_PERF_DIR/k6-summary.json""#,
+                fixture.display()
+            )
+        };
+        let slots = crate::check_slots::CheckSlots {
+            home: home.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 30,
+            gauge: None,
+        };
+        let (measured, report) = crate::perf::run(
+            Ok(&slots),
+            crate::perf::CHECK,
+            &command,
+            folder.path(),
+            Duration::from_secs(60),
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        assert!(measured.passed, "{}", measured.output);
+
+        // The fake model: what the check said is slowest, with two fixes.
+        let fake_model = |output: &str, slowest_wrong: bool| -> String {
+            let slowest = output
+                .lines()
+                .find_map(|l| l.strip_prefix("Slowest endpoint: "))
+                .expect("the check names the slowest endpoint");
+            let named = if slowest_wrong {
+                "POST /orders"
+            } else {
+                slowest
+            };
+            format!(
+                "# Performance analysis\n\nSlowest: {named} (p95 420.5 ms)\n\
+                 Its p95 is twelve times the item lookup's.\n\n\
+                 ## F1: Cache the search index\n\
+                 Cause: every search rebuilds the index.\n\
+                 Where: src/search.rs search()\n\
+                 Fix: build the index once and update it on writes.\n\n\
+                 ## F2: Page the search results\n\
+                 Cause: a search returns every match.\n\
+                 Where: src/search.rs results()\n\
+                 Fix: return 50 at a time.\n"
+            )
+        };
+        std::fs::create_dir_all(folder.path().join("perf")).unwrap();
+        let analysis_file = folder.path().join(crate::perf::ANALYSIS_FILE);
+        std::fs::write(&analysis_file, fake_model(&measured.output, true)).unwrap();
+        let mut wrong = crate::evidence::run_built_in(crate::perf::ANALYSIS, folder.path()).await;
+        let mut reports = vec![report.clone()];
+        crate::perf::verify_analysis(&mut wrong, folder.path(), &mut reports);
+        assert!(!wrong.passed, "{}", wrong.output);
+
+        std::fs::write(&analysis_file, fake_model(&measured.output, false)).unwrap();
+        let mut analysis =
+            crate::evidence::run_built_in(crate::perf::ANALYSIS, folder.path()).await;
+        let mut reports = vec![report];
+        crate::perf::verify_analysis(&mut analysis, folder.path(), &mut reports);
+        assert!(analysis.passed, "{}", analysis.output);
+        let report = &reports[0];
+        let kept = report.analysis.as_ref().unwrap();
+        assert!(kept.slowest.starts_with("GET /search"), "{}", kept.slowest);
+        assert_eq!(kept.fixes.len(), 2);
+
+        let fake = Fake::with(&[]);
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        assert!(fake.calls("createIssue").is_empty());
+        let filed = crate::perf::file_fixes(&tracker, report, &["F2".to_owned()], "r1").await;
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].0, "F2");
+        let issue = filed[0].1.as_ref().unwrap();
+        assert_eq!(issue.title, "Perf: Page the search results");
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 1);
+        let body = created[0]["body"].as_str().unwrap();
+        for said in [
+            "**Slowest:** GET /search",
+            "**Cause:** a search returns every match.",
+            "**Where:** src/search.rs results()",
+            "**Fix:** return 50 at a time.",
+            "run `r1`",
+        ] {
+            assert!(body.contains(said), "{said}: {body}");
+        }
+        let performance = fake
+            .labels
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, name)| name == crate::perf::LABEL)
+            .map(|(id, _)| id.clone())
+            .expect("the performance label is made");
+        assert!(
+            created[0]["labelIds"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(performance)),
+            "{}",
+            created[0]
+        );
+    }
+
     /// The readiness playbook (#1046) with a fake model and a fake GitHub: the model's
     /// package (the starter, with four Partial or Missing items, one of which names an
     /// issue already) passes its checks, the owner accepts it, and the gaps step's signed

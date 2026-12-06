@@ -1,5 +1,6 @@
-//! Running a peer folder's checks on demand from the page (#1038), and the end-to-end test
-//! results an `e2e` check kept with a run.
+//! Running a peer folder's checks on demand from the page (#1038), the end-to-end test
+//! results an `e2e` check kept with a run, and the performance a `perf` check measured, with
+//! its analysis's fixes filed as issues on request (#1039).
 
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
@@ -279,4 +280,153 @@ pub(super) async fn run_e2e_file(
         bytes,
     )
         .into_response())
+}
+
+/// Where the issues filed from run `id`'s performance analyses are kept, by `<report>:<fix>`,
+/// so a fix is filed once.
+const PERF_ISSUES: &str = "perf-issues.json";
+
+fn filed_perf_issues(run_dir: &std::path::Path) -> serde_json::Map<String, Value> {
+    std::fs::read(run_dir.join(PERF_ISSUES))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Adds `new` to the issues filed from the run in `run_dir`.
+fn note_perf_issues(
+    run_dir: &std::path::Path,
+    new: serde_json::Map<String, Value>,
+) -> anyhow::Result<()> {
+    let path = run_dir.join(PERF_ISSUES);
+    let _lock = crate::store::FileLock::acquire(&path)?;
+    let mut all = filed_perf_issues(run_dir);
+    all.extend(new);
+    crate::store::write_atomic(&path, &serde_json::to_vec_pretty(&all)?)
+}
+
+/// Saved run `id`'s performance reports, for its dialog: each `perf` check's metrics with
+/// their baseline and SLOs, what missed, and the model's analysis with the issues its fixes
+/// became.
+pub(super) async fn run_perf(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    crate::profile::validate_name(&id).map_err(|_| no_run(&id))?;
+    let dir = s.info.profile.runs_dir();
+    let run = RunRecord::load(&dir, &id).map_err(|_| no_run(&id))?;
+    let filed = filed_perf_issues(&dir.join(&run.id));
+    let reports: Vec<Value> = run
+        .perf_reports()
+        .enumerate()
+        .map(|(i, report)| {
+            let mut view = report.view();
+            view["index"] = json!(i);
+            let issues: serde_json::Map<String, Value> = filed
+                .iter()
+                .filter_map(|(key, issue)| {
+                    let (index, fix) = key.split_once(':')?;
+                    (index == i.to_string()).then(|| (fix.to_owned(), issue.clone()))
+                })
+                .collect();
+            view["issues"] = Value::Object(issues);
+            view
+        })
+        .collect();
+    Ok(Json(json!({ "reports": reports })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct FilePerfIssues {
+    /// The report, by its place in the run's reports.
+    report: usize,
+    /// The analysis's fixes to file, by id (`F1`).
+    fixes: Vec<String>,
+}
+
+/// Files fixes of a performance analysis of run `id` as issues on the profile's tracker:
+/// each an enhancement labeled `performance`. A fix already filed isn't filed again.
+pub(super) async fn file_perf_issues(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<FilePerfIssues>,
+) -> Result<Json<Value>, ApiError> {
+    crate::profile::validate_name(&id).map_err(|_| no_run(&id))?;
+    let dir = s.info.profile.runs_dir();
+    let run = RunRecord::load(&dir, &id).map_err(|_| no_run(&id))?;
+    let report = run
+        .perf_reports()
+        .nth(body.report)
+        .ok_or_else(|| bad_request("the run has no such performance report"))?;
+    let analysis = report
+        .analysis
+        .as_ref()
+        .ok_or_else(|| bad_request("this report has no analysis to file fixes from"))?;
+    if body.fixes.is_empty() {
+        return Err(bad_request("choose the fixes to file"));
+    }
+    if let Some(unknown) = body
+        .fixes
+        .iter()
+        .find(|id| !analysis.fixes.iter().any(|f| &f.id == *id))
+    {
+        return Err(bad_request(format!("the analysis has no fix {unknown}")));
+    }
+    let run_dir = dir.join(&run.id);
+    let earlier = filed_perf_issues(&run_dir);
+    let key = |fix: &str| format!("{}:{fix}", body.report);
+    let mut issues = Vec::new();
+    let mut wanted = Vec::new();
+    for fix in &body.fixes {
+        match earlier.get(&key(fix)) {
+            Some(issue) => {
+                let mut issue = issue.clone();
+                issue["fix"] = json!(fix);
+                issue["already"] = json!(true);
+                issues.push(issue);
+            }
+            None => wanted.push(fix.clone()),
+        }
+    }
+    let mut errors = Vec::new();
+    if !wanted.is_empty() {
+        let tracker = crate::tracker::open_for(&s.info.profile, crate::plan::Kind::Enhancement)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?
+            .ok_or_else(|| bad_request("this agent has no tracker: link one to file issues"))?;
+        let mut new = serde_json::Map::new();
+        for (fix, result) in crate::perf::file_fixes(&tracker, report, &wanted, &run.id).await {
+            match result {
+                Ok(filed) => {
+                    let issue = json!({
+                        "repo": filed.repo,
+                        "number": filed.number,
+                        "url": filed.url,
+                        "title": filed.title,
+                    });
+                    new.insert(key(&fix), issue.clone());
+                    let mut issue = issue;
+                    issue["fix"] = json!(fix);
+                    issue["already"] = json!(false);
+                    issue["problems"] = json!(filed.problems);
+                    issues.push(issue);
+                }
+                Err(e) => errors.push(format!("{fix}: {e:#}")),
+            }
+        }
+        if !new.is_empty()
+            && let Err(e) = note_perf_issues(&run_dir, new)
+        {
+            errors.push(format!(
+                "the issues were filed but not noted with the run: {e:#}"
+            ));
+        }
+    }
+    if issues.is_empty() && !errors.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": errors.join("; ") })),
+        ));
+    }
+    Ok(Json(json!({ "issues": issues, "errors": errors })))
 }

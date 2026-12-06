@@ -2105,6 +2105,8 @@ checks:
   agent:blueprint agent:evals agent:report           an agent kept as code (agent/, proofkin factory init)
   ready:requirements ready:checklist ready:gaps      the readiness package (ready/): requirements,
                                                      checklist, report, and its gaps without an issue
+  perf:analysis                                      a model's analysis of a perf check's run
+                                                     (perf/analysis.md)
 'all' (the default) runs the spec checks, and the design, review, agent and ready checks
 when design/, review/, agent/ and ready/ exist; name a check or a group (spec, design,
 review, agent, ready) to run it anyway. Short names work too: api, threats, decks.

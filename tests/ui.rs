@@ -9911,6 +9911,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "release",
             "develop-sdlc",
             "e2e",
+            "perf",
             "review-docs",
             "improve-docs",
             "readiness",
@@ -21506,6 +21507,104 @@ async fn an_e2e_checks_results_screenshots_and_failures_are_kept_and_shown() {
         .await;
     assert_eq!(missing.status, 404);
     assert!(missing.json()["error"].is_string());
+}
+
+/// Issue #1039: a `perf` check's metrics (k6's summary, a fixture's here) and the model's
+/// analysis are kept with its run and shown: each endpoint's latency, throughput and error
+/// rate, the slowest named, the analysis's fixes; filing them needs a linked tracker, and
+/// only the analysis's own fixes can be filed.
+#[tokio::test]
+async fn a_perf_runs_metrics_and_analysis_are_shown_and_its_fixes_filed_on_request() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("perf")
+        .join("k6-summary.json");
+    // Stands in for k6: writes its summary where the check asks.
+    let command = if cfg!(windows) {
+        format!(
+            r#"copy /y "{}" "%PROOFKIN_PERF_DIR%\k6-summary.json" >nul"#,
+            fixture.display()
+        )
+    } else {
+        format!(
+            r#"cp "{}" "$PROOFKIN_PERF_DIR/k6-summary.json""#,
+            fixture.display()
+        )
+    };
+    std::fs::create_dir_all(folder.path().join("perf")).unwrap();
+    std::fs::write(
+        folder.path().join("perf").join("analysis.md"),
+        "# Performance analysis\n\nSlowest: GET /search (p95 420.5 ms)\n\n\
+         ## F1: Cache the search index\nCause: every search rebuilds it.\n\
+         Where: src/search.rs\nFix: build it once.\n",
+    )
+    .unwrap();
+    let checks = [("perf".to_owned(), command)].into();
+    let (page, _worker, _events) = check_run_page(home.path(), folder.path(), checks).await;
+
+    let ask = json!({ "peer": "worker", "share": "app", "checks": ["perf", "perf:analysis"] });
+    let card = page.call("POST", "/api/checks/run", Some(ask)).await;
+    assert_eq!(card.status, 200, "{}", card.body);
+    let card = check_run_card(&page, &card.json()["id"]).await;
+    assert_eq!(card["status"], "done", "{card}");
+    let run = card["run"].as_str().unwrap().to_owned();
+    let details = page
+        .call("GET", &format!("/api/runs/{run}"), None)
+        .await
+        .json();
+    assert_eq!(details["perf"], 1, "{details}");
+    assert_eq!(details["signatures"][0]["ok"], true, "{details}");
+
+    let shown = page
+        .call("GET", &format!("/api/runs/{run}/perf"), None)
+        .await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let report = &shown.json()["reports"][0];
+    assert_eq!(report["check"], "perf");
+    assert_eq!(report["tool"], "k6");
+    assert_eq!(report["passed"], true, "{report}");
+    assert_eq!(report["slowest"], "GET /search");
+    assert_eq!(report["total"]["p95_ms"], 338.2);
+    assert_eq!(report["total"]["requests"], 3000);
+    let names: Vec<&str> = report["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["GET /items/{id}", "GET /search", "POST /orders"]);
+    assert_eq!(report["endpoints"][1]["p99_ms"], 910.2);
+    assert_eq!(report["endpoints"][1]["error_rate"], 0.01);
+    assert_eq!(report["analysis"]["fixes"][0]["id"], "F1");
+    assert_eq!(report["analysis"]["fixes"][0]["place"], "src/search.rs");
+
+    for (ask, error) in [
+        (
+            json!({ "report": 0, "fixes": ["F1"] }),
+            "this agent has no tracker: link one to file issues",
+        ),
+        (
+            json!({ "report": 0, "fixes": ["F9"] }),
+            "the analysis has no fix F9",
+        ),
+        (
+            json!({ "report": 0, "fixes": [] }),
+            "choose the fixes to file",
+        ),
+        (
+            json!({ "report": 3, "fixes": ["F1"] }),
+            "the run has no such performance report",
+        ),
+    ] {
+        let refused = page
+            .call("POST", &format!("/api/runs/{run}/perf/issues"), Some(ask))
+            .await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.json()["error"], error);
+    }
 }
 
 // ---------- remote access through a private Dev Tunnel (#1090) ----------

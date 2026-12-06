@@ -68,7 +68,7 @@ impl Inner {
         let root = self.worktrees_dir.join(&share.name);
         // On a branch, a clean checkout of its commit; else the folder as it is (a linked
         // repository's clone brought up to its latest commit first).
-        let (worktree, dir, mut header) = match branch {
+        let (worktree, dir, mut header, on_branch) = match branch {
             Some(branch) => {
                 let (commit, note) = self
                     .branch_commit(id, task_id, &share, &root, branch)
@@ -81,7 +81,7 @@ impl Inner {
                 if let Some(note) = note {
                     header += &format!(" {note}");
                 }
-                (Some(wt), dir, header)
+                (Some(wt), dir, header, Some(branch))
             }
             None => {
                 let kept = self.update_folder(id, task_id, &share, false).await;
@@ -99,8 +99,16 @@ impl Inner {
                 if let Some(kept) = kept {
                     header += &format!("\n\n{kept}");
                 }
-                (None, share.path.clone(), header)
+                (None, share.path.clone(), header, None)
             }
+        };
+        // Where a perf check's runs are kept, by branch: the one asked for, else the folder's.
+        let place = match task.checks.iter().any(|c| c == crate::perf::CHECK) {
+            true => {
+                let store = root.join(crate::perf::STORE_DIR);
+                crate::perf::Place::of(store, Some(&share.path), &dir, on_branch).await
+            }
+            false => None,
         };
         let workspace = match &worktree {
             Some(wt) => self.workspaces.worktree(&wt.path, &run.leftovers),
@@ -108,8 +116,14 @@ impl Inner {
         };
         let mut results = Vec::new();
         let mut reports = Vec::new();
+        let mut perf = Vec::new();
         let count = task.checks.len();
-        for (i, name) in task.checks.iter().enumerate() {
+        // A perf check runs before the analysis of what it measured.
+        let analysis = |name: &&String| name.as_str() == crate::perf::ANALYSIS;
+        let ordered: Vec<&String> = (task.checks.iter().filter(|c| !analysis(c)))
+            .chain(task.checks.iter().filter(analysis))
+            .collect();
+        for (i, name) in ordered.into_iter().enumerate() {
             let mut text = match count {
                 1 => format!("running check {name}"),
                 n => format!("running check {name} ({} of {n})", i + 1),
@@ -124,11 +138,18 @@ impl Inner {
                 text += &format!("; {}", earlier.join(", "));
             }
             let (mut result, report) = self
-                .run_one_check(id, task_id, &share, name, &dir, &text)
+                .run_one_check(id, task_id, &share, name, &dir, &text, place.as_ref())
                 .await;
+            match report {
+                Found::E2e(report) => reports.push(report),
+                Found::Perf(report) => perf.push(*report),
+                Found::Nothing if name.as_str() == crate::perf::ANALYSIS => {
+                    crate::perf::verify_analysis(&mut result, &dir, &mut perf);
+                }
+                Found::Nothing => {}
+            }
             result.output = crate::redact::redact(&result.output).0;
             results.push(result);
-            reports.extend(report);
         }
         // The cleanup guard goes before the worktree.
         drop(workspace);
@@ -145,6 +166,7 @@ impl Inner {
         evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
         evidence.checks = results;
         evidence.e2e = reports;
+        evidence.perf = perf;
         header = crate::redact::redact_with_note(&header, &self.name);
         let output = format!("{header}\n\n---\n{}", evidence.summary());
         let evidence = evidence.sign(&output, self.endpoint.secret_key());
@@ -200,7 +222,9 @@ impl Inner {
         Ok((commit, note))
     }
 
-    /// Runs check `name` of `share` in `dir`, sending its output on as it comes.
+    /// Runs check `name` of `share` in `dir`, sending its output on as it comes. A perf check's
+    /// run is kept at `place`, and compared with the baseline there.
+    #[allow(clippy::too_many_arguments)]
     async fn run_one_check(
         &self,
         id: &EndpointId,
@@ -209,7 +233,8 @@ impl Inner {
         name: &str,
         dir: &Path,
         text: &str,
-    ) -> (crate::evidence::CheckResult, Option<crate::e2e::E2eReport>) {
+        place: Option<&crate::perf::Place>,
+    ) -> (crate::evidence::CheckResult, Found) {
         let progress = |text: String, output: Option<String>| {
             self.send_progress(
                 id,
@@ -233,11 +258,30 @@ impl Inner {
             // A read-only built-in check: its report comes with its result.
             return (
                 run_built_in_reporting(name, dir, CHECK_TIMEOUT, report).await,
-                None,
+                Found::Nothing,
             );
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let check = crate::e2e::run(name, command, dir, CHECK_TIMEOUT, Some(tx), report);
+        let check = async {
+            if name == crate::perf::CHECK {
+                let slots = crate::check_slots::CheckSlots::for_user();
+                let (result, measured) = crate::perf::run(
+                    slots.as_ref(),
+                    name,
+                    command,
+                    dir,
+                    CHECK_TIMEOUT,
+                    Some(tx),
+                    place,
+                    report,
+                )
+                .await;
+                return (result, Found::Perf(Box::new(measured)));
+            }
+            let (result, found) =
+                crate::e2e::run(name, command, dir, CHECK_TIMEOUT, Some(tx), report).await;
+            (result, found.map_or(Found::Nothing, Found::E2e))
+        };
         tokio::pin!(check);
         let mut pending = String::new();
         let mut tick = tokio::time::interval(OUTPUT_EVERY);
@@ -268,4 +312,11 @@ impl Inner {
         flush(&mut pending);
         done
     }
+}
+
+/// What a check run on demand found besides its result.
+enum Found {
+    Nothing,
+    E2e(crate::e2e::E2eReport),
+    Perf(Box<crate::perf::PerfReport>),
 }

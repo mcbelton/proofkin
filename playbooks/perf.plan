@@ -1,0 +1,13 @@
+// Performance tests of a service or library in the folder: a model writes k6 load tests
+// (an HTTP service) or benchmarks (a library: criterion for Rust) from its SLOs
+// (design/operations.md, kept in perf/slos.json); the folder's perf check runs them alone
+// on the peer's machine, keeps the metrics by branch and fails on an SLO missed or a
+// regression from the baseline beyond the margin; the model analyzes what is slow
+// (perf/analysis.md, proven by perf:analysis); then you accept it, and file its fixes as
+// issues from the run's view.
+// Vars: peer, folder, service (what to test), perf (the folder's perf check), approver
+claim: PERF-1 The service has load tests or benchmarks from its SLOs, and the perf check meets the SLOs with no regression from the baseline beyond the margin
+claim: PERF-2 perf/analysis.md names the slowest endpoint the perf check measured, the likely causes in the code and fixes
+claim: PERF-3 The performance results and their analysis were accepted
+measure @{{peer}}:{{folder}} skill=perf verify={{perf}},perf:analysis attempts=3 claims=PERF-1,PERF-2 Write performance tests for {{service}} from its SLOs: read design/operations.md and the test plan, keep the SLOs in perf/slos.json (never loosen an owner's), write k6 load tests for an HTTP service or benchmarks for a library, run the {{perf}} check, then write perf/analysis.md: the slowest endpoint it measured, the likely causes in the code and a fix for each.
+signoff after measure approve @{{approver}} claims=PERF-3 Accept the performance tests of {{service}}: open the run's performance charts against the baseline and the SLOs, and its analysis; file the fixes you want as issues.
