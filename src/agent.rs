@@ -6846,12 +6846,16 @@ impl Inner {
             )
             .await;
         let result = async {
-            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
-            let (access, active) = self.pull_update_access(id, share)?;
+            self.pull_update_access(id, share)?;
             let (repo, creds) = pulls.merge_repository(&share.name).await?;
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
+            // Read the log before taking a model slot: it can wait up to 10 minutes for it.
+            let log = check.log(&repo, &creds).await?;
+            report(&format!("{round}: {} for failed check `{job}`", log.source));
+            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
@@ -6861,7 +6865,6 @@ impl Inner {
             .await?;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
-            let log = check.log(&repo, &creds).await?;
             let fixed = self
                 .run_pull_task(
                     id,
@@ -6869,7 +6872,7 @@ impl Inner {
                     access,
                     &active,
                     &wt,
-                    PullTask::Ci(check, &log),
+                    PullTask::Ci(check, &log.text),
                     round,
                     signed,
                     retry,
@@ -6903,7 +6906,9 @@ impl Inner {
                 || "The model gave no reason.".to_owned(),
                 |reason| format!("Reason: {reason}"),
             );
-            let mut details = fixed.details;
+            let mut source = log.source;
+            source[..1].make_ascii_uppercase();
+            let mut details = format!("{source}. {}", fixed.details);
             if let Some(merge) = &merged {
                 details += &merged_base_note(base, merge);
             }
