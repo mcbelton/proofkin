@@ -1990,6 +1990,7 @@ mod tests {
             fails_without_change: false,
             millis: 1,
             output: check_analysis(dir).text(),
+            cost: None,
         };
         let mut reports = vec![measured.clone()];
         let mut result = passed(dir.path());

@@ -59,6 +59,24 @@ pub struct CheckResult {
     pub millis: u64,
     /// The end of its combined stdout and stderr.
     pub output: String,
+    /// What its processes used, where the worker's platform can measure it (issue #1112).
+    /// Not signed (see [`CheckCost`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CheckCost>,
+}
+
+/// What a check's processes used, as the worker measured them: numbers only. Each is left
+/// out where its platform can't measure it. It is the worker's own measurement and isn't
+/// signed, so requesters on older releases verify the record as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckCost {
+    /// The most memory its processes held at once, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_memory: Option<u64>,
+    /// The processor time its processes used, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_millis: Option<u64>,
 }
 
 /// Why a failed check doesn't count against the change.
@@ -451,9 +469,31 @@ impl Evidence {
         for report in &mut unsigned.e2e {
             report.drop_data();
         }
+        unsigned.drop_costs();
         let mut bytes = DOMAIN.to_vec();
         bytes.extend(serde_json::to_vec(&unsigned).expect("evidence serializes"));
         bytes
+    }
+
+    /// Leaves out what its checks cost, and those of the team run it carries (see
+    /// [`CheckCost`]).
+    fn drop_costs(&mut self) {
+        for check in &mut self.checks {
+            check.cost = None;
+        }
+        for step in self.team.iter_mut().flat_map(|run| &mut run.steps) {
+            if let crate::plan::StepState::Done {
+                evidence: Some(evidence),
+                ..
+            }
+            | crate::plan::StepState::Failed {
+                evidence: Some(evidence),
+                ..
+            } = &mut step.state
+            {
+                evidence.drop_costs();
+            }
+        }
     }
 
     /// Binds `output` to the record and signs it with `key` (the signer's identity).
@@ -680,6 +720,7 @@ pub(crate) async fn run_built_in_reporting(
         fails_without_change: false,
         millis: started.elapsed().as_millis() as u64,
         output: tail(&crate::redact::redact(&report.text()).0, keep),
+        cost: None,
     }
 }
 
@@ -996,12 +1037,14 @@ async fn run_check_command(
         cmd.env(key, value);
     }
     let live = options.live.as_ref();
+    let mut cost = None;
     let (exit_code, output) = match cmd.spawn() {
         Err(e) => (None, format!("could not start the check: {e}")),
         Ok(mut child) => {
             if let (Some(pid), Some(id)) = (&options.pid, child.id()) {
                 pid.store(id, std::sync::atomic::Ordering::SeqCst);
             }
+            let meter = crate::check_cost::Meter::start(&child);
             // Kills the tree unless the check finishes (timeout or cancellation).
             let mut guard = TreeGuard(child.id());
             let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
@@ -1023,23 +1066,29 @@ async fn run_check_command(
             match tokio::time::timeout(timeout, work).await {
                 Ok((out, err, Ok(status))) => {
                     guard.0 = None;
+                    cost = meter.and_then(crate::check_cost::Meter::finish);
                     let mut text = String::from_utf8_lossy(&out).into_owned();
                     text += &String::from_utf8_lossy(&err);
                     (status.code(), text)
                 }
                 Ok((_, _, Err(e))) => (None, format!("the check failed to run: {e}")),
-                Err(_) => (None, format!("timed out after {}s", timeout.as_secs())),
+                Err(_) => {
+                    cost = meter.and_then(crate::check_cost::Meter::finish);
+                    (None, format!("timed out after {}s", timeout.as_secs()))
+                }
             }
         }
     };
-    check_result(
+    let mut result = check_result(
         name,
         command,
         exit_code,
         started.elapsed().as_millis() as u64,
         &output,
         keep,
-    )
+    );
+    result.cost = cost;
+    result
 }
 
 /// Reads `stream` to its end into `into`, sending each chunk to `live` as it comes.
@@ -1082,6 +1131,7 @@ fn check_result(
         fails_without_change: false,
         millis,
         output: keep(&crate::redact::redact(output).0),
+        cost: None,
     }
 }
 
@@ -1441,6 +1491,7 @@ mod tests {
             fails_without_change: false,
             millis: 10,
             output: "ok".into(),
+            cost: None,
         });
         e
     }
@@ -1743,6 +1794,48 @@ mod tests {
         assert!(!r.passed);
         assert_eq!(r.exit_code, None);
         assert!(r.output.contains("timed out"));
+    }
+
+    /// Issue #1112: a check's peak memory and processor time are in its result where the
+    /// platform measures them (Windows and Linux) and left out elsewhere. They aren't
+    /// signed: a record verifies with them and as an older requester reads it, without
+    /// them, and one without them leaves the field out.
+    #[tokio::test]
+    async fn a_checks_cost_is_recorded_where_measurable_and_left_out_where_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = if cfg!(windows) {
+            "ping -n 2 127.0.0.1 >NUL"
+        } else {
+            "sleep 1"
+        };
+        let result = run_check("busy", busy, dir.path(), Duration::from_secs(30)).await;
+        assert!(result.passed, "{result:?}");
+        if cfg!(any(windows, target_os = "linux")) {
+            let cost = result.cost.expect("the platform measures a check's cost");
+            assert!(cost.peak_memory.is_some_and(|bytes| bytes > 0), "{cost:?}");
+            assert!(cost.cpu_millis.is_some(), "{cost:?}");
+        } else {
+            assert_eq!(result.cost, None);
+        }
+
+        let key = SecretKey::generate();
+        let plain = serde_json::to_string(&record(&key).sign("out", &key)).unwrap();
+        assert!(!plain.contains("cost"), "{plain}");
+        let mut e = record(&key);
+        e.checks[0].cost = Some(CheckCost {
+            peak_memory: Some(3 << 30),
+            cpu_millis: Some(1500),
+        });
+        let json = serde_json::to_string(&e.sign("out", &key)).unwrap();
+        assert!(
+            json.contains(r#""cost":{"peak_memory":3221225472,"cpu_millis":1500}"#),
+            "{json}"
+        );
+        let back: Evidence = serde_json::from_str(&json).unwrap();
+        back.verify(&key.public(), "out").unwrap();
+        let mut older = back.clone();
+        older.checks[0].cost = None;
+        older.verify(&key.public(), "out").unwrap();
     }
 
     /// A timed-out check's whole process group dies (checked on Linux), and nothing

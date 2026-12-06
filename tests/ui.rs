@@ -14899,6 +14899,26 @@ fn peers_are_grouped_by_machine_with_its_resources_budget_and_warnings() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Each machine under Peers shows its last hour of CPU, memory and disk as small charts
+/// (a bar per two minutes, a gap where no sample fell, the range in words), what each check
+/// typically costs each of its peers by folder, and its older peers with the release to
+/// upgrade to, as text only (tests/machine-charts.test.cjs, run in node; issue #1112).
+#[test]
+fn machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("machine-charts.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the machine chart tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A connected peer whose folder's Rust toolchain will fail its Cargo checks shows a warning
 /// chip for that folder in its words ("app: Rust 1.93.1, needs 1.94: its clippy and test
 /// checks will fail"), as text, with where its owner finds the fix; a peer that reports none
@@ -15502,6 +15522,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         fails_without_change: false,
         millis: 12_000,
         output: String::new(),
+        cost: None,
     }];
     let state = StepState::Done {
         peer: "w1".into(),

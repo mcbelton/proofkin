@@ -158,6 +158,14 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_limit: Option<u32>,
     },
+    /// What the sender's machine used since its last report, a sample every 15 seconds
+    /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
+    /// one of its floors or its ceiling is crossed. Numbers only. Older peers ignore it.
+    Telemetry {
+        /// The machine's random ID, as in [`MachineInfo::id`].
+        machine: String,
+        samples: Vec<MachineSample>,
+    },
     /// Asks a team member to approve a plan step; answered with `TaskResult`
     /// (`ok` = approved) and withdrawn with `TaskCancel`.
     ApprovalRequest {
@@ -532,6 +540,37 @@ pub struct MachineResources {
     /// Bytes in the agent's worktrees, with their build caches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktrees_size: Option<u64>,
+}
+
+/// One reading of a machine for its short history (issue #1112): numbers only, never paths,
+/// process names or host names. A field is left out when the machine can't read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineSample {
+    /// Seconds before the report was sent that it was taken (the receiver dates it by its own
+    /// clock); in the boss's history, when it was taken, in Unix milliseconds.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ago: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub at_ms: u64,
+    /// Processor use since the sample before, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u32>,
+    /// Bytes of memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_available: Option<u64>,
+    /// The volume of the Proofkin home, then the other volumes of the worktrees.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskSpace>,
+    /// Tasks and checks running on the machine.
+    pub tasks: u32,
+    pub checks: u32,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// An agent's own limits on starting work (`proofkin agent limits`); each one left out

@@ -11891,6 +11891,54 @@ async fn a_squad_step_prefers_the_less_loaded_machine_and_says_why() {
     drop(busy);
 }
 
+/// Issue #1112: a serving agent samples its machine and reports it to the boss as soon as it
+/// connects; the boss keeps the samples by machine, dated by its own clock, and
+/// `proofkin machines` gets them with the peer and its release. Numbers only.
+#[tokio::test]
+async fn a_serving_agent_reports_its_machine_to_the_boss_history() {
+    let home = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    worker.machine_home = Some(home.path().to_path_buf());
+    mutual(&mut worker, &mut boss);
+    let (boss, _be) = boss.start().await;
+    let (worker, _we) = worker.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    wait_until(|| {
+        !boss.machine_history().is_empty() && boss.peers().iter().all(|p| p.machine.is_some())
+    })
+    .await;
+
+    let history = boss.machine_history();
+    let id = boss.peers()[0].machine.as_ref().unwrap().id.clone();
+    let samples = &history[&id];
+    let now_ms = proofkin::check_history::now_ms();
+    assert!(
+        samples
+            .iter()
+            .all(|s| s.ago == 0 && s.at_ms <= now_ms && s.at_ms + 60_000 > now_ms)
+    );
+    let report = boss.machines_report();
+    assert_eq!(report.peers.len(), 1);
+    assert_eq!(report.peers[0].name, "worker");
+    assert_eq!(
+        report.peers[0].version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(report.history[&id], *samples);
+    let json = serde_json::to_string(&report.history).unwrap();
+    let home_text = home.path().to_string_lossy().replace('\\', "\\\\");
+    assert!(!json.contains(&home_text), "numbers only: {json}");
+    // This build reports its resources; until the release that ships telemetry, its own
+    // version is still named as older than it.
+    let note = proofkin::telemetry::upgrade_note(report.peers[0].version.as_deref());
+    assert!(
+        !note.as_deref().is_some_and(|n| n.starts_with("resources")),
+        "{note:?}"
+    );
+}
+
 #[tokio::test]
 async fn two_steps_sent_together_to_a_squad_go_to_different_machines() {
     let left = tempfile::tempdir().unwrap();
@@ -12113,6 +12161,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             fails_without_change: false,
             millis: secs * 1000,
             output: String::new(),
+            cost: None,
         })
         .collect();
     let evidence = Some(evidence.sign("", &key));

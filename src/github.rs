@@ -2658,6 +2658,7 @@ mod tests {
                 fails_without_change,
                 millis: 1_230_300,
                 output: String::new(),
+                cost: None,
             };
         e.checks = vec![
             check("fmt", true, false),

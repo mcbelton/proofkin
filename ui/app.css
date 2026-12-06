@@ -649,6 +649,28 @@ textarea { resize: vertical; }
 .machine-stats { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .machine-warnings { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .machine-warnings .badge { line-height: 1.4; padding: 1px 7px; overflow-wrap: anywhere; }
+/* A machine's last hour (#1112): a bar per two minutes, its height in eighths of 100%. */
+.machine-charts { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
+.machine-chart { display: flex; align-items: flex-end; gap: 6px; font-size: 12px; color: var(--muted); }
+.chart-label { width: 52px; flex: none; }
+.chart-bars { display: flex; align-items: flex-end; gap: 1px; height: 16px; flex: none; border-bottom: 1px solid var(--border); }
+.chart-bar { width: 4px; background: var(--accent); border-radius: 1px 1px 0 0; }
+.chart-bar.empty { height: 0; background: none; }
+.chart-bar.h0 { height: 1px; }
+.chart-bar.h1 { height: 2px; }
+.chart-bar.h2 { height: 4px; }
+.chart-bar.h3 { height: 6px; }
+.chart-bar.h4 { height: 8px; }
+.chart-bar.h5 { height: 10px; }
+.chart-bar.h6 { height: 12px; }
+.chart-bar.h7 { height: 14px; }
+.chart-bar.h8 { height: 16px; }
+.chart-said { overflow-wrap: anywhere; }
+.machine-costs { margin-top: 4px; font-size: 12px; }
+.list .machine-cost-list { margin: 2px 0 0; padding-left: 18px; color: var(--muted); }
+.list .machine-cost-list li { display: list-item; padding: 0; border-radius: 0; overflow-wrap: anywhere; }
+.list .machine-cost-list li:hover { background: none; }
+.machine-notes { display: flex; flex-direction: column; margin-top: 4px; }
 /* A peer's folders whose Rust toolchain will fail their checks, then where the fix is. */
 .peer-toolchain { display: flex; flex-direction: column; gap: 2px; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }

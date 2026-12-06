@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "MACHINE-TELEMETRY-HISTORY-1112",
+      "area": "machines",
+      "claim": "A serving agent samples its machine every 15 seconds (CPU, memory available, free disk on its volumes, tasks and checks in use) and reports to its peers every 30 seconds while connected, at once when a sample crosses a memory or disk floor or the processor ceiling, and at once again after it had no peers (issue #1112). The boss keeps the last hour of each machine in memory, by its random id, dropping older samples, and a worker's reports reach the boss's history. Samples carry numbers only.",
+      "tests": [
+        "lib::telemetry::samples_come_every_15_seconds_and_reports_every_30",
+        "lib::telemetry::crossing_a_floor_or_the_ceiling_reports_at_once",
+        "lib::telemetry::after_a_reset_the_next_sample_is_reported_at_once",
+        "lib::telemetry::the_boss_keeps_an_hour_of_each_machine",
+        "agents::a_serving_agent_reports_its_machine_to_the_boss_history"
+      ]
+    },
+    {
+      "id": "MACHINE-TELEMETRY-CHECK-COST-1112",
+      "area": "evidence",
+      "claim": "Each check run records in its evidence, where the platform can measure it, the peak memory of its processes and their processor time next to its wall time (a job object on Windows, the check's process group in /proc on Linux), and leaves the cost out where it can't; the cost is not part of the signed bytes, so older verifiers still verify the evidence. The boss learns each check's typical cost per member and folder: the median time, peak memory and processor time of its last 5 passing runs (issue #1112).",
+      "tests": [
+        "lib::evidence::a_checks_cost_is_recorded_where_measurable_and_left_out_where_not",
+        "lib::check_cost::a_process_stat_line_gives_its_pages_and_ticks_by_group",
+        "lib::check_history::typical_costs_are_the_median_of_the_last_five_passing_runs_by_member_and_folder"
+      ]
+    },
+    {
+      "id": "MACHINE-TELEMETRY-SHOWN-1112",
+      "area": "machines",
+      "claim": "`proofkin machines --profile P` prints each connected peer's machine: what it has now, its work, the last hour's CPU, memory and disk as charts with their ranges, each check's typical cost there, and each peer on an older release named with the release to upgrade to (\"resources not reported: v0.52.0; upgrade to report them\"). The web UI's machine groups under Connected peers show the same charts, costs and notes, built without HTML strings or style attributes (issue #1112).",
+      "tests": [
+        "lib::telemetry::proofkin_machines_prints_each_machine_its_hour_and_costs",
+        "lib::telemetry::older_peers_are_named_with_the_release_that_reports",
+        "ui::machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes"
+      ]
+    }
+  ]
+}

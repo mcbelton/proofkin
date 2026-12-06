@@ -906,7 +906,7 @@ impl Shared {
         let check_runs = self.agent.check_run_peers();
         let upgrade_waits = self.agent.upgrade_waits();
         let reviewing = self.agent.review_peers();
-        let peers_json: Vec<Value> = peers
+        let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
                 // The repositories whose pull requests it reviews for this agent (#1127).
@@ -1018,6 +1018,13 @@ impl Shared {
         let saved = self.squads.lock().unwrap();
         let mut times = self.check_times.lock().unwrap();
         let history = times.now(&self.info.profile.runs_dir());
+        // What each check typically costs each peer, by folder, and what an older peer
+        // leaves out of its machine report (issue #1112).
+        for (entry, peer) in peers_json.iter_mut().zip(&peers) {
+            let note = crate::telemetry::upgrade_note(peer.version.as_deref());
+            entry["check_costs"] = json!(history.costs(&peer.name));
+            entry["telemetry_note"] = json!(note);
+        }
         let listed = |names: &[&str]| -> Vec<Value> {
             names
                 .iter()
@@ -1054,6 +1061,9 @@ impl Shared {
             "trusted": trusted,
             "ignored": listing.ignored,
             "squads": squads,
+            // The last hour of each peer's machine, by machine ID, oldest first.
+            "machine_history": self.agent.machine_history(),
+            "now_ms": crate::check_history::now_ms(),
         })
     }
 

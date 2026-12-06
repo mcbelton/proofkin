@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::protocol::{
-    Bounds, LimitRanges, MachineInfo, MachineResources, OwnerLimits, ResourceLimits,
+    Bounds, LimitRanges, MachineInfo, MachineResources, MachineSample, OwnerLimits, ResourceLimits,
 };
 use crate::resources::{Gauge, Volume, Work, gib, gib_up};
 use crate::worktree::NumberedWorktree;
@@ -339,6 +339,16 @@ impl Machine {
             });
         load.resources = Some(resources);
         Ok(Some(load))
+    }
+
+    /// A fresh sample of the machine for its telemetry (issue #1112), with the tasks and
+    /// checks running in its last `load`.
+    pub fn sample(&self, load: Option<&MachineInfo>) -> MachineSample {
+        MachineSample {
+            tasks: load.map_or(0, |load| load.tasks_running),
+            checks: load.map_or(0, |load| load.checks_running),
+            ..self.gauge.sample_now(&self.home, self.worktrees.as_deref())
+        }
     }
 }
 
