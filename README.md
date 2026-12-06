@@ -2493,6 +2493,50 @@ ship after ok pr @alice:shop
   waits, and on a tracked run its issue is **In review**. Branch protection still
   decides what merging needs, whether a person merges or the boss does. A
   `timeout=` on the step stops the wait; the pull request stays open.
+- **Approvals: what is still needed, by whom.** When the step opens or finds the pull
+  request, and again on each new head, it reads the approval policy of its base branch:
+  - the base branch's rulesets (`GET /repos/{o}/{r}/rules/branches/{branch}`): the
+    approving reviews required, code owner review, last push approval and whether a push
+    dismisses stale approvals;
+  - classic branch protection, where the account can read it;
+  - when code owners must approve, the `CODEOWNERS` file of the base branch
+    (`.github/`, the root or `docs/`), matched against the pull request's changed paths
+    as GitHub matches it (the last matching rule wins). A team's members are read where
+    the account can read them.
+
+  On each poll it also reads the pull request's `reviewDecision`, its review requests and
+  each reviewer's latest review. From these it works out what's missing:
+  - the approvals still needed (the author's don't count);
+  - each code-owned path no owner approved yet, and its owners;
+  - approvals a newer push made stale;
+  - whether the last push still needs an approval from someone other than its pusher.
+    The pusher is the step's own account for heads it pushed, else the head commit's
+    committer.
+
+  The step asks GitHub to request reviews from the owners of the paths not yet approved
+  and from the plan's `reviewers=` who haven't approved, each once per head. It never
+  asks the author or the last pusher, since GitHub doesn't count their approvals, nor
+  anyone whose review is already requested. Requests GitHub refuses are shown with its
+  reason and not repeated.
+
+  The card shows it on an approvals line, for example `Approvals: 1 of 2 · src/: needs
+  @alice or @bob (asked 12 min ago) · docs/: ✓ @carol`. The line also lists stale
+  approvals, the last push, whom GitHub couldn't ask and what couldn't be read. The
+  step's wait names the same things instead of a bare "waiting", e.g. "waiting for
+  approvals: 1 of 2; src/ needs @alice or @bob". You can print the line with
+  `proofkin pr approvals <number|url> --profile boss`, which needs the boss's web UI
+  running, or with `POST /api/pr/approvals` and `{"pr": "1126"}`.
+
+  A pull request is only **ready** once it has the approvals the policy requires: GitHub's
+  `reviewDecision` is `APPROVED`, or there is none (no review required) and nothing the
+  readable policy requires is missing. A policy the account can't read (for example,
+  classic protection without admin rights) is reported on the line ("couldn't read
+  classic branch protection: …"); GitHub's `reviewDecision` and merge state still decide.
+  Tests: `lib::pulls::approvals::*`,
+  `pull_reviews::a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved`,
+  `lib::ui::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
+  `ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom` and
+  `ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling

@@ -2238,6 +2238,44 @@ function lastRoundNode(t) {
   return details;
 }
 
+/** What a pull request step's pull request still needs approved, and by whom (#1126):
+ * "Approvals: 1 of 2 · src/: needs @alice or @bob (asked 12 minutes ago) · docs/: ✓ @carol",
+ * as `proofkin pr approvals` prints it. */
+function approvalsNode(a) {
+  const mentions = (names) => names.map((name) => `@${name}`).join(" or ");
+  const approved = a.approved ?? [];
+  const first = a.required > 0 ? `Approvals: ${approved.length} of ${a.required}`
+    : a.decision === "APPROVED" ? "Approvals: ✓ approved"
+    : a.decision === "CHANGES_REQUESTED" ? "Approvals: changes requested"
+    : a.decision ? `Approvals: ${approved.length}, GitHub requires more`
+    : "Approvals: none required";
+  const parts = [[first]];
+  if (a.required > 0 && a.decision === "CHANGES_REQUESTED") parts.push(["changes requested"]);
+  for (const path of a.paths ?? []) {
+    if (path.approved_by) {
+      parts.push([`${path.pattern}: ✓ @${path.approved_by}`]);
+      continue;
+    }
+    const part = [`${path.pattern}: needs ${mentions(path.owners ?? [])}`];
+    if (path.asked_ms) {
+      part.push(" (asked ", el("time", {
+        datetime: new Date(path.asked_ms).toISOString(),
+        title: stamp(path.asked_ms),
+        text: fromNow(path.asked_ms / 1000),
+      }), ")");
+    }
+    parts.push(part);
+  }
+  if (a.stale?.length) parts.push([`stale after a push: ${a.stale.map((n) => `@${n}`).join(", ")}`]);
+  if (a.last_push && !a.last_push.approved) {
+    parts.push([`last push by @${a.last_push.pusher}: needs someone else's approval`]);
+  }
+  for (const why of a.not_asked ?? []) parts.push([`couldn't ask ${why}`]);
+  for (const what of a.unreadable ?? []) parts.push([`couldn't read ${what}`]);
+  const line = parts.flatMap((part, i) => (i ? [" · ", ...part] : part));
+  return el("p", { class: `task-progress approvals${a.ready ? " ready" : ""}` }, ...line);
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -2530,6 +2568,10 @@ function taskNode(t, planGoing = false) {
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+  }
+  // What its pull request still needs approved, and by whom (#1126).
+  if (t.status === "running" && t.pull_request && t.progress?.approvals) {
+    node.append(approvalsNode(t.progress.approvals));
   }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {

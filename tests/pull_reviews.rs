@@ -22,6 +22,9 @@ use proofkin::plan::{
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress, Waiting};
+use proofkin::pulls::approvals::{
+    LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
+};
 use proofkin::pulls::{
     Asked, ChecksWait, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
     ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status,
@@ -307,13 +310,24 @@ struct StatusPause {
 }
 
 /// The profile's pull requests with fast polls. The fourth field is how long, in
-/// milliseconds, a step waits for GitHub checks to start on a head.
+/// milliseconds, a step waits for GitHub checks to start on a head; the fifth, the approval
+/// policy and reviews GitHub reports (none followed unless a test sets a policy).
 struct FastPulls(
     ProfilePulls,
     Mode,
     Mutex<Option<Arc<StatusPause>>>,
     Arc<AtomicU64>,
+    Arc<FakeApprovals>,
 );
+
+/// A pull request's approval policy and reviews as a fake GitHub reports them, and whose
+/// reviews the step asked for.
+#[derive(Default)]
+struct FakeApprovals {
+    policy: Mutex<Option<Policy>>,
+    reviews: Mutex<PullReviews>,
+    asked: Mutex<Vec<String>>,
+}
 
 #[async_trait]
 impl PullRequests for FastPulls {
@@ -424,6 +438,33 @@ impl PullRequests for FastPulls {
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
         self.0.request_reviews(share, number, logins).await
+    }
+
+    async fn approval_policy(
+        &self,
+        _share: &str,
+        _number: u64,
+        _base: &str,
+    ) -> Result<Option<Policy>> {
+        Ok(self.4.policy.lock().unwrap().clone())
+    }
+
+    async fn approval_reviews(&self, _share: &str, _number: u64) -> Result<PullReviews> {
+        Ok(self.4.reviews.lock().unwrap().clone())
+    }
+
+    async fn request_review(
+        &self,
+        _share: &str,
+        _number: u64,
+        reviewer: &ApprovalReviewer,
+    ) -> Result<()> {
+        let name = reviewer.name();
+        // As GitHub does, it requests a review once; it is then a pending request.
+        self.4.asked.lock().unwrap().push(name.clone());
+        let mut reviews = self.4.reviews.lock().unwrap();
+        reviews.requested.push(ApprovalReviewer::User(name));
+        Ok(())
     }
 
     fn poll(&self) -> Duration {
@@ -603,6 +644,8 @@ struct Fixture {
     checks_start_wait: Arc<AtomicU64>,
     /// How the boss waits for checks on a ready head before it merges.
     merge_checks: ChecksWait,
+    /// The approval policy and reviews the fake GitHub reports.
+    approvals: Arc<FakeApprovals>,
 }
 
 impl Fixture {
@@ -751,11 +794,13 @@ impl Fixture {
         worker.network = Network::Local;
         worker.worktrees_dir = root.join("maintenance");
         let checks_start_wait = Arc::new(AtomicU64::new(30 * 60 * 1000));
+        let approvals = Arc::new(FakeApprovals::default());
         worker.pulls = Some(Arc::new(FastPulls(
             ProfilePulls::new(profile.clone()),
             mode,
             Mutex::new(status_pause),
             checks_start_wait.clone(),
+            approvals.clone(),
         )));
         worker.repos_path = Some(profile.repos_path());
         if mode != Mode::NoModel {
@@ -822,6 +867,7 @@ impl Fixture {
             state,
             checks_start_wait,
             merge_checks: ChecksWait::default(),
+            approvals,
         };
         fixture.save();
         fixture
@@ -3302,6 +3348,83 @@ fn pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness() {
             permanent_copilot_refusals_are_not_repeated(gh).await;
             temporary_copilot_failures_retry_only_on_own_pushes_while_rounds_are_left(gh).await;
             a_new_pr_does_not_ask_copilot_by_default(gh).await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved() {
+    with_fake_gh(
+        "a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, vec![]).await;
+            f.state["openNew"] = json!(true);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            let owner = |login: &str| Owner {
+                reviewer: ApprovalReviewer::User(login.into()),
+                members: None,
+            };
+            *f.approvals.policy.lock().unwrap() = Some(Policy {
+                required: 1,
+                code_owners: true,
+                owned: vec![OwnedPaths {
+                    pattern: "src/".into(),
+                    owners: vec![owner("worker"), owner("alice")],
+                }],
+                ..Policy::default()
+            });
+            *f.approvals.reviews.lock().unwrap() = PullReviews {
+                decision: Some("REVIEW_REQUIRED".into()),
+                author: Some("worker".into()),
+                viewer: Some("worker".into()),
+                ..PullReviews::default()
+            };
+            let run = f.start();
+            wait_for("the code owner to be asked to review", || {
+                !f.approvals.asked.lock().unwrap().is_empty()
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.ready_comments().is_empty(),
+                "a clean pull request without the approvals it needs isn't ready"
+            );
+            assert_eq!(
+                *f.approvals.asked.lock().unwrap(),
+                ["alice"],
+                "the author, who is also the pusher, isn't asked, and no one is asked twice"
+            );
+            let head = f.head();
+            {
+                let mut reviews = f.approvals.reviews.lock().unwrap();
+                reviews.decision = Some("APPROVED".into());
+                reviews.reviews = vec![LatestReview {
+                    login: "alice".into(),
+                    state: "APPROVED".into(),
+                    commit: Some(head),
+                }];
+            }
+            wait_for("a ready comment once approved", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            let progress = f.finish(run, true).await;
+            let waiting = progress
+                .iter()
+                .find(|p| p.text.contains("src/ needs @worker or @alice"))
+                .expect("the wait names the missing approval");
+            let approvals = waiting.approvals.as_ref().expect("the wait has approvals");
+            assert!(!approvals.ready);
+            assert!(approvals.paths[0].asked_ms.is_some());
+            let ready = progress
+                .iter()
+                .rfind(|p| p.ready_pull_request.is_some())
+                .expect("the step reported the pull request ready");
+            let approvals = ready.approvals.as_ref().expect("ready has its approvals");
+            assert!(approvals.ready);
+            assert_eq!(approvals.paths[0].approved_by.as_deref(), Some("alice"));
+            assert_eq!(*f.approvals.asked.lock().unwrap(), ["alice"]);
+            f.shutdown().await;
         },
     );
 }

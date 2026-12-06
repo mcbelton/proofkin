@@ -6077,6 +6077,12 @@ impl Inner {
         let mut ci_note = String::new();
         let mut last_wait = String::new();
         let mut ready_head = String::new();
+        // What it still needs approved (#1126), and what its card was last sent of it.
+        let mut approvals_watch =
+            crate::pulls::approvals::Watch::new(&head, reviewing, crate::check_history::now_ms());
+        let mut approvals: Option<crate::pulls::approvals::Approvals> = None;
+        let mut approvals_sent: Option<crate::pulls::approvals::Approvals> = None;
+        let (plan_reviewers, _) = crate::pulls::reviewers_to_ask(ask);
         let mut retrying_reviews = false;
         // The last head a maintenance round here pushed, and what that round was: the wait
         // for its checks names it.
@@ -6502,6 +6508,7 @@ impl Inner {
             retry_requested = false;
             if let Some(commit) = pushed {
                 head = commit;
+                approvals_watch.pushed(&head);
                 if rounds.loaded {
                     if !rounds.exhausted() {
                         copilot = self
@@ -6537,7 +6544,24 @@ impl Inner {
                     Waiting::Person,
                 ));
             }
+            // A reading that fails keeps the last one until GitHub answers again.
+            approvals = approvals_watch
+                .poll(
+                    pulls,
+                    &share.name,
+                    opened.number,
+                    now.base.as_deref(),
+                    &tip.commit,
+                    &plan_reviewers,
+                )
+                .await
+                .or(approvals.take());
+            // A draft is marked ready for review before its approvals: reviewers come then.
             let promote = ask.draft && now.can_mark_ready() && waiting.is_empty();
+            if let Some(approvals) = &approvals {
+                let missing = approvals.missing();
+                waiting.extend(missing.into_iter().map(|why| (why, Waiting::Person)));
+            }
             let merge_wait = now.merge_wait();
             let announce =
                 merge_wait.is_none() && waiting.is_empty() && !rounds.ready.contains(&tip.commit);
@@ -6609,9 +6633,11 @@ impl Inner {
                 if can_retry {
                     note.push_str("; you can ask for another round");
                 }
-                if last_wait != note {
+                if last_wait != note || approvals != approvals_sent {
                     let mut progress = pull_request_wait(opened, &note, kind);
                     progress.retry = can_retry;
+                    progress.approvals = approvals.clone().map(Box::new);
+                    approvals_sent.clone_from(&approvals);
                     if kind == Waiting::Person
                         && !ask.comments_off
                         && let Some(reviews) = &snapshot
@@ -6654,8 +6680,9 @@ impl Inner {
                 || "ready for you to merge".to_owned(),
                 |boss| format!("ready to merge: {boss} merges it once it's green"),
             );
-            if last_wait != note || ready_head != tip.commit {
+            if last_wait != note || ready_head != tip.commit || approvals != approvals_sent {
                 ready_head.clone_from(&tip.commit);
+                approvals_sent.clone_from(&approvals);
                 self.send_progress(
                     id,
                     task_id,
@@ -6665,6 +6692,7 @@ impl Inner {
                             number: opened.number,
                             head: tip.commit.clone(),
                         }),
+                        approvals: approvals.clone().map(Box::new),
                         ..pull_request_wait(opened, &note, Waiting::Merge)
                     },
                 );

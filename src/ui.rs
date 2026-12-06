@@ -1599,6 +1599,13 @@ pub async fn merge_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Opt
     ask_running_ui(profile, reqwest::Method::POST, "/api/pr/merge", &body).await
 }
 
+/// What pull request `pr` (its number or URL) still needs approved, and by whom, as its
+/// step in the profile's running web UI last read it (#1126), or `None` if none is running.
+pub async fn approvals_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let body = json!({ "pr": pr });
+    ask_running_ui(profile, reqwest::Method::POST, "/api/pr/approvals", &body).await
+}
+
 /// Holds every merge (or with `frozen` false, releases them) in the profile's running web
 /// UI (#1125): what it says, or `None` if none is running.
 pub async fn freeze_merges_in_running_ui(
@@ -2133,6 +2140,7 @@ async fn start_inner(
         .route("/api/pr/hold", post(hold_pull_request))
         .route("/api/pr/release", post(release_pull_request))
         .route("/api/pr/merge", post(merge_pull_request))
+        .route("/api/pr/approvals", post(pull_request_approvals))
         .route("/api/previews", post(create_preview))
         .route("/api/documents", post(open_documents))
         .route("/api/approvals/{id}", post(answer_approval))
@@ -4047,7 +4055,15 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             {
                 t.last_round = Some(round);
             }
-            t.progress = progress.clone();
+            let mut progress = progress.clone();
+            // Notes between polls don't repeat what it needs approved: its card keeps it.
+            if t.pull_request
+                && let Some(progress) = progress.as_mut()
+                && progress.approvals.is_none()
+            {
+                progress.approvals = t.progress.as_ref().and_then(|p| p.approvals.clone());
+            }
+            t.progress = progress;
             t.note = None;
         }
         StepState::Done {
@@ -5036,6 +5052,47 @@ async fn release_pull_request(
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
     let message = hold_merge(&s, plan, &step, true, "you")?;
     Ok(Json(json!({ "message": message })))
+}
+
+/// What pull request `pr` (its number or URL) still needs approved, and by whom, as its
+/// running step last read it (#1126): its approvals line, or a 409 before it has read them.
+async fn pull_request_approvals(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let found = s
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t.plan == Some(plan)
+                && t.step.as_deref() == Some(step.as_str())
+                && t.pull_request
+                && t.finished_ms.is_none()
+        })
+        .and_then(|t| {
+            Some((
+                t.pull.as_ref()?.number,
+                t.progress.as_ref()?.approvals.clone()?,
+            ))
+        });
+    let Some((number, approvals)) = found else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "pull request {}: its step hasn't read its approvals yet",
+                    ask.pr.trim()
+                )
+            })),
+        ));
+    };
+    let now = u64::try_from(now_ms()).unwrap_or(u64::MAX);
+    let message = format!("Pull request #{number}: {}", approvals.summary(now));
+    Ok(Json(json!({ "message": message, "approvals": approvals })))
 }
 
 /// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left
@@ -9765,6 +9822,138 @@ mod tests {
             refused.to_string(),
             "the boss hasn't left the merge of step ship to you"
         );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// `POST /api/pr/approvals` and `proofkin pr approvals` say what a running pull request
+    /// step still needs approved, and by whom, as its card does (#1126): a 409 before the
+    /// step has read its approvals; notes between its polls keep what it last read.
+    #[tokio::test]
+    async fn the_approvals_a_pull_request_needs_are_shown_by_number_or_url() {
+        use crate::agent::AgentConfig;
+        use crate::pulls::approvals::{Approvals, PathApproval};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse("ship @worker Ship it").unwrap();
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: crate::plan::RunPauses::new(Default::default()),
+                moves: crate::plan::RunMoves::new(Default::default()),
+                plan: Arc::new(plan),
+                steps: HashMap::from([("ship".to_owned(), 77)]),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Ship it".to_owned(),
+                repo: None,
+                files: BTreeSet::new(),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let url = "https://github.com/acme/app/pull/1126";
+        let mut card = task(77, "running", Some(5));
+        card.step = Some("ship".to_owned());
+        card.pull_request = true;
+        card.pull = Some(crate::pulls::retry::PullRef {
+            number: 1126,
+            url: url.to_owned(),
+        });
+        s.tasks.lock().unwrap().push(card);
+        let ask = |pr: &str| {
+            let s = s.clone();
+            let pr = pr.to_owned();
+            async move {
+                match pull_request_approvals(State(s), Ok(Json(HoldPullRequest { pr }))).await {
+                    Ok(Json(answer)) => (200, answer),
+                    Err((status, Json(error))) => (status.as_u16(), error),
+                }
+            }
+        };
+
+        let (status, answer) = ask("1126").await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(
+            answer["error"],
+            "pull request 1126: its step hasn't read its approvals yet"
+        );
+        assert_eq!(ask("1127").await.0, 404);
+        assert_eq!(ask("nope").await.0, 400);
+
+        let approvals = Approvals {
+            required: 2,
+            approved: vec!["carol".to_owned()],
+            decision: Some("REVIEW_REQUIRED".to_owned()),
+            paths: vec![
+                PathApproval {
+                    pattern: "src/".to_owned(),
+                    owners: vec!["alice".to_owned(), "bob".to_owned()],
+                    approved_by: None,
+                    asked_ms: None,
+                },
+                PathApproval {
+                    pattern: "docs/".to_owned(),
+                    owners: vec!["carol".to_owned()],
+                    approved_by: Some("carol".to_owned()),
+                    asked_ms: None,
+                },
+            ],
+            ..Approvals::default()
+        };
+        let running = |progress: crate::protocol::Progress| StepState::Running {
+            peer: "worker".to_owned(),
+            progress: Some(progress),
+        };
+        let read = crate::protocol::Progress {
+            approvals: Some(Box::new(approvals.clone())),
+            ..crate::protocol::Progress::default()
+        };
+        let note = crate::protocol::Progress {
+            text: "waiting for GitHub to confirm the pull request is ready".to_owned(),
+            ..crate::protocol::Progress::default()
+        };
+        for state in [running(read), running(note)] {
+            for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+                apply_state(&s, t, &state);
+            }
+        }
+        let line = "Pull request #1126: Approvals: 1 of 2 · src/: needs @alice or @bob · \
+                    docs/: ✓ @carol";
+        let (status, answer) = ask(url).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["message"], line);
+        assert_eq!(
+            answer["approvals"]["paths"][0]["owners"],
+            json!(["alice", "bob"])
+        );
+        // `proofkin pr approvals` asks the running web UI the same.
+        let said = approvals_in_running_ui(&profile, "#1126").await.unwrap();
+        assert_eq!(said.as_deref(), Some(line));
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

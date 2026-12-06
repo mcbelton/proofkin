@@ -906,6 +906,10 @@ pub struct Progress {
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<String>,
+    /// For a pull request step: what its pull request still needs approved, and by whom
+    /// (#1126), as of its last poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<Box<crate::pulls::approvals::Approvals>>,
     /// For a pull request step: what kind of maintenance round just ended, for the plan's
     /// retrospective. Sent with the round's progress only, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]

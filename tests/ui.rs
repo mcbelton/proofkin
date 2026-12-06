@@ -14531,6 +14531,48 @@ fn proofkin_pr_merge_needs_the_running_web_ui_of_the_profile() {
     );
 }
 
+/// A running pull request step's card says what its pull request still needs approved and
+/// by whom (#1126): the approvals required and given, each code-owned path's owners or who
+/// approved it, when they were asked (a time titled with its stamp), stale approvals, the
+/// last push, who couldn't be asked and what couldn't be read, or GitHub's decision. The
+/// cases (tests/approvals.test.cjs) run in node on ui/app.js's own functions.
+#[test]
+fn the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/approvals.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the approvals line tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// `proofkin pr approvals <number|url> --profile boss` asks the profile's running web UI,
+/// where its plans run, what a pull request still needs approved (#1126); with none running
+/// it fails and says how to start one.
+#[test]
+fn proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["pr", "approvals", "7", "--profile", "boss"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no web UI of 'boss' is running")
+            && stderr.contains("to show a pull request's approvals"),
+        "{stderr}"
+    );
+}
+
 /// The Resume… dialog lists what resuming a stopped run reuses and what runs, each with why,
 /// as each failed step goes on: run again where it ran or on another folder, or its work sent
 /// back, so that the steps it builds on and the steps after them run again. It asks for just
