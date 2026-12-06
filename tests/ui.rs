@@ -13858,6 +13858,31 @@ fn this_agent_shows_the_allowed_web_ui_hosts_each_with_remove() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Runs one section of tests/action_rows.test.cjs in node on ui/app.css (#1116).
+fn action_rows_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("action_rows.test.cjs"))
+        .arg(root.join("ui").join("app.css"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the action row tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn buttons_never_break_inside_a_word_and_list_actions_do_not_shrink() {
+    action_rows_cases("stylesheet");
+}
+
+#[test]
+fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
+    action_rows_cases("narrow");
+}
+
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
 /// github.com/login/device, what happens next, Cancel, the agent's refusals in its words, and
 /// focus where the next step is (tests/github_sign_in.test.cjs, run in node).
