@@ -327,12 +327,20 @@ examples:
     /// account (the one Proofkin uses), and those added here.
     #[command(subcommand)]
     GithubUsers(UiGithubUsersCommand),
+    /// Check that the web UI on this computer's PORT answers, as a container's health check
+    /// does: exits 0 when it does, 1 when it doesn't. It sends no token.
+    Health {
+        /// The web UI's port (the agent's --ui-port), such as 7420.
+        #[arg(long)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
 enum UiHostsCommand {
     /// Let the web UI answer requests for HOST too (a running agent within seconds). It
-    /// still listens on 127.0.0.1 only. A tab there signs in with GitHub as an account the
+    /// still listens on 127.0.0.1 only, unless started with --ui-listen (in a container,
+    /// behind a reverse proxy). A tab there signs in with GitHub as an account the
     /// profile allows (proofkin ui github-users), or with the link alone if added with
     /// --no-github-sign-in.
     #[command(after_help = "\
@@ -398,7 +406,7 @@ enum UiGithubUsersCommand {
     },
 }
 
-fn run_ui(command: UiCommand) -> Result<()> {
+async fn run_ui(command: UiCommand) -> Result<()> {
     match command {
         UiCommand::Hosts(command) => run_ui_hosts(command),
         UiCommand::GithubApp {
@@ -407,6 +415,11 @@ fn run_ui(command: UiCommand) -> Result<()> {
             profile,
         } => run_ui_github_app(client_id, clear, &profile.name),
         UiCommand::GithubUsers(command) => run_ui_github_users(command),
+        UiCommand::Health { port } => {
+            proofkin::ui::check_health(port).await?;
+            println!("the web UI answers at 127.0.0.1:{port}");
+            Ok(())
+        }
     }
 }
 
@@ -699,6 +712,44 @@ A digital worker that uses your Work IQ uses your setting: its notices come to y
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Check, live, that Proofkin's writes through Work IQ work on your own surfaces: send a
+    /// mail to your account's own address, post a message in a Teams chat you name, and set
+    /// and then clear your Teams status message. Each write is read back, then cleaned up
+    /// where Work IQ can; the report says what it couldn't clean up.
+    #[command(after_help = "\
+examples:
+  proofkin workiq check-writes --account you@contoso.com --mail --status --profile alice
+  proofkin workiq check-writes --account you@contoso.com --chat 19:abc123@thread.v2 --json
+scripts/live_workiq.py runs it only with PROOFKIN_LIVE_WORKIQ_WRITES=1 (docs/work-iq.md).
+--account must be the profile's own Work IQ account. The mail goes only to its own address
+and is deleted once read back; the Teams message goes only to the chat you name (choose one
+with only you in it: anyone in it sees the message) once Microsoft Graph says you are a
+member of it, and is deleted once read back; the status message is set only while you have
+none of your own, expires by itself after 15 minutes, and is cleared once read back.
+Every call is in workiq-audit.jsonl: the mail and the message count toward the profile's
+budgets (purpose notice), the status message toward the stand-in's own (purpose stand-in),
+the read-backs and clean-ups as your command. Exits with 1 unless every write was
+written, read back and cleaned up.")]
+    CheckWrites {
+        /// The profile's Work IQ account, as a check that it is the one you mean.
+        #[arg(long, value_name = "EMAIL")]
+        account: String,
+        /// Send a mail to the account's own address.
+        #[arg(long)]
+        mail: bool,
+        /// Post a message in this Teams chat, by its id (`proofkin workiq notices teams
+        /// --list` shows yours).
+        #[arg(long, value_name = "ID")]
+        chat: Option<String>,
+        /// Set and then clear your Teams status message.
+        #[arg(long)]
+        status: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// On or off.
@@ -933,10 +984,11 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     },
     /// List the questions waiting for you, oldest first: those the stand-in took a message for
     /// that you haven't marked done, for at most 90 days. queue done <ID> marks one done, so it
-    /// leaves the queue; it stays in the log. queue answer <ID> --text TEXT answers one: --send
-    /// posts your answer in the asker's Teams chat, as you, quoting their question; --save-to
-    /// TOPIC adds the question and your answer to that topic's knowledge as an FAQ entry the
-    /// stand-in answers from. Either marks it done.
+    /// leaves the queue; it stays in the log. Each says where sending your answer posts it.
+    /// queue answer <ID> --text TEXT answers one: --send posts your answer as you where they
+    /// asked: in their Teams chat, quoting their question, or in a watched channel's thread;
+    /// --save-to TOPIC adds the question and your answer to that topic's knowledge as an FAQ
+    /// entry the stand-in answers from. Either marks it done.
     #[command(after_help = "\
 examples:
   proofkin standin queue --profile alice
@@ -946,7 +998,8 @@ examples:
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
 period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
-label; it can be sent to questions from Teams chats only. A send that fails is logged, saves
+label; it can be sent to questions from Teams chats and watched channels only, and not to a
+channel's question logged before Proofkin kept its thread. A send that fails is logged, saves
 nothing and leaves the question in the queue.")]
     Queue {
         /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
@@ -959,8 +1012,8 @@ nothing and leaves the question in the queue.")]
         /// With answer: your answer, at most 4000 characters.
         #[arg(long, value_name = "TEXT", requires = "id")]
         text: Option<String>,
-        /// With answer: post your answer in the asker's Teams chat, as you, quoting their
-        /// question.
+        /// With answer: post your answer as you where they asked: in their Teams chat,
+        /// quoting their question, or in a watched channel's thread.
         #[arg(long, requires = "text")]
         send: bool,
         /// With answer: add the question and your answer to the knowledge of this stand-in
@@ -1701,6 +1754,11 @@ on issue 15. The board needs the account's project scope:
         /// The GitHub Project's URL (or owner/number).
         #[arg(long)]
         project: Option<String>,
+        /// Whether a run's plan record on GitHub shows each step's instructions and the
+        /// plan's text (on, the default); off leaves its table and statuses. Kept when
+        /// not given.
+        #[arg(long, value_enum)]
+        plan_details: Option<Switch>,
         #[command(flatten)]
         tracker: TrackerArgs,
     },
@@ -2455,9 +2513,14 @@ request with your GitHub account, closing the issues the work is for and carryin
 signed proof, and follows it until it is merged or closed. It opens only work it did for
 the peer that asks, as it was done. Branch protection still decides what merging needs.
 With --approve, it opens each one only once you approve it (web UI: Approvals).
+Each round it runs on an open pull request (review comments, conflicts, a failed CI check)
+runs the checks the signed work ran. --checks names more of the folder's checks every such
+round runs too, as the repository's CI does (--checks \"\" clears them); without them, a CI
+fix also runs the folder's check named like the failed CI check, if there is one.
 examples:
   proofkin share pull-requests app --profile alice
-  proofkin share pull-requests app --approve --profile alice")]
+  proofkin share pull-requests app --approve --profile alice
+  proofkin share pull-requests app --checks fmt,clippy,claims --profile alice")]
     PullRequests {
         /// The shared folder (a repository linked with `repo link`).
         name: String,
@@ -2467,6 +2530,10 @@ examples:
         /// You approve each pull request before it is opened.
         #[arg(long, conflicts_with = "off")]
         approve: bool,
+        /// The folder's checks every pull request round runs, comma-separated ("" clears
+        /// them; left out, they stay as they are).
+        #[arg(long, value_name = "NAMES", conflicts_with = "off")]
+        checks: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3063,12 +3130,18 @@ struct RunArgs {
     /// files) or full (also shell commands). Peers' access is set per peer and folder.
     #[arg(long, value_enum, default_value_t = Access::ReadOnly)]
     access: Access,
-    /// Open the web UI (served on 127.0.0.1 only) instead of the terminal prompt.
+    /// Open the web UI (served on 127.0.0.1 unless --ui-listen says otherwise) instead of the
+    /// terminal prompt.
     #[arg(long)]
     ui: bool,
     /// Port for the web UI (default: reuse the profile's port; 0 picks a free port).
     #[arg(long, requires = "ui")]
     ui_port: Option<u16>,
+    /// IP address the web UI listens on (default 127.0.0.1). Another, such as 0.0.0.0, only
+    /// in a container whose port nothing but its reverse proxy reaches: then only requests
+    /// from the container itself count as this computer's.
+    #[arg(long, requires = "ui", value_name = "IP")]
+    ui_listen: Option<std::net::IpAddr>,
     /// Don't open the web UI in the browser automatically.
     #[arg(long, requires = "ui")]
     no_open: bool,
@@ -3273,7 +3346,7 @@ async fn main() -> Result<ExitCode> {
             sign_out,
             host,
         }) => run_open(&profile, print, sign_out, host).await,
-        Some(Command::Ui(command)) => run_ui(command),
+        Some(Command::Ui(command)) => run_ui(command).await,
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
@@ -3395,6 +3468,9 @@ fn release_api_base() -> Result<reqwest::Url> {
 }
 
 async fn run_upgrade(version: Option<Version>) -> Result<()> {
+    if let Some(refusal) = proofkin::upgrade::image_refusal() {
+        bail!("{refusal}");
+    }
     let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
         bail!(
             "this proofkin was built from source, so --upgrade doesn't replace it: update it the way you built it, or install a release with the installer (README, Install)"
@@ -3727,6 +3803,50 @@ async fn run_workiq(command: WorkiqCommand) -> Result<()> {
                     "profile '{}': sign-off notices are off: a sign-off that waits for you shows only in Proofkin",
                     profile.name
                 ),
+            }
+        }
+        WorkiqCommand::CheckWrites {
+            account,
+            mail,
+            chat,
+            status,
+            json,
+            profile,
+        } => {
+            use proofkin::workiq::write_check::WriteCheck;
+            let profile = Profile::open(&profile.name)?;
+            let (holder, signed_in) = profile.workiq_account()?;
+            if holder.name != profile.name {
+                bail!(
+                    "'{}' uses '{}''s Work IQ account; check its writes with --profile {}",
+                    profile.name,
+                    holder.name,
+                    holder.name
+                );
+            }
+            if !signed_in.upn.eq_ignore_ascii_case(account.trim()) {
+                bail!(
+                    "profile '{}' is signed in to Work IQ as {}, not {}; the check writes only with the account you name",
+                    profile.name,
+                    signed_in.upn,
+                    account.trim()
+                );
+            }
+            let check = WriteCheck {
+                mail,
+                chat,
+                status,
+                ..WriteCheck::default()
+            };
+            let client = proofkin::workiq::context::client_for_profile(&profile)?;
+            let report = check.run(Arc::new(client), &signed_in.upn).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.describe());
+            }
+            if !report.passed() {
+                std::process::exit(1);
             }
         }
     }
@@ -4504,6 +4624,12 @@ fn share_extras(share: &proofkin::shares::Share) -> String {
         } else {
             "; takes pull request steps"
         };
+        if !share.pull_request_checks.is_empty() {
+            extras += &format!(
+                "; pull request rounds also run: {}",
+                share.pull_request_checks.join(", ")
+            );
+        }
     }
     if !share.mcp.is_empty() {
         extras += &format!(
@@ -5422,6 +5548,14 @@ fn print_tracker(info: &proofkin::tracker::TrackerInfo, waiting: &[proofkin::tra
         (None, Some(problem)) => println!("board: not updated: {problem}"),
         (None, None) => println!("board: none (add one with --project)"),
     }
+    println!(
+        "plan records: {}",
+        if info.hide_plan_details {
+            "table and statuses only (instructions and plan text kept off GitHub)"
+        } else {
+            "table, statuses, instructions and plan text"
+        }
+    );
     print_waiting(waiting);
 }
 
@@ -5465,10 +5599,18 @@ async fn run_tracker(command: TrackerCommand) -> Result<()> {
         TrackerCommand::Link {
             repo,
             project,
+            plan_details,
             tracker,
         } => {
             let (profile, slot) = tracker.open()?;
-            let tracker = tracker::link(&profile, slot, &repo, project.as_deref()).await?;
+            let tracker = tracker::link(
+                &profile,
+                slot,
+                &repo,
+                project.as_deref(),
+                plan_details.map(|switch| switch == Switch::On),
+            )
+            .await?;
             println!(
                 "profile '{}' tracks its {} on GitHub",
                 profile.name,
@@ -6571,8 +6713,11 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
                 );
             }
             for run in runs {
+                let plan = proofkin::runs::plan_label(run.plan, run.resumes_plan)
+                    .map(|plan| format!("  {plan}"))
+                    .unwrap_or_default();
                 println!(
-                    "  {}  {} UTC  {}  {}/{} claims proven, {}/{} steps done",
+                    "  {}  {} UTC  {}  {}/{} claims proven, {}/{} steps done{plan}",
                     run.id,
                     utc(run.started_unix),
                     if run.passed { "PASS" } else { "FAIL" },
@@ -7042,6 +7187,7 @@ fn run_share(command: ShareCommand) -> Result<()> {
             name,
             off,
             approve,
+            checks,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -7055,9 +7201,18 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     })?;
             }
             let data = profile.data_folder();
-            proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
-                shares.set_pull_requests(&name, !off, approve)
-            })?;
+            let (round_checks, _) =
+                proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
+                    shares.set_pull_requests(&name, !off, approve)?;
+                    if let Some(checks) = &checks {
+                        let names: Vec<String> = checks.split(',').map(str::to_owned).collect();
+                        shares.set_pull_request_checks(&name, &names)?;
+                    }
+                    Ok(shares
+                        .get(&name)
+                        .map(|s| s.pull_request_checks.clone())
+                        .unwrap_or_default())
+                })?;
             if off {
                 println!(
                     "profile '{}': '{name}' no longer takes pull request steps",
@@ -7074,6 +7229,14 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     },
                     profile.name
                 );
+                if round_checks.is_empty() {
+                    println!("pull request rounds run the checks the signed work ran");
+                } else {
+                    println!(
+                        "pull request rounds run the checks the signed work ran and: {}",
+                        round_checks.join(", ")
+                    );
+                }
             }
         }
         ShareCommand::Remove { name, profile } => {
@@ -7662,7 +7825,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
     match command {
         PeersCommand::Id { profile } => {
             let profile = Profile::open(&profile.name)?;
-            let new = !profile.exists()?;
+            let new = profile.identity_file().is_none() && !profile.exists()?;
             let key = profile.identity()?;
             if new {
                 eprintln!(
@@ -8158,6 +8321,7 @@ async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
             access: Access::ReadOnly,
             ui: false,
             ui_port: None,
+            ui_listen: None,
             no_open: false,
             bridge,
         })
@@ -8495,7 +8659,11 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             Some(port) => port,
             None => saved_ui_port(&profile.ui_port_path()),
         };
-        let bind = SocketAddr::from(([127, 0, 0, 1], port));
+        let bind = SocketAddr::new(
+            args.ui_listen
+                .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+            port,
+        );
         let server = proofkin::ui::start_with_invites(
             agent.clone(),
             events,
@@ -8981,11 +9149,17 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 // Terminal plans that don't use repository addressing keep
                                 // running untracked, as before.
                                 let tracking = if track_plan {
+                                    let info = proofkin::tracker::PlanInfo {
+                                        text: Some(text.clone()),
+                                        started: Some(started),
+                                        ..proofkin::tracker::PlanInfo::default()
+                                    };
                                     match proofkin::tracker::start(
                                         &profile,
                                         &plan,
                                         &run_id,
                                         agent.name(),
+                                        &info,
                                     )
                                     .await
                                     {

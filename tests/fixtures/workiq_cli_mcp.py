@@ -25,6 +25,14 @@ Modes:
   actions       offers only `do_action`, records each call's arguments in
                 <state dir>/actions.jsonl and answers Microsoft Graph's 201 with the
                 message id reply-1, as Work IQ answers a posted Teams message
+  owner         the owner's own Microsoft 365, for `proofkin workiq check-writes`: offers
+                `fetch` and the change tools, and keeps a mailbox, the Teams chat
+                19:proofkin-checks@thread.v2 (the only chat the account is a member of) and
+                the presence in <state dir>/owner.json across starts. Each change call is
+                recorded in <state dir>/writes.jsonl. sendMail delivers only to the
+                `--account` address; a posted Teams message gets the id msg-<n>
+  owner-sticky  like owner, but the owner has their own status message ("In a workshop")
+                and Microsoft Graph refuses (403) deleting a mail or a Teams message
 
 Before every response it sends a notification and a line that is not JSON, which a client
 has to skip. Every start and every message's method is appended to <state dir>/log.txt.
@@ -80,6 +88,8 @@ elif MODE == "local-tools":
     TOOL_NAMES = ("accept_eula", "ask", "list_agents", "get_debug_link")
 elif MODE == "actions":
     TOOL_NAMES = ("do_action",)
+elif MODE in ("owner", "owner-sticky"):
+    TOOL_NAMES = ("fetch", "do_action", "create_entity", "delete_entity")
 else:
     TOOL_NAMES = ("retrieve", "send_mail", "inspect")
 
@@ -191,6 +201,97 @@ def action_result(arguments):
     return {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
 
 
+OWNER_CHAT = "19:proofkin-checks@thread.v2"
+OWNER_STATE = os.path.join(STATE_DIR, "owner.json")
+
+
+def owner_state():
+    if os.path.exists(OWNER_STATE):
+        with open(OWNER_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    own = {"message": {"content": "In a workshop", "contentType": "text"}}
+    return {
+        "inbox": [],
+        "chat": [],
+        "status": own if MODE == "owner-sticky" else None,
+        "next": 1,
+    }
+
+
+def entity(status, data=None):
+    return {"statusCode": status, "data": data if data is not None else {}}
+
+
+def owner_fetch(state, path):
+    """One entity, as Microsoft Graph gives it through Work IQ's `fetch`."""
+    route = path.split("?")[0]
+    if route == "/me/chats/" + OWNER_CHAT:
+        return entity(200, {"id": OWNER_CHAT, "topic": "Proofkin checks", "chatType": "group"})
+    if route == "/me/messages":
+        mails = [{"id": m["id"], "subject": m["subject"]} for m in reversed(state["inbox"])]
+        return entity(200, {"value": mails})
+    if route == "/chats/%s/messages" % OWNER_CHAT:
+        return entity(200, {"value": [m for m in reversed(state["chat"]) if not m["deleted"]]})
+    if route.startswith("/chats/%s/messages/" % OWNER_CHAT):
+        wanted = route.rsplit("/", 1)[1]
+        for message in state["chat"]:
+            if message["id"] == wanted and not message["deleted"]:
+                return entity(200, message)
+    if route == "/me/presence":
+        return entity(200, {"availability": "Available", "statusMessage": state["status"]})
+    return entity(404, {"error": {"code": "NotFound", "message": "Not found."}})
+
+
+def owner_change(state, name, arguments):
+    """A change in the owner's Microsoft 365, as Microsoft Graph answers it."""
+    path = arguments.get("parentUrl") or arguments.get("entityUrl") or arguments.get("actionUrl")
+    body = arguments.get("jsonBody") or {}
+    who = ARGV[ARGV.index("--account") + 1] if "--account" in ARGV else None
+    refused = MODE == "owner-sticky"
+    if name == "do_action" and path == "/me/sendMail":
+        message = body["message"]
+        to = [r["emailAddress"]["address"] for r in message.get("toRecipients", [])]
+        if who in to:
+            state["inbox"].append({"id": "mail-%d" % state["next"], "subject": message["subject"]})
+            state["next"] += 1
+        return entity(202)
+    if name == "do_action" and path == "/me/presence/setStatusMessage":
+        status = body["statusMessage"]
+        state["status"] = status if status["message"]["content"] else None
+        return entity(200)
+    if name == "create_entity" and path == "/chats/%s/messages" % OWNER_CHAT:
+        message = {"id": "msg-%d" % state["next"], "body": body["body"], "deleted": False}
+        state["next"] += 1
+        state["chat"].append(message)
+        return entity(201, {"id": message["id"]})
+    if name == "do_action" and path.endswith("/softDelete") and not refused:
+        for message in state["chat"]:
+            if path == "/me/chats/%s/messages/%s/softDelete" % (OWNER_CHAT, message["id"]):
+                message["deleted"] = True
+                return entity(204)
+    if name == "delete_entity" and path.startswith("/me/messages/") and not refused:
+        kept = [m for m in state["inbox"] if "/me/messages/" + m["id"] != path]
+        if len(kept) < len(state["inbox"]):
+            state["inbox"] = kept
+            return entity(204)
+    if refused:
+        return entity(403, {"error": {"code": "Forbidden", "message": "Access denied."}})
+    return entity(404, {"error": {"code": "NotFound", "message": "Not found."}})
+
+
+def owner_result(name, arguments):
+    state = owner_state()
+    if name == "fetch":
+        answer = {"results": [owner_fetch(state, path) for path in arguments.get("entityUrls", [])]}
+    else:
+        with open(os.path.join(STATE_DIR, "writes.jsonl"), "a", encoding="utf-8") as out:
+            out.write(json.dumps({"tool": name, "arguments": arguments}) + "\n")
+        answer = {"results": [owner_change(state, name, arguments)]}
+        with open(OWNER_STATE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    return {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
+
+
 for line in sys.stdin:
     try:
         msg = json.loads(line)
@@ -225,6 +326,8 @@ for line in sys.stdin:
             result = chat_result(params.get("name"), arguments)
         elif MODE == "actions":
             result = action_result(arguments)
+        elif MODE in ("owner", "owner-sticky"):
+            result = owner_result(params.get("name"), arguments)
         elif MODE == "full":
             result = full_result(params.get("name"), arguments)
         elif params.get("name") == "inspect":

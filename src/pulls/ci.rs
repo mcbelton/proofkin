@@ -205,19 +205,19 @@ pub(crate) async fn lead_checks(
     Ok((checks, failed))
 }
 
-pub(crate) async fn merged_evidence(
+/// The checks GitHub reports for the head of merged pull request `number`, passing or not.
+pub(crate) async fn merged_checks(
     api: &GhApi,
     slug: &str,
     number: u64,
     branch: &str,
-) -> Result<Option<MergedPullRequest>> {
+) -> Result<MergedPullRequest> {
     let (head, checks) = check_results(api, slug, number, CheckedHead::Merged(branch)).await?;
-    let pull = MergedPullRequest {
+    Ok(MergedPullRequest {
         number,
         head,
         checks,
-    };
-    Ok(pull.has_passing_checks().then_some(pull))
+    })
 }
 
 enum CheckedHead<'a> {

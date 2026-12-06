@@ -591,6 +591,42 @@ The step-by-step guide, with a check after each step and troubleshooting, is in 
   shown), a `workiq=` step sent to the owner's own worker on real Copilot and an `@workiq`
   step, then the evidence and an audit that shows only reads. It never prints Microsoft 365
   content.
+- An opt-in live write phase of that check (issue #1058; claim `WIQ-1058`), only with
+  `PROOFKIN_LIVE_WORKIQ_WRITES=1`, never in CI. Without the flag it writes nothing.
+  It runs `proofkin workiq check-writes`, which writes through Proofkin's own writers,
+  and only to the owner's own surfaces:
+  - a mail to the account's own address (`PROOFKIN_LIVE_WORKIQ_ACCOUNT`, which must be the
+    account the profile signs in to), as a notice by mail goes (`saveToSentItems` false);
+  - a message in the Teams chat `PROOFKIN_LIVE_WORKIQ_WRITES_CHAT` names (its id, as
+    `proofkin workiq notices teams --list` shows it), once Microsoft Graph says the account
+    is a member of it, as a notice in Teams goes. Name a chat with only you in it: anyone in
+    the chat sees the message;
+  - the Teams status message, set as the stand-in sets it, only while the owner has none of
+    their own (it never replaces it), expiring after 15 minutes, then cleared.
+
+  Each write holds the run's marker (`Proofkin live write check p2p-…`) and is read back by
+  it, then cleaned up: the mail is deleted (`delete_entity /me/messages/{id}`), the Teams
+  message soft-deleted (`do_action …/softDelete`), and the status message cleared and read
+  back as cleared. The report says what it couldn't clean up, so you can remove it yourself.
+  Every call goes through the profile's audited client and counts toward a budget as in
+  production: the mail and the message the profile's (purpose `notice`), the status message's
+  reads and writes the stand-in's own (purpose `stand-in`), the other read-backs and
+  clean-ups as the owner's command. The script's `workiq writes: …` checks are one per
+  surface, one that the audit's change calls are exactly the writes made with their
+  purposes, and one that `workiq usage` grew by exactly the calls the profile's budget
+  counts. Run it with:
+
+  ```powershell
+  $env:PROOFKIN_LIVE_WORKIQ = "cli"
+  $env:PROOFKIN_LIVE_WORKIQ_ACCOUNT = "you@contoso.com"
+  $env:PROOFKIN_LIVE_WORKIQ_WRITES_CHAT = "19:…@thread.v2"
+  $env:PROOFKIN_LIVE_WORKIQ_WRITES = "1"
+  python scripts/live_workiq.py --writes-only   # or without --writes-only, after the reads
+  ```
+
+  `--writes-only` skips the GitHub sign-in, Copilot and the plan. The test suite runs the
+  script with `--writes-only` against the fake Work IQ CLI, with and without the flag
+  (`workiq_e2e::live_writes_happen_only_with_the_flag_and_only_on_the_owners_own_surfaces`).
 
 ## Work items
 

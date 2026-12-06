@@ -96,6 +96,14 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
+- **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, a
+  focusable node (`role="button"` when it does something, else `role="img"`) per step,
+  laid out left to right in columns of steps that can run at once. Tab goes through the
+  nodes in plan order, and the arrow keys follow the arrows. Each node's accessible name
+  says its kind, who runs it and its status in words; color and the bar beside it come
+  second. It always has a legend and a **Table** view of the same steps and links, keeps
+  focus, the view and how it was moved when it is drawn again, and sets SVG text with
+  `textContent` only. Pan, zoom and fit to view work from the keyboard too (+, −, 0).
 - **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The
   title names the object; the body says what is lost and what stays; the confirm
   button repeats the verb ("Delete schedule").

@@ -1325,16 +1325,21 @@ async fn sign_off_notices_go_by_mail_or_to_a_teams_chat_the_account_is_a_member_
 /// The fake CLI in mode `full`, started as the real one is: `workiq.cmd` on Windows, `workiq`
 /// elsewhere, in a folder of its own (not on the PATH).
 fn fake_cli_at(dir: &Path, state: &Path) -> PathBuf {
+    fake_cli_in_mode(dir, state, "full")
+}
+
+/// [`fake_cli_at`] in `mode`.
+fn fake_cli_in_mode(dir: &Path, state: &Path, mode: &str) -> PathBuf {
     let state = state.display();
     if cfg!(windows) {
         let path = dir.join("workiq.cmd");
-        let text = format!("@{} \"{SCRIPT}\" \"{state}\" full %*\r\n", python());
+        let text = format!("@{} \"{SCRIPT}\" \"{state}\" {mode} %*\r\n", python());
         std::fs::write(&path, text).unwrap();
         path
     } else {
         let path = dir.join("workiq");
         let text = format!(
-            "#!/bin/sh\nexec {} '{SCRIPT}' '{state}' full \"$@\"\n",
+            "#!/bin/sh\nexec {} '{SCRIPT}' '{state}' {mode} \"$@\"\n",
             python()
         );
         std::fs::write(&path, text).unwrap();
@@ -1398,4 +1403,207 @@ async fn the_work_iq_commands_run_through_the_program_with_the_work_iq_cli() {
 
     let usage = env.ok(&["workiq", "usage", "--profile", "carol"]).await;
     assert!(usage.contains("calls today    3 of"), "{usage}");
+}
+
+/// The Teams chat the account is a member of in the fake CLI's mode `owner`.
+const OWNER_CHAT: &str = "19:proofkin-checks@thread.v2";
+
+/// Every change call the fake CLI in mode `owner` got: its tool, its path and its arguments.
+fn owner_writes(state: &Path) -> Vec<(String, String, Value)> {
+    std::fs::read_to_string(state.join("writes.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let call: Value = serde_json::from_str(line).unwrap();
+            let arguments = call["arguments"].clone();
+            let path = ["parentUrl", "entityUrl", "actionUrl"]
+                .iter()
+                .find_map(|key| arguments[*key].as_str())
+                .unwrap()
+                .to_owned();
+            (call["tool"].as_str().unwrap().to_owned(), path, arguments)
+        })
+        .collect()
+}
+
+/// Runs `scripts/live_workiq.py --writes-only` against the fake CLI at `cli`, with
+/// `PROOFKIN_LIVE_WORKIQ_WRITES=1` when `flag`: whether it passed, what it printed, and each
+/// check it reported with whether it passed.
+async fn live_writes(state: &Path, cli: &Path, flag: bool) -> (bool, String, Vec<(String, bool)>) {
+    let results = state.join("results.json");
+    let mut command = tokio::process::Command::new(python());
+    command
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["scripts/live_workiq.py", "--writes-only"])
+        .env("PROOFKIN_LIVE_WORKIQ", "cli")
+        .env("PROOFKIN_LIVE_WORKIQ_CLI_PATH", cli)
+        .env("PROOFKIN_LIVE_WORKIQ_ACCOUNT", "alice@contoso.example")
+        .env("PROOFKIN_LIVE_WORKIQ_WRITES_CHAT", OWNER_CHAT)
+        .env("PROOFKIN_LIVE_WORKIQ_EXE", EXE)
+        .env("P2P_LIVE_RESULTS", &results)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if flag {
+        command.env("PROOFKIN_LIVE_WORKIQ_WRITES", "1");
+    } else {
+        command.env_remove("PROOFKIN_LIVE_WORKIQ_WRITES");
+    }
+    let out = command.output().await.unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reported: Value =
+        serde_json::from_str(&std::fs::read_to_string(&results).unwrap_or_default())
+            .unwrap_or(Value::Null);
+    let checks = reported
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|check| {
+            let name = check["check"].as_str().unwrap_or_default().to_owned();
+            (name, check["ok"] == true)
+        })
+        .collect();
+    (out.status.success(), text, checks)
+}
+
+/// The live check's write phase (issue #1058), run as the owner runs it but against the fake
+/// Work IQ CLI: without PROOFKIN_LIVE_WORKIQ_WRITES=1 it writes nothing at all; with it, it
+/// writes, reads back and cleans up a mail to the account's own address, a message in the
+/// Teams chat named for it and the Teams status message, and nothing else; checks that
+/// every write is in the audit file and counted toward its budget; and prints no address.
+#[tokio::test]
+async fn live_writes_happen_only_with_the_flag_and_only_on_the_owners_own_surfaces() {
+    let bin = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cli = fake_cli_in_mode(bin.path(), state.path(), "owner");
+
+    let (passed, out, checks) = live_writes(state.path(), &cli, false).await;
+    assert!(passed, "{out}");
+    assert_eq!(
+        checks,
+        [
+            ("workiq: signed in to Work IQ (cli)".to_owned(), true),
+            (
+                "workiq: nothing was written without PROOFKIN_LIVE_WORKIQ_WRITES=1".to_owned(),
+                true
+            ),
+        ],
+        "{out}"
+    );
+    assert!(out.contains("== writes: skipped"), "{out}");
+    let log = std::fs::read_to_string(state.path().join("log.txt")).unwrap();
+    assert!(log.lines().any(|line| line == "tools/list"), "{log}");
+    assert!(!log.lines().any(|line| line == "tools/call"), "{log}");
+    assert!(!state.path().join("writes.jsonl").exists());
+
+    let bin = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cli = fake_cli_in_mode(bin.path(), state.path(), "owner");
+    let (passed, out, checks) = live_writes(state.path(), &cli, true).await;
+    assert!(passed, "{out}");
+    let writes: Vec<&(String, bool)> = checks
+        .iter()
+        .filter(|(name, _)| name.starts_with("workiq writes: "))
+        .collect();
+    assert_eq!(writes.len(), 5, "{out}");
+    assert!(checks.iter().all(|(_, ok)| *ok), "{out}");
+    assert!(out.contains("it left nothing behind"), "{out}");
+    assert!(!out.contains("alice@"), "{out}");
+
+    let made = owner_writes(state.path());
+    assert_eq!(made.len(), 6, "{made:?}");
+    let chat = format!("/chats/{OWNER_CHAT}/messages");
+    let chat_message = format!("/me/chats/{OWNER_CHAT}/messages/");
+    for (tool, path, arguments) in &made {
+        let own = match tool.as_str() {
+            "do_action" if path == "/me/sendMail" => {
+                arguments["jsonBody"]["message"]["toRecipients"]
+                    == json!([{ "emailAddress": { "address": "alice@contoso.example" } }])
+            }
+            "do_action" => {
+                path == "/me/presence/setStatusMessage"
+                    || (path.starts_with(&chat_message) && path.ends_with("/softDelete"))
+            }
+            "create_entity" => *path == chat,
+            "delete_entity" => path.starts_with("/me/messages/"),
+            _ => false,
+        };
+        assert!(own, "{tool} {path} {arguments}");
+    }
+    let left: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.path().join("owner.json")).unwrap())
+            .unwrap();
+    assert_eq!(left["inbox"], json!([]));
+    assert_eq!(left["status"], Value::Null);
+    assert!(
+        left["chat"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["deleted"] == true)
+    );
+}
+
+/// `proofkin workiq check-writes` writes only with the account the profile signed in to, as
+/// `--account` names it, and says how each write went.
+#[tokio::test]
+async fn check_writes_runs_only_with_the_account_the_profile_signed_in_to() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let cli = fake_cli_in_mode(bin.path(), state.path(), "owner");
+    let env = Env::new(home.path());
+    env.ok(&[
+        "auth",
+        "login",
+        "workiq",
+        "--cli",
+        "--cli-path",
+        cli.to_str().unwrap(),
+        "--account",
+        "alice@contoso.example",
+        "--profile",
+        "alice",
+    ])
+    .await;
+
+    let (worked, out) = env
+        .run(&[
+            "workiq",
+            "check-writes",
+            "--account",
+            "mallory@contoso.example",
+            "--mail",
+            "--profile",
+            "alice",
+        ])
+        .await;
+    assert!(!worked, "{out}");
+    assert!(out.contains("not mallory@contoso.example"), "{out}");
+    assert!(!state.path().join("writes.jsonl").exists());
+
+    let out = env
+        .ok(&[
+            "workiq",
+            "check-writes",
+            "--account",
+            "Alice@Contoso.example",
+            "--mail",
+            "--status",
+            "--profile",
+            "alice",
+        ])
+        .await;
+    assert!(
+        out.contains("mail: written, read back, cleaned up"),
+        "{out}"
+    );
+    assert!(
+        out.contains("status: written, read back, cleaned up"),
+        "{out}"
+    );
+    assert!(out.contains("It left nothing behind."), "{out}");
 }

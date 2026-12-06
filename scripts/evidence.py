@@ -2,7 +2,9 @@
 """Evidence-driven development for proofkin.
 
 Runs the quality gates and the test suite, matches every result against the claims in
-evidence/claims.json, and writes an evidence report to target/evidence/:
+evidence/claims.json and every .json file in evidence/claims/ (a claims file per change, so
+parallel pull requests don't all add to the end of one file), and writes an evidence report
+to target/evidence/:
 
   report.md    human-readable: gates, every claim with the evidence that proves it
   report.json  the same, machine-readable
@@ -11,12 +13,14 @@ evidence/claims.json, and writes an evidence report to target/evidence/:
 Fails (exit 1) when a gate fails, a claim has missing or failing evidence, or a test or
 live check isn't tied to any claim. So every claim needs evidence, and every piece of
 evidence has to prove a claim. Before anything runs, it fails when a claim has no id or
-shares its id with another claim, naming each such claim.
+shares its id with another claim in any of the claims files, naming each such claim and its
+file.
 
   python scripts/evidence.py           # fmt, clippy, tests (no credentials needed; used by CI)
   python scripts/evidence.py --live    # also the live internet test (real Copilot, gh sign-in)
   python scripts/evidence.py --no-gates  # skip fmt/clippy, e.g. while iterating
   python scripts/evidence.py --ids-only  # only check the claim ids (--claims FILE: another file)
+  python scripts/evidence.py --no-gates --test-output FILE  # match saved `cargo test` output
 
 With --live and PROOFKIN_LIVE_WORKIQ set (cli or hosted), it also runs the live Work IQ check
 (scripts/live_workiq.py) against your tenant. A claim's live entry is a check name (a trailing
@@ -35,6 +39,7 @@ import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLAIMS = os.path.join(REPO, "evidence", "claims.json")
+CLAIMS_DIR = os.path.join(REPO, "evidence", "claims")
 OUT = os.path.join(REPO, "target", "evidence")
 LOGS = os.path.join(OUT, "logs")
 
@@ -151,21 +156,48 @@ def claim_start(claim):
     return text if len(text) <= 70 else text[:70] + "..."
 
 
+def claims_files(claims_file=None):
+    """The claims files, relative to the repository: `claims_file` alone when given, else
+    evidence/claims.json (when there) and every .json file in evidence/claims/ by name."""
+    if claims_file:
+        return [claims_file]
+    has_dir = os.path.isdir(CLAIMS_DIR)
+    files = ["evidence/claims.json"] if os.path.isfile(CLAIMS) or not has_dir else []
+    if has_dir:
+        files += [f"evidence/claims/{name}" for name in sorted(os.listdir(CLAIMS_DIR))
+                  if name.endswith(".json") and os.path.isfile(os.path.join(CLAIMS_DIR, name))]
+    return files
+
+
+def load_claims(files):
+    """[(file, number in its file, claim)] for every claim in `files`."""
+    claims = []
+    for name in files:
+        with open(os.path.join(REPO, name), encoding="utf-8") as f:
+            doc = json.load(f)
+        listed = doc.get("claims") if isinstance(doc, dict) else None
+        if not isinstance(listed, list):
+            raise ValueError(f'{name} has no "claims" list')
+        claims += [(name, number, claim) for number, claim in enumerate(listed, 1)]
+    return claims
+
+
 def claim_id_problems(claims):
-    """Lines naming each claim whose `id` is missing, empty or shared with another claim."""
+    """Lines naming each claim whose `id` is missing, empty or shared with another claim in
+    any of the files. `claims` is [(file, number in its file, claim)]."""
     problems, by_id = [], {}
-    for number, claim in enumerate(claims, 1):
+    for name, number, claim in claims:
         claim_id = claim.get("id") if isinstance(claim, dict) else None
         if not isinstance(claim_id, str) or not claim_id.strip():
-            problems.append(f"  {'CLAIM WITHOUT ID':<22} claim {number}: {claim_start(claim)} "
+            problems.append(f"  {'CLAIM WITHOUT ID':<22} {name} claim {number}: {claim_start(claim)} "
                             "(give it an id no other claim has)")
         else:
-            by_id.setdefault(claim_id, []).append((number, claim))
+            by_id.setdefault(claim_id, []).append((name, number, claim))
     for claim_id, same in by_id.items():
         if len(same) > 1:
-            for number, claim in same:
-                problems.append(f"  {'DUPLICATE CLAIM ID':<22} {claim_id} (claim {number}): {claim_start(claim)} "
-                                "(give all but one of them a new id)")
+            for name, number, claim in same:
+                problems.append(f"  {'DUPLICATE CLAIM ID':<22} {claim_id} ({name}, claim {number}): "
+                                f"{claim_start(claim)} (give all but one of them a new id)")
     return problems
 
 
@@ -188,16 +220,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", action="store_true", help="also run scripts/live_test.py (internet, real Copilot)")
     parser.add_argument("--no-gates", action="store_true", help="skip cargo fmt --check and clippy")
-    parser.add_argument("--claims", metavar="FILE", help="the claims file (default: evidence/claims.json)")
+    parser.add_argument("--claims", metavar="FILE",
+                        help="only this claims file (default: evidence/claims.json and evidence/claims/*.json)")
     parser.add_argument("--ids-only", action="store_true",
                         help="only check that every claim has an id of its own, without running anything")
+    parser.add_argument("--test-output", metavar="FILE",
+                        help="match the claims against this saved `cargo test` output instead of running the tests")
     args = parser.parse_args()
-    claims_name = args.claims or "evidence/claims.json"
-    with open(args.claims or CLAIMS, encoding="utf-8") as f:
-        claims = json.load(f)["claims"]
+    files = claims_files(args.claims)
+    claims_name = ", ".join(files)
+    try:
+        sourced = load_claims(files)
+    except (OSError, ValueError) as e:
+        print(f"FAIL: can't read the claims: {e}")
+        return 1
+    claims = [claim for _, _, claim in sourced]
 
     # Claims merged from parallel branches can take the same next free id without a conflict.
-    problems = claim_id_problems(claims)
+    problems = claim_id_problems(sourced)
     for line in problems:
         print(line)
     if problems:
@@ -224,12 +264,19 @@ def main():
     # Nor on the machine's resources: the run was admitted already, the build just used the
     # processors, and a CI runner's disk is small (see "Resource floors" in README.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
-    with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
-        test_env["PROOFKIN_HOME"] = home
-        tests_ok, test_out = run("test", ["cargo", "test", "--locked", "--no-fail-fast", "--color", "never"], env=test_env)
-    gates.append(("tests", tests_ok))
+    if args.test_output:
+        with open(args.test_output, encoding="utf-8", errors="replace") as f:
+            test_out = f.read()
+    else:
+        with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
+            test_env["PROOFKIN_HOME"] = home
+            tests_ok, test_out = run("test", ["cargo", "test", "--locked", "--no-fail-fast", "--color", "never"],
+                                     env=test_env)
     tests = parse_tests(test_out)
     sections = failed_output(test_out)
+    if args.test_output:
+        tests_ok = not sections and all(s != "FAILED" for s in tests.values())
+    gates.append(("tests", tests_ok))
     failed_tests = [{"id": t, "output": sections.get(t, [])}
                     for t in dict.fromkeys([*sections, *(t for t, s in tests.items() if s == "FAILED")])]
 
@@ -326,9 +373,9 @@ def main():
         for line in test_out.splitlines()[-40:]:
             print(f"    {line}")
     for name in orphan_tests:
-        print(f"  ORPHAN TEST            {name} (add it to a claim in evidence/claims.json)")
+        print(f"  ORPHAN TEST            {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
     for name in orphan_live:
-        print(f"  ORPHAN LIVE CHECK      {name} (add it to a claim in evidence/claims.json)")
+        print(f"  ORPHAN LIVE CHECK      {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
     for gate, gate_ok in gates:
         if not gate_ok:
             print(f"  GATE FAILED            {gate} (see target/evidence/logs/{gate}.log)")

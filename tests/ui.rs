@@ -3403,6 +3403,89 @@ async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
     (agent, port.parse().unwrap(), token.to_owned())
 }
 
+// Unix only: on Windows, listening on every address can ask the user about the firewall.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_web_ui_listening_beyond_loopback_passes_its_health_check_and_refuses_the_api_without_a_token()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.add_ui_host("proofkin.test", true).unwrap();
+    let profile = profile.reload().unwrap();
+    let mut config = AgentConfig::new("boss", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: vec![Provider::Copilot],
+        accounts: Vec::new(),
+        workers: None,
+    };
+    // As the container image starts it: --ui-listen 0.0.0.0, behind its reverse proxy.
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "0.0.0.0:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let local = format!("127.0.0.1:{port}");
+
+    ui::check_health(port).await.unwrap();
+    let anonymous = request(port, "GET", "/api/state", &local, None, None).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let proxied = [
+        ("X-Forwarded-For", "203.0.113.7"),
+        ("X-Forwarded-Proto", "https"),
+        ("X-Forwarded-Host", "proofkin.test"),
+    ];
+    let anonymous = request_with(
+        port,
+        "GET",
+        "/api/state",
+        "proofkin.test",
+        None,
+        None,
+        &proxied,
+    )
+    .await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    // A proxied request is never this computer's, even at 127.0.0.1.
+    let spoofed = request_with(
+        port,
+        "GET",
+        "/api/state",
+        &local,
+        Some(token),
+        None,
+        &proxied,
+    )
+    .await;
+    assert_eq!(spoofed.status, 403, "{}", spoofed.body);
+    let signed = request(port, "GET", "/api/state", &local, Some(token), None).await;
+    assert_eq!(signed.status, 200, "{}", signed.body);
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let error = ui::check_health(closed_port).await.unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("doesn't answer at 127.0.0.1:{closed_port}")),
+        "{error}"
+    );
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store() {
     use std::collections::BTreeSet;
@@ -3899,7 +3982,7 @@ async fn delete_tasks(page: &ChatPage, body: &str) -> Response {
 /// `DELETE /api/tasks` with a list of plans and tasks clears only those, a plan with all
 /// its steps, and the rest stay. It refuses, clearing nothing, a list that names nothing,
 /// a plan or task it doesn't have, a plan's step, or one that hasn't finished. Without a
-/// list it still clears every finished one (a going plan keeps its steps).
+/// list it still clears every finished one that didn't fail (a going plan keeps its steps).
 #[tokio::test]
 async fn delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest() {
     let home = tempfile::tempdir().unwrap();
@@ -6532,6 +6615,163 @@ async fn resume_requests_arriving_at_once_start_one_run() {
     server.stopped().await.unwrap();
 }
 
+/// One plan ID everywhere: a plan's ID is never used again, even after Clear finished and a
+/// restart; each run record keeps its plan's ID, a resume's record and its feed line name both
+/// plans, and `proofkin runs list` and `runs show` say them.
+#[tokio::test]
+async fn plan_ids_are_kept_in_run_records_and_not_reused_after_clear_finished_and_a_restart() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text = "retro: off\nfirst approve @me First\nsecond after first approve @me Second";
+    let started = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    let first_plan = started["plan"].as_u64().unwrap();
+    let first = open_signoff(&page).await;
+    approve_signoff(&page, &first).await;
+    assert_ne!(open_signoff(&page).await, first);
+    let task = format!("/api/tasks/{}", started["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    let stopped = cancelled.json()["run"].as_str().unwrap().to_owned();
+
+    let resumed = page
+        .call(
+            "POST",
+            &format!("/api/runs/{stopped}/resume"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let resumed_plan = resumed.json()["plan"].as_u64().unwrap();
+    let next = resumed.json()["run"].as_str().unwrap().to_owned();
+    assert!(resumed_plan > first_plan);
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let runs = runs_listed(page.port, &page.token, 2).await;
+    let listed = |id: &str| runs.iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(listed(&stopped)["plan"], first_plan);
+    assert_eq!(listed(&next)["plan"], resumed_plan);
+    assert_eq!(listed(&next)["resumes_plan"], first_plan);
+    let record = RunRecord::load(&profile.runs_dir(), &stopped).unwrap();
+    assert_eq!((record.plan, record.resumes_plan), (Some(first_plan), None));
+    let record = RunRecord::load(&profile.runs_dir(), &next).unwrap();
+    assert_eq!(
+        (record.plan, record.resumes_plan),
+        (Some(resumed_plan), Some(first_plan))
+    );
+    let state = page.call("GET", "/api/state", None).await.json();
+    let said = format!("Resuming run {stopped} (plan {first_plan}) in plan {resumed_plan}: ");
+    assert!(
+        state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["text"].as_str().is_some_and(|t| t.starts_with(&said))),
+        "{}",
+        state["feed"]
+    );
+
+    // Clear finished lets every task go; the IDs given so far are still never used again.
+    let going = tokio::time::timeout(wait(), async {
+        while task_statuses(&page)
+            .await
+            .iter()
+            .any(|(_, status)| status == "running" || status == "waiting")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        going.is_ok(),
+        "tasks still going: {:?}",
+        task_statuses(&page).await
+    );
+    let highest = task_ids(&page).await.into_iter().max().unwrap();
+    let cleared = page.call("DELETE", "/api/tasks", None).await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(task_ids(&page).await, Vec::<u64>::new());
+    wait_kept(&profile.tasks_path(), "").await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    // Two agents of one profile never run at once: let this one's last save land.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let again = start_plan_on(&page, "only approve @me Again?").await;
+    let third_plan = again["plan"].as_u64().unwrap();
+    assert!(
+        third_plan > highest,
+        "plan {third_plan} after IDs up to {highest}"
+    );
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let runs = runs_listed(page.port, &page.token, 3).await;
+    let third = runs
+        .iter()
+        .find(|r| r["plan"] == third_plan)
+        .unwrap_or_else(|| panic!("no run of plan {third_plan}: {runs:?}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(["runs"])
+            .args(args)
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        assert!(out.status.success(), "{}", said(&out.stderr));
+        said(&out.stdout)
+    };
+    let list = cli(&["list"]);
+    let line = |id: &str| {
+        list.lines()
+            .find(|l| l.split_whitespace().next() == Some(id))
+            .unwrap_or_else(|| panic!("run {id} isn't listed: {list}"))
+            .to_owned()
+    };
+    assert!(
+        line(&stopped).ends_with(&format!("  plan {first_plan}")),
+        "{list}"
+    );
+    assert!(
+        line(&next).ends_with(&format!("  plan {resumed_plan}, resumes plan {first_plan}")),
+        "{list}"
+    );
+    assert!(
+        line(&third).ends_with(&format!("  plan {third_plan}")),
+        "{list}"
+    );
+    let shown = cli(&["show", &next]);
+    assert!(
+        shown.contains(&format!("\n- Plan {resumed_plan}\n")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "It resumes evidence run {stopped} (plan {first_plan}): "
+        )),
+        "{shown}"
+    );
+    let shown = cli(&["show", &third]);
+    assert!(
+        shown.contains(&format!("\n- Plan {third_plan}\n")),
+        "{shown}"
+    );
+}
+
 /// A run the boss resumed by itself is linked with its try (`automatic`: try 1 of 2), in
 /// GET /api/state and in GET /api/runs, which the page reads again as runs change; and once
 /// that run stops too, the next try is listed pending in both, due 20 minutes after it.
@@ -7055,6 +7295,21 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(runs[0]["steps_done"], 1, "{runs:?}");
     let id = runs[0]["id"].as_str().unwrap().to_owned();
     let details = get(format!("/api/runs/{id}")).await;
+    // Its graph: each step with how it ended, the review applying impl's work.
+    let graph = details["graph"].as_array().unwrap();
+    let shape: Vec<Value> = graph
+        .iter()
+        .map(|s| json!([s["id"], s["kind"], s["status"], s["apply"]]))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            json!(["impl", "model", "done", null]),
+            json!(["review", "model", "failed", "impl"]),
+        ],
+        "{details}"
+    );
+    assert_eq!(graph[1]["after"], json!(["impl"]), "{details}");
     let resume = &details["resume"];
     assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{details}");
     assert_eq!(resume["runs"], serde_json::json!(["review"]), "{details}");
@@ -8012,6 +8267,7 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
         host: "github.com".into(),
         project: None,
         open_runs: Vec::new(),
+        hide_plan_details: false,
     }
     .save(&profile.tracker_path())
     .unwrap();
@@ -8506,6 +8762,11 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             .contains("the peer you pick")
     );
     assert_eq!(discover["claims"].as_array().unwrap().len(), 4);
+    // Each gives its plan, with its {{var}} parts, for its graph in the picker.
+    assert_eq!(
+        books["playbooks"][2]["text"],
+        include_str!("../playbooks/sdlc.plan")
+    );
     let post = |path: &str, body: &str| {
         let (host, token, path, body) = (
             host.clone(),
@@ -8843,6 +9104,7 @@ impl TrackerFixture {
                 host: "github.com".into(),
                 project: None,
                 open_runs: vec![number],
+                hide_plan_details: false,
             }
             .save(&slot.path(&self.profile))
             .unwrap();
@@ -11523,6 +11785,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/avatars.js",
         "/tools.js",
         "/plan-text.js",
+        "/plan-graph.js",
         "/plan-colors.js",
         "/plan-suggest.js",
         "/plan-tree.js",
@@ -11623,7 +11886,8 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// ones don't); once one is ticked a bar offers Clear selected (N), Select failed and Select
 /// all finished. Clearing asks once, sends only their IDs and keeps the rest, focus and
 /// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
-/// still clears them all; a plan and the runs that resume it clear together, from one
+/// clears the done and cancelled ones, shows only when one can go and says the failed ones
+/// stay until they are picked; a plan and the runs that resume it clear together, from one
 /// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
 fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
@@ -11659,6 +11923,8 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
 
 /// The composer's Develop tab (ui/develop.js): after Plan in its radio group; a new session
 /// with This agent's providers (Codex not usable), Run task's models and the tracker's folder,
+/// or, under Runs on, a peer that serves the provider chosen (not on standby, as in Run task),
+/// with Run task's models for it and its folders linked to a repository,
 /// Ask me first or Act on its own; the running turn's live status and Cancel turn; approval
 /// cards that approve, reject with a note (an error inline, keeping it) or, for a plan, open
 /// the plan editor, whose Run approves it; what the session made; and Delete session
@@ -11756,6 +12022,59 @@ fn the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the plan graph's cases (tests/plan_graph.test.cjs) in node, which
+/// loads ui/plan-text.js and ui/plan-graph.js as the page does, on the small fake page of
+/// tests/fake-page.cjs.
+fn plan_graph_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_graph.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan graph's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A plan's text gives its graph: a node per step with its kind (model, squad, approval,
+/// pull request, team, availability, Microsoft 365), where it runs, its model (its own or
+/// the plan's, none for a sign-off, team or pull request step) and checks; an arrow per
+/// `after`, and an `apply` as one dashed "apply" arrow; layers left to right, the steps
+/// that can run at once in one column. A playbook's plan draws too.
+#[test]
+fn the_plan_graph_draws_after_apply_approval_team_and_pull_request_steps_from_the_plan_text() {
+    plan_graph_cases("text");
+}
+
+/// A 30-step plan, with a wide fan-out, joins and applies, lays out with no two nodes
+/// overlapping, every node inside the drawing and every arrow going to a later column.
+#[test]
+fn the_plan_graph_lays_out_a_30_step_plan_without_overlapping_nodes() {
+    plan_graph_cases("large");
+}
+
+/// A running plan's steps (as GET /api/tasks gives them) show their status on their nodes
+/// and in their accessible names: waiting, running with its activity, paused, done, failed,
+/// skipped, cancelled, and resumed in the plan that runs it again; with links to their
+/// issue and pull request, and Enter or a click showing the step's task. Drawn again as
+/// the steps move on, focus stays on its step.
+#[test]
+fn a_running_plans_statuses_show_on_its_graph_nodes() {
+    plan_graph_cases("live");
+}
+
+/// Tab goes through the graph's nodes in plan order and the arrow keys follow its arrows;
+/// the zoom keys zoom and fit; the plan check's problems mark their steps; the table view
+/// lists the same steps and stays chosen when the graph is drawn again.
+#[test]
+fn the_plan_graph_is_keyboard_navigable_and_has_a_table_view() {
+    plan_graph_cases("keys");
 }
 
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
@@ -17809,6 +18128,8 @@ fn standin_logged(profile: &Profile) -> u64 {
         asker: who("adele@contoso.com", "Adele Vance"),
         chat: "19:payments@thread.v2".into(),
         question_id: None,
+        team_id: None,
+        root_id: None,
         question: String::new(),
         decision: Decision::TakeMessage,
         rule: 8,

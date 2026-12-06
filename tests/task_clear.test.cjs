@@ -19,7 +19,7 @@ const take = (name) => {
 const dollar = /^const \$ = .*$/m.exec(app);
 assert.ok(dollar, "app.js defines $");
 const helpers = [dollar[0], ...["el", "api", "confirmDialog", "shownStatus", "waitKind", "taskWait", "stepRetryChoice",
-  "stepRetryNode", "taskNode", "planNode", "renderTasks", "clearTasks"].map(take)];
+  "stepRetryNode", "taskNode", "planTitle", "planNode", "renderTasks", "clearTasks"].map(take)];
 
 // ---------- the page ----------
 const toasts = [];
@@ -52,8 +52,8 @@ vm.createContext(sandbox);
 vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "plan-family.js"), "utf8"), sandbox, { filename: "plan-family.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "task-clear.js"), "utf8"), sandbox, { filename: "task-clear.js" });
-const C = vm.runInContext(`({ taskClearPicked, taskClearItems, taskClearSelect, taskClearPrune, taskClearBody,
-  taskClearWords, initTaskClear })`, sandbox);
+const C = vm.runInContext(`({ taskClearPicked, taskClearItems, taskClearFinished, taskClearSelect, taskClearPrune,
+  taskClearBody, taskClearWords, initTaskClear })`, sandbox);
 
 mount(index, "section", 'aria-labelledby="tasks-h"');
 mount(index, "dialog", 'id="confirm-dialog"');
@@ -170,7 +170,7 @@ async function cardCases() {
   assert.equal(box("task:2").getAttribute("aria-label"), "Select task #2 (failed) to clear");
   assert.equal(box("plan:10").getAttribute("aria-label"), "Select the plan started T1010 (failed) to clear");
   assert.equal(box("plan:40").getAttribute("aria-label"), "Select the team run for carol's team step (done) to clear");
-  // Nothing picked: no bar, and Clear finished is there for them all.
+  // Nothing picked: no bar, and Clear finished is there for the done and cancelled ones.
   assert.ok(bar.hidden);
   assert.ok(!$("#clear-tasks-btn").hidden);
 
@@ -257,7 +257,8 @@ async function cardCases() {
   assert.ok(bar.hidden);
   assert.equal(C.taskClearPicked.size, 0);
 
-  // Clear finished still clears every finished one, sending no list, and what was picked goes.
+  // Clear finished still clears the finished ones (none of those left failed), sending no
+  // list, and what was picked goes.
   await tick("plan:30");
   const running = tasks().filter((t) => [4, 5, 20, 21].includes(t.id));
   answer = (r) => {
@@ -321,11 +322,74 @@ async function familyCases() {
   assert.ok($("#clear-tasks-btn").hidden);
 }
 
+// ---------- failed work stays until it is picked ----------
+// Task 2 and plan 10 failed, and so did plan 60, which resumed failed plan 50.
+const failedOnly = () => [
+  task(2, "failed"), task(4, "running"),
+  step(10, 10, "a", "done"), step(11, 10, "b", "failed"),
+  step(50, 50, "a", "failed", { run: "r50" }), step(60, 60, "a", "failed", { run: "r60", resumes: "r50" }),
+];
+const failedKeys = ["plan:10", "plan:50", "task:2"];
+
+async function failedCases() {
+  // When every finished item failed, Clear finished has nothing to clear and is hidden; the
+  // failed ones can still be picked.
+  assert.deepEqual(Array.from(C.taskClearItems(failedOnly()), (i) => i.status), ["failed", "failed", "failed"]);
+  assert.equal(C.taskClearFinished(failedOnly()).length, 0);
+  sandbox.state.tasks = failedOnly();
+  sandbox.renderTasks();
+  assert.ok($("#clear-tasks-btn").hidden, "nothing but failed work is finished");
+  assert.deepEqual(keys().sort(), failedKeys);
+
+  // It shows once a done or cancelled item can go: a task, a plan, or a family whose newest run
+  // is done though an earlier one failed.
+  const more = {
+    "task:1": [task(1, "done")],
+    "task:3": [task(3, "cancelled")],
+    "plan:30": [step(30, 30, "a", "cancelled")],
+    "plan:70": [step(70, 70, "a", "failed", { run: "r70" }), step(80, 80, "a", "done", { run: "r80", resumes: "r70" })],
+  };
+  for (const [key, extra] of Object.entries(more)) {
+    const all = [...failedOnly(), ...extra];
+    assert.deepEqual(Array.from(C.taskClearFinished(all), (i) => i.key), [key]);
+    sandbox.state.tasks = all;
+    sandbox.renderTasks();
+    assert.ok(!$("#clear-tasks-btn").hidden, `${key} can go`);
+  }
+
+  // Clear finished says the failed ones stay and how to clear them; afterwards only they are
+  // left, and the button is gone.
+  sandbox.state.tasks = [...failedOnly(), task(1, "done"), step(30, 30, "a", "cancelled")];
+  sandbox.renderTasks();
+  answer = (r) => {
+    assert.equal(r.body, undefined);
+    return { body: { cleared: 2, tasks: failedOnly() } };
+  };
+  await confirming($("#clear-tasks-btn"), true, "Clear finished tasks?",
+    /^Done and cancelled plans and tasks leave this list.*Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected\./);
+  assert.deepEqual(keys().sort(), failedKeys, "the failed ones stay");
+  assert.ok($("#clear-tasks-btn").hidden);
+  assert.equal(document.activeElement, $("#tasks-h"));
+  assert.equal(toasts.at(-1), "2 tasks cleared");
+
+  // Picked, failed ones go: Select failed, then Clear selected.
+  await tick("task:2");
+  await fire($("#select-failed-btn"), "click");
+  assert.deepEqual(ticked(), failedKeys);
+  answer = (r) => {
+    assert.deepEqual(JSON.parse(r.body), { plans: [10, 50, 60], tasks: [2] });
+    return { body: { cleared: 4, tasks: failedOnly().filter((t) => t.id === 4) } };
+  };
+  await confirming($("#clear-selected-btn"), true, "Clear 2 plans and 1 task?");
+  assert.deepEqual(keys(), []);
+}
+
 (async () => {
   helperCases();
   await cardCases();
   await familyCases();
-  console.log("ok: finished plans and tasks are picked and cleared, the others stay, Clear finished clears them all, and a plan clears with its resumes");
+  await failedCases();
+  console.log("ok: finished plans and tasks are picked and cleared, the others stay, Clear finished clears the done and cancelled ones and keeps the failed ones, showing only when it has something to clear, and a plan clears with its resumes");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

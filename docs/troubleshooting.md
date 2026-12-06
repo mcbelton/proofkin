@@ -11,6 +11,7 @@ folder the worker shares. Use your own names.
 - [What the messages mean](#what-the-messages-mean)
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
+- [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [Slow work and overload](#slow-work-and-overload)
 - [Plan check messages](#plan-check-messages)
@@ -29,6 +30,7 @@ Read what the boss already knows before you change anything.
 | `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load` and `machine`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
+| The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts. A record over GitHub's comment limit says what it left out; the run's folder has it all. |
 
 The API answers at the web UI's own address, with the link's token as a bearer. Print the
 link with `proofkin open --print --profile boss`, and use the part after `#t=`:
@@ -122,9 +124,12 @@ It never resumes on its own:
 ### How to tell
 
 - The feed says `resumed run <id> automatically: <step> stopped on <peer>: <why>; try 1 of
-  2` for an automatic resume, and `Resuming run <id>: 2 steps reused, 1 to run` for one you
-  started.
+  2` for an automatic resume, and `Resuming run <id> (plan 7) in plan 9: 2 steps reused, 1
+  to run` for one you started (plan 7 is the stopped run's plan ID, plan 9 the new one's).
 - After two tries: `run <id> needs the owner: <why>; 2 automatic resumes already tried`.
+- On a tracked run's issue, the 🔁 comment says `Plan 9 (run <new id>) of **boss** resumes
+  plan 7 (run <id>)` and links the new run's plan record, whose *Resumes* section says the
+  same.
 - The old run's card says **Resumed in run** with a link, and how the new run went (for
   example `pull request #12 merged`). The new run says **Resumed by run** on the old one's
   evidence run and links back.
@@ -232,6 +237,96 @@ check @worker:app verify=fmt,clippy Change no files. Reply DONE.
 It passes once the toolchain builds. The first run after the change is a full build, so
 give it time.
 
+## Faster builds on a Windows worker
+
+**Symptoms.** On a Windows worker, a Rust folder's checks take much longer than the same
+commit's CI on Linux, and a new task's first check much longer than the next ones. For
+Proofkin's own repository, the `claims` check (every test) can take over 20 minutes where CI
+runs fmt, clippy, the tests and the claims gate in about 10.
+
+**Cause.**
+
+- Microsoft Defender scans each file the compiler and the linker read and write.
+- Each task's worktree builds into a target folder of its own, so its first check compiles
+  every dependency again.
+- Linking: each file in `tests/` is a binary of its own, linked on every change.
+
+Proofkin's repository already makes links smaller: debug builds and tests keep only line
+tables for its own code (backtraces still name the file and line) and no debug information
+for dependencies (`[profile.dev]` and `[profile.test]` in `Cargo.toml`). The machine setup
+below does the rest. Do it once per machine, for the user that runs the agent, then restart
+the agent so its checks start with the new environment. Measure before and after each change
+([Measure a check](#measure-a-check)) and keep what makes the check faster.
+
+### A Defender exclusion for the worktrees and caches
+
+In an administrator PowerShell:
+
+```powershell
+$agent = "C:\Users\worker-user"    # the home folder of the user that runs the agent
+Add-MpPreference -ExclusionPath "$agent\.proofkin-worktrees", "$agent\.proofkin-repos",
+    "$agent\.cargo", "$agent\.rustup", "$agent\AppData\Local\Mozilla\sccache"
+(Get-MpPreference).ExclusionPath    # lists them
+```
+
+With `PROOFKIN_HOME` set, exclude its folder instead of the two `.proofkin-` folders. Defender
+no longer scans what is in these folders: exclude only folders holding code the machine
+builds anyway. A managed machine's policy may ignore local exclusions; ask its administrator,
+or put the folders on a Windows 11 Dev Drive, which Defender scans in performance mode.
+
+### sccache, shared by the machine's worktrees
+
+```powershell
+winget install --id Mozilla.sccache    # or: cargo install sccache --locked
+[Environment]::SetEnvironmentVariable("RUSTC_WRAPPER", "sccache", "User")
+```
+
+Cargo then runs every compile through sccache, which keeps the compiled crates in its cache
+(`%LOCALAPPDATA%\Mozilla\sccache\cache`, up to 10 GB; `SCCACHE_CACHE_SIZE` changes it). One
+sccache server per user serves every worktree and agent of that user, so a new task's first
+check takes its dependencies from the cache instead of compiling them. It caches
+dependencies only: Cargo builds the worktree's own crate incrementally, which sccache passes
+through. A hit needs the same source path, which crates from crates.io have (under
+`~/.cargo/registry`) and path dependencies inside a worktree (such as `vendor/`) don't.
+
+`sccache --show-stats` shows the cache hits; run it after two tasks' checks. With
+`RUSTC_WRAPPER` set and no `sccache` on the agent's `PATH`, every build fails with
+`could not execute process`: fix the `PATH` or remove the variable.
+
+### The rust-lld linker, where it helps
+
+The MSVC toolchain only (`rustup show active-toolchain` names a `-msvc` toolchain); keep the
+GNU toolchain's default linker. `rust-lld` comes with Rust:
+
+```powershell
+[Environment]::SetEnvironmentVariable("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "rust-lld.exe", "User")
+```
+
+It links large binaries, such as a test file's, faster than Microsoft's `link.exe`; with
+smaller debug information there is less to gain. It applies to every MSVC build of that
+user. Set this variable rather than `RUSTFLAGS`: `RUSTFLAGS` replaces the repository's own
+flags in `.cargo/config.toml` (Proofkin's link the C runtime statically) and changes every
+crate's hash, so nothing already built or cached matches. Measure with and without it; to
+undo, set the variable to `$null` and restart the agent.
+
+### Measure a check
+
+Time the folder's check in a task's worktree. For Proofkin's repository, that is `claims`
+(`python scripts/evidence.py --no-gates`):
+
+```powershell
+cd $HOME\.proofkin-worktrees\worker\<worktree>
+Remove-Item -Recurse -Force target    # cold: as in a new task's worktree
+(Measure-Command { python scripts/evidence.py --no-gates | Out-Default }).TotalMinutes
+(Get-Item src\lib.rs).LastWriteTime = Get-Date    # warm: one changed file
+(Measure-Command { python scripts/evidence.py --no-gates | Out-Default }).TotalMinutes
+```
+
+Run nothing else on the machine meanwhile, and note its processors and memory with the
+numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
+after it show how much came from the cache. Compare with CI's time for the same commit (the
+`Evidence` step of the pull request's `ci` run).
+
 ## Commits the boss adds to a pull request
 
 The boss's maintenance rounds push commits to a pull request's branch. They are committed
@@ -241,7 +336,7 @@ as `proofkin <proofkin@localhost>`, with these subjects:
 | --- | --- |
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
-| `Merge <base> into <branch>` | A conflict update |
+| `Merge <base> into <branch>` | A conflict update, or a CI fix or review round on a head behind its base |
 
 List them:
 

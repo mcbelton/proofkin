@@ -11,7 +11,8 @@
 //!   external resources, example data inline); screens mark the stories and
 //!   criteria they show (`data-story="US-1"`, `data-ac="AC-1"`);
 //! - `evidence/claims.json`: one claim per acceptance criterion (`"id": "AC-1"`),
-//!   which development then proves.
+//!   which development then proves; claims may also be in files of their own in
+//!   `evidence/claims/` (`<issue>-<name>.json`, with the same `claims` list).
 //!
 //! Plan steps run them as checks named `spec:spec`, `spec:api`, `spec:ux` and
 //! `spec:trace`; the design package and the review pack have their own (see
@@ -730,6 +731,39 @@ pub fn check_ux(dir: &Path) -> Report {
     r
 }
 
+/// The ids of the claims in `evidence/claims.json` and in every `.json` file in
+/// `evidence/claims/` (a claims file per change), and the words that start a problem about
+/// a claim none of them has. A missing `evidence/claims.json` is a problem only when
+/// `evidence/claims/` has no claims file either.
+fn claim_ids(dir: &Path, r: &mut Report) -> (BTreeSet<String>, &'static str) {
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("evidence/claims"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".json"))
+        .map(|name| format!("evidence/claims/{name}"))
+        .collect();
+    files.sort();
+    let place = if files.is_empty() {
+        "evidence/claims.json has"
+    } else {
+        "evidence/claims.json and evidence/claims/ have"
+    };
+    if files.is_empty() || std::fs::symlink_metadata(dir.join("evidence/claims.json")).is_ok() {
+        files.insert(0, "evidence/claims.json".into());
+    }
+    let ids = files
+        .iter()
+        .filter_map(|file| read(dir, file, r))
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter_map(|v| v.get("claims").and_then(Value::as_array).cloned())
+        .flatten()
+        .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    (ids, place)
+}
+
 pub fn check_trace(dir: &Path) -> Report {
     let mut r = Report::default();
     let Some(spec) = load_spec(dir, &mut r) else {
@@ -782,17 +816,9 @@ pub fn check_trace(dir: &Path) -> Report {
             ));
         }
     }
-    let claims: BTreeSet<String> = read(dir, "evidence/claims.json", &mut r)
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("claims").cloned())
-        .and_then(|c| c.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
+    let (claims, place) = claim_ids(dir, &mut r);
     for id in spec.criteria.keys().filter(|id| !claims.contains(*id)) {
-        r.problems
-            .push(format!("evidence/claims.json has no claim {id}"));
+        r.problems.push(format!("{place} no claim {id}"));
     }
     r.notes.push(format!(
         "{} of {} acceptance criteria covered and claimed",
@@ -1026,6 +1052,41 @@ mod tests {
         std::fs::remove_file(p.join("spec/SPEC.md")).unwrap();
         has(check_spec(p), "spec/SPEC.md is missing");
         assert!(!run("spec:nope", p).passed());
+    }
+
+    #[test]
+    fn trace_finds_claims_in_claims_files_of_their_own() {
+        let dir = package();
+        let p = dir.path();
+        std::fs::write(
+            p.join("evidence/claims.json"),
+            r#"{"claims":[{"id":"AC-1"}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(p.join("evidence/claims")).unwrap();
+        std::fs::write(
+            p.join("evidence/claims/12-list.json"),
+            r#"{"claims":[{"id":"AC-2"}]}"#,
+        )
+        .unwrap();
+        let report = check_trace(p);
+        assert!(report.passed(), "{}", report.text());
+
+        std::fs::remove_file(p.join("evidence/claims.json")).unwrap();
+        let report = check_trace(p);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "evidence/claims.json and evidence/claims/ have no claim AC-1"),
+            "{}",
+            report.text()
+        );
+        assert!(
+            !report.problems.iter().any(|x| x.contains("missing")),
+            "{}",
+            report.text()
+        );
     }
 
     #[test]

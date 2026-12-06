@@ -41,10 +41,12 @@ use crate::trust::{TrustStore, TrustedPeer};
 use crate::upgrade::PeerUpdater;
 use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, markers_named};
 
+mod lead;
 mod pause;
 mod peer_control;
 mod peer_upgrade;
 mod workspace;
+pub use lead::LeadCall;
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
 pub use peer_upgrade::UpgradeActivity;
@@ -238,6 +240,50 @@ fn pull_work_basis(
         );
     }
     basis
+}
+
+/// The checks a pull request round runs: the signed work's, then the folder's pull request
+/// checks, each once. Without pull request checks, a CI fix also runs the folder's check
+/// named like the failed CI check, when the requester may run it.
+fn pull_round_checks(
+    signed: &Evidence,
+    share: &Share,
+    access: Access,
+    failed: Option<&str>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    };
+    for check in &signed.checks {
+        add(&check.name);
+    }
+    if share.pull_request_checks.is_empty() {
+        // GitHub can name an Actions check `workflow / job`.
+        let named = failed.and_then(|name| {
+            let job = name.rsplit_once(" / ").map_or(name, |(_, job)| job);
+            [name, job]
+                .into_iter()
+                .find(|name| share.checks.contains_key(*name))
+        });
+        if let Some(name) = named.filter(|_| access >= Access::Full) {
+            add(name);
+        }
+    } else {
+        for name in &share.pull_request_checks {
+            add(name);
+        }
+    }
+    names
+}
+
+/// Says that a round merged its base first, as CI builds the pull request.
+fn merged_base_note(base: Option<&str>, merge: &str) -> String {
+    let short: String = merge.chars().take(7).collect();
+    let base = base.unwrap_or("the base");
+    format!(" Merged {base} first in `{short}`, as CI builds the pull request merged with it.")
 }
 
 struct FetchedPullBranch {
@@ -927,6 +973,8 @@ struct PeerHandle {
     private_chat: bool,
     exact_effort: bool,
     chat_workiq: bool,
+    /// It runs turns of this agent's lead sessions.
+    lead_turns: bool,
     context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
     close: Arc<Notify>,
@@ -1160,6 +1208,8 @@ impl CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
+        // A lead turn's peer may call its tools no more, whatever ended it.
+        self.inner.lead.end(self.task_id);
         if !self.armed {
             return;
         }
@@ -1530,6 +1580,9 @@ struct Inner {
     context_slots: Arc<Semaphore>,
     #[cfg(test)]
     context_before_release: Mutex<Option<ContextReleasePause>>,
+    /// Its hello leaves out that it runs lead turns, as an older Proofkin's does.
+    #[cfg(test)]
+    hello_without_lead_turns: AtomicBool,
     next_conn_id: AtomicU64,
     shutdown: watch::Sender<bool>,
     paused: AtomicBool,
@@ -1602,6 +1655,8 @@ struct Inner {
     catalogs: Mutex<BTreeMap<EndpointId, Published>>,
     /// Bundles asked of peers and not received yet, by request id.
     bundles: Mutex<HashMap<u64, BundleWait>>,
+    /// Lead turns sent to peers, and run for them.
+    lead: lead::LeadTurns,
 }
 
 struct Refusals {
@@ -1705,6 +1760,8 @@ impl Agent {
             context_slots: Arc::new(Semaphore::new(8)),
             #[cfg(test)]
             context_before_release: Mutex::new(None),
+            #[cfg(test)]
+            hello_without_lead_turns: AtomicBool::new(false),
             next_conn_id: AtomicU64::new(0),
             shutdown: watch::Sender::new(false),
             paused: AtomicBool::new(paused),
@@ -1765,6 +1822,7 @@ impl Agent {
             catalog_sent: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(BTreeMap::new()),
             bundles: Mutex::new(HashMap::new()),
+            lead: lead::LeadTurns::default(),
         });
         if inner.machine.is_some() {
             tokio::spawn(inner.clone().watch_machine());
@@ -1829,6 +1887,14 @@ impl Agent {
     /// Providers this agent serves to peers (empty without an executor).
     pub fn capabilities(&self) -> Vec<Provider> {
         self.inner.capabilities()
+    }
+
+    /// From now on its hello leaves out that it runs lead turns, as an older Proofkin's does.
+    #[cfg(test)]
+    pub(crate) fn hello_like_an_older_proofkin(&self) {
+        self.inner
+            .hello_without_lead_turns
+            .store(true, Ordering::Relaxed);
     }
 
     /// Folders this agent shares (peers see only those granted to them).
@@ -2552,6 +2618,17 @@ impl Agent {
             .collect()
     }
 
+    /// Connected peers that run turns of this agent's lead sessions.
+    pub(crate) fn lead_turn_peers(&self) -> HashSet<EndpointId> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, p)| p.lead_turns.then_some(*id))
+            .collect()
+    }
+
     /// Delegates an LLM task to a connected peer and waits for its result.
     /// Fails if the peer doesn't serve the provider, refuses the task, its checks
     /// fail, or it disconnects.
@@ -2578,8 +2655,34 @@ impl Agent {
     pub fn send_task(
         &self,
         peer: EndpointId,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Result<Delegation> {
+        self.send_task_with(peer, task, origin, None)
+    }
+
+    /// Sends `peer` a turn of a lead session (`task.lead`), as [`Agent::send_task`] does, and
+    /// returns with its [`Delegation`] the calls its model makes to the lead tools: this agent
+    /// runs each under the session's rules and answers it. Calls stop when the delegation
+    /// ends or is dropped. Fails if `peer` doesn't run lead turns.
+    pub fn send_lead_turn(
+        &self,
+        peer: EndpointId,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Result<(Delegation, mpsc::UnboundedReceiver<LeadCall>)> {
+        ensure!(task.lead.is_some(), "a lead turn names its session");
+        let (calls, received) = mpsc::unbounded_channel();
+        let delegation = self.send_task_with(peer, task, origin, Some(calls))?;
+        Ok((delegation, received))
+    }
+
+    fn send_task_with(
+        &self,
+        peer: EndpointId,
         mut task: LlmTask,
         origin: Option<Origin>,
+        lead: Option<mpsc::UnboundedSender<LeadCall>>,
     ) -> Result<Delegation> {
         let work = self
             .inner
@@ -2632,12 +2735,21 @@ impl Agent {
                 handle.name
             );
         }
+        if task.lead.is_some() && !handle.lead_turns {
+            bail!(
+                "{} doesn't run lead turns: update it to a newer Proofkin",
+                handle.name
+            );
+        }
         self.name_pull_retry_profile(&mut task);
         let request = Message::TaskRequest {
             task_id,
             task: Box::new(task),
             origin,
         };
+        if let Some(calls) = lead {
+            self.inner.lead.expect(task_id, peer, calls);
+        }
         self.inner.pending.lock().unwrap().insert(
             task_id,
             PendingTask {
@@ -2651,6 +2763,7 @@ impl Agent {
         );
         if handle.tx.send(request).is_err() {
             self.inner.pending.lock().unwrap().remove(&task_id);
+            self.inner.lead.end(task_id);
             return Err(PeerGone(format!("connection to {} closed", handle.name)).into());
         }
         Ok(Delegation {
@@ -3760,6 +3873,15 @@ impl Inner {
             .as_ref()
             .map(|e| e.providers())
             .unwrap_or_default()
+    }
+
+    /// Whether its hello says it runs lead turns for peers: it runs models.
+    fn runs_lead_turns(&self) -> bool {
+        #[cfg(test)]
+        if self.hello_without_lead_turns.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.executor.is_some()
     }
 
     /// The models of the providers this agent serves, as its hello tells peers.
@@ -4938,7 +5060,10 @@ impl Inner {
             entry.outcome = Outcome::Cancelled;
         }
         entry.workspace_processes = run.leftovers.into_report();
-        entry.origin = origin.as_ref().and_then(Origin::describe);
+        entry.origin = origin
+            .as_ref()
+            .and_then(Origin::describe)
+            .or_else(|| task.lead.as_ref().map(lead::describe));
         entry.model = result.as_ref().ok().and_then(|s| s.model.clone());
         entry.usage = result.as_ref().ok().and_then(|s| s.usage.clone());
         // A deployed agent's tasks are its release's, whatever they asked to act as.
@@ -5009,6 +5134,9 @@ impl Inner {
         {
             bail!("Chat questions cannot use workspaces, tools, checks, or attached context.");
         }
+        if task.lead.is_some() {
+            lead::check(task)?;
+        }
         if let Some(request) = &task.team {
             // A deployed agent whose release doesn't delegate hands work to nobody.
             if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok())
@@ -5040,6 +5168,10 @@ impl Inner {
             bail!("{} does not serve {}", self.name, task.provider);
         }
         let (mut ctx, share) = self.admit_task(id, task)?;
+        // A lead turn reads, whatever its requester may do in the folder.
+        if task.lead.is_some() {
+            ctx.access = Access::ReadOnly;
+        }
         let question_folder = task
             .question_only
             .then(crate::factory::draft::EmptyFolder::new)
@@ -5209,6 +5341,7 @@ impl Inner {
             let mut asked = crate::pulls::Asked {
                 by: from.to_owned(),
                 run: origin.and_then(|o| o.run.clone()),
+                plan: origin.and_then(|o| o.plan),
                 step: origin.and_then(|o| o.step.clone()),
                 approval: None,
             };
@@ -5444,12 +5577,27 @@ impl Inner {
             );
             evidence.share = Some(share.name.clone());
             evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
-            if merged && task.record_pull_request_checks {
+            // The work's checks that fail without the change too left the decision to CI.
+            let deferred: Vec<String> = signed
+                .checks
+                .iter()
+                .filter(|check| check.fails_anyway())
+                .map(|check| check.name.clone())
+                .collect();
+            if merged && (task.record_pull_request_checks || !deferred.is_empty()) {
                 match pulls
                     .merged_evidence(&share.name, opened.number, &ask.branch)
                     .await
                 {
-                    Ok(pull) => evidence.pull_request = pull,
+                    Ok(pull) => {
+                        if let Some(pull) = pull.as_ref().filter(|_| !deferred.is_empty()) {
+                            let decided = crate::pulls::ci_decided(&deferred, pull);
+                            output += &format!("\n\n{decided}");
+                        }
+                        evidence.pull_request = pull.filter(|pull| {
+                            task.record_pull_request_checks && pull.has_passing_checks()
+                        });
+                    }
                     Err(error) => {
                         let detail = crate::redact::redact(&format!("{error:#}")).0;
                         output += &format!(
@@ -5860,6 +6008,7 @@ impl Inner {
                                 share,
                                 opened,
                                 tip,
+                                now.base.as_deref(),
                                 &ask.commit,
                                 signed,
                                 &check,
@@ -6253,8 +6402,8 @@ impl Inner {
             return Ok(ReviewPoll::NeedsPerson);
         }
         // The head and threads are read separately; a push can land between them.
-        match pulls.status(&share.name, opened.number).await {
-            Ok(current) if current.head.as_ref() == Some(tip) => {}
+        let base = match pulls.status(&share.name, opened.number).await {
+            Ok(current) if current.head.as_ref() == Some(tip) => current.base,
             Ok(_) => {
                 report(
                     "waiting for GitHub to confirm the head before addressing reviews",
@@ -6269,14 +6418,25 @@ impl Inner {
                 );
                 return Ok(ReviewPoll::RefreshHead);
             }
-        }
+        };
         report(
             &format!("{round}: addressing {} review comments", pending.len()),
             None,
         );
         let (head, summary, count, needs_person) = match self
             .address_pull_reviews(
-                pulls, id, task_id, share, opened, tip, original, signed, &pending, &round, retry,
+                pulls,
+                id,
+                task_id,
+                share,
+                opened,
+                tip,
+                base.as_deref(),
+                original,
+                signed,
+                &pending,
+                &round,
+                retry,
                 statuses,
             )
             .await
@@ -6338,6 +6498,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
+        base: Option<&str>,
         original: &str,
         signed: &Evidence,
         threads: &[&ReviewThread],
@@ -6359,7 +6520,7 @@ impl Inner {
         if repo.path.canonicalize()? != share.path.canonicalize()? {
             bail!("the linked clone isn't the shared folder");
         }
-        let wt = Worktree::for_pull_request(
+        let mut wt = Worktree::for_pull_request(
             &repo.path,
             &self.worktrees_dir.join(&share.name),
             &tip.branch,
@@ -6367,6 +6528,7 @@ impl Inner {
         )
         .await?;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+        let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
         let result = self
             .run_pull_task(
                 id,
@@ -6415,7 +6577,7 @@ impl Inner {
                 .commit_pull_changes(&result.tree, "Address review comments")
                 .await?;
             creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
+                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
                 .await?;
             if let Err(error) =
                 Self::record_pull_update(&wt, opened.number, original, &commit).await
@@ -6468,6 +6630,9 @@ impl Inner {
             }
         }
         let mut summary = format!("{addressed}. {}", result.details);
+        if let (Some(merge), Some(_)) = (&merged, &commit) {
+            summary += &merged_base_note(base, merge);
+        }
         if !fixed.is_empty() {
             summary += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
         }
@@ -6505,6 +6670,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
+        base: Option<&str>,
         original: &str,
         signed: &Evidence,
         check: &FailedCheck,
@@ -6531,7 +6697,7 @@ impl Inner {
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
-            let wt = Worktree::for_pull_request(
+            let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
                 &tip.branch,
@@ -6539,6 +6705,7 @@ impl Inner {
             )
             .await?;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+            let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
             let log = check.log(&repo, &creds).await?;
             let fixed = self
                 .run_pull_task(
@@ -6575,13 +6742,16 @@ impl Inner {
                 files += &format!(", and {} more", paths.len() - listed);
             }
             creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
+                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
                 .await?;
             let reason = fixed.ci_reason.map_or_else(
                 || "The model gave no reason.".to_owned(),
                 |reason| format!("Reason: {reason}"),
             );
             let mut details = fixed.details;
+            if let Some(merge) = &merged {
+                details += &merged_base_note(base, merge);
+            }
             if let Err(error) =
                 Self::record_pull_update(&wt, opened.number, original, &commit).await
             {
@@ -6780,6 +6950,23 @@ impl Inner {
         })
     }
 
+    /// Merges the pull request's current base into a review or CI-fix round's worktree when
+    /// the head lacks some of it, so the round works on and checks what CI builds. A base
+    /// that conflicts is left to the conflict update.
+    async fn merge_pull_base(
+        repo: &Repo,
+        creds: &GithubCredentials,
+        wt: &mut Worktree,
+        base: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        let commit = creds.fetch_pr_branch(repo, base).await?;
+        let subject = format!("Merge {base} into {}", wt.branch);
+        wt.merge_base_first(&commit, &subject).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn update_pull_branch(
         &self,
@@ -6844,12 +7031,7 @@ impl Inner {
                     format!("Merged {base} cleanly"),
                 )
             } else {
-                let checks = signed
-                    .checks
-                    .iter()
-                    .map(|check| check.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let checks = pull_round_checks(signed, &active, access, None).join(", ");
                 let paths = merge.conflicts.join(", ");
                 let mut pending = format!("Merging {base}: resolving conflicts in {paths}");
                 if !checks.is_empty() {
@@ -6899,7 +7081,7 @@ impl Inner {
             let commit = wt.commit_merge(&tree, &fetched, &subject).await?;
             self.pull_update_access(id, share)?;
             creds
-                .push_pr_commit(&repo, branch, &conflict.head_commit, &commit)
+                .push_pr_commit(&repo, branch, &conflict.head_commit, None, &commit)
                 .await?;
             let local = Self::record_pull_update(&wt, opened.number, original, &commit)
                 .await
@@ -7071,11 +7253,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
-        let mut checks = signed
-            .checks
+        let failed = match work {
+            PullTask::Ci(check, _) => Some(check.name.as_str()),
+            _ => None,
+        };
+        let names = pull_round_checks(signed, share, access, failed);
+        let mut checks = names
             .iter()
-            .map(|check| {
-                let name = &check.name;
+            .map(|name| {
                 if name == crate::spec::DEPS && access < Access::Full {
                     bail!("check {name} needs full access");
                 } else if crate::spec::is_built_in(name) {
@@ -7334,6 +7519,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     |model| format!("{} ({provider})", conflicts_named(&[model])),
                 );
                 let mut details = format!("Model: {model}.");
+                let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results
                     .iter()
                     .filter(|r| r.passed)
@@ -7341,8 +7527,18 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .collect();
                 if task.checks.is_empty() {
                     details += " No checks were requested.";
-                } else if !passed.is_empty() {
+                } else if passed.len() == ran_checks.len() {
                     details += &format!(" Checks passed: {}.", conflicts_named(&passed));
+                } else {
+                    let passed = if passed.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        conflicts_named(&passed)
+                    };
+                    details += &format!(
+                        " Checks run: {}; passed: {passed}.",
+                        conflicts_named(&ran_checks)
+                    );
                 }
                 let ci_reason = match work {
                     PullTask::Ci(..) => FailedCheck::fix_reason(&ran.output),
@@ -8184,6 +8380,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             ctx.mcp.insert(SERVER.to_owned(), server);
             workiq_sessions.push(session);
         }
+        // A lead turn's model reaches its lead's tools through this agent: each call goes to
+        // the requester, which runs it.
+        let _lead_tools = match &task.lead {
+            Some(_) => {
+                let (server, tools) = lead::open(self, *id, task_id).await?;
+                ctx.mcp.insert(lead::SERVER.to_owned(), server);
+                Some(tools)
+            }
+            None => None,
+        };
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
         // Conflicts merging the earlier work left come first: the model resolves them, then
@@ -8820,7 +9026,7 @@ Your task:
                 )
             })
             .unwrap_or_default();
-        summary += &evidence.summary();
+        summary += &evidence.summary_deferring(defer_to_ci);
         for used in &plain {
             summary += &crate::evidence::context_line(&self.name, used);
         }
@@ -9094,6 +9300,7 @@ async fn run_connection(
         chat_workiq: inner.chat_workiq_gateway(&peer_id).is_some(),
         can_upgrade: advertised_upgrade,
         can_control: advertised_control,
+        lead_turns: inner.runs_lead_turns(),
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -9125,6 +9332,7 @@ async fn run_connection(
         chat_workiq,
         can_upgrade,
         can_control,
+        lead_turns,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -9169,6 +9377,7 @@ async fn run_connection(
         private_chat,
         exact_effort,
         chat_workiq,
+        lead_turns,
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
         close: close.clone(),
@@ -9228,7 +9437,9 @@ async fn run_connection(
             && let Some(msg) = &pending.request
         {
             if matches!(msg, Message::TaskRequest { task, .. }
-                if (task.exact_effort && !exact_effort) || (task.question_only && !chat_context))
+                if (task.exact_effort && !exact_effort)
+                    || (task.question_only && !chat_context)
+                    || (task.lead.is_some() && !lead_turns))
             {
                 // Closing the reply fails the request rather than running it with
                 // different settings after a reconnect to an older version.
@@ -9530,6 +9741,18 @@ async fn run_connection(
                         let _ = tx.send(progress);
                     }
                 }
+                Message::LeadCall {
+                    task_id,
+                    call_id,
+                    method,
+                    params,
+                } => lead::called(&inner, peer_id, task_id, call_id, method, params, &tx),
+                Message::LeadReply {
+                    task_id,
+                    call_id,
+                    result,
+                    error,
+                } => inner.lead.replied(peer_id, task_id, call_id, result, error),
                 Message::Load {
                     running,
                     queued,
@@ -9637,6 +9860,7 @@ async fn run_connection(
     writer_task.abort();
     conn.close(0u32.into(), b"bye");
     if let Some(reconnected) = inner.unregister(peer_id, conn_id) {
+        inner.lead.requester_gone(peer_id);
         tokio::spawn(inner.watch_disconnect(peer_id, conn_id, name, reconnected));
     }
     result
@@ -10222,6 +10446,7 @@ mod tests {
                 private_chat: false,
                 exact_effort: false,
                 chat_workiq: false,
+                lead_turns: false,
                 context_conn: None,
                 tx,
                 close: Arc::new(Notify::new()),
@@ -10285,6 +10510,7 @@ mod tests {
         let task = LlmTask::new(Provider::Copilot, "still working");
         let origin = Origin {
             run: None,
+            plan: None,
             step: Some("work".into()),
             task: None,
         };
@@ -10342,6 +10568,7 @@ mod tests {
             task,
             Some(Origin {
                 run: None,
+                plan: None,
                 step: Some("resumed".into()),
                 task: None,
             }),

@@ -343,12 +343,14 @@ async function submitResume(e) {
   button.textContent = "Resuming…";
   $("#resume-error").textContent = "";
   try {
-    await api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) });
+    const started = await api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) });
     // The new run shows under Tasks, and the button that opened this goes away.
     resumeDialog.opener = null;
     $("#resume-dialog").close();
     if ($("#run-dialog").open) $("#run-dialog").close();
-    toast(`Resuming run ${run}: ${resumeCount(lists.reused.length)} reused, ${lists.runs.length} to run. Follow it under Tasks.`);
+    const earlier = state.runs.find((r) => r.id === run)?.plan;
+    const plans = `${earlier != null ? ` (plan ${earlier})` : ""} in plan ${started.plan}`;
+    toast(`Resuming run ${run}${plans}: ${resumeCount(lists.reused.length)} reused, ${lists.runs.length} to run. Follow it under Tasks.`);
   } catch (err) {
     $("#resume-error").textContent = err.message;
   } finally {

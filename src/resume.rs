@@ -1255,11 +1255,12 @@ impl Resumed {
     }
 }
 
-/// Marks `run` as the run that resumes `earlier`: it says so, it starts when that one did (so
-/// the reused steps' evidence falls within it), and it knows the keys of the peers that did
-/// the reused steps, as that run knew them.
+/// Marks `run` as the run that resumes `earlier`: it says so, naming that run's plan, it
+/// starts when that one did (so the reused steps' evidence falls within it), and it knows the
+/// keys of the peers that did the reused steps, as that run knew them.
 pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
     run.resumes = Some(earlier.id.clone());
+    run.resumes_plan = earlier.plan;
     run.started_unix = earlier.started_unix;
     let reused: BTreeSet<&str> = earlier
         .steps
@@ -1422,14 +1423,24 @@ impl ReadyResume {
             None => None,
             Some(tracked) => {
                 let plan = plan::with_result_labels(&resumed.plan, &resumed.finished);
-                let earlier = &resumed.earlier.id;
+                let info = crate::tracker::PlanInfo {
+                    text: Some(resumed.earlier.plan_text.clone()),
+                    started: Some(crate::runs::unix_now()),
+                    resumes: Some(crate::tracker::Resumed {
+                        run: resumed.earlier.id.clone(),
+                        plan: resumed.earlier.plan,
+                        reused: resumed.reused.clone(),
+                    }),
+                    ended: resumed.finished.clone(),
+                    ..crate::tracker::PlanInfo::default()
+                };
                 match crate::tracker::take_up(
                     &self.profile,
                     &plan,
                     &run_id,
                     agent.name(),
                     tracked,
-                    earlier,
+                    &info,
                 )
                 .await
                 {

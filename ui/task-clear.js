@@ -1,8 +1,9 @@
 // Proofkin web UI: picking finished plans and tasks in Tasks and clearing only those
-// (DELETE /api/tasks with their IDs), next to Clear finished, which clears them all. Each
-// finished card has a checkbox; once one is ticked, a bar offers Clear selected (N), Select
-// failed and Select all finished. A plan and the runs that resume it are one card, with one
-// checkbox on its outer card, and clear together (ui/plan-family.js). The pure helpers at the
+// (DELETE /api/tasks with their IDs), next to Clear finished, which clears the done and
+// cancelled ones and keeps the failed ones. Each finished card has a checkbox; once one is
+// ticked, a bar offers Clear selected (N), Select failed and Select all finished. A plan and
+// the runs that resume it are one card, with one checkbox on its outer card, and clear
+// together (ui/plan-family.js). The pure helpers at the
 // top are tested in node (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el,
 // api, toast, confirmDialog, stamp, state, renderTasks) when it runs.
 "use strict";
@@ -51,6 +52,13 @@ function taskClearItems(tasks) {
     });
   }
   return items;
+}
+
+/** What Clear finished clears of `tasks`, as the agent does without a body: the items of
+ * taskClearItems that didn't fail. Failed ones (a task that failed, a plan whose family's
+ * newest run did) stay until they are picked and cleared. */
+function taskClearFinished(tasks) {
+  return taskClearItems(tasks).filter((i) => i.status !== "failed");
 }
 
 /** Keeps in `picked` only what `tasks` can still clear: one cleared elsewhere, or that runs

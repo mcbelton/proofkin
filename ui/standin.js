@@ -771,10 +771,12 @@ function renderStandinQueue() {
       text: "Done",
     });
     done.addEventListener("click", () => standinDone(entry, done));
+    const goes = standinSendTo(entry);
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
       el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
       el("p", { text: entry.question }),
+      goes ? el("p", { class: "muted small standin-send-to", text: goes }) : null,
       entry.posting?.result === "failed"
         ? el("p", { class: "muted small", text: `The stand-in's reply wasn't posted, and isn't retried: ${entry.posting.error}` })
         : null,
@@ -997,10 +999,19 @@ const STANDIN_ANSWER_FIELDS = {
 // once the dialog closes after answering.
 const standinAnswering = { entry: null, opener: null, after: null };
 
-/// Whether `entry` was asked in a Teams chat the log can quote the question in, so the
-/// owner's answer can be sent there (the server decides; this only says so up front).
+/// Whether the owner's answer to `entry` can be sent where it was asked: its Teams chat,
+/// quoting it, or its watched channel's thread (the server decides, in `send_to`; this only
+/// says so up front).
 function standinSendable(entry) {
-  return entry.where.startsWith("19:") && Boolean(entry.question_id);
+  return Boolean(entry.send_to?.place);
+}
+
+/// Where sending the owner's answer to `entry` posts it, or why it can't be sent, as one
+/// sentence in the server's words.
+function standinSendTo(entry) {
+  const shown = entry.send_to?.shown ?? "";
+  if (standinSendable(entry)) return `Sending your answer posts it in ${shown}.`;
+  return shown ? `${shown.charAt(0).toUpperCase()}${shown.slice(1)}.` : "";
 }
 
 /// Opens the answer dialog for `entry`, from `opener`: the question quoted, Send to asker
@@ -1021,8 +1032,8 @@ function openStandinAnswer(entry, opener) {
   send.checked = sendable;
   send.disabled = !sendable;
   $("#standin-answer-send-hint").textContent = sendable
-    ? "Posts your answer in their Teams chat as you, quoting their question, without the stand-in's AI label."
-    : `It was asked in ${entry.where}, not in a Teams chat the stand-in can quote it in, so it can't be sent from here: answer them there yourself, or save it to a topic.`;
+    ? `Posts your answer as you in ${entry.send_to.shown}, without the stand-in's AI label.`
+    : standinSendTo(entry);
   const topics = (standinState.info?.topics ?? []).map((t) => t.name);
   const save = $("#standin-answer-save");
   save.checked = false;

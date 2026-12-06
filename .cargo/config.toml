@@ -1,4 +1,6 @@
 # Link the C runtime statically on Windows MSVC so release binaries don't need the
-# Visual C++ Redistributable (VCRUNTIME140.dll) on users' machines.
+# Visual C++ Redistributable (VCRUNTIME140.dll) on users' machines. A RUSTFLAGS variable
+# replaces these flags: to use rust-lld on a worker, set its linker instead (see "Faster
+# builds on a Windows worker" in docs/troubleshooting.md).
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]

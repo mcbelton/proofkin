@@ -1,0 +1,6 @@
+target
+.git
+bridge/node_modules
+deploy/.env
+deploy/*.key
+**/proofkin_identity

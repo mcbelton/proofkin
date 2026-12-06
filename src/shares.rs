@@ -60,6 +60,10 @@ pub struct Share {
     /// this agent opens it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_approval: bool,
+    /// With `pull_requests`: the folder's checks every round on an open pull request
+    /// (review, conflict and CI-fix rounds) runs, besides those its signed work ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_request_checks: Vec<String>,
 }
 
 impl Share {
@@ -235,6 +239,7 @@ impl ShareStore {
                 team_approval: false,
                 pull_requests: false,
                 pull_request_approval: false,
+                pull_request_checks: Vec::new(),
             }],
         }
     }
@@ -328,6 +333,18 @@ impl ShareStore {
         let pull_requests = worktrees && self.get(name).is_some_and(|s| s.pull_requests);
         let pull_request_approval =
             pull_requests && self.get(name).is_some_and(|s| s.pull_request_approval);
+        // Only the pull request checks the folder still offers.
+        let pull_request_checks = self
+            .get(name)
+            .filter(|_| pull_requests)
+            .map(|s| {
+                s.pull_request_checks
+                    .iter()
+                    .filter(|check| offers_check(&checks, check))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         self.shares.retain(|s| s.name != name);
         self.shares.push(Share {
             name: name.to_owned(),
@@ -342,6 +359,7 @@ impl ShareStore {
             team_approval,
             pull_requests,
             pull_request_approval,
+            pull_request_checks,
         });
         Ok(self.shares.last().expect("just pushed"))
     }
@@ -381,6 +399,42 @@ impl ShareStore {
         }
         share.pull_requests = on;
         share.pull_request_approval = on && approval;
+        if !on {
+            share.pull_request_checks.clear();
+        }
+        Ok(())
+    }
+
+    /// Sets the checks every round on an open pull request in share `share` runs, besides
+    /// those its signed work ran; each must be one of the folder's checks. None clears them.
+    pub fn set_pull_request_checks(&mut self, share: &str, checks: &[String]) -> Result<()> {
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        if !share.pull_requests && !checks.is_empty() {
+            bail!("'{}' doesn't take pull request steps", share.name);
+        }
+        let mut named: Vec<String> = Vec::new();
+        for check in checks.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+            if !offers_check(&share.checks, check) {
+                let offered = share.checks.keys().cloned().collect::<Vec<_>>();
+                bail!(
+                    "'{}' has no check named '{check}' (its checks: {})",
+                    share.name,
+                    if offered.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        offered.join(", ")
+                    }
+                );
+            }
+            if !named.iter().any(|n| n == check) {
+                named.push(check.to_owned());
+            }
+        }
+        share.pull_request_checks = named;
         Ok(())
     }
 
@@ -579,6 +633,12 @@ impl ShareStore {
     }
 }
 
+/// Whether a folder with owner-defined `checks` offers check `name` (its own, or a
+/// built-in one).
+fn offers_check(checks: &BTreeMap<String, String>, name: &str) -> bool {
+    checks.contains_key(name) || crate::spec::is_built_in(name)
+}
+
 /// `C:\x` instead of Windows' verbatim `\\?\C:\x` from `canonicalize`, for display.
 fn plain_path(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
@@ -641,6 +701,61 @@ mod tests {
         store.set_pull_requests("repo", true, true).unwrap();
         store.set_pull_requests("repo", false, true).unwrap();
         assert!(!store.get("repo").unwrap().pull_request_approval);
+    }
+
+    #[test]
+    fn pull_request_checks_are_the_folders_own_and_can_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        let checks: BTreeMap<String, String> = ["fmt", "clippy", "claims"]
+            .into_iter()
+            .map(|name| (name.to_owned(), format!("run {name}")))
+            .collect();
+        store
+            .add_with("repo", &repo, Access::Full, checks.clone(), true)
+            .unwrap();
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        // Only a folder taking pull request steps has them.
+        assert!(
+            store
+                .set_pull_request_checks("repo", &names(&["fmt"]))
+                .is_err()
+        );
+        store.set_pull_requests("repo", true, false).unwrap();
+        store
+            .set_pull_request_checks("repo", &names(&["fmt", " claims", "fmt", ""]))
+            .unwrap();
+        assert_eq!(
+            store.get("repo").unwrap().pull_request_checks,
+            ["fmt", "claims"]
+        );
+        // An unknown name is refused, and the checks stay as they were.
+        let refused = store
+            .set_pull_request_checks("repo", &names(&["fmt", "test"]))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "'repo' has no check named 'test' (its checks: claims, clippy, fmt)"
+        );
+        assert_eq!(
+            store.get("repo").unwrap().pull_request_checks,
+            ["fmt", "claims"]
+        );
+        // Sharing it again keeps those it still offers.
+        let fewer: BTreeMap<_, _> = checks.into_iter().filter(|(n, _)| n != "claims").collect();
+        store
+            .add_with("repo", &repo, Access::Full, fewer, true)
+            .unwrap();
+        assert_eq!(store.get("repo").unwrap().pull_request_checks, ["fmt"]);
+        store.set_pull_request_checks("repo", &[]).unwrap();
+        assert!(store.get("repo").unwrap().pull_request_checks.is_empty());
+        store
+            .set_pull_request_checks("repo", &names(&["clippy"]))
+            .unwrap();
+        store.set_pull_requests("repo", false, false).unwrap();
+        assert!(store.get("repo").unwrap().pull_request_checks.is_empty());
     }
 
     #[test]

@@ -499,12 +499,15 @@ impl GithubCredentials {
     }
 
     /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
-    /// The lease also prevents recreating a branch that was deleted while the model worked.
+    /// With `merge`, the commit is made on `merge`, a merge of the base into `head`, and both
+    /// are published. The lease also prevents recreating a branch that was deleted while the
+    /// model worked.
     pub(crate) async fn push_pr_commit(
         &self,
         repo: &Repo,
         branch: &str,
         head: &str,
+        merge: Option<&str>,
         commit: &str,
     ) -> Result<()> {
         if !crate::pulls::task_branch_ok(branch) {
@@ -514,7 +517,12 @@ impl GithubCredentials {
         let parent = self
             .git(dir, &["rev-parse", &format!("{commit}^1")])
             .await?;
-        if parent != head {
+        if let Some(merge) = merge {
+            let first = self.git(dir, &["rev-parse", &format!("{merge}^1")]).await?;
+            if parent != merge || first != head {
+                bail!("the commit doesn't build on the merge of the pull request's head");
+            }
+        } else if parent != head {
             bail!("the commit doesn't build on the pull request's head");
         }
         let target = format!("refs/heads/{branch}");
@@ -2057,7 +2065,10 @@ pub async fn branch_proof(
         evidence
             .checks
             .iter()
-            .map(|c| format!("{} {}", if c.passed { "✓" } else { "✗" }, c.name))
+            .map(|c| {
+                let why = c.warning(true).map(|why| format!(" ({why})"));
+                format!("{} {}{}", c.short_mark(), c.name, why.unwrap_or_default())
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -2150,16 +2161,9 @@ fn proof_markdown(
             e.attempts,
             plural(e.attempts as usize)
         );
+        // The pull request's CI decides on a check that fails without the change too.
         for c in &e.checks {
-            md += &format!(
-                "- {} `{}`: {} in {:.1}s\n",
-                if c.passed { "✅" } else { "❌" },
-                code(&c.name),
-                c.exit_code
-                    .map(|code| format!("exit {code}"))
-                    .unwrap_or_else(|| "no exit code".into()),
-                c.millis as f64 / 1000.0
-            );
+            md += &format!("- {}\n", c.line(true));
         }
     }
     if let Some(run) = run {
@@ -2382,6 +2386,36 @@ mod tests {
             left_out: Vec::new(),
         };
         (e, git)
+    }
+
+    #[test]
+    fn the_proof_warns_about_a_check_that_fails_without_the_change_and_says_ci_decides() {
+        let (mut e, git) = record();
+        let check =
+            |name: &str, passed: bool, fails_without_change: bool| crate::evidence::CheckResult {
+                name: name.into(),
+                command: format!("run {name}"),
+                exit_code: Some(if passed { 0 } else { 1 }),
+                passed,
+                fails_without_change,
+                millis: 1_230_300,
+                output: String::new(),
+            };
+        e.checks = vec![
+            check("fmt", true, false),
+            check("claims", false, true),
+            check("clippy", false, false),
+        ];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(md.contains("- ✅ `fmt`: exit 0 in 1230.3s\n"), "{md}");
+        assert!(
+            md.contains(
+                "- ⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker without the change \
+                 too, so the pull request's CI decides\n"
+            ),
+            "{md}"
+        );
+        assert!(md.contains("- ❌ `clippy`: exit 1 in 1230.3s\n"), "{md}");
     }
 
     #[test]

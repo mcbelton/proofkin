@@ -2,7 +2,8 @@ name: release
 
 # Builds Proofkin for Windows, Linux and macOS and publishes the archives as a
 # GitHub release, with each Windows build's proofkin.pdb in an archive of its own
-# (proofkin-<target>-symbols.zip). Triggered by pushing a version tag, e.g.
+# (proofkin-<target>-symbols.zip), and the container image as
+# ghcr.io/<repository>:<version> (docs/vps.md). Triggered by pushing a version tag, e.g.
 # `git tag v0.1.0 && git push --tags`.
 on:
   push:
@@ -106,3 +107,62 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" dist/* install.ps1 install.sh \
             --title "Proofkin ${{ github.ref_name }}" --generate-notes
+
+  # The container image (Dockerfile, docs/vps.md) for each Linux architecture, built on its
+  # own runner and smoke-tested before it's pushed as ghcr.io/<repository>:<version>-<arch>.
+  image:
+    if: startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build \
+            --build-arg PROOFKIN_RELEASE_REPO="$GITHUB_REPOSITORY" \
+            --build-arg PROOFKIN_IMAGE="$image" \
+            -t "$image:${GITHUB_REF_NAME#v}-${{ matrix.arch }}" .
+      - name: Smoke test
+        run: bash scripts/image-smoke.sh "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+
+  # One tag for both architectures, the release's version (such as 0.9.0), and latest for a
+  # release that isn't a pre-release: what deploy/compose.yaml pulls.
+  image-manifest:
+    needs: [image, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Tag the image with the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tags=(-t "$image:$version")
+          case "$version" in
+            *-*) ;;
+            *) tags+=(-t "$image:latest") ;;
+          esac
+          docker buildx imagetools create "${tags[@]}" \
+            "$image:$version-amd64" "$image:$version-arm64"

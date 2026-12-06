@@ -1909,3 +1909,28 @@ fn cli_source_build_refuses_upgrade_and_alias_even_with_release_env_at_runtime()
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn cli_upgrade_in_the_container_image_says_to_pull_the_next_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(EXE);
+    command.arg("--upgrade");
+    command.env("PROOFKIN_HOME", dir.path());
+    command.envs([
+        ("PROOFKIN_BRIDGE", "unused.js"),
+        ("PROOFKIN_IMAGE", "ghcr.io/mcbelton/proofkin"),
+    ]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "this proofkin runs from the container image ghcr.io/mcbelton/proofkin, so \
+             --upgrade doesn't replace it: pull the image's next tag instead"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("docker compose pull"), "{stderr}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}

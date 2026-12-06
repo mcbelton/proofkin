@@ -66,4 +66,6 @@ Next steps:
   proofkin doctor       # check everything
   proofkin auth login copilot --profile <me> --gh-user <github-login>
   proofkin peers id --profile <me>    # share your ticket with peers
+To host a boss on a server under your own domain, use the container image instead:
+  https://github.com/mcbelton/proofkin/blob/main/docs/vps.md
 EOF

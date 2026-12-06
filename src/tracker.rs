@@ -30,8 +30,19 @@
 //!   types, a type: the run's issue the kind's (Bug, Feature or Task), each step's issue
 //!   Task. The run's issue holds the plan's description (`about:`) in its About section,
 //!   and its title is the description's first line unless `track:` names one. Issues a
-//!   person named keep their labels and type; one named with `track: #N` gets the
-//!   description as a comment when the run starts;
+//!   person named keep their labels and type;
+//! - the run's issue gets the run's plan record when the run starts: one comment with the
+//!   plan's ID (see [`crate::runs::RunRecord::plan`]) and the run's, its kind, effort and
+//!   the issues it works on, a table of its steps (where each runs, its provider and
+//!   model, effort, checks, attempts, timeout, what it runs after or applies, its issue
+//!   and its status), its description, each step's instructions and the plan's text (left
+//!   out if the tracker's `--plan-details off` says so), cut to fit a comment. Proofkin
+//!   edits it in place as the run goes on (at most once every [`RECORD_EDIT_GAP`]):
+//!   each step's status, when it started and ended, its result, its pull request and
+//!   merge commit, the run it resumes and the verdict. When a step starts, its issue gets
+//!   a comment naming the plan and linking the record;
+//! - everything posted is redacted: secrets, local paths and endpoint IDs (see
+//!   [`scrub`]), and what may hold Microsoft 365 content stays in the run record;
 //! - an issue has at most [`MAX_SUB_ISSUES`] sub-issues. When GitHub refuses a step's
 //!   issue because the run's issue has that many, the run goes on in the issue that
 //!   continues it: the one a comment on it names (`<!-- proofkin:continued-in #M -->`,
@@ -102,6 +113,18 @@ const PLACING_ROUNDS: usize = 3;
 /// it (`<!-- proofkin:continued-in #M -->`), and of the one in that issue's body.
 const CONTINUED_IN: &str = "<!-- proofkin:continued-in #";
 const CONTINUES: &str = "<!-- proofkin:continues #";
+/// The most characters GitHub takes in a comment: a plan record is cut to fit.
+const MAX_COMMENT: usize = 65_536;
+/// Room kept in a plan record for saying what was cut, and for its marker.
+const CUT_ROOM: usize = 1_000;
+/// The least time between two edits of a run's plan record while it runs: later changes
+/// go in the next edit.
+const RECORD_EDIT_GAP: Duration = Duration::from_secs(30);
+/// The start of the marker that ends a run's plan record (see [`Run::record_text`]).
+const PLAN_RECORD_MARKER: &str = "<!-- proofkin:plan-record run=";
+/// The start of the marker that ends a step issue's comment saying its step started.
+const STEP_START_MARKER: &str = "<!-- proofkin:step-start ";
+const MERGE_COMMIT_QUERY: &str = "query MergeCommit($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeCommit { oid } } } }";
 
 /// Looking for a full issue's continuation and making one, one run at a time, so runs at
 /// the same time don't make one each.
@@ -192,7 +215,9 @@ impl Slot {
         })? {
             return Ok((OpenRuns::Linked(path), config));
         }
-        let project = TrackerConfig::load(&Self::Main.path(profile))?
+        let main = TrackerConfig::load(&Self::Main.path(profile))?;
+        let hide_plan_details = main.as_ref().is_some_and(|main| main.hide_plan_details);
+        let project = main
             .filter(|main| main.host == host)
             .and_then(|main| main.project);
         Ok((
@@ -202,6 +227,7 @@ impl Slot {
                 host: host.to_owned(),
                 project,
                 open_runs: Vec::new(),
+                hide_plan_details,
             },
         ))
     }
@@ -294,6 +320,7 @@ impl OpenRuns {
                         host: expected.host.clone(),
                         open_runs,
                         project: None,
+                        hide_plan_details: false,
                     });
                 }
                 write_atomic(path, &serde_json::to_vec_pretty(&configs)?)?;
@@ -316,6 +343,11 @@ pub struct TrackerConfig {
     /// all their sub-issues are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_runs: Vec<u64>,
+    /// Keeps the steps' instructions and the plan's text out of a run's plan record on
+    /// GitHub (`proofkin tracker link … --plan-details off`), leaving its table and
+    /// statuses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_plan_details: bool,
 }
 
 /// A GitHub Project (Projects v2) by its owner and number.
@@ -1150,6 +1182,7 @@ impl Tracker {
             board_problem: self.board_problem.clone(),
             board_scope: self.board_scope.clone(),
             open_runs: self.config.open_runs.clone(),
+            hide_plan_details: self.config.hide_plan_details,
         }
     }
 
@@ -3238,6 +3271,9 @@ pub struct TrackerInfo {
     /// The scope the account's token lacks for the board (the web UI offers to grant it).
     pub board_scope: Option<String>,
     pub open_runs: Vec<u64>,
+    /// Whether plan records on GitHub leave out the steps' instructions and the plan's
+    /// text.
+    pub hide_plan_details: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -3398,18 +3434,30 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
         host,
         project,
         open_runs: Vec::new(),
+        hide_plan_details: false,
     };
     Tracker::connect(Arc::new(GhApi::new(creds)), config).await
 }
 
 impl Tracker {
-    pub fn save_link(&mut self, profile: &Profile, slot: Slot) -> Result<()> {
+    /// Saves the link, keeping the open runs of the repository it had and, unless
+    /// `plan_details` says, whether plan records show the plan's details.
+    pub fn save_link(
+        &mut self,
+        profile: &Profile,
+        slot: Slot,
+        plan_details: Option<bool>,
+    ) -> Result<()> {
         let path = slot.path(profile);
         let _lock = FileLock::acquire(&path)?;
-        if let Some(old) = TrackerConfig::load(&path)?
-            && old.same_repo(&self.config)
-        {
-            self.config.open_runs = old.open_runs;
+        if let Some(old) = TrackerConfig::load(&path)? {
+            self.config.hide_plan_details = old.hide_plan_details;
+            if old.same_repo(&self.config) {
+                self.config.open_runs = old.open_runs;
+            }
+        }
+        if let Some(shown) = plan_details {
+            self.config.hide_plan_details = !shown;
         }
         self.config.save(&path)
     }
@@ -3420,9 +3468,10 @@ pub async fn link(
     slot: Slot,
     repo: &str,
     project: Option<&str>,
+    plan_details: Option<bool>,
 ) -> Result<Tracker> {
     let mut tracker = prepare_link(profile, repo, project).await?;
-    tracker.save_link(profile, slot)?;
+    tracker.save_link(profile, slot, plan_details)?;
     Ok(tracker)
 }
 
@@ -3806,6 +3855,54 @@ pub struct TrackedRun {
     /// What went wrong while tracking it (the run went on).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// The run's plan record: the comment on its issue that Proofkin keeps up to date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<CommentRef>,
+}
+
+/// A comment on GitHub: its node id and its URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentRef {
+    pub id: String,
+    pub url: String,
+}
+
+/// What a run's plan record says beyond its plan's steps: the plan's ID (see
+/// [`RunRecord::plan`]) and text, when the run started, the run it resumes, and the steps
+/// that had ended before tracking started (those reused from the run it resumes, or those
+/// that ended before its agent restarted).
+#[derive(Debug, Clone, Default)]
+pub struct PlanInfo {
+    pub plan: Option<u64>,
+    pub text: Option<String>,
+    /// Seconds since the Unix epoch.
+    pub started: Option<u64>,
+    pub resumes: Option<Resumed>,
+    pub ended: BTreeMap<String, StepState>,
+}
+
+/// The stopped run a run resumes: its ID, its plan's ID, and the steps it reuses.
+#[derive(Debug, Clone, Default)]
+pub struct Resumed {
+    pub run: String,
+    pub plan: Option<u64>,
+    pub reused: Vec<String>,
+}
+
+/// "plan 136 (run `r1`)", or "run `r1`" for a run without a plan ID.
+fn run_name(plan: Option<u64>, run_id: &str) -> String {
+    match plan {
+        Some(plan) => format!("plan {plan} (run `{run_id}`)"),
+        None => format!("run `{run_id}`"),
+    }
+}
+
+/// [`run_name`] at the start of a sentence.
+fn run_name_first(plan: Option<u64>, run_id: &str) -> String {
+    match plan {
+        Some(plan) => format!("Plan {plan} (run `{run_id}`)"),
+        None => format!("Run `{run_id}`"),
+    }
 }
 
 impl TrackedRun {
@@ -3889,6 +3986,62 @@ struct Run {
     _claim: Claim,
     /// The text of the issue each step that names one (`issue=#N`) works on, by step.
     texts: HashMap<String, String>,
+    /// The run's plan record on GitHub.
+    record: Record,
+}
+
+/// A run's plan record: one comment on its issue with the plan's structure, text and
+/// progress (see [`Run::record_text`]), edited in place as the run goes on, at most once
+/// every [`RECORD_EDIT_GAP`] while it runs, and when it ends.
+struct Record {
+    comment: Option<CommentRef>,
+    plan: Plan,
+    info: PlanInfo,
+    /// Each step's progress, by step, once it started or ended.
+    steps: BTreeMap<String, StepRecord>,
+    /// Once the run ended: whether it passed, and its verdict.
+    verdict: Option<(bool, String)>,
+    ended: Option<u64>,
+    /// When it was last posted or edited, and whether it changed since.
+    edited: tokio::time::Instant,
+    changed: bool,
+    /// The steps whose issue was told they started, with who does them.
+    announced: HashSet<(String, String)>,
+}
+
+impl Record {
+    fn new(plan: &Plan, info: &PlanInfo, comment: Option<CommentRef>) -> Self {
+        let mut info = info.clone();
+        info.started.get_or_insert_with(crate::runs::unix_now);
+        Self {
+            comment,
+            plan: plan.clone(),
+            info,
+            steps: BTreeMap::new(),
+            verdict: None,
+            ended: None,
+            edited: tokio::time::Instant::now(),
+            changed: false,
+            announced: HashSet::new(),
+        }
+    }
+}
+
+/// A step's progress in its run's plan record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StepRecord {
+    /// In words: running, done, failed…
+    status: String,
+    /// Seconds since the Unix epoch.
+    started: Option<u64>,
+    ended: Option<u64>,
+    /// What it ended with, in a sentence: who did it and its evidence, why it failed…
+    result: Option<String>,
+    /// Its pull request (number and URL), and the commit that merged it.
+    pull: Option<(u64, String)>,
+    merge: Option<String>,
+    /// Reused from the run this one resumes.
+    reused: bool,
 }
 
 /// The most of an issue's text a step's task gets: room for a detailed spec.
@@ -4037,6 +4190,7 @@ impl Run {
                 .collect(),
             board: self.tracker.board.as_ref().map(|b| b.url.clone()),
             problems: self.problems.clone(),
+            record: self.record.comment.clone(),
         }
     }
 
@@ -4066,6 +4220,483 @@ impl Run {
         (m365 && !step.approve && !step.pr).then_some(self.agent.as_str())
     }
 
+    /// Puts the steps that had ended before tracking started (see [`PlanInfo::ended`]) in
+    /// the plan record, as they ended: when isn't known.
+    async fn seed_record(&mut self) {
+        let plan = self.record.plan.clone();
+        let ended = std::mem::take(&mut self.record.info.ended);
+        let reused: HashSet<String> = self
+            .record
+            .info
+            .resumes
+            .iter()
+            .flat_map(|r| r.reused.iter().cloned())
+            .collect();
+        let mut held = HashSet::new();
+        for step in &plan.steps {
+            let Some(state) = ended.get(&step.id) else {
+                continue;
+            };
+            let m365 = holds_m365(&plan, step, state, &held);
+            if m365 && state.finished() {
+                held.insert(step.id.clone());
+            }
+            self.note_step(step, state, m365).await;
+            if let Some(s) = self.record.steps.get_mut(&step.id) {
+                s.started = None;
+                s.ended = None;
+                s.reused = reused.contains(&step.id);
+            }
+        }
+        self.record.info.ended = ended;
+    }
+
+    /// Notes step `step`'s `state` in the plan record (see [`Run::update`] for `m365`);
+    /// the record is edited later (see [`follow`]).
+    async fn note_step(&mut self, step: &Step, state: &StepState, m365: bool) {
+        let now = crate::runs::unix_now();
+        let old = self.record.steps.get(&step.id).cloned().unwrap_or_default();
+        let mut new = old.clone();
+        let restarted = old.status.is_empty() || old.ended.is_some() || old.reused;
+        match state {
+            StepState::Waiting | StepState::WaitingForPeer { .. } => return,
+            StepState::Running { peer, progress } => {
+                if restarted {
+                    new = StepRecord {
+                        started: Some(now),
+                        ..StepRecord::default()
+                    };
+                }
+                if let Some(pull) = progress.as_ref().and_then(|p| p.pull.as_ref()) {
+                    new.pull = Some((pull.number, pull.url.clone()));
+                }
+                let who = safe(&self.person(peer), 100);
+                (new.status, new.result) = if step.approve {
+                    (
+                        "✋ waiting for sign-off".into(),
+                        Some(format!("waiting for **{who}** to sign it off")),
+                    )
+                } else if step.pr && new.pull.is_some() {
+                    (
+                        "🔎 pull request open".into(),
+                        Some(format!("**{who}** follows its pull request")),
+                    )
+                } else {
+                    ("🏗 running".into(), Some(format!("**{who}** works on it")))
+                };
+            }
+            StepState::Done {
+                peer,
+                output,
+                evidence,
+                verified,
+                model,
+                ..
+            } => {
+                new.status = "✅ done".into();
+                new.ended = Some(now);
+                let mut result = if step.approve {
+                    format!("signed off by **{}**.", safe(&self.person(peer), 100))
+                } else {
+                    format!(
+                        "done by **{}**{}.",
+                        safe(peer, 100),
+                        with_model(model.as_deref())
+                    )
+                };
+                if let Some(e) = evidence {
+                    result += &format!(" {}", evidence_line(e, *verified, true));
+                }
+                new.result = Some(result);
+                if step.pr
+                    && let Some((number, url, merged)) = pull_result(output)
+                {
+                    if merged && new.merge.is_none() {
+                        new.merge = self.merge_commit(&url, number).await;
+                    }
+                    if !merged {
+                        new.status = "✅ closed, not merged".into();
+                    }
+                    new.pull = Some((number, url));
+                }
+            }
+            StepState::Failed {
+                peer, error, model, ..
+            } => {
+                new.status = "❌ failed".into();
+                new.ended = Some(now);
+                let who = peer
+                    .as_deref()
+                    .map(|p| format!(" on **{}**{}", safe(p, 100), with_model(model.as_deref())))
+                    .unwrap_or_default();
+                let why = match self.keeper(step, m365) {
+                    Some(keeper) => format!(
+                        "why is kept in run `{}`'s record with **{keeper}**: it may hold Microsoft 365 content",
+                        self.run_id
+                    ),
+                    None => safe(error.lines().next().unwrap_or_default(), 300),
+                };
+                new.result = Some(format!("failed{who}: {why}"));
+            }
+            StepState::Skipped { reason } => {
+                new.status = "⏭️ skipped".into();
+                new.ended = Some(now);
+                new.result = Some(format!("skipped: {}", safe(reason, 300)));
+            }
+            StepState::Cancelled { by, .. } => {
+                new.status = "🚫 cancelled".into();
+                new.ended = Some(now);
+                new.result = Some(format!("cancelled by {}", safe(by, 100)));
+            }
+        }
+        if new != old {
+            self.record.steps.insert(step.id.clone(), new);
+            self.record.changed = true;
+        }
+    }
+
+    /// The commit that merged pull request `number` (at `url`), if it is in the tracker's
+    /// GitHub and GitHub says.
+    async fn merge_commit(&self, url: &str, number: u64) -> Option<String> {
+        let rest = url.strip_prefix("https://")?;
+        let mut parts = rest.split('/');
+        let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+        if !host.eq_ignore_ascii_case(&self.tracker.config.host) {
+            return None;
+        }
+        let vars = json!({ "owner": owner, "name": name, "number": number });
+        let data = self
+            .tracker
+            .api
+            .graphql(MERGE_COMMIT_QUERY, vars)
+            .await
+            .ok()?
+            .ok()
+            .ok()?;
+        data.pointer("/repository/pullRequest/mergeCommit/oid")
+            .and_then(Value::as_str)
+            .filter(|oid| oid.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    }
+
+    /// Posts the plan record on the run's issue (see [`Run::record_text`]).
+    async fn post_record(&mut self) {
+        let body = self.record_text();
+        let ops = vec![Op {
+            field: "addComment",
+            input_type: "AddCommentInput",
+            input: json!({ "subjectId": self.issue.id, "body": body }),
+            select: "commentEdge { node { id url } }",
+        }];
+        let result = self.tracker.run_ops("PlanRecord", ops).await.pop();
+        match result {
+            Some(Ok(data)) => {
+                let node = &data["commentEdge"]["node"];
+                if let (Some(id), Some(url)) = (node["id"].as_str(), node["url"].as_str()) {
+                    self.record.comment = Some(CommentRef {
+                        id: id.to_owned(),
+                        url: url.to_owned(),
+                    });
+                }
+            }
+            Some(Err(e)) => self.problem(format!("posting the plan record: {e:#}")),
+            None => {}
+        }
+        self.record.edited = tokio::time::Instant::now();
+        self.record.changed = false;
+    }
+
+    /// Edits the plan record in place, with every change since it was last posted or edited.
+    async fn edit_record(&mut self) {
+        self.record.edited = tokio::time::Instant::now();
+        self.record.changed = false;
+        let Some(comment) = self.record.comment.clone() else {
+            return;
+        };
+        let body = self.record_text();
+        let ops = vec![op(
+            "updateIssueComment",
+            "UpdateIssueCommentInput",
+            json!({ "id": comment.id, "body": body }),
+        )];
+        self.apply_ops("PlanRecordEdit", ops, "editing the plan record")
+            .await;
+        self.record.edited = tokio::time::Instant::now();
+    }
+
+    /// The comment on a step's issue when its step starts on `who`: the plan, the run, the
+    /// step and where it runs, with a link to the plan record.
+    fn start_comment(&self, step: &Step, who: &str) -> String {
+        let plan = run_name_first(self.record.info.plan, &self.run_id);
+        let mut md = if step.approve {
+            format!(
+                "▶️ {plan} asks **{who}** to sign this off in step `{}`",
+                step.id
+            )
+        } else {
+            format!(
+                "▶️ {plan} works on this in step `{}` on {}",
+                step.id,
+                runs_on(step, Some(who))
+            )
+        };
+        match &self.record.comment {
+            Some(c) => md += &format!(": see its [plan record]({}).", c.url),
+            None => md += ".",
+        }
+        md + &format!("\n\n{STEP_START_MARKER}step={} -->", step.id)
+    }
+
+    /// The plan record's text: the plan's ID, run and status; its kind, effort and the
+    /// issues it works on; a table of its steps with their progress; the run it resumes and
+    /// its verdict; then its description, each step's instructions and its text (unless the
+    /// tracker keeps those off GitHub), cut to fit a comment, saying what was cut.
+    fn record_text(&self) -> String {
+        let r = &self.record;
+        let plan = &r.plan;
+        let info = &r.info;
+        let status = match &r.verdict {
+            Some((passed, verdict)) => {
+                format!(
+                    "{} {}",
+                    if *passed { "✅" } else { "🏁" },
+                    safe(verdict, 300)
+                )
+            }
+            None => {
+                let ended = r.steps.values().filter(|s| s.ended.is_some()).count();
+                format!(
+                    "🏗 running: {ended} of {} step{} ended",
+                    plan.steps.len(),
+                    plural(plan.steps.len())
+                )
+            }
+        };
+        let mut head = format!(
+            "### 📋 {} · run `{}` · **{}** · started {} UTC · {status}\n\n",
+            info.plan
+                .map(|p| format!("Plan {p}"))
+                .unwrap_or_else(|| "Plan record".into()),
+            self.run_id,
+            safe(&self.agent, 100),
+            crate::runs::utc(info.started.unwrap_or_default()),
+        );
+        let mut summary = vec![
+            format!("Kind: {}", plan.kind.map(|k| k.name()).unwrap_or("not set")),
+            format!("effort: {}", cell(plan.effort.as_deref())),
+        ];
+        if let Some(model) = &plan.model {
+            summary.push(format!("model: `{}`", crate::llm::clean_model(model)));
+        }
+        summary.push(format!("tracker: {}", self.tracker.config.repo));
+        let issues: Vec<String> = plan
+            .run_issue()
+            .into_iter()
+            .chain(plan.steps.iter().filter_map(|s| s.issue.as_ref()))
+            .map(ToString::to_string)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !issues.is_empty() {
+            summary.push(format!("works on {}", issues.join(", ")));
+        }
+        head += &format!("{}.\n\n", summary.join(" · "));
+        head += "| Step | Runs on | Provider and model | Effort | Checks | Attempts | Timeout | After and apply | Issue | Status |\n";
+        head += "|---|---|---|---|---|---|---|---|---|---|\n";
+        for step in &plan.steps {
+            let progress = r.steps.get(&step.id);
+            let provider = if step.approve || step.pr {
+                None
+            } else if matches!(step.target, Target::Workiq) {
+                Some("Work IQ".to_owned())
+            } else {
+                // The plan's `model:` and `effort:` are its model steps' unless they say.
+                let model = step
+                    .model
+                    .as_ref()
+                    .or(plan.model.as_ref().filter(|_| step.runs_model()));
+                Some(match model {
+                    Some(m) => format!("{} · {}", step.provider, crate::llm::clean_model(m)),
+                    None => step.provider.to_string(),
+                })
+            };
+            let mut order = Vec::new();
+            if !step.after.is_empty() {
+                order.push(format!("after {}", step.after.join(", ")));
+            }
+            if let Some(apply) = &step.apply {
+                order.push(format!("applies {apply}"));
+            }
+            let issue = self.steps.get(&step.id).map(|i| {
+                if i.repo.eq_ignore_ascii_case(&self.tracker.config.repo) {
+                    format!("#{}", i.number)
+                } else {
+                    format!("{}#{}", i.repo, i.number)
+                }
+            });
+            let issue = issue.or_else(|| step.issue.as_ref().map(ToString::to_string));
+            let status = progress
+                .map(|p| {
+                    if p.reused {
+                        format!("{} (reused)", p.status)
+                    } else {
+                        p.status.clone()
+                    }
+                })
+                .unwrap_or_else(|| "⏳ to do".into());
+            let cells = [
+                format!("`{}`", step.id),
+                cell(Some(runs_on(step, None).as_str())),
+                cell(provider.as_deref()),
+                cell(
+                    step.effort
+                        .as_deref()
+                        .or(plan.effort.as_deref().filter(|_| step.runs_model())),
+                ),
+                cell(Some(step.checks.join(", ").as_str())),
+                cell(step.attempts.map(|a| a.to_string()).as_deref()),
+                cell(step.timeout.map(crate::plan::timeout_text).as_deref()),
+                cell(Some(order.join("; ").as_str())),
+                cell(issue.as_deref()),
+                cell(Some(status.as_str())),
+            ];
+            head += &format!("| {} |\n", cells.join(" | "));
+        }
+        let lines: Vec<String> = plan
+            .steps
+            .iter()
+            .filter_map(|step| Some((step, r.steps.get(&step.id)?)))
+            .map(|(step, p)| {
+                let mut line = format!("- `{}`: {}", step.id, p.status);
+                if p.reused {
+                    line += &format!(
+                        ", reused from {}",
+                        info.resumes
+                            .as_ref()
+                            .map(|res| run_name(res.plan, &res.run))
+                            .unwrap_or_else(|| "the run it resumes".into())
+                    );
+                }
+                if let Some(at) = p.started {
+                    line += &format!(" · started {} UTC", crate::runs::utc(at));
+                }
+                if let Some(at) = p.ended {
+                    line += &format!(" · ended {} UTC", crate::runs::utc(at));
+                }
+                if let Some(result) = &p.result {
+                    line += &format!(" · {}", result.replace('\n', " "));
+                }
+                if let Some((number, url)) = &p.pull {
+                    line += &format!(" · pull request [#{number}]({url})");
+                }
+                if let Some(merge) = &p.merge {
+                    line += &format!(" · merged as `{}`", &merge[..merge.len().min(12)]);
+                }
+                line
+            })
+            .collect();
+        if !lines.is_empty() {
+            head += &format!("\n#### Progress\n{}\n", lines.join("\n"));
+        }
+        if let Some(res) = &info.resumes {
+            head += &format!(
+                "\n#### Resumes\n{} resumes {}, which stopped",
+                run_name_first(info.plan, &self.run_id),
+                run_name(res.plan, &res.run)
+            );
+            if res.reused.is_empty() {
+                head += ".\n";
+            } else {
+                head += &format!(
+                    ": it reuses step{} {} as they ended there.\n",
+                    plural(res.reused.len()),
+                    res.reused
+                        .iter()
+                        .map(|s| format!("`{s}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        if let Some((passed, verdict)) = &r.verdict {
+            head += &format!(
+                "\n#### Verdict\n{} {}{}\n",
+                if *passed { "✅" } else { "🏁" },
+                safe(verdict, 2_000),
+                r.ended
+                    .map(|at| format!(" (ended {} UTC)", crate::runs::utc(at)))
+                    .unwrap_or_default()
+            );
+        }
+        let mut about = plan
+            .about
+            .as_ref()
+            .map(|a| format!("\n#### About\n{}\n", defused(&safe(a, MAX_COMMENT))));
+        let hide = self.tracker.config.hide_plan_details;
+        let mut instructions = (!hide && !plan.steps.is_empty()).then(|| {
+            let mut md = String::from("\n#### Steps' instructions\n");
+            for step in &plan.steps {
+                md += &format!(
+                    "<details><summary>Step <code>{}</code></summary>\n\n{}\n\n</details>\n",
+                    step.id,
+                    defused(&fenced(&safe(step.own_text(), MAX_COMMENT)))
+                );
+            }
+            md
+        });
+        let mut text = info.text.as_ref().filter(|_| !hide).map(|t| {
+            format!(
+                "\n#### Plan text\n<details><summary>The plan as it ran</summary>\n\n{}\n\n</details>\n",
+                defused(&fenced(&safe(t, MAX_COMMENT)))
+            )
+        });
+        let kept_off = hide.then(|| {
+            format!(
+                "\nThe steps' instructions and the plan's text are kept off GitHub (`proofkin tracker link {} --plan-details off`): **{}**'s run record has them.\n",
+                self.tracker.config.repo,
+                safe(&self.agent, 100)
+            )
+        });
+        let limit = MAX_COMMENT - CUT_ROOM;
+        let mut cut = Vec::new();
+        let body = loop {
+            let body = [
+                Some(&head),
+                about.as_ref(),
+                instructions.as_ref(),
+                text.as_ref(),
+                kept_off.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<String>();
+            if body.chars().count() <= limit {
+                break body;
+            }
+            if instructions.take().is_some() {
+                cut.push("the steps' instructions");
+            } else if text.take().is_some() {
+                cut.push("the plan's text");
+            } else if about.take().is_some() {
+                cut.push("its description");
+            } else {
+                cut.push("the end of its progress");
+                break clip(&body, limit);
+            }
+        };
+        let mut md = body;
+        if !cut.is_empty() {
+            md += &format!(
+                "\n✂️ Cut to fit GitHub's 65,536-character comment limit: left out {}. The whole plan is in run `{}`'s record with **{}**.\n",
+                cut.join(", "),
+                self.run_id,
+                safe(&self.agent, 100)
+            );
+        }
+        md + &format!("\n{PLAN_RECORD_MARKER}{} -->", self.run_id)
+    }
+
     /// Sets up the run's issues (see the module docs).
     async fn begin(
         tracker: Tracker,
@@ -4073,7 +4704,10 @@ impl Run {
         run_id: &str,
         agent: &str,
         open_runs: Option<OpenRuns>,
+        info: &PlanInfo,
     ) -> Result<Run> {
+        let plan_id = info.plan;
+        let hide = tracker.config.hide_plan_details;
         let repo = &tracker.config.repo;
         let issue_repo = |issue: &NamedIssue| {
             issue
@@ -4108,12 +4742,12 @@ impl Run {
             other => {
                 let title = match other {
                     Some(Track::New(title)) => title.clone(),
-                    _ => default_title(plan),
+                    _ => default_title(plan, hide),
                 };
                 let found = tracker.marks(plan.kind, &mut problems).await;
                 let issue = NewIssue {
                     title,
-                    body: run_body(plan, run_id, agent),
+                    body: run_body(plan, run_id, agent, plan_id, hide),
                     labels: found.label.iter().cloned().collect(),
                     issue_type: found.run_type.clone(),
                     ..NewIssue::default()
@@ -4161,9 +4795,13 @@ impl Run {
                 .flat_map(|i| &i.subs)
                 .find(|s| s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s))
             {
-                let (title, body) = (step_title(step), step_body(step, run_id, agent));
+                let (title, body) = (
+                    step_title(step, hide),
+                    step_body(step, run_id, agent, plan_id, hide),
+                );
                 let said = format!(
-                    "🔁 Run `{run_id}` of **{agent}** took this issue over for its step `{}`: the title and text above are that step's now (the earlier run's are in the issue's history).",
+                    "🔁 {} of **{agent}** took this issue over for its step `{}`: the title and text above are that step's now (the earlier run's are in the issue's history).",
+                    run_name_first(plan_id, run_id),
                     step.id
                 );
                 taken.push(op(
@@ -4188,8 +4826,8 @@ impl Run {
                 new.push((
                     step.id.clone(),
                     NewIssue {
-                        title: step_title(step),
-                        body: step_body(step, run_id, agent),
+                        title: step_title(step, hide),
+                        body: step_body(step, run_id, agent, plan_id, hide),
                         ..NewIssue::default()
                     },
                 ));
@@ -4289,19 +4927,11 @@ impl Run {
             last: HashMap::new(),
             open_runs,
             _claim: claim,
+            record: Record::new(plan, info, None),
         };
         run.issue.open = true;
-        if let (Some(Track::Issue(_)), Some(about)) = (&plan.track, &plan.about) {
-            let text = safe(about, MAX_TEXT);
-            let said = format!("📝 Run `{run_id}` of **{agent}**:\n\n{text}");
-            let comment = op(
-                "addComment",
-                "AddCommentInput",
-                json!({ "subjectId": run_issue.id, "body": said }),
-            );
-            run.apply_ops("About", vec![comment], "commenting the description")
-                .await;
-        }
+        run.seed_record().await;
+        run.post_record().await;
         run.apply_ops("TakeOver", taken, "taking over earlier runs' sub-issues")
             .await;
         run.apply_ops("LinkIssues", ops, "linking the issues").await;
@@ -4356,9 +4986,11 @@ impl Run {
             .await;
     }
 
-    /// Follows step `step` to `state` on its issue. When what it ended with may hold
-    /// Microsoft 365 content (`m365`, see [`holds_m365`]), its comment leaves that out.
+    /// Follows step `step` to `state` in the plan record and on its issue. When what it
+    /// ended with may hold Microsoft 365 content (`m365`, see [`holds_m365`]), its comment
+    /// and its line in the record leave that out.
     async fn update(&mut self, step: &Step, state: &StepState, m365: bool) {
+        self.note_step(step, state, m365).await;
         let Some(issue) = self.steps.get(&step.id).cloned() else {
             return;
         };
@@ -4398,6 +5030,9 @@ impl Run {
                         json!({ "issueId": issue.id }),
                     ));
                 }
+                if self.record.announced.insert((step.id.clone(), who.clone())) {
+                    ops.push(comment(self.start_comment(step, &who)));
+                }
                 (status, who, true)
             }
             StepState::Done {
@@ -4426,6 +5061,7 @@ impl Run {
                     evidence.as_ref(),
                     *verified,
                     &self.run_id,
+                    self.record.info.plan,
                     model.as_deref(),
                     note.as_deref(),
                     self.keeper(step, m365),
@@ -4457,6 +5093,7 @@ impl Run {
                     evidence.as_ref(),
                     *verified,
                     &self.run_id,
+                    self.record.info.plan,
                     model.as_deref(),
                     note.as_deref(),
                     self.keeper(step, m365),
@@ -4465,9 +5102,9 @@ impl Run {
             }
             StepState::Skipped { reason } => {
                 ops.push(comment(format!(
-                    "⏭️ Step `{}` of run `{}` was skipped: {}. This issue is back to do.",
+                    "⏭️ Step `{}` of {} was skipped: {}. This issue is back to do.",
                     step.id,
-                    self.run_id,
+                    run_name(self.record.info.plan, &self.run_id),
                     safe(reason, 500)
                 )));
                 (Status::Todo, self.planned_agent(step), issue.open)
@@ -4478,9 +5115,9 @@ impl Run {
                     .map(|p| self.person(p))
                     .unwrap_or_else(|| self.planned_agent(step));
                 ops.push(comment(format!(
-                    "Step `{}` of run `{}` was cancelled by {}. This issue is back to do.",
+                    "Step `{}` of {} was cancelled by {}. This issue is back to do.",
                     step.id,
-                    self.run_id,
+                    run_name(self.record.info.plan, &self.run_id),
                     safe(by, 100)
                 )));
                 (Status::Todo, who, issue.open)
@@ -4514,7 +5151,15 @@ impl Run {
                     .steps
                     .iter()
                     .all(|s| matches!(s.state, StepState::Done { .. })));
-        let mut comment = run_comment(run, &self.steps, &self.tracker.login);
+        self.record.verdict = Some((run.passed(), run.verdict_line()));
+        self.record.ended = Some(crate::runs::unix_now());
+        self.edit_record().await;
+        let mut comment = run_comment(
+            run,
+            &self.steps,
+            &self.tracker.login,
+            self.record.comment.as_ref().map(|c| c.url.as_str()),
+        );
         if succeeded && !self.own_issue {
             let why = match self.continues {
                 Some(n) => format!("continues #{n}"),
@@ -4613,8 +5258,9 @@ impl Run {
 }
 
 /// A new run issue's title: the first line of the plan's description, else its first
-/// claim, else its first step's title.
-fn default_title(plan: &Plan) -> String {
+/// claim, else its first step's title (unless the steps' instructions stay off GitHub:
+/// `hide`).
+fn default_title(plan: &Plan, hide: bool) -> String {
     let summary = plan
         .about
         .as_deref()
@@ -4625,6 +5271,7 @@ fn default_title(plan: &Plan) -> String {
         .or_else(|| {
             plan.steps
                 .first()
+                .filter(|_| !hide)
                 .map(|s| crate::llm::title_of(s.own_text()))
         })
         .unwrap_or_else(|| "Plan run".into());
@@ -4638,8 +5285,14 @@ fn unmarked(kind: Option<Kind>, why: &str) -> String {
     format!("the issues have no label `{label}` or type: GitHub refused them: {why}")
 }
 
-fn step_title(step: &Step) -> String {
-    let title = crate::llm::title_of(step.own_text());
+/// A step issue's title: its instructions' first words, or the step's name when they stay
+/// off GitHub (`hide`).
+fn step_title(step: &Step, hide: bool) -> String {
+    let title = if hide {
+        format!("Step {}", step.id)
+    } else {
+        crate::llm::title_of(step.own_text())
+    };
     if step.approve {
         format!("Sign-off: {title}")
     } else if step.pr && title.is_empty() {
@@ -4661,9 +5314,97 @@ fn clip(text: &str, max: usize) -> String {
     cut
 }
 
-/// `text` without secrets, at most `max` characters.
+/// `text` without secrets, local paths or endpoint IDs (see [`scrub`]), at most `max`
+/// characters.
 fn safe(text: &str, max: usize) -> String {
-    clip(&crate::redact::redact(text).0, max)
+    clip(&scrub(text), max)
+}
+
+/// Local paths (`C:\Users\…`, `\\host\share`, `/home/…`, `~/…`) and endpoint IDs (64
+/// hexadecimal digits) in text, with what comes before them.
+static LOCAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r#"(^|[\s"'`(\[=<,;])("#,
+        r#"[A-Za-z]:[\\/][^\s"'`)\]>|]*"#,
+        r#"|\\\\[A-Za-z0-9._$-]+\\[^\s"'`)\]>|]*"#,
+        r#"|~[\\/][^\s"'`)\]>|]*"#,
+        r#"|/(?:home|Users|root|tmp|var|private|mnt|opt|srv|etc|Volumes|media|workspaces?)(?:/[^\s"'`)\]>|]*)?"#,
+        r#")"#,
+    ))
+    .expect("valid regex")
+});
+static ENDPOINT_ID: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\b[0-9a-fA-F]{64}\b").expect("valid regex"));
+
+/// `text` as it may go on GitHub: secrets redacted (see [`crate::redact`]), and local paths
+/// and endpoint IDs replaced, as `[REDACTED:local-path]` and `[REDACTED:endpoint-id]`.
+fn scrub(text: &str) -> String {
+    let text = crate::redact::redact(text).0;
+    let text = LOCAL.replace_all(&text, "${1}[REDACTED:local-path]");
+    ENDPOINT_ID
+        .replace_all(&text, "[REDACTED:endpoint-id]")
+        .into_owned()
+}
+
+/// "plan 136 (run `r1`)", or "plan run `r1`" for a run without a plan ID.
+fn plan_run(plan: Option<u64>, run_id: &str) -> String {
+    match plan {
+        Some(plan) => format!("plan {plan} (run `{run_id}`)"),
+        None => format!("plan run `{run_id}`"),
+    }
+}
+
+/// `text` (redacted) as a cell of a Markdown table: on one line, its `|` escaped; "—" if
+/// there is none.
+fn cell(text: Option<&str>) -> String {
+    match text.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => safe(t, 300).replace('\n', " ").replace('|', "\\|"),
+        None => "—".into(),
+    }
+}
+
+/// Where `step` runs, as its plan says it (`@worker:app`, `pr #squad:app`, `approve @carol`,
+/// `team @lead`, `@workiq`); `who`, once someone took it, in place of a squad.
+fn runs_on(step: &Step, who: Option<&str>) -> String {
+    let target = match (who, &step.target) {
+        (Some(who), Target::Squad(_)) => format!("@{who}"),
+        _ => step.target.to_string(),
+    };
+    let target = match &step.share {
+        Some(folder) => format!("{target}:{folder}"),
+        None => target,
+    };
+    let what = if step.approve {
+        "approve "
+    } else if step.pr {
+        "pr "
+    } else if step.team.is_some() {
+        "team "
+    } else {
+        ""
+    };
+    format!("{what}{target}")
+}
+
+/// `text` with Proofkin's markers broken, so what people wrote can't pass for one.
+fn defused(text: &str) -> String {
+    text.replace("<!-- proofkin:", "<!-- proofkin: ")
+}
+
+/// The pull request a pull request step's result names (see [`crate::pulls`]): its number
+/// and URL, and whether it was merged.
+fn pull_result(output: &str) -> Option<(u64, String, bool)> {
+    let rest = output.lines().next()?.strip_prefix("Pull request #")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    let number = rest[..digits].parse().ok()?;
+    let rest = &rest[digits..];
+    let merged = rest.starts_with(" was merged") || rest.starts_with(" merged by");
+    let url = &rest[rest.find("https://")?..];
+    let url = url
+        .split(|c: char| c.is_whitespace() || c == ')')
+        .next()
+        .unwrap_or_default();
+    Some((number, url.to_owned(), merged))
 }
 
 /// `text` in a fenced block its own backticks can't close: nothing in it mentions
@@ -4678,9 +5419,10 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-fn run_body(plan: &Plan, run_id: &str, agent: &str) -> String {
+fn run_body(plan: &Plan, run_id: &str, agent: &str, plan_id: Option<u64>, hide: bool) -> String {
     let mut md = format!(
-        "**{agent}**'s plan run `{run_id}`, tracked by Proofkin: each step is a sub-issue, and the board follows the run.\n"
+        "**{agent}**'s {}, tracked by Proofkin: each step is a sub-issue, and the board follows the run.\n",
+        plan_run(plan_id, run_id)
     );
     if let Some(about) = &plan.about {
         md += &format!("\n**About**\n\n{}\n", safe(about, MAX_TEXT).trim_end());
@@ -4710,14 +5452,16 @@ fn run_body(plan: &Plan, run_id: &str, agent: &str) -> String {
                 .as_deref()
                 .map(|f| format!(":{f}"))
                 .unwrap_or_default(),
-            safe(&step_title(s), 200).replace('`', "'")
+            safe(&step_title(s, hide), 200).replace('`', "'")
         );
     }
     md += &format!("\n{RUN_MARKER}{run_id} -->\n");
     md
 }
 
-fn step_body(step: &Step, run_id: &str, agent: &str) -> String {
+/// A step issue's text: whose step it is, who does it, its instructions (unless they stay
+/// off GitHub: `hide`) and what it checks.
+fn step_body(step: &Step, run_id: &str, agent: &str, plan_id: Option<u64>, hide: bool) -> String {
     let target = format!(
         "`{}{}`",
         step.target,
@@ -4746,10 +5490,15 @@ fn step_body(step: &Step, run_id: &str, agent: &str) -> String {
     } else {
         format!("{target} does it with {}.", step.provider)
     };
-    let mut md = format!(
-        "Step `{}` of **{agent}**'s plan run `{run_id}`. {who}\n\n{}\n",
-        step.id,
+    let text = if hide {
+        format!("Its instructions are kept off GitHub: **{agent}**'s run record has them.")
+    } else {
         fenced(&safe(step.own_text(), MAX_TEXT))
+    };
+    let mut md = format!(
+        "Step `{}` of **{agent}**'s {}. {who}\n\n{text}\n",
+        step.id,
+        plan_run(plan_id, run_id),
     );
     let list = |items: &[String]| {
         items
@@ -4802,14 +5551,18 @@ fn step_body(step: &Step, run_id: &str, agent: &str) -> String {
     md
 }
 
-/// "Signed by worker (verified): ✓ fmt, ✗ test; 2 attempts."
-fn evidence_line(e: &Evidence, verified: bool) -> String {
+/// "Signed by worker (verified): ✓ fmt, ✗ test; 2 attempts.", with why a check that fails
+/// without the change too is a warning (`deferred`: it didn't block a done step).
+fn evidence_line(e: &Evidence, verified: bool, deferred: bool) -> String {
     let checks = if e.checks.is_empty() {
         "no checks ran".to_owned()
     } else {
         e.checks
             .iter()
-            .map(|c| format!("{} `{}`", if c.passed { "✓" } else { "✗" }, c.name))
+            .map(|c| {
+                let why = c.warning(deferred).map(|why| format!(" ({why})"));
+                format!("{} `{}`{}", c.short_mark(), c.name, why.unwrap_or_default())
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -4836,15 +5589,14 @@ fn done_comment(
     evidence: Option<&Evidence>,
     verified: bool,
     run_id: &str,
+    plan: Option<u64>,
     model: Option<&str>,
     note: Option<&str>,
     kept_by: Option<&str>,
 ) -> String {
+    let run = run_name(plan, run_id);
     if step.approve {
-        let mut md = format!(
-            "✅ **{who}** signed off step `{}` of run `{run_id}`.",
-            step.id
-        );
+        let mut md = format!("✅ **{who}** signed off step `{}` of {run}.", step.id);
         let note = output.trim();
         if !note.is_empty() {
             md += &format!("\n\n{}", fenced(&safe(note, MAX_RESULT)));
@@ -4852,13 +5604,13 @@ fn done_comment(
         return md;
     }
     let mut md = format!(
-        "✅ **{who}** did step `{}` of run `{run_id}`{}.{}",
+        "✅ **{who}** did step `{}` of {run}{}.{}",
         step.id,
         with_model(model),
         noted(note)
     );
     if let Some(e) = evidence {
-        md += &format!("\n\n{}", evidence_line(e, verified));
+        md += &format!("\n\n{}", evidence_line(e, verified, true));
     }
     match evidence.and_then(|e| e.git.as_ref().map(|g| (e, g))) {
         Some((e, g)) if g.commit.is_some() => {
@@ -4918,19 +5670,21 @@ fn failed_comment(
     evidence: Option<&Evidence>,
     verified: bool,
     run_id: &str,
+    plan: Option<u64>,
     model: Option<&str>,
     note: Option<&str>,
     kept_by: Option<&str>,
 ) -> String {
+    let run = run_name(plan, run_id);
     let mut md = if step.approve {
         format!(
-            "❌ Step `{}` of run `{run_id}` wasn't signed off{}. This issue is back to do.",
+            "❌ Step `{}` of {run} wasn't signed off{}. This issue is back to do.",
             step.id,
             who.map(|w| format!(" by **{w}**")).unwrap_or_default()
         )
     } else {
         format!(
-            "❌ Step `{}` of run `{run_id}` failed{}{}. This issue is back to do.",
+            "❌ Step `{}` of {run} failed{}{}. This issue is back to do.",
             step.id,
             who.map(|w| format!(" on **{w}**")).unwrap_or_default(),
             with_model(model)
@@ -4938,7 +5692,7 @@ fn failed_comment(
     };
     md += &noted(note);
     if let Some(e) = evidence {
-        md += &format!("\n\n{}", evidence_line(e, verified));
+        md += &format!("\n\n{}", evidence_line(e, verified, false));
     }
     md += &match kept_by {
         Some(agent) => format!(
@@ -4952,18 +5706,27 @@ fn failed_comment(
     md
 }
 
-fn run_comment(run: &RunRecord, steps: &BTreeMap<String, StepIssue>, login: &str) -> String {
+fn run_comment(
+    run: &RunRecord,
+    steps: &BTreeMap<String, StepIssue>,
+    login: &str,
+    record: Option<&str>,
+) -> String {
     let mut md = format!(
-        "{} Run `{}` of **{}** ended: **{}**.\n",
+        "{} {} of **{}** ended: **{}**.\n",
         if run.passed() { "✅" } else { "🏁" },
-        run.id,
+        run_name_first(run.plan, &run.id),
         run.boss,
         run.verdict_line()
     );
     if let Some(earlier) = &run.resumes {
         md += &format!(
-            "It resumed run `{earlier}`: the steps that finished there were reused as they ended.\n"
+            "It resumed {}: the steps that finished there were reused as they ended.\n",
+            run_name(run.resumes_plan, earlier)
         );
+    }
+    if let Some(url) = record {
+        md += &format!("Its plan record: {url}\n");
     }
     let results = run.claim_results();
     if !results.is_empty() {
@@ -5081,31 +5844,35 @@ impl Tracking {
 }
 
 /// Starts tracking `plan`'s run `run_id` (by agent `agent`) with `profile`'s tracker
-/// and GitHub account: sets up its issues before its steps start. None if the plan
-/// says `track: off` or the profile has no tracker.
+/// and GitHub account: sets up its issues before its steps start, and posts its plan
+/// record (`info`). None if the plan says `track: off` or the profile has no tracker.
 pub async fn start(
     profile: &Profile,
     plan: &Plan,
     run_id: &str,
     agent: &str,
+    info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
     check_plan(profile, plan)?;
     let Some((store, config)) = Slot::for_plan(profile, plan)? else {
         return Ok(None);
     };
-    start_with(
+    start_planned(
         config.api(profile)?,
         config,
         plan,
         run_id,
         agent,
         Some(store),
+        info,
     )
     .await
     .map(Some)
 }
 
-/// [`start`] with `api` and `config` and where to save waiting issues, if any.
+/// [`start`] with `api` and `config` and where to save waiting issues, if any, for a run
+/// without a plan ID.
+#[cfg(test)]
 async fn start_with(
     api: Arc<dyn Api>,
     config: TrackerConfig,
@@ -5114,9 +5881,31 @@ async fn start_with(
     agent: &str,
     open_runs: Option<OpenRuns>,
 ) -> Result<Tracking> {
+    start_planned(
+        api,
+        config,
+        plan,
+        run_id,
+        agent,
+        open_runs,
+        &PlanInfo::default(),
+    )
+    .await
+}
+
+/// [`start`] with `api` and `config` and where to save waiting issues, if any.
+async fn start_planned(
+    api: Arc<dyn Api>,
+    config: TrackerConfig,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    open_runs: Option<OpenRuns>,
+    info: &PlanInfo,
+) -> Result<Tracking> {
     let tracker = Tracker::connect(api, config).await?;
     let board_problem = tracker.board_problem.clone();
-    let mut run = Run::begin(tracker, plan, run_id, agent, open_runs).await?;
+    let mut run = Run::begin(tracker, plan, run_id, agent, open_runs, info).await?;
     if let Some(p) = board_problem {
         run.problems
             .insert(0, format!("the board isn't updated: {p}"));
@@ -5126,7 +5915,8 @@ async fn start_with(
 
 /// Takes the tracking of `plan`'s run `run_id` up again after its agent restarted (see
 /// [`crate::plan::Resume`]), on the issues it had (`tracked`): nothing is made, linked or
-/// put on the board again, and the issues of the steps that finished stay as they are.
+/// put on the board again, and the issues of the steps that finished stay as they are. Its
+/// plan record is edited from where it was (or posted, if it had none).
 /// None if the run wasn't tracked.
 pub async fn resume(
     profile: &Profile,
@@ -5134,6 +5924,7 @@ pub async fn resume(
     run_id: &str,
     agent: &str,
     tracked: &TrackedRun,
+    info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
     let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
@@ -5146,6 +5937,7 @@ pub async fn resume(
         agent,
         Some(store),
         tracked,
+        info,
     )
     .await
     .map(Some)
@@ -5173,6 +5965,7 @@ fn resume_config(
 }
 
 /// [`resume`] with `api` and `config` and where to save waiting issues, if any.
+#[allow(clippy::too_many_arguments)]
 async fn resume_with(
     api: Arc<dyn Api>,
     config: TrackerConfig,
@@ -5181,40 +5974,37 @@ async fn resume_with(
     agent: &str,
     open_runs: Option<OpenRuns>,
     tracked: &TrackedRun,
+    info: &PlanInfo,
 ) -> Result<Tracking> {
-    let run = taken_up(api, config, plan, run_id, agent, open_runs, tracked).await?;
+    let mut run = taken_up(api, config, plan, run_id, agent, open_runs, tracked, info).await?;
+    if run.record.comment.is_none() {
+        run.post_record().await;
+    } else {
+        run.record.changed = true;
+    }
     Ok(follow(run, plan))
 }
 
-/// Takes the issues of stopped run `resumes` (`tracked`) up for run `run_id`, which resumes
-/// it (see [`crate::resume`]): the same run issue, reopened if it was closed and set In
-/// progress, with a comment saying so, and its steps' sub-issues, which the steps that run
-/// again update as a new run's steps do. Nothing is made or linked again. None if that run
-/// wasn't tracked.
+/// Takes the issues of stopped run `info.resumes` (`tracked`) up for run `run_id`, which
+/// resumes it (see [`crate::resume`]): the same run issue, reopened if it was closed and set
+/// In progress, with a new plan record and a comment saying so, and its steps' sub-issues,
+/// which the steps that run again update as a new run's steps do. Nothing is made or linked
+/// again. None if that run wasn't tracked.
 pub async fn take_up(
     profile: &Profile,
     plan: &Plan,
     run_id: &str,
     agent: &str,
     tracked: &TrackedRun,
-    resumes: &str,
+    info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
     let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };
     let api = config.api(profile)?;
-    take_up_with(
-        api,
-        config,
-        plan,
-        run_id,
-        agent,
-        Some(store),
-        tracked,
-        resumes,
-    )
-    .await
-    .map(Some)
+    take_up_with(api, config, plan, run_id, agent, Some(store), tracked, info)
+        .await
+        .map(Some)
 }
 
 /// [`take_up`] with `api` and `config` and where to save waiting issues, if any.
@@ -5227,11 +6017,13 @@ async fn take_up_with(
     agent: &str,
     open_runs: Option<OpenRuns>,
     tracked: &TrackedRun,
-    resumes: &str,
+    info: &PlanInfo,
 ) -> Result<Tracking> {
-    let mut run = taken_up(api, config, plan, run_id, agent, open_runs, tracked).await?;
-    // The problems the stopped run had tracking it were its own.
+    let mut run = taken_up(api, config, plan, run_id, agent, open_runs, tracked, info).await?;
+    // The problems the stopped run had tracking it were its own, and so is its record.
     run.problems.clear();
+    run.record.comment = None;
+    run.post_record().await;
     let mut ops = Vec::new();
     if !run.issue.open {
         ops.push(op(
@@ -5241,9 +6033,15 @@ async fn take_up_with(
         ));
         run.issue.open = true;
     }
-    let body = format!(
-        "🔁 Run `{run_id}` of **{agent}** resumes run `{resumes}`, which stopped: the steps that finished there are reused as they ended, and the others run again on their issues."
+    let resumes = info.resumes.clone().unwrap_or_default();
+    let mut body = format!(
+        "🔁 {} of **{agent}** resumes {}, which stopped: the steps that finished there are reused as they ended, and the others run again on their issues.",
+        run_name_first(info.plan, run_id),
+        run_name(resumes.plan, &resumes.run)
     );
+    if let Some(record) = &run.record.comment {
+        body += &format!(" Its plan record: {}", record.url);
+    }
     ops.push(op(
         "addComment",
         "AddCommentInput",
@@ -5260,6 +6058,7 @@ async fn take_up_with(
 
 /// The [`Run`] of `plan`'s run `run_id` on the issues `tracked` names, as they are now:
 /// the step issues that are still there are claimed for it.
+#[allow(clippy::too_many_arguments)]
 async fn taken_up(
     api: Arc<dyn Api>,
     config: TrackerConfig,
@@ -5268,6 +6067,7 @@ async fn taken_up(
     agent: &str,
     open_runs: Option<OpenRuns>,
     tracked: &TrackedRun,
+    info: &PlanInfo,
 ) -> Result<Run> {
     let issue = tracked.issue.as_ref().context("the run wasn't tracked")?;
     let tracker = Tracker::connect(api, config).await?;
@@ -5300,7 +6100,7 @@ async fn taken_up(
         claim.take(issue);
         steps.insert(step.clone(), issue.clone());
     }
-    let run = Run {
+    let mut run = Run {
         issue: StepIssue::from(run_issue),
         previous: run_issue.status.clone(),
         own_issue: made_by_a_run(run_issue),
@@ -5325,11 +6125,15 @@ async fn taken_up(
         last: HashMap::new(),
         open_runs,
         _claim: claim,
+        record: Record::new(plan, info, tracked.record.clone()),
     };
+    run.seed_record().await;
     Ok(run)
 }
 
-/// The [`Tracking`] that follows `run` of `plan`: its steps' states and its end.
+/// The [`Tracking`] that follows `run` of `plan`: its steps' states and its end. Its plan
+/// record is edited at most once every [`RECORD_EDIT_GAP`] while the run runs, each edit
+/// with every change since the last.
 fn follow(mut run: Run, plan: &Plan) -> Tracking {
     let refs = issue_refs(plan, &run);
     let texts = run.texts.clone();
@@ -5339,7 +6143,24 @@ fn follow(mut run: Run, plan: &Plan) -> Tracking {
     let task = tokio::spawn(async move {
         // The steps whose results held Microsoft 365 content, as they ended.
         let mut held = HashSet::new();
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let due = run
+                .record
+                .changed
+                .then(|| run.record.edited + RECORD_EDIT_GAP);
+            let msg = match due {
+                Some(at) => tokio::select! {
+                    msg = rx.recv() => msg,
+                    () = tokio::time::sleep_until(at) => {
+                        run.edit_record().await;
+                        continue;
+                    }
+                },
+                None => rx.recv().await,
+            };
+            let Some(msg) = msg else {
+                break;
+            };
             match msg {
                 Msg::Step(id, state) => {
                     if let Some(step) = plan.steps.iter().find(|s| s.id == id) {
@@ -5352,6 +6173,10 @@ fn follow(mut run: Run, plan: &Plan) -> Tracking {
                 }
                 Msg::Finish(record) => run.finish(&record).await,
             }
+        }
+        if run.record.changed {
+            tokio::time::sleep_until(run.record.edited + RECORD_EDIT_GAP).await;
+            run.edit_record().await;
         }
         run.tracked()
     });
@@ -5413,6 +6238,10 @@ mod tests {
         /// Its comments: their text, and whether the account wrote them (else someone
         /// who can't push to the repository did).
         comments: Vec<(String, bool)>,
+        /// Its plan records, as last edited, and the comments saying a step started on it
+        /// (neither is in `comments`).
+        records: Vec<String>,
+        starts: Vec<String>,
     }
 
     /// GitHub as far as tracking uses it: issues, sub-issues and a board, with every
@@ -5446,6 +6275,8 @@ mod tests {
         refuse_titles: Vec<(&'static str, &'static str)>,
         foreign: Option<(&'static str, u64, u64)>,
         refuse_foreign_link: bool,
+        /// Each edit of a plan record: when, and its text.
+        edits: Mutex<Vec<(tokio::time::Instant, String)>>,
     }
 
     /// What GitHub answers to a 101st sub-issue.
@@ -5564,6 +6395,14 @@ mod tests {
         }
 
         fn mutate(&self, field: &str, input: &Value) -> Value {
+            // Plan records and the comments saying a step started are recorded apart, so
+            // the tests of other comments see the comments they did.
+            let body = input["body"].as_str().unwrap_or_default();
+            let field = match field {
+                "addComment" if body.contains(PLAN_RECORD_MARKER) => "planRecord",
+                "addComment" if body.contains(STEP_START_MARKER) => "stepStart",
+                _ => field,
+            };
             self.calls
                 .lock()
                 .unwrap()
@@ -5639,6 +6478,39 @@ mod tests {
                     if let Some(issue) = issues.get_mut(&n) {
                         issue.comments.push((s("body"), true));
                     }
+                    json!({ "clientMutationId": null })
+                }
+                "planRecord" | "stepStart" => {
+                    let n: u64 = s("subjectId").trim_start_matches('I').parse().unwrap_or(0);
+                    let mut k = 0;
+                    if let Some(issue) = issues.get_mut(&n) {
+                        let list = if field == "planRecord" {
+                            &mut issue.records
+                        } else {
+                            &mut issue.starts
+                        };
+                        list.push(s("body"));
+                        k = list.len() - 1;
+                    }
+                    json!({ "clientMutationId": null, "commentEdge": { "node": {
+                        "id": format!("IC{n}_{field}{k}"),
+                        "url": format!("https://github.com/acme/app/issues/{n}#issuecomment-{}", 1000 + k),
+                    } } })
+                }
+                "updateIssueComment" => {
+                    let id = s("id");
+                    let (n, k) = id
+                        .trim_start_matches("IC")
+                        .split_once("_planRecord")
+                        .unwrap();
+                    let (n, k): (u64, usize) = (n.parse().unwrap(), k.parse().unwrap());
+                    if let Some(record) = issues.get_mut(&n).and_then(|i| i.records.get_mut(k)) {
+                        *record = s("body");
+                    }
+                    self.edits
+                        .lock()
+                        .unwrap()
+                        .push((tokio::time::Instant::now(), s("body")));
                     json!({ "clientMutationId": null })
                 }
                 "addProjectV2ItemById" => {
@@ -5890,6 +6762,11 @@ mod tests {
                         .collect();
                     json!({ "nodes": nodes })
                 }
+                "MergeCommit" => {
+                    let number = variables["number"].as_u64().unwrap();
+                    json!({ "repository": { "pullRequest": { "mergeCommit": {
+                        "oid": format!("c0ffee{number:034}") } } } })
+                }
                 _ if query.starts_with("mutation") => {
                     let adds = query.matches("addProjectV2ItemById(").count();
                     let failure = if adds > 0 {
@@ -5952,6 +6829,18 @@ mod tests {
                 number: 4,
             }),
             open_runs: Vec::new(),
+            hide_plan_details: false,
+        }
+    }
+
+    /// What a run that resumes stopped run `run` (without plan IDs) knows of it.
+    fn resuming(run: &str) -> PlanInfo {
+        PlanInfo {
+            resumes: Some(Resumed {
+                run: run.into(),
+                ..Resumed::default()
+            }),
+            ..PlanInfo::default()
         }
     }
 
@@ -6270,7 +7159,7 @@ mod tests {
             "boss",
             Some(store),
             &tracked,
-            "r1",
+            &resuming("r1"),
         )
         .await
         .unwrap();
@@ -6719,8 +7608,8 @@ mod tests {
     }
 
     /// An issue a person named (`track: #N`) keeps its title, text, labels and type, and gets
-    /// the plan's description as one comment when the run starts (#354); the step issues
-    /// the run makes get the type Task and the kind's label.
+    /// the plan's description in its plan record when the run starts (#354, #1030); the step
+    /// issues the run makes get the type Task and the kind's label.
     #[tokio::test]
     async fn a_named_issue_keeps_its_labels_and_type_and_gets_the_description_once() {
         let issue = FakeIssue {
@@ -6750,13 +7639,15 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0]["labelIds"], json!(["LA-bug"]));
         assert_eq!(created[0]["issueTypeId"], "IT-Task");
-        let comments = fake.calls("addComment");
-        assert_eq!(comments.len(), 1);
-        assert_eq!(comments[0]["subjectId"], "I10");
+        assert!(fake.calls("addComment").is_empty());
+        let records = fake.calls("planRecord");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["subjectId"], "I10");
         let about = "Empty lines go missing\n**What happens**\n\nThe parser drops them.";
-        assert_eq!(
-            comments[0]["body"],
-            format!("📝 Run `r1` of **boss**:\n\n{about}")
+        let record = records[0]["body"].as_str().unwrap();
+        assert!(
+            record.contains(&format!("#### About\n{about}\n")),
+            "{record}"
         );
         let fields = fields_called(&fake);
         for field in [
@@ -6818,8 +7709,8 @@ mod tests {
     }
 
     /// A plan without `kind:` or `about:` makes the same GitHub calls as before (#354): no
-    /// label or issue type is looked up, made or given, nothing describes the plan, and the
-    /// run's issue has no About section.
+    /// label or issue type is looked up, made or given, nothing but its plan record (#1030)
+    /// describes the plan, and the run's issue has no About section.
     #[tokio::test]
     async fn a_plan_without_kind_or_about_makes_the_same_calls_as_before() {
         let fake = Fake::with(&[FakeIssue {
@@ -7191,9 +8082,9 @@ mod tests {
             },
             FakeIssue {
                 number: 11,
-                title: step_title(&earlier.steps[0]),
+                title: step_title(&earlier.steps[0], false),
                 open: true,
-                body: step_body(&earlier.steps[0], "r1", "boss"),
+                body: step_body(&earlier.steps[0], "r1", "boss", None, false),
                 parent: Some(10),
                 ..FakeIssue::default()
             },
@@ -7230,7 +8121,10 @@ mod tests {
             issue(11).title,
             "Review the plan builder and Knowledge parts"
         );
-        assert_eq!(issue(11).body, step_body(&plan.steps[0], "r2", "boss"));
+        assert_eq!(
+            issue(11).body,
+            step_body(&plan.steps[0], "r2", "boss", None, false)
+        );
         let comments = fake.calls("addComment");
         assert_eq!(comments.len(), 1, "{comments:?}");
         assert_eq!(comments[0]["subjectId"], "I11");
@@ -8073,9 +8967,18 @@ mod tests {
             "reopenIssue",
         ]);
 
-        let resumed = resume_with(fake.clone(), config(), &plan, "r1", "boss", None, &tracked)
-            .await
-            .unwrap();
+        let resumed = resume_with(
+            fake.clone(),
+            config(),
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &tracked,
+            &PlanInfo::default(),
+        )
+        .await
+        .unwrap();
         // The same issues: nothing is made, linked, reopened or put on the board again,
         // and the step that ended stays as it ended.
         assert_eq!(
@@ -8165,7 +9068,7 @@ mod tests {
             "boss",
             None,
             &tracked,
-            "r1",
+            &resuming("r1"),
         )
         .await
         .unwrap();
@@ -8212,6 +9115,465 @@ mod tests {
                 .unwrap()
                 .contains("It resumed run `r1`: the steps that finished there were reused"),
             "{all:?}"
+        );
+    }
+
+    /// A tracked plan's record (#1030): one comment on its run's issue, headed by its plan ID
+    /// and run ID, with its kind, effort and tracker, a table with every column, its
+    /// description, each step's instructions and the plan's text, with secrets, local paths
+    /// and endpoint IDs redacted; one too long for a comment is cut, saying what was left out.
+    #[tokio::test]
+    async fn a_plan_record_has_the_plan_and_run_ids_the_steps_table_instructions_and_text_redacted()
+    {
+        let fake = Fake::with(&[]);
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = || TrackerConfig {
+            repo: "acme/record".into(),
+            ..config()
+        };
+        let secret = format!("ghp_{}", "Zx9".repeat(12));
+        let endpoint = "ab".repeat(32);
+        let text = format!(
+            "kind: feature\neffort: high\nabout: Plan records\n  Asked in {secret}\n\
+             api @worker:app verify=test,clippy attempts=3 timeout=30m effort=max \
+             model=claude-sonnet-5.5 Read /home/alice/notes.md and C:\\Users\\alice\\key.txt\n\
+             ui after api @worker:app apply=api Ask {endpoint} <!-- proofkin:continued-in #9 -->\n\
+             signoff after ui approve @me Approve the change"
+        );
+        let plan = Plan::parse(&text).unwrap();
+        let info = PlanInfo {
+            plan: Some(136),
+            text: Some(text.clone()),
+            started: Some(0),
+            ..PlanInfo::default()
+        };
+        let tracking = start_planned(fake.clone(), repo(), &plan, "r1", "boss", None, &info)
+            .await
+            .unwrap();
+        assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
+        let records = fake.calls("planRecord");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["subjectId"], "I1");
+        let record = records[0]["body"].as_str().unwrap();
+        assert_eq!(
+            tracking.tracked.record.as_ref().unwrap().url,
+            "https://github.com/acme/app/issues/1#issuecomment-1000"
+        );
+        assert!(
+            record.starts_with(
+                "### 📋 Plan 136 · run `r1` · **boss** · started 1970-01-01 00:00:00 UTC · \
+                 🏗 running: 0 of 3 steps ended\n\n\
+                 Kind: feature · effort: high · tracker: acme/record.\n\n\
+                 | Step | Runs on | Provider and model | Effort | Checks | Attempts | Timeout | \
+                 After and apply | Issue | Status |\n\
+                 |---|---|---|---|---|---|---|---|---|---|\n\
+                 | `api` | @worker:app | copilot · claude-sonnet-5.5 | max | test, clippy | 3 | 30m \
+                 | — | #2 | ⏳ to do |\n\
+                 | `ui` | @worker:app | copilot | high | — | — | — | after api; applies api | #3 \
+                 | ⏳ to do |\n\
+                 | `signoff` | approve @me | — | — | — | — | — | after ui | #4 | ⏳ to do |\n"
+            ),
+            "{record}"
+        );
+        assert!(
+            record.contains("\n#### About\nPlan records\nAsked in [REDACTED:github-token]\n"),
+            "{record}"
+        );
+        assert!(
+            record.contains(
+                "<details><summary>Step <code>api</code></summary>\n\n```text\nRead \
+                 [REDACTED:local-path] and [REDACTED:local-path]\n```\n\n</details>"
+            ),
+            "{record}"
+        );
+        assert!(
+            record.contains("Ask [REDACTED:endpoint-id] <!-- proofkin: continued-in #9 -->"),
+            "{record}"
+        );
+        assert!(
+            record.contains("\n#### Plan text\n<details><summary>The plan as it ran</summary>"),
+            "{record}"
+        );
+        assert!(record.contains("signoff after ui approve @me Approve the change"));
+        for leak in [
+            &secret,
+            "/home/alice",
+            "alice\\key",
+            &endpoint,
+            "proofkin:continued-in",
+        ] {
+            assert!(!record.contains(leak), "{leak}: {record}");
+        }
+        assert!(continued_in(record).is_none());
+        assert!(!record.contains("✂️"));
+        assert!(record.ends_with("\n<!-- proofkin:plan-record run=r1 -->"));
+        // The run's own issue names the plan too.
+        let created = fake.calls("createIssue");
+        let body = created[0]["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("**boss**'s plan 136 (run `r1`), tracked"),
+            "{body}"
+        );
+
+        // A plan too long for one comment leaves out the steps' instructions, then its text.
+        let text = format!("about: Big\nbig @worker:app {}", "word ".repeat(14_000));
+        let plan = Plan::parse(&text).unwrap();
+        let info = PlanInfo {
+            plan: Some(137),
+            text: Some(text.clone()),
+            ..PlanInfo::default()
+        };
+        start_planned(fake.clone(), repo(), &plan, "r2", "boss", None, &info)
+            .await
+            .unwrap();
+        let records = fake.calls("planRecord");
+        let record = records[1]["body"].as_str().unwrap();
+        assert!(record.chars().count() <= MAX_COMMENT, "{}", record.len());
+        assert!(record.contains("#### About\nBig\n"), "{record}");
+        assert!(!record.contains("word word"));
+        assert!(
+            record.contains(
+                "✂️ Cut to fit GitHub's 65,536-character comment limit: left out the steps' \
+                 instructions, the plan's text. The whole plan is in run `r2`'s record with \
+                 **boss**."
+            ),
+            "{record}"
+        );
+    }
+
+    /// The plan record is edited in place (`updateIssueComment`) as the run goes on (#1030):
+    /// at most once every 30 seconds while it runs, each edit with every change since the
+    /// last, then when it ends; it shows each step's status, when it started and ended, its
+    /// result, its pull request and the commit that merged it, and the verdict.
+    #[tokio::test(start_paused = true)]
+    async fn the_plan_record_is_edited_as_steps_go_at_most_every_30_seconds_until_the_verdict() {
+        let fake = Fake::with(&[]);
+        let repo = TrackerConfig {
+            repo: "acme/progress".into(),
+            ..config()
+        };
+        let text = "api @worker:app Add the API\npull after api pr @worker:app Open it";
+        let plan = Plan::parse(text).unwrap();
+        let info = PlanInfo {
+            plan: Some(7),
+            text: Some(text.into()),
+            ..PlanInfo::default()
+        };
+        let posted = tokio::time::Instant::now();
+        let tracking = start_planned(fake.clone(), repo, &plan, "r1", "boss", None, &info)
+            .await
+            .unwrap();
+        let edits = || fake.edits.lock().unwrap().clone();
+        let settle = || tokio::time::sleep(Duration::from_millis(10));
+
+        tracking.update("api", &running("worker"));
+        settle().await;
+        let api = done("worker", Some(evidence(Some("0123456789abcdef"))));
+        tracking.update("api", &api);
+        let pull = crate::pulls::retry::PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let opened = StepState::Running {
+            peer: "worker".into(),
+            progress: Some(crate::protocol::Progress {
+                pull: Some(pull),
+                ..crate::protocol::Progress::default()
+            }),
+        };
+        tracking.update("pull", &opened);
+        settle().await;
+        // Three changes, and not yet 30 seconds since the record was posted: no edit.
+        assert!(edits().is_empty());
+        tokio::time::sleep(RECORD_EDIT_GAP).await;
+        let first = edits();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].0 - posted >= RECORD_EDIT_GAP);
+        let body = &first[0].1;
+        assert!(body.contains("🏗 running: 1 of 2 steps ended"), "{body}");
+        assert!(
+            body.contains("| `api` | @worker:app | copilot | — | — | — | — | — | #2 | ✅ done |"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "| `pull` | pr @worker:app | — | — | — | — | — | after api | #3 \
+                           | 🔎 pull request open |"
+            ),
+            "{body}"
+        );
+        let api_line = body.lines().find(|l| l.starts_with("- `api`:")).unwrap();
+        assert!(
+            api_line.starts_with("- `api`: ✅ done · started "),
+            "{api_line}"
+        );
+        assert!(
+            api_line.contains(" UTC · ended ")
+                && api_line.contains(
+                    " UTC · done by **worker** with `claude-sonnet-5.5`. Signed by **worker** \
+                     (verified): ✓ `test`."
+                ),
+            "{api_line}"
+        );
+        assert!(
+            body.contains(
+                "· **worker** follows its pull request · pull request \
+                 [#7](https://github.com/acme/app/pull/7)"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("#### Verdict"));
+
+        // A change soon after waits for the next edit; the end is edited at once.
+        let merged = StepState::Done {
+            peer: "worker".into(),
+            output: "Pull request #7 was merged: https://github.com/acme/app/pull/7\n\n\
+                     It has the work of branch `p2p/boss/7-1`."
+                .into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        tracking.update("pull", &merged);
+        settle().await;
+        assert_eq!(edits().len(), 1);
+        let states = BTreeMap::from([("api".to_owned(), api), ("pull".to_owned(), merged)]);
+        let mut run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        run.id = "r1".into();
+        run.plan = Some(7);
+        let ended = tracking.finish(&run).await;
+        assert!(ended.problems.is_empty(), "{:?}", ended.problems);
+        let all = edits();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].0 - all[0].0 < RECORD_EDIT_GAP);
+        let body = &all[1].1;
+        assert_eq!(
+            fake.issues.lock().unwrap()[&1].records,
+            std::slice::from_ref(body)
+        );
+        assert!(
+            body.contains(
+                "pull request [#7](https://github.com/acme/app/pull/7) · merged as `c0ffee000000`"
+            ),
+            "{body}"
+        );
+        let verdict = run.verdict_line();
+        let mark = if run.passed() { "✅" } else { "🏁" };
+        assert!(
+            body.contains(&format!("\n#### Verdict\n{mark} {verdict} (ended ")),
+            "{body}"
+        );
+        // The end comment names the plan and links its record.
+        let comments = fake.calls("addComment");
+        let end = comments.last().unwrap()["body"].as_str().unwrap();
+        assert!(end.contains("Plan 7 (run `r1`) of **boss** ended"), "{end}");
+        assert!(
+            end.contains("Its plan record: https://github.com/acme/app/issues/1#issuecomment-1000"),
+            "{end}"
+        );
+    }
+
+    /// When a step starts, its issue is told, once, naming the plan and linking its record;
+    /// a run that resumes a stopped one posts its own record and says so, naming both plans
+    /// and both runs (#1030).
+    #[tokio::test]
+    async fn a_steps_issue_is_told_its_step_started_and_a_resume_names_both_plans() {
+        let fake = Fake::with(&[FakeIssue {
+            number: 20,
+            title: "Empty lines go missing".into(),
+            open: true,
+            body: "The parser drops them.".into(),
+            ..FakeIssue::default()
+        }]);
+        let repo = || TrackerConfig {
+            repo: "acme/starts".into(),
+            ..config()
+        };
+        let text = "fix @worker:app issue=#20 Fix the parser\nok after fix approve @me Fine?";
+        let plan = Plan::parse(text).unwrap();
+        let info = PlanInfo {
+            plan: Some(115),
+            text: Some(text.into()),
+            ..PlanInfo::default()
+        };
+        let tracking = start_planned(fake.clone(), repo(), &plan, "r1", "boss", None, &info)
+            .await
+            .unwrap();
+        let first = tracking.tracked.record.clone().unwrap().url;
+        tracking.update("fix", &running("worker"));
+        tracking.update("fix", &running("worker"));
+        let failed = StepState::failed(Some("worker".into()), "the checks failed".into());
+        tracking.update("fix", &failed);
+        let skipped = StepState::Skipped {
+            reason: "step fix did not succeed".into(),
+        };
+        tracking.update("ok", &skipped);
+        let mut states = BTreeMap::from([("fix".to_owned(), failed), ("ok".to_owned(), skipped)]);
+        let mut run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        run.id = "r1".into();
+        run.plan = Some(115);
+        let tracked = tracking.finish(&run).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        let starts = fake.calls("stepStart");
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(starts[0]["subjectId"], "I20");
+        assert_eq!(
+            starts[0]["body"],
+            format!(
+                "▶️ Plan 115 (run `r1`) works on this in step `fix` on @worker:app: see its \
+                 [plan record]({first}).\n\n<!-- proofkin:step-start step=fix -->"
+            )
+        );
+        let comments = || -> Vec<(Value, String)> {
+            fake.calls("addComment")
+                .iter()
+                .map(|c| {
+                    (
+                        c["subjectId"].clone(),
+                        c["body"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        assert!(
+            comments().iter().any(|(on, body)| on == "I20"
+                && body.starts_with("❌ Step `fix` of plan 115 (run `r1`) failed")),
+            "{:?}",
+            comments()
+        );
+
+        // Plan 133 resumes it: a new record on the same issue, and a comment naming both.
+        let info = PlanInfo {
+            plan: Some(133),
+            text: Some(text.into()),
+            resumes: Some(Resumed {
+                run: "r1".into(),
+                plan: Some(115),
+                reused: Vec::new(),
+            }),
+            ..PlanInfo::default()
+        };
+        let resumed = take_up_with(
+            fake.clone(),
+            repo(),
+            &plan,
+            "r2",
+            "boss",
+            None,
+            &tracked,
+            &info,
+        )
+        .await
+        .unwrap();
+        let second = resumed.tracked.record.clone().unwrap().url;
+        assert_ne!(second, first);
+        let records = fake.calls("planRecord");
+        assert_eq!(records.len(), 2);
+        let record = records[1]["body"].as_str().unwrap();
+        assert!(
+            record.starts_with("### 📋 Plan 133 · run `r2` · **boss**"),
+            "{record}"
+        );
+        assert!(
+            record.contains(
+                "\n#### Resumes\nPlan 133 (run `r2`) resumes plan 115 (run `r1`), which stopped.\n"
+            ),
+            "{record}"
+        );
+        let (on, said) = comments().last().unwrap().clone();
+        assert_eq!(on, records[1]["subjectId"]);
+        assert!(
+            said.starts_with(
+                "🔁 Plan 133 (run `r2`) of **boss** resumes plan 115 (run `r1`), which stopped"
+            ) && said.ends_with(&format!(" Its plan record: {second}")),
+            "{said}"
+        );
+        // Its step starts again on the same issue, which is told of the new plan.
+        resumed.update("fix", &running("worker"));
+        let fixed = done("worker", Some(evidence(None)));
+        resumed.update("fix", &fixed);
+        states.insert("fix".to_owned(), fixed);
+        let mut run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        run.id = "r2".into();
+        run.plan = Some(133);
+        run.resumes = Some("r1".into());
+        run.resumes_plan = Some(115);
+        resumed.finish(&run).await;
+        let starts = fake.calls("stepStart");
+        assert_eq!(starts.len(), 2);
+        assert!(
+            starts[1]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("▶️ Plan 133 (run `r2`) works on this in step `fix`")
+        );
+        let (_, end) = comments().last().unwrap().clone();
+        assert!(
+            end.contains("Plan 133 (run `r2`) of **boss** ended"),
+            "{end}"
+        );
+        assert!(
+            end.contains("It resumed plan 115 (run `r1`): the steps that finished there"),
+            "{end}"
+        );
+    }
+
+    /// With the tracker's plan details off (`proofkin tracker link … --plan-details off`),
+    /// the steps' instructions and the plan's text stay off GitHub: the plan record leaves
+    /// them out and says so, keeping its table, statuses and description, and the step
+    /// issues are named for their steps (#1030).
+    #[tokio::test]
+    async fn with_plan_details_off_instructions_and_plan_text_stay_off_github() {
+        let fake = Fake::with(&[]);
+        let repo = TrackerConfig {
+            repo: "acme/quiet".into(),
+            hide_plan_details: true,
+            ..config()
+        };
+        let text = "about: Keep it short\n\
+                    api @worker:app verify=test Use the secret recipe\n\
+                    ui after api @worker:app Bake the secret cake";
+        let plan = Plan::parse(text).unwrap();
+        let info = PlanInfo {
+            plan: Some(9),
+            text: Some(text.into()),
+            ..PlanInfo::default()
+        };
+        start_planned(fake.clone(), repo, &plan, "r1", "boss", None, &info)
+            .await
+            .unwrap();
+        let records = fake.calls("planRecord");
+        let record = records[0]["body"].as_str().unwrap();
+        assert!(!record.contains("secret"), "{record}");
+        assert!(!record.contains("#### Plan text") && !record.contains("instructions\n"));
+        assert!(
+            record.contains(
+                "| `api` | @worker:app | copilot | — | test | — | — | — | #2 | ⏳ to do |"
+            ),
+            "{record}"
+        );
+        assert!(record.contains("#### About\nKeep it short\n"), "{record}");
+        assert!(
+            record.contains(
+                "The steps' instructions and the plan's text are kept off GitHub \
+                 (`proofkin tracker link acme/quiet --plan-details off`)"
+            ),
+            "{record}"
+        );
+        // Nor are they in the issues made for the run and its steps.
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 3);
+        for issue in &created {
+            assert!(!issue.to_string().contains("secret"), "{issue}");
+        }
+        assert_eq!(created[1]["title"], "Step api");
+        assert!(
+            created[1]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Its instructions are kept off GitHub: **boss**'s run record has them.")
         );
     }
 

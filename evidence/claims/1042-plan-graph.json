@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-GRAPH-1042",
+      "area": "ui",
+      "claim": "A plan's steps draw as a graph (ui/plan-graph.js, issue #1042): SVG in plain JavaScript, a node per step with its name, kind (model step, squad step, approval, pull request, team, availability or Microsoft 365 step), where it runs, its model and checks; an arrow per after and a dashed arrow labeled apply per apply; laid out left to right in layers, the steps that can run at once in one column, with no two nodes overlapping even in a 30-step plan. It pans, zooms and fits to view, has a legend and a table view of the same steps and links; Tab goes through the nodes in plan order and the arrow keys follow the arrows; each node's accessible name says its status. The plan editor's Graph tab draws it from the text with the plan check's problems on their steps; a plan card's View graph shows the plan live, each step with its status (waiting, running with its activity, paused, done, failed, skipped, cancelled, or resumed in the plan that runs it again) and links to its task, issue and pull request; a playbook's View graph shows its plan, and a run's report its steps as they ended (GET /api/runs/ID's graph). Each step's card keeps what its node shows (apply, checks, the model it asks for).",
+      "tests": [
+        "ui::the_plan_graph_draws_after_apply_approval_team_and_pull_request_steps_from_the_plan_text",
+        "ui::the_plan_graph_lays_out_a_30_step_plan_without_overlapping_nodes",
+        "ui::a_running_plans_statuses_show_on_its_graph_nodes",
+        "ui::the_plan_graph_is_keyboard_navigable_and_has_a_table_view",
+        "ui::a_stopped_run_resumes_through_the_api",
+        "ui::ui_shows_health_knowledge_and_fills_in_playbooks",
+        "ui::the_page_follows_the_ux_guidelines",
+        "lib::runs::a_runs_graph_gives_each_step_its_kind_links_model_checks_and_status",
+        "lib::ui::a_plan_steps_card_carries_what_its_graph_node_shows_and_keeps_it_saved"
+      ]
+    }
+  ]
+}

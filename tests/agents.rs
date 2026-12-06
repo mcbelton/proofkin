@@ -1680,6 +1680,7 @@ async fn a_requester_gone_past_the_task_grace_stops_its_tasks_with_a_reason() {
 fn step_origin(step: &str) -> Option<Origin> {
     Some(Origin {
         run: Some("plan-run".into()),
+        plan: None,
         step: Some(step.into()),
         task: None,
     })
@@ -5644,6 +5645,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     }));
     let step = proofkin::protocol::Origin {
         run: Some("run-2".into()),
+        plan: None,
         step: Some("ship".into()),
         task: None,
     };
@@ -5780,6 +5782,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
     task.pull_request = Some(Box::new(ask));
     let origin = proofkin::protocol::Origin {
         run: Some("run-1".into()),
+        plan: None,
         task: Some(1),
         step: None,
     };

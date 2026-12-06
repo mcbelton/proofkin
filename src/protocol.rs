@@ -70,6 +70,10 @@ pub enum Message {
         /// Asymmetric: this sender lets the receiver set its availability.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_control: bool,
+        /// The sender runs turns of the receiver's lead sessions, calling their tools
+        /// with `lead_call` (older peers don't, and aren't offered them).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lead_turns: bool,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -247,6 +251,25 @@ pub enum Message {
         limits: Option<ResourceLimits>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
+    },
+    /// A lead turn's model calls one of its lead's tools (a JSON-RPC `method` such as
+    /// `tools/call`, with its `params`); the requester runs it under the session's rules
+    /// and answers with `lead_reply`. Sent by the worker running `task_id`.
+    LeadCall {
+        task_id: u64,
+        call_id: u64,
+        method: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    /// The requester's answer to a `lead_call`: the JSON-RPC result, or why it failed.
+    LeadReply {
+        task_id: u64,
+        call_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// The connection is closing deliberately, not waiting on a network recovery.
     Goodbye,
@@ -761,6 +784,9 @@ pub struct Origin {
     /// The requester's evidence run (a plan run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// That run's plan ID on the requester's side (see [`crate::runs::RunRecord::plan`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
     /// The plan step it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
@@ -1615,6 +1641,7 @@ mod tests {
             chat_workiq: true,
             can_upgrade: true,
             can_control: true,
+            lead_turns: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -1631,6 +1658,7 @@ mod tests {
             .replace(r#","chat_workiq":true"#, "")
             .replace(r#","can_upgrade":true"#, "")
             .replace(r#","can_control":true"#, "")
+            .replace(r#","lead_turns":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -1645,6 +1673,7 @@ mod tests {
             chat_workiq,
             can_upgrade,
             can_control,
+            lead_turns,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -1660,6 +1689,7 @@ mod tests {
                 && !chat_workiq
                 && !can_upgrade
                 && !can_control
+                && !lead_turns
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

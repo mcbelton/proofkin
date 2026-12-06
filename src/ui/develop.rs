@@ -8,6 +8,13 @@
 //! token, never written to the checkout), and refused once the turn ends. What the tools read
 //! reaches the model as external content, with secrets redacted.
 //!
+//! A session may run its turns on a peer whose hello says it runs them, in a folder it shares
+//! with this agent: the turn is a task sent to it (see [`crate::agent::Agent::send_lead_turn`]),
+//! whose model reads that folder read-only. Its calls to the lead tools come back over the peer
+//! link, and this agent runs each as it would its own turn's, under the session's rules; the
+//! peer gets the results only (its tools have a bearer of its own; this agent opens none), and
+//! signs the turn's answer as it does a task's. Both agents' audits name the session.
+//!
 //! The change tools (file an issue, run a plan, cancel a task) ask the owner first: the call
 //! ends the turn with a request the owner approves or rejects (`POST
 //! /api/develop/approvals/{id}`), and the outcome is the lead's next turn. A session may let
@@ -35,12 +42,15 @@ use tokio::sync::{Notify, OnceCell};
 use tokio::task::AbortHandle;
 
 use super::{ApiError, AppState, Shared, TaskView, bad_request, internal, now_ms};
+use crate::agent::{Delivered, LeadCall, PeerGone, PeerInfo};
 use crate::audit::{AuditEntry, AuditLog};
 use crate::develop::{
     self, Approval, Decision, Ended, Message, Mode, NewSession, Session, Sessions, Settings,
     ToolCall,
 };
-use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, Ran, TaskContext};
+use crate::llm::{
+    Access, ActivityReporter, Executor, LeadTurn, LlmTask, Provider, Ran, TaskContext,
+};
 use crate::mcp::McpServer;
 use crate::plan::{Kind, Plan};
 use crate::profile::Profile;
@@ -272,18 +282,100 @@ fn trimmed(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// This agent's executor for a lead with `provider`.
-fn executor_for(s: &Shared, provider: Provider) -> Result<Arc<dyn Executor>, ApiError> {
+/// Refuses Codex for a lead: it can't reach the lead tools.
+fn no_codex(provider: Provider) -> Result<(), ApiError> {
     if provider == Provider::Codex {
         return Err(bad_request(
             "a lead reads through the lead tools, and Codex tasks can't use MCP servers here: \
              use Copilot or Claude",
         ));
     }
+    Ok(())
+}
+
+/// This agent's executor for a lead with `provider`.
+fn executor_for(s: &Shared, provider: Provider) -> Result<Arc<dyn Executor>, ApiError> {
+    no_codex(provider)?;
     s.executor
         .clone()
         .filter(|e| e.providers().contains(&provider))
         .ok_or_else(|| bad_request(format!("{provider} is not enabled on this agent")))
+}
+
+/// Peer `name`, connected, which runs lead turns with `provider` in folder `folder` it shares
+/// with this agent.
+fn lead_peer(
+    s: &Shared,
+    name: &str,
+    provider: Provider,
+    folder: &str,
+) -> Result<PeerInfo, ApiError> {
+    no_codex(provider)?;
+    let peer = s
+        .agent
+        .peers()
+        .into_iter()
+        .find(|peer| peer.name == name)
+        .ok_or_else(|| {
+            bad_request(format!(
+                "{name} isn't connected: the lead's turns run there, so ask when it is"
+            ))
+        })?;
+    if !s.agent.lead_turn_peers().contains(&peer.id) {
+        return Err(bad_request(format!(
+            "{name} doesn't run lead turns: update it to a newer Proofkin"
+        )));
+    }
+    if !peer.capabilities.contains(&provider) {
+        return Err(bad_request(format!("{name} doesn't serve {provider}")));
+    }
+    let Some(share) = peer.shares.iter().find(|share| share.name == folder) else {
+        return Err(bad_request(format!(
+            "{name} shares no folder {folder:?} with this agent"
+        )));
+    };
+    if share.repo.is_none() {
+        return Err(bad_request(format!(
+            "{name}'s folder {folder} isn't linked to a repository: a lead reads a repository's \
+             code"
+        )));
+    }
+    Ok(peer)
+}
+
+/// The connected peers that run lead turns with a provider that takes the lead tools, in a
+/// folder they share with this agent that is linked to a repository: their name, those
+/// providers and those folders (each with its repository).
+fn lead_peers(s: &Shared) -> Vec<Value> {
+    let running = s.agent.lead_turn_peers();
+    let mut peers: Vec<Value> = s
+        .agent
+        .peers()
+        .into_iter()
+        .filter(|peer| running.contains(&peer.id))
+        .filter_map(|peer| {
+            let providers: Vec<Provider> = peer
+                .capabilities
+                .iter()
+                .copied()
+                .filter(|p| *p != Provider::Codex)
+                .collect();
+            let folders: Vec<Value> = peer
+                .shares
+                .iter()
+                .filter_map(|share| {
+                    let repo = share.repo.as_deref()?;
+                    Some(json!({ "name": share.name, "repo": repo }))
+                })
+                .collect();
+            if providers.is_empty() || folders.is_empty() {
+                return None;
+            }
+            Some(json!({ "name": peer.name, "providers": providers, "folders": folders }))
+        })
+        .collect();
+    peers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    peers
 }
 
 fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
@@ -320,6 +412,7 @@ pub(super) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiEr
         .collect();
     Ok(Json(json!({
         "sessions": listed,
+        "peers": lead_peers(&s),
         "limits": {
             "sessions": develop::MAX_SESSIONS,
             "messages": develop::MAX_MESSAGES,
@@ -340,22 +433,33 @@ pub(super) struct CreateBody {
     title: Option<String>,
     #[serde(default)]
     mode: Mode,
+    /// The peer that runs its turns, in a folder it shares with this agent; none: this agent.
+    #[serde(default)]
+    peer: Option<String>,
 }
 
 /// `POST /api/develop/sessions`: starts a session in a folder this agent shares, a Git
-/// repository.
+/// repository, or in one a peer that runs lead turns shares with it.
 pub(super) async fn create(
     State(s): State<AppState>,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<Value>, ApiError> {
     let folder = body.folder.trim();
-    let share = s
-        .agent
-        .shares()
-        .get(folder)
-        .cloned()
-        .ok_or_else(|| bad_request(format!("this agent shares no folder {folder:?}")))?;
-    executor_for(&s, body.provider)?;
+    let peer = trimmed(body.peer);
+    let share = match &peer {
+        Some(name) => {
+            lead_peer(&s, name, body.provider, folder)?;
+            None
+        }
+        None => {
+            let share =
+                s.agent.shares().get(folder).cloned().ok_or_else(|| {
+                    bad_request(format!("this agent shares no folder {folder:?}"))
+                })?;
+            executor_for(&s, body.provider)?;
+            Some(share)
+        }
+    };
     let model = trimmed(body.model);
     if let Some(model) = &model {
         crate::models::check_name(model).map_err(|e| bad_request(format!("{e:#}")))?;
@@ -364,7 +468,9 @@ pub(super) async fn create(
     if let Some(effort) = &effort {
         crate::models::check_effort(effort).map_err(|e| bad_request(format!("{e:#}")))?;
     }
-    if Worktree::check_base(&share.path).await.is_err() {
+    if let Some(share) = &share
+        && Worktree::check_base(&share.path).await.is_err()
+    {
         return Err(bad_request(format!(
             "folder {folder} isn't a Git repository with a commit: a lead reads a checkout of it"
         )));
@@ -373,11 +479,12 @@ pub(super) async fn create(
         .create(
             NewSession {
                 title: body.title.unwrap_or_default(),
-                folder: share.name.clone(),
+                folder: share.map_or_else(|| folder.to_owned(), |share| share.name),
                 provider: body.provider,
                 model,
                 effort,
                 mode: body.mode,
+                peer,
             },
             now(),
         )
@@ -701,13 +808,23 @@ fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiEr
             "the lead waits for you to approve or reject its request: answer it first",
         ));
     }
-    let executor = executor_for(s, session.provider)?;
-    let share = s.agent.shares().get(&session.folder).cloned().ok_or_else(|| {
-        bad_request(format!(
-            "this agent doesn't share folder {} any more: start a session in a folder it shares",
-            session.folder
-        ))
-    })?;
+    let place = match &session.peer {
+        Some(name) => {
+            let peer = lead_peer(s, name, session.provider, &session.folder)?;
+            Place::Peer(Box::new(peer))
+        }
+        None => {
+            let executor = executor_for(s, session.provider)?;
+            let share = s.agent.shares().get(&session.folder).cloned().ok_or_else(|| {
+                bad_request(format!(
+                    "this agent doesn't share folder {} any more: start a session in a folder it \
+                     shares",
+                    session.folder
+                ))
+            })?;
+            Place::Here(executor, share.path)
+        }
+    };
     let active = s.agent.try_work_in_progress().map_err(bad_request)?;
     let turn = develop::new_id();
     {
@@ -765,20 +882,25 @@ fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiEr
     let (asked, turn_id) = (session.clone(), turn.clone());
     let handle = tokio::spawn(async move {
         let _work = active;
+        let on = match &place {
+            Place::Here(..) => String::new(),
+            Place::Peer(peer) => format!(" on {}", peer.name),
+        };
         let _label = shared.agent.name_active_work(format!(
-            "lead session \"{}\" ({})",
+            "lead session \"{}\" ({}){on}",
             asked.title, asked.provider
         ));
-        let (end, calls, pending) = run_turn(
-            &shared,
-            &asked,
-            &share.path,
-            &turn_id,
-            executor,
-            &question,
-            &settings,
-        )
-        .await;
+        let (end, calls, pending) = match place {
+            Place::Here(executor, share) => {
+                run_turn(
+                    &shared, &asked, &share, &turn_id, executor, &question, &settings,
+                )
+                .await
+            }
+            Place::Peer(peer) => {
+                run_peer_turn(&shared, &asked, &peer, &turn_id, &question, &settings).await
+            }
+        };
         finish(&shared, &asked.id, &turn_id, end, calls, pending);
     });
     {
@@ -837,12 +959,7 @@ async fn run_turn(
     settings: &Settings,
 ) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
     let mut closed = (Vec::new(), None);
-    let limit = s
-        .develop
-        .turn_limit
-        .get()
-        .copied()
-        .unwrap_or_else(|| Duration::from_secs(u64::from(settings.turn_minutes) * 60));
+    let limit = turn_limit(s, settings);
     let end = async {
         set_status(s, &session.id, turn, "Fetching the folder's default branch");
         let profile = s.profile_now();
@@ -883,6 +1000,185 @@ async fn run_turn(
     .await;
     let end = end.unwrap_or_else(TurnEnd::Failed);
     (end, closed.0, closed.1)
+}
+
+/// How long a turn may run.
+fn turn_limit(s: &Shared, settings: &Settings) -> Duration {
+    s.develop
+        .turn_limit
+        .get()
+        .copied()
+        .unwrap_or_else(|| Duration::from_secs(u64::from(settings.turn_minutes) * 60))
+}
+
+/// Where a turn runs: on this agent, with its executor in a folder it shares (at the path), or
+/// on a peer that runs lead turns.
+enum Place {
+    Here(Arc<dyn Executor>, std::path::PathBuf),
+    Peer(Box<PeerInfo>),
+}
+
+/// How a turn on a peer stopped.
+enum PeerStop {
+    /// The peer gave its result, or the task failed.
+    Delivered(Box<Result<Delivered>>),
+    Asked,
+    TimedOut,
+}
+
+/// How much of a peer's reason for a failed turn the session keeps, in characters.
+const MAX_PEER_FAILURE: usize = 2_000;
+
+/// Runs turn `turn` of `session` on `peer`, as [`run_turn`] does here: the peer's model reads
+/// its copy of the folder read-only, and this agent runs the lead tool calls it makes under
+/// the session's rules (its approvals and the calls a turn may make). Returns how it ended,
+/// the calls it made, and the change it asks the owner to approve, if it asks.
+async fn run_peer_turn(
+    s: &Arc<Shared>,
+    session: &Session,
+    peer: &PeerInfo,
+    turn: &str,
+    question: &str,
+    settings: &Settings,
+) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
+    let limit = turn_limit(s, settings);
+    let sending = format!("Sending the turn to {}", peer.name);
+    set_status(s, &session.id, turn, &sending);
+    // Only this agent's memory holds the tools' bearer: they don't listen for the peer.
+    let (tools, opened) = register_tools(s, session, turn, settings);
+    let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
+    let reads = format!("{}'s copy of it, as it is there", peer.name);
+    let mut task = LlmTask::new(
+        session.provider,
+        develop::prompt(session, &reads, earlier, question),
+    );
+    task.model = session.model.clone();
+    task.effort = session.effort.clone();
+    task.title = Some(format!("Lead session: {}", session.title));
+    task.share = Some(session.folder.clone());
+    task.lead = Some(LeadTurn {
+        session: session.title.clone(),
+    });
+    let started = SystemTime::now();
+    let (delegation, mut calls) = match s.agent.send_lead_turn(peer.id, task.clone(), None) {
+        Ok(sent) => sent,
+        Err(e) => {
+            let (calls, pending) = tools.close();
+            return (TurnEnd::Failed(e), calls, pending);
+        }
+    };
+    let task_id = delegation.task_id();
+    let thinking = format!("Thinking on {}", peer.name);
+    set_status(s, &session.id, turn, &thinking);
+    let mut finished = Box::pin(delegation.finish(|progress| {
+        if let Some(activity) = progress.activity {
+            update_turn(s, &session.id, turn, |t| t.activity = Some(activity));
+        }
+    }));
+    let timeout = tokio::time::sleep(limit);
+    tokio::pin!(timeout);
+    let asked = opened.asked.notified();
+    tokio::pin!(asked);
+    let stop = loop {
+        tokio::select! {
+            delivered = &mut finished => break PeerStop::Delivered(Box::new(delivered)),
+            Some(request) = calls.recv() => answer_call(s, &opened, request),
+            () = &mut asked => break PeerStop::Asked,
+            () = &mut timeout => break PeerStop::TimedOut,
+        }
+    };
+    // Ended here first: the peer is told to stop, and its calls are refused from now on.
+    drop(finished);
+    drop(calls);
+    let (calls, pending) = tools.close();
+    let delivered = match &stop {
+        PeerStop::Delivered(result) => (**result).as_ref().ok(),
+        _ => None,
+    };
+    let end = match &stop {
+        PeerStop::Asked => TurnEnd::Asked,
+        PeerStop::TimedOut => TurnEnd::TimedOut(settings.turn_minutes),
+        PeerStop::Delivered(result) => match &**result {
+            // The signed summary after the answer names the model, which the message shows.
+            Ok(d) if d.ok && d.verified => TurnEnd::Ran(
+                Ran::new(
+                    crate::factory::runner::answer_of(&d.output).to_string(),
+                    d.model.clone(),
+                )
+                .with_usage(d.usage.clone()),
+            ),
+            Ok(d) if d.ok => TurnEnd::Failed(anyhow!(
+                "{}'s answer isn't signed by it, so it isn't shown",
+                peer.name
+            )),
+            Ok(d) => TurnEnd::Failed(anyhow!(
+                "{} says: {}",
+                peer.name,
+                develop::cut(&d.output, MAX_PEER_FAILURE)
+            )),
+            Err(e) if e.is::<PeerGone>() => {
+                TurnEnd::Failed(anyhow!("{} went offline during the turn", peer.name))
+            }
+            Err(e) => TurnEnd::Failed(anyhow!("{e:#}")),
+        },
+    };
+    audit_peer_turn(s, session, peer, task_id, &task, started, &end, delivered);
+    (end, calls, pending)
+}
+
+/// Runs lead tool call `request`, which the model of `tools`' turn made on its peer, and
+/// answers the peer, as [`handle`] answers this agent's own turns.
+fn answer_call(s: &Arc<Shared>, tools: &Arc<ToolSession>, mut request: LeadCall) {
+    let (s, tools) = (s.clone(), tools.clone());
+    tokio::spawn(async move {
+        let params = std::mem::take(&mut request.params);
+        let outcome = if !s.develop.tools().contains_key(&tools.turn) {
+            Err("this turn of the lead has ended".to_owned())
+        } else {
+            match request.method.as_str() {
+                "tools/list" => Ok(json!({ "tools": tools_list() })),
+                "tools/call" => Ok(call(&s, &tools, &params).await),
+                other => Err(format!("the lead tools have no method {other}")),
+            }
+        };
+        request.answer(outcome);
+    });
+}
+
+/// Records turn `task_id` of `session`, which ran on `peer`, in this agent's audit, naming the
+/// session (the peer's audit names it too).
+#[allow(clippy::too_many_arguments)]
+fn audit_peer_turn(
+    s: &Shared,
+    session: &Session,
+    peer: &PeerInfo,
+    task_id: u64,
+    task: &LlmTask,
+    started: SystemTime,
+    end: &TurnEnd,
+    delivered: Option<&Delivered>,
+) {
+    let failed = match end {
+        TurnEnd::Ran(_) | TurnEnd::Asked => None,
+        TurnEnd::Failed(e) => Some(anyhow!("{e:#}")),
+        TurnEnd::TimedOut(minutes) => Some(anyhow!("it ran longer than {minutes} minutes")),
+    };
+    let mut entry = AuditEntry::from_result(
+        &format!("{VIA}: lead session \"{}\"", session.title),
+        &peer.id,
+        task_id,
+        task,
+        Some(Access::ReadOnly),
+        failed.as_ref().map_or(Ok(()), Err),
+        started,
+    );
+    entry.origin = Some(format!(
+        "{VIA}: a turn of lead session \"{}\" ran on {}, with this agent's lead tools",
+        session.title, peer.name
+    ));
+    entry.model = delivered.and_then(|d| d.model.clone());
+    entry.usage = delivered.and_then(|d| d.usage.clone());
+    AuditLog::new(s.info.profile.audit_path()).record(&entry);
 }
 
 /// The commit a turn reads in `folder` (at `share`), and what it is in plain words: for a
@@ -996,12 +1292,9 @@ async fn open_tools<'a>(
     settings: &Settings,
 ) -> Result<(McpServer, ToolsGuard<'a>, Arc<ToolSession>)> {
     let addr = listen(s).await?;
-    let bearer = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let (guard, tools) = register_tools(s, session, turn, settings);
     let mut server = McpServer::remote(format!("http://{addr}/lead/{turn}"), false);
+    let bearer = &tools.bearer;
     server
         .headers
         .insert("Authorization".to_owned(), format!("Bearer {bearer}"));
@@ -1012,6 +1305,22 @@ async fn open_tools<'a>(
                           issues, running plans, cancelling tasks), with the owner's approval \
                           unless the session lets it act on its own"
         .to_owned();
+    Ok((server, guard, tools))
+}
+
+/// Turn `turn`'s lead tools, with a bearer of their own kept in memory, and the guard that
+/// closes them.
+fn register_tools<'a>(
+    s: &'a Arc<Shared>,
+    session: &Session,
+    turn: &str,
+    settings: &Settings,
+) -> (ToolsGuard<'a>, Arc<ToolSession>) {
+    let bearer = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
     let tools = Arc::new(ToolSession {
         bearer,
         session: session.id.clone(),
@@ -1030,7 +1339,7 @@ async fn open_tools<'a>(
         leads: &s.develop,
         turn: turn.to_owned(),
     };
-    Ok((server, guard, tools))
+    (guard, tools)
 }
 
 /// The lead tools' address, opening their listener on 127.0.0.1 the first time.
@@ -2034,6 +2343,7 @@ async fn pull_diff(
 mod tests {
     use super::*;
     use crate::agent::{Agent, AgentConfig, Network};
+    use crate::trust::TrustedPeer;
     use crate::ui::{UiInfo, UiServer, start};
 
     /// A GitHub token-shaped secret, as an issue might carry one.
@@ -2118,6 +2428,19 @@ mod tests {
         script: Mutex<std::collections::VecDeque<Vec<(&'static str, Value)>>>,
     }
 
+    impl FakeLead {
+        fn new(hang: bool, share: &std::path::Path) -> Self {
+            Self {
+                hang: hang.into(),
+                share: share.to_path_buf(),
+                ui_token: OnceLock::new(),
+                seen: Mutex::default(),
+                started: tokio::sync::Notify::new(),
+                script: Mutex::default(),
+            }
+        }
+    }
+
     async fn post_mcp(url: &str, headers: &[(&str, &str)], body: Value) -> (u16, String) {
         let client = crate::workiq::client::http_client_builder(Duration::from_secs(10))
             .unwrap()
@@ -2174,11 +2497,12 @@ mod tests {
                 for (tool, arguments) in calls {
                     let (_, body) = post_mcp(&url, &auth, tool_call(tool, arguments)).await;
                     let reply: Value = serde_json::from_str(&body).unwrap();
-                    self.seen
-                        .lock()
-                        .unwrap()
-                        .scripted
-                        .push(reply["result"].clone());
+                    // What the call returned, or why the tools didn't answer it.
+                    let returned = match reply.get("result") {
+                        Some(result) => result.clone(),
+                        None => reply["error"].clone(),
+                    };
+                    self.seen.lock().unwrap().scripted.push(returned);
                 }
                 let mut ran = Ran::new("Done.", Some("fake-model".into()));
                 ran.usage = Some(crate::llm::Usage {
@@ -2237,6 +2561,11 @@ mod tests {
                 "user.email=t@t",
                 "-c",
                 "commit.gpgsign=false",
+                // A machine's line-ending settings don't change what the fixtures commit.
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
             ])
             .args(args)
             .output()
@@ -2252,7 +2581,62 @@ mod tests {
         github: Arc<FakeGithub>,
     }
 
+    /// A peer that runs the fixture's lead turns.
+    struct Worker {
+        _root: tempfile::TempDir,
+        _events: tokio::sync::mpsc::UnboundedReceiver<crate::agent::Event>,
+        agent: Agent,
+        lead: Arc<FakeLead>,
+        audit: std::path::PathBuf,
+    }
+
+    impl Worker {
+        /// Its audit's entry for the turn of lead session `title`, once it has one.
+        async fn audited(&self, title: &str) -> crate::audit::AuditEntry {
+            let origin = format!("lead session \"{title}\"");
+            for _ in 0..600 {
+                let entries = AuditLog::read(&self.audit, 100).unwrap_or_default();
+                if let Some(entry) = entries
+                    .into_iter()
+                    .find(|entry| entry.origin.as_deref() == Some(origin.as_str()))
+                {
+                    return entry;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the worker's audit never named {origin}");
+        }
+
+        /// The worker's lead's next turns make these tool calls, one list a turn.
+        fn script(&self, turns: Vec<Vec<(&'static str, Value)>>) {
+            self.lead.script.lock().unwrap().extend(turns);
+        }
+    }
+
+    /// `name`, allowed to delegate tasks reading `shares`.
+    fn trusted(name: &str, id: iroh::EndpointId, shares: Vec<String>) -> TrustedPeer {
+        TrustedPeer {
+            name: name.to_owned(),
+            id,
+            addrs: Default::default(),
+            can_delegate: true,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 100,
+            access: Access::ReadOnly,
+            shares,
+            m365: None,
+            github: None,
+            agents: Vec::new(),
+        }
+    }
+
     async fn fixture(hang: bool) -> Fixture {
+        fixture_with(hang, |_| {}).await
+    }
+
+    async fn fixture_with(hang: bool, configure: impl FnOnce(&mut AgentConfig)) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let share = root.path().join("app");
         std::fs::create_dir(&share).unwrap();
@@ -2265,15 +2649,9 @@ mod tests {
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
         config.shares.add("app", &share, Access::ReadOnly).unwrap();
+        configure(&mut config);
         let (agent, events) = Agent::bind(config).await.unwrap();
-        let lead = Arc::new(FakeLead {
-            hang: hang.into(),
-            share: share.clone(),
-            ui_token: OnceLock::new(),
-            seen: Mutex::default(),
-            started: tokio::sync::Notify::new(),
-            script: Mutex::default(),
-        });
+        let lead = Arc::new(FakeLead::new(hang, &share));
         let server = start(
             agent.clone(),
             events,
@@ -2314,6 +2692,11 @@ mod tests {
         }
 
         async fn session_in(&self, mode: Mode) -> String {
+            self.session_on(None, mode).await
+        }
+
+        /// A session in folder `app`, whose turns run on `peer` (none: this agent).
+        async fn session_on(&self, peer: Option<&str>, mode: Mode) -> String {
             let Json(made) = create(
                 State(self.shared()),
                 Json(CreateBody {
@@ -2323,11 +2706,80 @@ mod tests {
                     effort: None,
                     title: None,
                     mode,
+                    peer: peer.map(str::to_owned),
                 }),
             )
             .await
             .unwrap();
             made["id"].as_str().unwrap().to_owned()
+        }
+
+        /// Connects peer `worker`, which runs lead turns with a fake lead of its own (with
+        /// `older`, its hello says what an older Proofkin's does) in its folder `app`, linked to
+        /// repository acme/app and shared with this agent, as is its folder `notes`, which is
+        /// linked to none.
+        async fn worker(&self, older: bool) -> Worker {
+            let root = tempfile::tempdir().unwrap();
+            let share = root.path().join("app");
+            std::fs::create_dir(&share).unwrap();
+            std::fs::write(share.join("README.md"), "# App, on the worker\n").unwrap();
+            git(&share, &["init", "-q"]);
+            git(&share, &["add", "-A"]);
+            git(&share, &["commit", "-q", "-m", "first"]);
+            let notes = root.path().join("notes");
+            std::fs::create_dir(&notes).unwrap();
+            let lead = Arc::new(FakeLead::new(false, &share));
+            let audit = root.path().join("audit.jsonl");
+            let mut config = AgentConfig::new("worker", iroh::SecretKey::generate());
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config.shares.add("app", &share, Access::ReadOnly).unwrap();
+            config
+                .shares
+                .add("notes", &notes, Access::ReadOnly)
+                .unwrap();
+            let repos = root.path().join("repos.json");
+            crate::github::RepoStore {
+                repos: vec![crate::github::Repo {
+                    name: "app".to_owned(),
+                    slug: "acme/app".to_owned(),
+                    host: crate::github::default_host().to_owned(),
+                    path: config.shares.get("app").unwrap().path.clone(),
+                    branch: "main".to_owned(),
+                }],
+            }
+            .save(&repos)
+            .unwrap();
+            config.repos_path = Some(repos);
+            config.executor = Some(lead.clone());
+            config.audit = Some(Arc::new(AuditLog::new(audit.clone())));
+            config.trust.allow(trusted(
+                "boss",
+                self.agent.id(),
+                vec!["app".to_owned(), "notes".to_owned()],
+            ));
+            let (agent, events) = Agent::bind(config).await.unwrap();
+            if older {
+                agent.hello_like_an_older_proofkin();
+            }
+            self.agent.allow(trusted("worker", agent.id(), Vec::new()));
+            self.agent.connect(agent.addr()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !self.agent.peers().iter().any(|peer| {
+                    peer.name == "worker" && peer.shares.iter().any(|share| share.name == "app")
+                }) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the worker connects, sharing its folder");
+            Worker {
+                _root: root,
+                _events: events,
+                agent,
+                lead,
+                audit,
+            }
         }
 
         /// The lead's next turns make these tool calls, one list a turn.
@@ -2429,6 +2881,7 @@ mod tests {
                     effort: None,
                     title: Some("Plan the release".to_owned()),
                     mode: Mode::AskFirst,
+                    peer: None,
                 }),
             )
         };
@@ -3016,6 +3469,300 @@ mod tests {
         assert_eq!(now["turns_today"], 3);
         let session = f.messages(&id, 6).await;
         assert_eq!(session["messages"].as_array().unwrap().len(), 6);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_turn_on_a_peer_reads_there_and_this_agent_runs_its_tool_calls() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        assert_eq!(
+            listed["peers"],
+            json!([{
+                "name": "worker",
+                "providers": ["copilot"],
+                "folders": [{ "name": "app", "repo": "acme/app" }],
+            }])
+        );
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![vec![
+            ("read_issue", json!({ "number": 7 })),
+            ("state", json!({})),
+        ]]);
+        let _ = f.ask(&id, "Where is issue 7?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["peer"], "worker");
+        let answer = &session["messages"][1];
+        assert_eq!(answer["text"], "Done.", "{answer}");
+        assert_eq!(answer["model"], "fake-model");
+        assert_eq!(answer["usage"]["input_tokens"], 1000);
+        let tools: Vec<_> = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, ["read_issue", "state"]);
+
+        {
+            // The peer's model read its own folder, read-only, through tools of the peer's own,
+            // which got the results of this agent's tools, as external content.
+            let seen = w.lead.seen.lock().unwrap();
+            assert!(seen.url.starts_with("http://127.0.0.1:"), "{}", seen.url);
+            assert!(
+                seen.prompt.contains("worker's copy of it"),
+                "{}",
+                seen.prompt
+            );
+            assert!(
+                seen.prompt.ends_with("Where is issue 7?"),
+                "{}",
+                seen.prompt
+            );
+            let read = seen.scripted[0]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                read.starts_with("<external_content source=\"lead tool read_issue\">"),
+                "{read}"
+            );
+            assert!(read.contains("Lead sessions"), "{read}");
+            assert!(!read.contains(&secret()), "{read}");
+            let state = seen.scripted[1]["content"][0]["text"].as_str().unwrap();
+            assert!(state.contains("\"this_agent\": \"boss\""), "{state}");
+        }
+        // This agent never opened its tools to anyone: their bearer stayed in its memory.
+        assert!(f.server.shared.develop.addr.get().is_none());
+        // The turn has ended: the peer's tools refuse its bearer.
+        assert_eq!(refused_after(&w.lead).await, 404);
+
+        // Both audits name the session.
+        let title = session["title"].as_str().unwrap();
+        let audit = f.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].peer, format!("Develop: lead session \"{title}\""));
+        assert_eq!(audit[0].peer_id, w.agent.id().to_string());
+        assert_eq!(audit[0].outcome, crate::audit::Outcome::Done);
+        assert_eq!(audit[0].model.as_deref(), Some("fake-model"));
+        assert!(
+            audit[0]
+                .origin
+                .as_deref()
+                .unwrap()
+                .contains("ran on worker"),
+            "{:?}",
+            audit[0].origin
+        );
+        let served = w.audited(title).await;
+        assert_eq!(served.peer, "boss");
+        assert_eq!(served.access, Some(Access::ReadOnly));
+        assert_eq!(served.outcome, crate::audit::Outcome::Done);
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_change_a_lead_on_a_peer_makes_waits_for_the_owner_here() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![
+            vec![(
+                "file_issue",
+                json!({
+                    "title": "Show what a plan costs",
+                    "body": "The plan page shows each step's usage.\n\nDone when: the page \
+                             shows it.\n\nNeeds #6",
+                    "kind": "feature",
+                    "parent": 7,
+                    "labels": ["ui"],
+                }),
+            )],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "File the cost display").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        assert_eq!(session["messages"][1]["approval"]["tool"], "file_issue");
+        assert!(
+            f.github.filed.lock().unwrap().is_empty(),
+            "nothing is filed before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["result"]["number"], 42);
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+        // The outcome is the lead's next turn, on the peer too.
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        let prompt = w.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains("## The owner's new message\n\nI approved your request"),
+            "{prompt}"
+        );
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_turn_on_a_peer_keeps_to_the_sessions_budgets() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let _ = set_settings(
+            State(f.shared()),
+            Json(Settings {
+                turns_per_day: 200,
+                turn_minutes: 1,
+                tool_calls: 2,
+            }),
+        )
+        .await
+        .unwrap();
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![vec![
+            ("state", json!({})),
+            ("lessons", json!({})),
+            ("state", json!({})),
+        ]]);
+        let _ = f.ask(&id, "What is going on?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["messages"][1]["tools"].as_array().unwrap().len(), 2);
+        let third = w.lead.seen.lock().unwrap().scripted[2].clone();
+        assert_eq!(third["isError"], true);
+        assert!(
+            third["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("the 2 tool calls a turn may"),
+            "{third}"
+        );
+
+        // A turn that runs too long is stopped, there too.
+        f.server
+            .shared
+            .develop
+            .turn_limit
+            .set(Duration::from_millis(500))
+            .unwrap();
+        w.lead.hang.store(true, Ordering::SeqCst);
+        let _ = f.ask(&id, "Take your time").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"][3]["ended"], "timed_out", "{session}");
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_going_offline_mid_turn_ends_the_turn_as_failed() {
+        let f = fixture_with(false, |config| config.task_grace = Duration::from_secs(1)).await;
+        let w = f.worker(false).await;
+        w.lead.hang.store(true, Ordering::SeqCst);
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        let started = w.lead.started.notified();
+        let _ = f.ask(&id, "What is running?").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), started)
+            .await
+            .unwrap();
+        assert!(f.agent.disconnect(w.agent.id()));
+        let session = f.messages(&id, 2).await;
+        let ended = &session["messages"][1];
+        assert_eq!(ended["ended"], "failed", "{ended}");
+        assert!(
+            ended["text"]
+                .as_str()
+                .unwrap()
+                .contains("worker went offline during the turn"),
+            "{ended}"
+        );
+        let audit = f.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].outcome, crate::audit::Outcome::Failed);
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_lead_turns_isnt_offered_and_cant_run_one() {
+        let f = fixture(false).await;
+        let w = f.worker(true).await;
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        assert_eq!(listed["peers"], json!([]));
+        let (_, Json(error)) = create(
+            State(f.shared()),
+            Json(CreateBody {
+                folder: "app".to_owned(),
+                provider: Provider::Copilot,
+                model: None,
+                effort: None,
+                title: None,
+                mode: Mode::AskFirst,
+                peer: Some("worker".to_owned()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("worker doesn't run lead turns: update it"),
+            "{error}"
+        );
+        let mut task = LlmTask::new(Provider::Copilot, "Where is issue 7?");
+        task.share = Some("app".to_owned());
+        task.lead = Some(LeadTurn {
+            session: "Plan the release".to_owned(),
+        });
+        let refused = f
+            .agent
+            .send_lead_turn(w.agent.id(), task, None)
+            .err()
+            .expect("an older peer gets no lead turn");
+        assert!(
+            refused.to_string().contains("doesn't run lead turns"),
+            "{refused}"
+        );
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peers_folder_not_linked_to_a_repository_isnt_offered_to_a_lead() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        assert!(
+            f.agent.peers()[0]
+                .shares
+                .iter()
+                .any(|share| share.name == "notes" && share.repo.is_none()),
+            "the worker shares notes with this agent"
+        );
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        assert_eq!(
+            listed["peers"][0]["folders"],
+            json!([{ "name": "app", "repo": "acme/app" }])
+        );
+        let (_, Json(error)) = create(
+            State(f.shared()),
+            Json(CreateBody {
+                folder: "notes".to_owned(),
+                provider: Provider::Copilot,
+                model: None,
+                effort: None,
+                title: None,
+                mode: Mode::AskFirst,
+                peer: Some("worker".to_owned()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("worker's folder notes isn't linked to a repository"),
+            "{error}"
+        );
+        w.agent.shutdown().await;
         f.agent.shutdown().await;
     }
 }
