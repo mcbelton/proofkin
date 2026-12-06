@@ -63,7 +63,8 @@ const shared = {
 };
 shared.toast = (text, kind) => shared.toasts.push({ text, kind });
 
-const cardFunctions = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitKind", "taskWait",
+const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode",
+  "taskActivityNode", "shownStatus", "waitKind", "taskWait",
   "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode",
   "pausedLine", "pauseButton", "setPause", "taskNode"];
 const card = vm.runInNewContext(
