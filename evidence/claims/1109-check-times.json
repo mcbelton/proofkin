@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CHECK-TIMES-1109",
+      "area": "plan",
+      "claim": "A plan step's progress line says how long its current phase has run and, for a check, how long it usually takes on the member running it (issue #1109). The boss times each step's progress from when it received the text: the same text again keeps that time, a new text starts it again, so older workers need no change. For a step whose text says `running check NAME` or `checking whether NAME fails without the change` (not while that waits for a check slot or the machine), the usual time is the member's median for that check in the step's folder, from the boss's run history (src/check_history.rs); the fails-without-the-change phase runs the whole check again and says so with the same check's usual time. Past twice the usual time, and at least 10 minutes over it, the line warns `longer than usual: 31 min, usually 14 min on w1` in the warning style; a check with no history shows only the elapsed time. The web UI's step card, the CLI's live progress and `proofkin runs show` (from the running run's checkpoint, which keeps each running step's peer and progress) say the same.",
+      "tests": [
+        "lib::check_history::a_progress_line_times_its_text_from_when_it_last_changed",
+        "lib::check_history::the_usual_time_is_the_members_history_for_the_running_check",
+        "lib::check_history::a_check_warns_it_runs_longer_than_usual_at_its_threshold_and_not_before",
+        "lib::check_history::without_history_only_the_elapsed_time_shows",
+        "lib::check_history::the_fails_without_the_change_phase_uses_the_same_checks_usual_time",
+        "lib::ui::a_running_runs_checkpoint_keeps_its_running_steps_for_runs_show",
+        "ui::step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long"
+      ]
+    }
+  ]
+}

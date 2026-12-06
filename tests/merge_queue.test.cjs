@@ -35,7 +35,7 @@ class Node {
   addEventListener() {}
 }
 
-const cardFunctions = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitKind", "taskWait",
+const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "taskActivityNode", "shownStatus", "waitKind", "taskWait",
   "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode",
   "taskNode"];
 const card = vm.runInNewContext(

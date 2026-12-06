@@ -918,6 +918,27 @@ pub struct Progress {
     /// redacted. Sent once, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// When the boss received this text (Unix milliseconds, its clock): what the step does
+    /// now has gone on since. Set by the boss (see [`crate::check_history::CheckHistory::time`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    /// How long the check the text says runs now usually takes its member. Set by the boss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual: Option<Box<UsualTime>>,
+}
+
+/// How long a check usually takes a member: the median of its last passing runs there (see
+/// [`crate::check_history::CheckHistory::check_typical`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsualTime {
+    pub check: String,
+    /// The member, by the boss's name for it.
+    pub peer: String,
+    pub millis: u64,
+    /// The check runs again on the starting commit, to see whether it fails without the
+    /// change: the whole check again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
