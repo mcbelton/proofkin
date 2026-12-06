@@ -80,6 +80,7 @@ const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const MENU_JS: &str = include_str!("../ui/menu.js");
 const AVATARS_JS: &str = include_str!("../ui/avatars.js");
+const LAYOUT_JS: &str = include_str!("../ui/layout.js");
 const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
@@ -2134,6 +2135,10 @@ async fn start_inner(
         .route(
             "/task-clear.js",
             get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
+        )
+        .route(
+            "/layout.js",
+            get(|| async { asset("text/javascript; charset=utf-8", LAYOUT_JS) }),
         )
         .route(
             "/plan-family.js",

@@ -743,7 +743,8 @@ and in `/peers`. An earlier release is marked **older than this boss**. For an o
 peer running v0.39.0 or later that allows requests from this boss, choose
 **Upgrade to vVERSION** or run `proofkin peers upgrade <name> --profile boss` to ask
 it once to install the boss's exact version. If the peer hasn't allowed the boss,
-the card and command say how to turn on permission. On a peer from before v0.39.0,
+the card and command say how to turn on permission (the button and the hint are under
+the card's **Details**). On a peer from before v0.39.0,
 run `proofkin --upgrade` on the peer, then restart its agent instead.
 
 In the peer's web UI, find the boss in **Allowlist**, choose **Change…**, turn on
@@ -4605,6 +4606,22 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   squeezing the composer, while the conversation and its composer stay in view. On phones
   the feed scrolls in itself and the composer is shorter, so both fit the first screen.
   Anything that deletes or withdraws something asks first, in the page, saying what stays.
+- **Your layout**: the peers pane (left) and the tasks pane (right) each have a head with
+  their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
+  Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
+  room; the same button expands it. **Maximize** makes a pane fill the page (the conversation
+  has one too, above the feed); press it again to show every pane. Drag the border between
+  two panes to resize them, or focus it (Tab) and use the arrow keys (Shift for bigger
+  steps, Home and End for the smallest and largest). Each card in a pane collapses to its
+  heading with the chevron beside it. Under the feed, **Message box** hides the message box
+  so the feed grows, and the border above it resizes the split between the feed and the
+  message box the same way. The layout is kept in this browser; **Reset layout** in the
+  header returns every pane, card and the message box to the default. On phones the panes
+  are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
+- **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
+  it is, its Proofkin version and whether it's older than this boss. **Details** opens the
+  rest: its endpoint id, providers, machine, upgrade hints and its buttons (**Availability**,
+  **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 
 The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (principles,
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of
@@ -6554,7 +6571,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds

@@ -375,8 +375,19 @@ async function fire(node, type, attrs) {
 /// it holds, as the browser parses it.
 function mount(index, tag, attr) {
   const start = index.indexOf(`<${tag} ${attr}`);
+  // Its own closing tag: the one that ends as many of its tag as began, nested ones too.
+  const tags = new RegExp(`<(/?)${tag}(?=[\\s>])`, "g");
+  tags.lastIndex = start;
+  let depth = 0;
+  let end = -1;
+  for (let m; start >= 0 && (m = tags.exec(index));) {
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) {
+      end = m.index;
+      break;
+    }
+  }
   const close = `</${tag}>`;
-  const end = index.indexOf(close, start);
   assert.ok(start >= 0 && end > start, `missing ${tag} ${attr} in index.html`);
   const parents = [body];
   for (const part of index.slice(start, end + close.length).match(/<[^>]+>|[^<]+/g)) {

@@ -24,13 +24,25 @@ its definition of done.
 
 ## Layout
 
-- Three columns on wide screens (sidebar, conversation, panels). From 1180 px down,
+- Three columns on wide screens (peers pane, conversation, tasks pane), with a border
+  between them. From 1180 px down,
   the panels move below and **the page scrolls**, while the conversation keeps the
   window's height beside the sidebar and stays in view (sticky), so its composer is
   always on screen; no region gets a fixed share of the viewport that can squeeze
-  another. On phones (760 px and less) one column: conversation, panels, then sidebar.
+  another. On phones (760 px and less) one pane at a time, picked with tabs
+  (Conversation, Tasks, Peers; a `tablist` whose arrow keys, Home and End move).
   The feed scrolls in itself and the composer stays short (the conversation picker on
   one line with its label, no keyboard hint), so both fit the first screen.
+- The layout is the owner's (ui/layout.js): the side panes collapse to a rail with their
+  title and counts, any pane can be maximized, the borders between panes and between the
+  feed and the message box resize, cards and the message box collapse. Each such control is
+  a `<button>` with `aria-expanded`, `aria-controls` and a name (its own text,
+  `aria-label` or the heading it collapses); a border is a focusable `role="separator"`
+  with `aria-valuenow` that moves with the arrow keys as well as by dragging. Sizes have
+  limits that leave the conversation its room. The layout is kept per browser and
+  **Reset layout** returns to the default. Details that a list repeats for every row (a
+  peer card's machine, hints and buttons) go behind a disclosure button (**Details**) that
+  keeps its focus as the list redraws.
 - The composer never hides its text box or its main button: long helper content
   (the plan explainer) is collapsed by default, remembers whether its owner opened
   it, and the composer scrolls inside itself rather than overflowing. Open, the plan

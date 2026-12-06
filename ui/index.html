@@ -27,6 +27,7 @@
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
   <script src="/avatars.js?v={{version}}" defer></script>
+  <script src="/layout.js?v={{version}}" defer></script>
   <script src="/app.js?v={{version}}" defer></script>
   <script src="/tools.js?v={{version}}" defer></script>
   <script src="/plan-builder.js?v={{version}}" defer></script>
@@ -91,6 +92,7 @@
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
     </div>
+    <button type="button" class="btn small" id="layout-reset" title="Open every pane, card and the message box again at their default sizes">Reset layout</button>
     <div class="theme-switch" role="radiogroup" aria-label="Color theme">
       <button type="button" role="radio" data-theme-choice="system" aria-checked="true" title="Follow system theme">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg><span>System</span>
@@ -105,8 +107,25 @@
   </header>
 
   <div class="layout">
+    <div class="pane-tabs" id="pane-tabs" role="tablist" aria-label="Show">
+      <button type="button" role="tab" id="main-tab" data-pane="main" aria-controls="main" aria-selected="true">Conversation</button>
+      <button type="button" role="tab" id="tasks-pane-tab" data-pane="right" aria-controls="tasks-pane" aria-selected="false" tabindex="-1">Tasks</button>
+      <button type="button" role="tab" id="peers-pane-tab" data-pane="left" aria-controls="peers-pane" aria-selected="false" tabindex="-1">Peers</button>
+    </div>
     <div class="layout-top">
-    <aside class="sidebar" aria-label="Peers and identity">
+    <aside class="sidebar pane" id="peers-pane" aria-label="Peers and identity">
+      <div class="pane-head">
+        <span class="pane-title">Peers</span>
+        <span class="pane-counts" id="peers-pane-counts"></span>
+        <span class="pane-actions">
+          <button type="button" class="pane-btn" id="peers-pane-max" aria-expanded="false" aria-controls="peers-pane" aria-label="Maximize the peers pane">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
+          </button>
+          <button type="button" class="pane-btn pane-toggle" id="peers-pane-toggle" aria-expanded="true" aria-controls="peers-pane" aria-label="Peers pane">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg>
+          </button>
+        </span>
+      </div>
       <section class="card" aria-labelledby="peers-h">
         <div class="card-head">
           <h2 id="peers-h">Connected peers</h2>
@@ -273,10 +292,14 @@
         <dl class="facts" id="facts"></dl>
       </section>
     </aside>
+    <div class="pane-resizer" id="peers-pane-resizer" role="separator" aria-orientation="vertical" aria-controls="peers-pane" aria-label="Resize the peers pane" tabindex="0"></div>
 
     <main class="main" id="main">
       <h1 class="visually-hidden">Proofkin</h1>
       <div class="feed-bar" id="feed-bar">
+        <button type="button" class="pane-btn" id="main-max" aria-expanded="false" aria-controls="main" aria-label="Maximize the conversation">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
+        </button>
         <div class="feed-filter" id="feed-filter" role="radiogroup" aria-label="Show in the conversation">
           <button type="button" role="radio" data-feed-show="all" aria-checked="true">All</button>
           <button type="button" role="radio" data-feed-show="chat" aria-checked="false" tabindex="-1">Messages</button>
@@ -289,6 +312,12 @@
       <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Microsoft 365 conversation" tabindex="0" hidden></div>
       <div class="feed develop-feed" id="develop-feed" role="log" aria-live="polite" aria-label="Lead session" tabindex="0" hidden></div>
 
+      <div class="composer-bar">
+        <div class="composer-split" id="composer-split" role="separator" aria-orientation="horizontal" aria-controls="composer" aria-label="Resize the message box" tabindex="0"></div>
+        <button type="button" class="btn small composer-toggle" id="composer-toggle" aria-expanded="true" aria-controls="composer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg><span>Message box</span>
+        </button>
+      </div>
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-top">
           <div class="segmented" role="radiogroup" aria-label="Send as">
@@ -504,8 +533,21 @@
       </form>
     </main>
     </div>
+    <div class="pane-resizer" id="tasks-pane-resizer" role="separator" aria-orientation="vertical" aria-controls="tasks-pane" aria-label="Resize the tasks pane" tabindex="0"></div>
 
-    <section class="tasks-panel" aria-label="Tasks and audit log">
+    <section class="tasks-panel pane" id="tasks-pane" aria-label="Tasks and audit log">
+      <div class="pane-head">
+        <span class="pane-title">Tasks</span>
+        <span class="pane-counts" id="tasks-pane-counts"></span>
+        <span class="pane-actions">
+          <button type="button" class="pane-btn" id="tasks-pane-max" aria-expanded="false" aria-controls="tasks-pane" aria-label="Maximize the tasks pane">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
+          </button>
+          <button type="button" class="pane-btn pane-toggle" id="tasks-pane-toggle" aria-expanded="true" aria-controls="tasks-pane" aria-label="Tasks pane">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l6-6-6-6"></path></svg>
+          </button>
+        </span>
+      </div>
       <section id="approvals-panel" class="approvals-panel" aria-labelledby="approvals-h" hidden>
         <div class="card-head panel-head">
           <h2 id="approvals-h">Waiting for your approval</h2>
