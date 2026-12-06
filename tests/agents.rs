@@ -17,6 +17,7 @@ use proofkin::keys::{self, KeySuccessor, Revocation};
 use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
 use proofkin::mcp::McpServer;
+use proofkin::peer_usage::{Caps, UsageBook};
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Origin, Phase, Progress};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
@@ -1572,6 +1573,105 @@ async fn delegation_needs_permission_and_respects_the_hourly_limit() {
     assert!(entries[0].error.as_deref().unwrap().contains("not allowed"));
     let raw = std::fs::read_to_string(&audit_path).unwrap();
     assert!(!raw.contains("\"one\"") && !raw.contains("\"two\""));
+}
+
+/// A worker records what each peer's tasks used of its accounts, by requester and day: the
+/// tasks it ran, their model use as the provider reported it and the time they took. At a
+/// cap its owner set, the peer's new tasks are refused with the cap as the reason and the
+/// owner is told, once; other peers' tasks still run (#1212).
+#[tokio::test]
+async fn a_worker_records_usage_per_requester_and_a_cap_refuses_new_tasks_telling_its_owner() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut bob = Node::new("bob");
+    let mut carol = Node::new("carol");
+    mutual(&mut worker, &mut bob);
+    mutual(&mut worker, &mut carol);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer-usage.json");
+    let two_a_day = Caps {
+        tasks_per_day: Some(2),
+        ..Caps::default()
+    };
+    proofkin::peer_usage::set_caps(&path, &bob.id(), "bob", two_a_day).unwrap();
+    let book = Arc::new(UsageBook::new(path));
+    let (worker, mut we) = worker
+        .start_with(|config| config.peer_usage = Some(book.clone()))
+        .await;
+    let (bob, _be) = bob.start().await;
+    let (carol, _ce) = carol.start().await;
+    bob.connect(worker.addr()).await.unwrap();
+    carol.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 2).await;
+    wait_for_peers(&bob, 1).await;
+    wait_for_peers(&carol, 1).await;
+
+    let task = |prompt: &str| LlmTask::new(Provider::Copilot, prompt);
+    let first_day = proofkin::peer_usage::today();
+    bob.delegate(worker.id(), task("report-usage"))
+        .await
+        .unwrap();
+    let slow = bob.delegate(worker.id(), task("slow")).await.unwrap();
+    assert_eq!(slow, "slow done");
+    carol
+        .delegate(worker.id(), task("report-usage"))
+        .await
+        .unwrap();
+    let last_day = proofkin::peer_usage::today();
+
+    // Each task is recorded for its requester before its result goes back.
+    let ledger = book.read().unwrap();
+    let used = |peer: &Agent| {
+        let requester = ledger.requester(&peer.id()).expect("recorded");
+        (
+            requester.name.clone(),
+            requester.between(first_day, last_day),
+        )
+    };
+    let (name, bobs) = used(&bob);
+    assert_eq!(name, "bob");
+    assert_eq!(bobs.tasks, 2);
+    // Only its first task's provider reported what it used.
+    assert_eq!(bobs.usage, fake_usage());
+    assert!(bobs.duration_ms >= 1500, "{bobs:?}");
+    let (name, carols) = used(&carol);
+    assert_eq!(name, "carol");
+    assert_eq!((carols.tasks, carols.usage.clone()), (1, fake_usage()));
+
+    // At its cap of 2 tasks a day, bob's next task is refused, saying why, and the
+    // worker's owner is told.
+    let err = bob.delegate(worker.id(), task("three")).await.unwrap_err();
+    let reason = "worker refused the task: bob reached its cap of 2 tasks a day on worker's \
+                  accounts; its tasks are taken again tomorrow";
+    assert!(err.to_string().contains(reason), "{err}");
+    let told = next_matching(&mut we, |e| matches!(e, Event::UsageCapReached { .. })).await;
+    let text = "bob reached the cap of 2 tasks a day you set on its use of your accounts: its \
+                tasks are refused until tomorrow";
+    assert_eq!(
+        told,
+        Event::UsageCapReached {
+            name: "bob".into(),
+            text: text.into(),
+        }
+    );
+    // Refused again without telling the owner again (the event comes before the refusal).
+    let err = bob.delegate(worker.id(), task("four")).await.unwrap_err();
+    assert!(err.to_string().contains(reason), "{err}");
+    while let Ok(event) = we.try_recv() {
+        assert!(
+            !matches!(event, Event::UsageCapReached { .. }),
+            "told again: {event:?}"
+        );
+    }
+    // Another requester's tasks still run, and refused tasks count for nothing.
+    carol.delegate(worker.id(), task("hello")).await.unwrap();
+    let ledger = book.read().unwrap();
+    let today = proofkin::peer_usage::today();
+    let tasks = |peer: &Agent| {
+        ledger
+            .requester(&peer.id())
+            .map(|r| r.between(first_day, today).tasks)
+    };
+    assert_eq!((tasks(&bob), tasks(&carol)), (Some(2), Some(2)));
 }
 
 /// A peer warns its owner when a requester delegates well above its usual, before its
@@ -13000,6 +13100,100 @@ fn the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first() {
             "  {:<12} alice (saved before #any was built in: it hides the built-in one)\n",
             "any"
         )
+    );
+}
+
+/// `proofkin peers caps` sets the caps on what a peer's tasks may use of a profile's model
+/// accounts, shows them and removes them; `proofkin peers usage` shows what each peer's
+/// tasks used today, this month and in the last 7 days, and its caps (#1212).
+#[test]
+fn the_cli_sets_a_peers_caps_and_shows_what_its_tasks_used() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let bob = SecretKey::generate().public();
+    let mut trust = TrustStore::default();
+    trust.allow(TrustedPeer {
+        name: "bob".into(),
+        id: bob,
+        addrs: BTreeSet::new(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    trust.save(&profile.trust_path()).unwrap();
+    let cli = |args: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args.split_whitespace())
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (out.status.success(), said(&out.stdout), said(&out.stderr))
+    };
+
+    let set = "20 tasks a day, 5,000,000 tokens a month";
+    let applies = "A running agent applies them to its next task.\n";
+    let (ok, said, error) =
+        cli("peers caps bob --tasks-per-day 20 --tokens-per-month 5000000 --profile alice");
+    assert!(ok, "{error}");
+    assert_eq!(
+        said,
+        format!("profile 'alice': bob's caps: {set}\n{applies}")
+    );
+    let (ok, said, error) = cli("peers caps bob --profile alice");
+    assert!(ok, "{error}");
+    assert_eq!(said, format!("profile 'alice': bob's caps: {set}\n"));
+
+    // What bob's tasks used, as its agent records them.
+    let book = Arc::new(UsageBook::new(profile.peer_usage_path()));
+    let today = proofkin::peer_usage::today();
+    let admitted = book.admit(&bob, "bob", today).unwrap().unwrap();
+    admitted.finish(Some(&fake_usage()), 125_000).unwrap();
+    let (ok, said, error) = cli("peers usage --profile alice");
+    assert!(ok, "{error}");
+    let id: String = bob.to_string().chars().take(10).collect();
+    let used =
+        "1 task · 1,000 tokens in (600 cached), 50 tokens out, 1 premium request · 2 minutes";
+    let lines = [
+        "profile 'alice': what peers' tasks used of its model accounts".to_owned(),
+        format!("  bob  {id}"),
+        format!("    today         {used}"),
+        format!("    this month    {used}"),
+        format!("    last 7 days   {used}"),
+        format!("    caps          {set}"),
+    ];
+    assert_eq!(said, lines.join("\n") + "\n");
+
+    // --off removes its caps; what its tasks used stays.
+    let (ok, said, error) = cli("peers caps bob --off --profile alice");
+    assert!(ok, "{error}");
+    assert_eq!(
+        said,
+        format!("profile 'alice': bob's caps: none\n{applies}")
+    );
+    let (ok, said, error) = cli("peers usage --profile alice");
+    assert!(ok, "{error}");
+    assert!(
+        said.contains(&format!("    today         {used}\n")),
+        "{said}"
+    );
+    assert!(said.ends_with("    caps          none\n"), "{said}");
+
+    let (ok, said, error) = cli("peers caps dave --tasks-per-day 1 --profile alice");
+    assert!(!ok, "{said}");
+    assert!(
+        error.contains("no allowlisted peer dave in profile 'alice'"),
+        "{error}"
     );
 }
 

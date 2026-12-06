@@ -749,6 +749,7 @@ fn tools() -> Value {
                 "provider": { "type": "string", "enum": ["copilot", "claude", "codex"], "description": "The provider whose model writes it (default: the first the profile is signed in to)" },
                 "model": text("The model that writes it (default: the profile's default for the provider)"),
                 "effort": { "type": "string", "enum": ["minimal", "low", "medium", "high", "xhigh", "max"], "description": "Its reasoning effort (default: the profile's default for the provider)" },
+                "project": text("The project of several repositories it plans in (proofkin project create): its steps go to the folders linked to its repositories, and its pull requests merge in the project's order"),
             }),
             &[], true),
         tool("run_plan", "Run an evidence plan",

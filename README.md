@@ -148,6 +148,31 @@ GitHub, not Sigstore's public service, so they don't verify; use the installer f
 copies. You can check a download yourself with
 `gh attestation verify <archive> --repo mcbelton/proofkin`.
 
+**When Sigstore changes.** Proofkin keeps Sigstore's trusted root as data
+([`trusted_root.json`](src/upgrade/attestation/trusted_root.json), in Sigstore's own
+format): its certificate authorities, transparency logs and timestamp authorities, each
+with the period it is trusted for, and every time an attestation gives must fall inside
+those periods. Like `gh attestation verify`, it accepts both kinds of log entry: a Rekor
+v1 entry with the log's signed entry timestamp, and a Rekor v2 entry, whose inclusion proof
+must lead to a checkpoint the log signed, with its time from an RFC 3161 timestamp that a
+trusted timestamp authority signed. Upgrades check with the root built into the binary.
+The code that takes up a newer root
+([`tuf.rs`](src/upgrade/attestation/tuf.rs)) accepts one only through a TUF repository, as
+Sigstore publishes it: each root version must be signed by the keys of the one before and
+by its own, and the timestamp, snapshot and targets metadata that list the trusted root
+must be signed by the keys the newest root names. It isn't yet connected to Sigstore's
+repository. When an attestation names this repository's release workflow but its log,
+certificate authority, timestamp authority or bundle format is newer than the binary, as
+after Sigstore rotates a key, the upgrade is refused with how to recover: *v0.56.0's
+attestation names mcbelton/proofkin's release workflow, but this proofkin can't check it:
+its transparency log isn't one this proofkin knows, as after a change at Sigstore. Install
+v0.56.0 with the installer (...), and proofkin --upgrade works again after that; nothing
+was changed*. Run the [installer](#install-no-source-code-or-rust-needed) for that version
+on each machine that refuses it (`.\install.ps1 -Version v0.56.0`, or
+`PROOFKIN_VERSION=v0.56.0 sh install.sh`); a boss can't do that for its peers, and
+`--upgrade-unattested` doesn't help, since it installs only older releases. An attestation
+naming another repository or workflow is refused as before, whatever it chains to.
+
 **A mirror.** To have agents install only the releases your enterprise vetted, serve
 copies of them from your own GitHub repository or an HTTPS address. Set
 `PROOFKIN_RELEASE_SOURCE` to `owner/name` or `https://...` for everything on a machine,
@@ -173,7 +198,16 @@ Tests with a fake GitHub, a test certificate authority and a test transparency l
 these (claim UPG-4 in `evidence/claims.json`): `an_archive_with_a_valid_attestation_installs`,
 `a_missing_or_mismatched_attestation_is_refused`, `the_mirror_is_used_when_set` and
 `a_boss_cant_move_an_agent_past_its_pinned_version` in `tests/upgrade.rs`, and
-`an_agent_finds_releases_at_the_mirror_its_owner_names` in `src/upgrade.rs`.
+`an_agent_finds_releases_at_the_mirror_its_owner_names` in `src/upgrade.rs`. Claim UPG-5
+covers Sigstore changes: `a_rekor_v2_attestation_installs`,
+`a_rekor_v2_attestation_with_a_bad_inclusion_proof_or_timestamp_is_refused` and
+`an_attestation_from_an_unknown_log_or_authority_says_how_to_recover` in
+`tests/upgrade.rs`, `an_inclusion_proof_leads_to_its_trees_root_only_from_its_own_leaf` in
+`src/upgrade/attestation.rs`, and
+`a_newer_trusted_root_through_tuf_signed_by_the_current_roots_keys_is_used` and
+`an_unsigned_or_wrongly_signed_trusted_root_is_ignored` in
+`src/upgrade/attestation/tuf.rs`. Their Rekor v2 attestations, timestamps and TUF
+repository are built in the tests with test keys.
 
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:
@@ -670,6 +704,24 @@ refusal shows in the dialog, keeping what was typed. Peers on older releases rep
 neither task slots, a queue nor ranges: their dialog shows only the other limits, as
 before.
 
+**Caps on what peers' tasks use of your accounts.** Besides the hourly limit
+(`--tasks-per-hour`), you can cap what each peer's tasks use of your model accounts per day
+and per month, in tasks, tokens and premium requests (`proofkin peers caps`, or **Usage
+caps…** on the allowlist). Past a cap, the peer's new tasks are refused with the reason and
+the feed tells you; `proofkin peers usage` shows what each peer used. See [What peers'
+tasks use of your accounts](#peer-usage).
+
+<a id="github-rate-limits"></a>**GitHub's rate limits.** The boss checks its plans' pull
+requests (their checks, reviews and merges) with its owner's GitHub token, and so does a
+worker the pull requests of the steps it runs, with its own. GitHub answers each call with
+what is left of the token's rate limit, and the agent reads it from the answer's headers
+(`gh api --include`). While less than a fifth of the token's GraphQL or REST limit is left,
+it checks pull requests less often, so that what is left lasts until the limit resets; once
+nothing is left, it waits for the reset (an hour at most). The feed says so, once until the
+limit resets, for example **GitHub's rate limit for alice's token is low: 800 of 5,000 left
+on its GraphQL API until it resets in 25 minutes; this agent checks pull requests less
+often until then**, and again if it runs out.
+
 **Disk hygiene.** While free space on the volume of a worker's worktrees is under its disk
 floor, the worker removes the build caches (`<folder>/<peer>/.cache/N`) of its idle
 numbered worktrees, the least recently used first and never one a task works in, until it
@@ -919,9 +971,55 @@ Agents connect with [iroh](https://iroh.computer):
   names, or drop it.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
   you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20, or 5 for
-  [another person's peer](#another-persons-peers)) per hour.
+  [another person's peer](#another-persons-peers)) per hour, within the
+  [caps](#peer-usage) you set it per day and per month.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
   allowlisted peer at startup and every 30 seconds, so the mesh reforms after restarts.
+
+<a id="peer-usage"></a>**What peers' tasks use of your accounts.** A peer that may delegate
+runs its tasks on your model accounts. Your agent records, per peer and day (this machine's
+calendar), the tasks it ran for it, their model use as the provider reported it (tokens read
+and written, GitHub Copilot premium requests, cost) and the time they took, in
+`<profile>\peer-usage.json`, keeping about three months. `proofkin peers usage --profile P`
+shows each peer's use today, this month and in the last 7 days, with its caps:
+
+```text
+profile 'alice': what peers' tasks used of its model accounts
+  bob  6f1c2a9e0b
+    today         3 tasks · 41,200 tokens in (30,000 cached), 2,050 tokens out, 3 premium requests · 6 minutes
+    this month    52 tasks · 690,000 tokens in (512,000 cached), 31,400 tokens out, 52 premium requests · 1 hour 40 minutes
+    last 7 days   12 tasks · 160,000 tokens in (118,000 cached), 8,100 tokens out, 12 premium requests · 25 minutes
+    caps          20 tasks a day, 5,000,000 tokens a month
+```
+
+In the web UI, each peer under **Settings > Peers and allowlist > Allowlist** says what its
+tasks used today and this month, and its caps. Every 7 days the feed sums up who used how
+much of your accounts in the week before, for example **In the last 7 days, peers' tasks
+used your accounts: bob: 12 tasks · 160,000 tokens in (118,000 cached), 8,100 tokens out, 12
+premium requests · 25 minutes; carol: 1 task · 40 seconds**. A week in which no peer ran a
+task has no summary.
+
+**Caps.** You can cap what a peer's tasks use per day and per month (this machine's
+calendar), in tasks, in tokens (read and written) and in GitHub Copilot premium requests:
+
+```sh
+proofkin peers caps bob --tasks-per-day 20 --tokens-per-month 5000000 --profile alice
+proofkin peers caps bob --profile alice         # show bob's caps
+proofkin peers caps bob --off --profile alice   # remove them
+```
+
+The options are `--tasks-per-day`, `--tasks-per-month`, `--tokens-per-day`,
+`--tokens-per-month`, `--requests-per-day` and `--requests-per-month`. The caps you give
+replace the peer's caps, and a cap of 0 refuses all its tasks. In the web UI, **Usage caps…**
+on a peer in the allowlist sets the same caps, each empty field no cap. A running agent
+applies them to the peer's next task. Tasks still running count toward the task caps;
+tokens and premium requests count once a task finishes, so tasks already running when a
+peer reaches a cap on them may still go past it. At a cap, your agent refuses the peer's new
+tasks before they run, saying why, for example **alice refused the task: bob reached its cap
+of 20 tasks a day on alice's accounts; its tasks are taken again tomorrow**, and tells you in
+the feed, once per cap and day or month: **bob reached the cap of 20 tasks a day you set on
+its use of your accounts: its tasks are refused until tomorrow**. Refused tasks count for
+nothing, and other peers' tasks still run.
 
 A dropped connection doesn't fail tasks at once. If a connection is replaced (for example
 both peers dialed each other at once) or comes back after a drop, running tasks carry on
@@ -1126,6 +1224,8 @@ with `/ticket`.
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
+| `proofkin peers usage --profile P` | Show what each peer's tasks used of P's model accounts today, this month and in the last 7 days (tasks, tokens, premium requests, cost and time), with its caps ([usage and caps](#peer-usage)) |
+| `proofkin peers caps <name-or-id> [--tasks-per-day N] [--tasks-per-month N] [--tokens-per-day N] [--tokens-per-month N] [--requests-per-day N] [--requests-per-month N] [--off] --profile P` | Show a peer's caps, set them (they replace its caps; 0 refuses all its tasks) or remove them with `--off`. A running agent applies them to the peer's next task; past a cap, its new tasks are refused and you are told |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
 | `proofkin peers revoke <name-or-id> --profile P` | Drop a peer at once and tell it: its key is ignored from then on, its connections close, and its owner's feed says P dropped it |
 | `proofkin peers rotate-key [--grace 24h] --profile P` | Replace P's identity key: each allowlisted peer moves its trust, with its grants, to the new key, and the old key works there until the grace period ends ([Rotating and revoking keys](#rotating-and-revoking-keys)) |
@@ -1458,6 +1558,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
+| `proofkin project create <name> --repo OWNER/REPO --repo OWNER/REPO… [--order OWNER/REPO,…] [--tracker OWNER/REPO] --profile P` | Link an app's repositories in a [project](#projects-an-app-of-several-repositories), in the order their changes land; a plan with `project: <name>` is tracked in its tracker and its pull requests merge in that order. `proofkin project list` lists them, `proofkin project remove <name>` removes one |
 | `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it) |
 | `proofkin machines --profile P` | The connected peers' machines from the running agent: what each has now, its [last hour](#machine-telemetry) of CPU, memory and disk as charts, its work, what each check typically costs there, and peers on older releases with the release to upgrade to |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
@@ -2230,6 +2331,10 @@ requests that pass at the same time can conflict or break main.
   taking it out is dropped after 5 minutes.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
+- In a [project](#projects-an-app-of-several-repositories), a plan's ready pull request in a
+  repository whose changes land later stays out of its queue until the plan's pull requests
+  in the repositories that land before it have merged, and then joins at the end: each
+  repository's queue keeps the order its pull requests became ready in.
 
 ##### Holding merges
 
@@ -2406,20 +2511,23 @@ makes the next feature wait for that pull request to merge.
     you.
 - **From the command line:** `plan draft` prints the plan, or writes it to `--out`, then
   its problems. It exits 1 while errors remain. Choose a provider with `--using`, or
-  override its defaults with `--model <name>` and `--effort <level>`.
+  override its defaults with `--model <name>` and `--effort <level>`. With
+  `--project <name>`, it drafts for a [project](#projects-an-app-of-several-repositories)
+  of several repositories.
 
   ```powershell
   proofkin plan draft "Add CSV export to the reports page, with tests" --using copilot --model claude-sonnet-5.5 --effort low --profile boss > csv.plan
   proofkin plan draft --issue acme/reports#42 --using claude --profile boss --out issue-42.plan
   proofkin plan draft --from csv.plan --note "add a review by #qa before the sign-off" --profile boss --out csv.plan
+  proofkin plan draft "Let customers see their orders" --project shop --profile boss --out orders.plan
   ```
 
 - **For other agents:** the `draft_plan` MCP tool (`goal`, `issue`, `plan`, `note`, and
-  optional `provider`, `model`, `effort`) answers the plan and its problems
+  optional `provider`, `model`, `effort`, `project`) answers the plan and its problems
   ([Connect other agents](#connect-other-agents-mcp-and-a2a)).
   `run_plan` still runs a plan, so an agent can draft one, show it to its user, then run
   it.
-- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?}`
+- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, project?}`
   answers `{plan, problems, provider, model, effort, tries, untracked?}`. With no provider
   named, the first signed-in provider writes it. Omit model or effort to use the profile's
   default.
@@ -3516,6 +3624,78 @@ approval first if the folder asks for that. It shows under **Tasks**, followed u
 merged (API: `POST /api/runs/<id>/pull-request` with
 `{"step": "...", "title": "...", "reviewers": "me, carol"}`).
 
+### Projects: an app of several repositories
+
+An app is often several repositories: a web app, an API, workers, infrastructure. A
+**project** links them (#1158). It names its repositories, the order their changes usually
+land in (the API before the web app that calls it), and the repository its plans are
+tracked in. A profile keeps its projects in `projects.json`. They aren't the GitHub
+Projects boards a [tracker](#tracked-work) adds its issues to.
+
+```powershell
+proofkin project create shop --repo acme/web --repo acme/api --repo acme/infra --order acme/infra,acme/api --profile boss
+proofkin project list --profile boss
+proofkin project remove shop --profile boss
+```
+
+- `--repo` names a repository (`owner/repo`): at least two, at most 20. Repeat it, or
+  separate them with commas. Their changes land in the order given, unless `--order` names
+  those that land first: here acme/infra's, then acme/api's, then acme/web's.
+- `--tracker owner/repo` is where its plans' runs are tracked; by default, the first `--repo`.
+- `create` with a project's name again replaces it. A removed project's plans no longer
+  check out.
+- **In the web UI:** Settings › GitHub and the tracker › **Projects** lists each project's
+  repositories in the order they land, with the folders of connected peers linked to each
+  (`@bob:api`), or a warning that none is, so no step can work there yet. **New project**
+  (also a step of **Get started**) and **Change…** open a form: its name, its repositories
+  one per line in the order they land, and its tracker. Each project also has **Develop**,
+  which opens a new [lead session](#the-develop-tab) on it, and **Documents**, which shows
+  [its repositories' documents](#the-documents-view).
+- **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?}` creates
+  or replaces one, and `DELETE /api/projects/{name}` removes it. `GET /api/state` lists them
+  as `projects`, each with its `name`, `tracker` and `repos` (`{repo, folders}`, in the order
+  they land).
+
+**A plan in a project** says so with `project: shop`:
+
+```text
+project: shop
+infra @bob:infra Add the orders queue
+ship-infra after infra pr @bob:infra
+api @bob:api Add the orders endpoint
+ship-api after api pr @bob:api
+web after ship-api @bob:web Show the orders from the new endpoint
+ship-web after web pr @bob:web
+```
+
+- Its run is tracked in the project's tracker, unless `tracker:` or `track: owner/repo#N`
+  names another. Its `wait: #N` lines name issues there.
+- With [automatic merges](#what-the-boss-does-by-itself) on, its pull requests merge in the
+  project's order. A ready pull request in a repository that lands later waits, out of its
+  [merge queue](#the-merge-queue), until the plan's pull requests in the repositories that
+  land before it have merged. Its card says why, for example **waits for the pull request
+  of step ship-api in acme/api to merge first: acme/api lands before acme/web in project
+  shop**. Then it joins its repository's queue, which keeps the order its pull requests
+  became ready in. Above, ship-api merges after ship-infra, and ship-web after ship-api.
+- If a pull request it waits for ends without merging, the boss leaves its merge to you
+  and says why. **Try the merge again** on its card lets the boss merge it anyway.
+- A step waits for a pull request in another repository (`after`) only when its work needs
+  that change merged first. Above, the web app's work calls the API's new endpoint, so `web`
+  waits for `ship-api`. A plan whose `after` makes a pull request wait for one in a
+  repository that lands after its own keeps its own order instead.
+- The plan check warns about a step whose folder is linked to a repository outside the
+  project, a pull request step whose repository isn't known (its peer isn't connected), and
+  a plan that orders its pull requests against the project's order.
+- Its card in Tasks groups its pull requests by repository, in the order they merge: each
+  with its step, how it stands, its pull request and, while it waits, its turn.
+
+**Planning a project.** Start a [lead session](#the-develop-tab) with its **Project**, or
+[draft a plan](#drafting-a-plan-with-a-model) with `--project shop`. The model learns the
+project's repositories in the order they land, with the folders linked to each, and
+drafts a plan that starts with `project: shop`. Each step goes to a folder linked to the
+repository it changes, with a `pr` step in each repository, and a step waits for another
+repository's pull request only when its work needs it.
+
 ### Scheduled plans
 
 An agent can run a plan or a playbook **on its own at set times**: a nightly `learn`, a
@@ -3597,6 +3777,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | --- | --- |
 | `tracker: owner/repo` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link. |
 | `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
+| `project: name` | Puts the plan in a [project of several repositories](#projects-an-app-of-several-repositories): its run is tracked in the project's tracker unless `tracker:` or `track: owner/repo#N` names another, and its pull requests merge in the project's order. |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `delegate: off` | Keeps this plan's sign-offs and declined pull request comments for people, even if delegated sign-offs are on. |
 | `checks: local`, `ci` or `auto` | Says where steps whose work goes to a `pr` step run the checks their folder's pull request CI also runs: on the worker, [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster. Overrides the profile's `plan checks`. |
@@ -5346,6 +5527,10 @@ Escape clears) and a table of contents per document. The documents come from one
 - **A linked repository** at a branch or a pull request. In **Branch or pull request**, type a
   branch's name or `#12`; empty means the branch it tracks. They are read through GitHub with
   the profile's account. Each linked repository has a **Documents** button.
+- **A project's repositories** ([projects](#projects-an-app-of-several-repositories)): each
+  repository's documents under its `owner/repo/`, read through GitHub at the branch its link
+  tracks (else its default branch). Each project in Settings has a **Documents** button. A
+  repository it can't read is named in the view's source line; the others still show.
 
 It reads at most 400 documents and 2 MiB, and it doesn't follow symbolic links.
 
@@ -5698,7 +5883,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
-Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
+Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|usage|caps|remove`,
 `proofkin invite`, `proofkin join`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
@@ -5794,7 +5979,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   connected), or remove one; changes are saved to the profile's `peers.json` and take
   effect at once (removed peers are disconnected). Peers on the allowlist may connect and
   chat; one that may also run tasks on this agent's accounts says **Runs tasks here**, with
-  its access, hourly limit and folders.
+  its access, hourly limit and folders. One that may run tasks, or ran some, also says what
+  its tasks used of this agent's accounts today and this month, and its caps; **Usage
+  caps…** on one that may run tasks sets them (see [What peers' tasks use of your
+  accounts](#peer-usage)).
 
   The feed reports a refused connection from an unknown peer once when it first tries
   after each agent start, then at most once an hour with a count of the retries. Choose
@@ -6248,7 +6436,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in
   place of the empty conversation: share your ticket, add a teammate's, create a
-  digital worker, or start an app with **New repository**.
+  digital worker, start an app with **New repository**, or make an app of several
+  repositories a [project](#projects-an-app-of-several-repositories) (done once there is
+  one).
 - Times show their day when it isn't today ("Yesterday, 9:25 PM", "Nov 18, 9:25 PM").
 - A task's prompt and a team step's text show as Markdown (code spans, bold, italics,
   links to web addresses, lists, paragraphs; markup in the text stays text). A long prompt
@@ -6288,7 +6478,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
   Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
   room; the same button expands it. **Maximize** makes a pane fill the page (the conversation
-  has one too, above the feed); press it again to show every pane. Drag the border between
+  has one too, above the feed); press it again to show every pane. Maximized, the peers pane
+  uses the page's width: its machines stand side by side, each a column with its agents, and
+  their last hour's charts are as wide as their column. Drag the border between
   two panes to resize them, or focus it (Tab) and use the arrow keys (Shift for bigger
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
   heading with the chevron beside it. Under the feed, **Message box** hides the message box
@@ -6307,7 +6499,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
   run**, the menu that was next to **Tasks**), **Models and
-  providers**, **GitHub and the tracker** (with how pull requests merge), **Work IQ and
+  providers**, **GitHub and the tracker** (with how pull requests merge, and
+  [projects](#projects-an-app-of-several-repositories)), **Work IQ and
   notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
   the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents)
   and **Data and retention**. Each section links to its own address, such as
@@ -6869,6 +7062,12 @@ The pane above the text box has:
   this agent shares or, on a peer, that the peer shares with this agent, the tracker's
   repository by default. An open session shows these in a line instead, starting with where
   it runs ("On worker · Claude · …").
+- **Project**, once the profile has a
+  [project of several repositories](#projects-an-app-of-several-repositories): the lead
+  learns its repositories in the order their changes land, with the folders linked to each,
+  and drafts and runs plans for it (`project:`), each step in the repository it changes and
+  their pull requests in that order. Choosing one picks a **Folder** linked to one of its
+  repositories; a project's **Develop** button in Settings opens a new session on it.
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
   running, resuming and keeping plans, cancelling tasks and automatic resumes, and
   reviewing pull requests. For an open session it is saved at once and applies from the
@@ -6928,7 +7127,7 @@ the rest of it, with the same request checks as its other POST routes.
 | Route | What it does |
 | --- | --- |
 | `GET /api/develop/sessions` | Lists the sessions, the latest changed first, with the limits and the peers a lead may run on (`peers`: each with its `name`, its `providers` and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
-| `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?}`, `mode` being `ask_first` (the default) or `on_its_own`, and `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent. |
+| `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?, "project"?}`, `mode` being `ask_first` (the default) or `on_its_own`, `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent, and `project` a [project](#projects-an-app-of-several-repositories) it plans in. |
 | `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it. |
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
@@ -8549,6 +8748,7 @@ table covers install, sign-in and connection errors.
 | `vX.Y.Z has no SHA256SUMS` | This older release can't be checked by `--upgrade`. If you need that version, use the [installer](#install-no-source-code-or-rust-needed). |
 | `vX.Y.Z has no attestation of who built it (ATTESTATIONS.jsonl)` | The release (or a mirror's copy of it) doesn't carry its release workflow's attestation, so upgrades refuse it. If it's an older release published before releases were attested, `proofkin --upgrade-unattested X.Y.Z` installs it after checking its `SHA256SUMS`; agents don't. A mirror must copy `ATTESTATIONS.jsonl` with the archives. See [who built a release](#install-no-source-code-or-rust-needed). |
 | `vX.Y.Z's attestation doesn't show that owner/name's release workflow built it` | The attestation names another repository, workflow or tag, or doesn't verify with Sigstore's keys, so nothing was installed. A mirror's archives must be the original release's, with its attestations; anything else is not that repository's build. |
+| `vX.Y.Z's attestation names owner/name's release workflow, but this proofkin can't check it` | The attestation is from a transparency log, certificate authority or timestamp authority, or in a bundle format, newer than this binary knows, as after Sigstore rotates a key or changes how it logs. Nothing was installed. Install vX.Y.Z on that machine with the installer (`.\install.ps1 -Version vX.Y.Z`, or `PROOFKIN_VERSION=vX.Y.Z sh install.sh`); `proofkin --upgrade` works again after that. See [when Sigstore changes](#install-no-source-code-or-rust-needed). |
 | `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
 | `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](#install-no-source-code-or-rust-needed). |
 | `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
@@ -8576,6 +8776,8 @@ table covers install, sign-in and connection errors.
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
+| `reached its cap of N tasks a day on <worker>'s accounts` | The worker's owner capped what your tasks may use of its accounts (tasks, tokens or premium requests, per day or month). Wait until the day or month the message names, or ask the owner to raise the cap (`proofkin peers caps <you> ...`). |
+| `GitHub's rate limit for <user>'s token is low` (or `ran out`) | The agent checks pull requests less often until the limit resets, then as before; nothing needs doing. If it happens often, fewer plans with pull requests at once, or another account for some of them, lower the calls ([GitHub's rate limits](#github-rate-limits)). |
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |
 | `the agent's runtime recovered: the stall lasted 1 min 36 s of awake time` | The agent runs its tasks again after the stall above; nothing needs restarting. A stall is still a bug: report it with both lines, and if it happens again, [get a stack](#getting-a-stack-from-a-hung-agent) while it lasts. |
 | `the owner's agent closed this digital worker's input 30 s ago, and it hasn't stopped since: ending it` | In a digital worker's `agent.log`: its owner's agent stopped or ended, and the worker was stuck while it stopped, so it ended itself rather than run on without its owner ([Run by its owner](#digital-workers)). Its owner's agent starts it again when it next starts, if it starts with it. If this keeps happening, report it with the lines before it. |

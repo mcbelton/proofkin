@@ -1,7 +1,8 @@
 // The Documents view (#1040): a folder's Markdown documents (spec/, design/, review/, docs/
 // and the README) with their Mermaid diagrams. They come from a run's result, a folder this
-// agent shares (read only) or a linked repository at a branch or a pull request, read through
-// GitHub with the profile's account. POST /api/documents puts them in a sandbox like the
+// agent shares (read only), a linked repository at a branch or a pull request, or each
+// repository of a project (#1158), read through GitHub with the profile's account.
+// POST /api/documents puts them in a sandbox like the
 // previews' (an opaque origin with no network) and answers its address and the documents'
 // paths: their text never reaches this page, only the sandboxed frame, which draws them with
 // docs-reader.js.
@@ -44,6 +45,8 @@ const docsView = (() => {
         .map((r) => [r.id, r.title ? `${r.title} (${r.id})` : r.id]),
       share: (state.me?.shares ?? []).map((s) => [s.name, s.name]),
       repo: (github?.repos ?? []).map((r) => [r.name, `${r.name} · ${r.slug}`]),
+      // A project's repositories (#1158), in the order their changes land.
+      project: (state.projects ?? []).map((p) => [p.name, `${p.name} · ${p.repos.map((r) => r.repo).join(", ")}`]),
     };
   }
 
@@ -53,6 +56,7 @@ const docsView = (() => {
     $("#docs-share-field").hidden = kind !== "share";
     $("#docs-repo-field").hidden = kind !== "repo";
     $("#docs-at-field").hidden = kind !== "repo";
+    $("#docs-project-field").hidden = kind !== "project";
     $("#docs-error").textContent = "";
   }
 
@@ -61,7 +65,8 @@ const docsView = (() => {
     options($("#docs-run"), lists.run, preset.run);
     options($("#docs-share"), lists.share, preset.share);
     options($("#docs-repo"), lists.repo, preset.repo);
-    const kind = preset.run ? "run" : preset.share ? "share" : preset.repo ? "repo"
+    options($("#docs-project"), lists.project, preset.project);
+    const kind = preset.run ? "run" : preset.share ? "share" : preset.repo ? "repo" : preset.project ? "project"
       : lists.share.length ? "share" : lists.repo.length ? "repo" : "run";
     $("#docs-source").value = kind;
     $("#docs-at").value = preset.pull ? `#${preset.pull}` : preset.branch ?? "";
@@ -173,14 +178,15 @@ const docsView = (() => {
     $("#docs-review-error").textContent = "";
   }
 
-  /// Opens the view; with a run, a share or a repo in `preset`, shows its documents at once.
+  /// Opens the view; with a run, a share, a repo or a project in `preset`, shows its documents
+  /// at once.
   function open(preset = {}, from = null) {
     opener = from ?? document.activeElement;
     clearFrame();
     fill(preset);
     $("#docs-form").hidden = false;
     if (!dialog().open) dialog().showModal();
-    if (preset.run || preset.share) show();
+    if (preset.run || preset.share || preset.project) show();
     else if (preset.repo) $("#docs-at").focus();
     else $("#docs-source").focus();
   }

@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-REPOSITORIES-1158",
+      "area": "plans",
+      "claim": "A project names several linked repositories (at least two, at most 20, owner/repo each, none twice), the order their changes land in (--order names those that land first; the others follow as --repo gives them) and one tracker repository (by default the first given): proofkin project create NAME --repo OWNER/REPO ..., and the same in Settings (POST /api/projects creates or replaces one, DELETE /api/projects/NAME removes it). The profile keeps them in projects.json under its lock, and the page's state lists each with its repositories in landing order and the connected peers' folders linked to each. What isn't a project is refused in words. The model planning in one learns its repositories in that order with the folders linked to each, and a plan with project: NAME is tracked in its tracker (issue #1158).",
+      "tests": [
+        "lib::project::a_project_of_three_repositories_keeps_its_landing_order_and_tracker",
+        "ui::settings_makes_and_removes_a_project_of_three_repositories"
+      ]
+    },
+    {
+      "id": "PROJECT-PLAN-DRAFT-1158",
+      "area": "plans",
+      "claim": "A plan drafted for a project of three repositories (proofkin plan draft --project, the draft API's project, or a Develop session started on the project) tells the model the project's repositories in landing order with the folders linked to each, starts with project: NAME (added if the model left it out), puts a step and a pull request step in each repository's folder, and orders the pull requests that depend on each other: the API's merges after the infrastructure's, and the web app's work that calls the API's new endpoint waits for the API's pull request to merge. The plan check finds no error and no project warning in it (issue #1158).",
+      "tests": [
+        "lib::plan_draft::a_project_draft_puts_steps_in_each_repository_and_orders_their_pull_requests"
+      ]
+    },
+    {
+      "id": "PROJECT-MERGE-ORDER-1158",
+      "area": "plans",
+      "claim": "A project plan's pull requests merge in the project's order, and the merge queue keeps each repository's order: a ready pull request in a repository that lands later stays out of its merge queue, saying which pull request it waits for and why, until the plan's pull requests in the repositories that land before it have merged; each repository's queue keeps the order its pull requests became ready in. If one it waits for ends without merging, its merge is left to its owner. A plan whose after makes a pull request wait for one in a repository that lands later keeps its own order, and its check warns, as it does for a step whose folder is linked to a repository outside the project and a pull request step whose repository isn't known (issue #1158).",
+      "tests": [
+        "lib::project::the_merge_queue_keeps_each_repositorys_order"
+      ]
+    },
+    {
+      "id": "PROJECT-VIEWS-1158",
+      "area": "web UI",
+      "claim": "The Documents view works per project: it shows each of the project's repositories' documents under its owner/repo/, each repository in reading order, and refuses an unknown project in words. A project plan's card groups its pull requests by repository, in the order the project's changes land, each with its step, how it stands, its pull request and, while it waits, its turn (issue #1158).",
+      "tests": [
+        "lib::docs::a_projects_documents_keep_each_repositorys_reading_order_under_its_name",
+        "ui::the_documents_view_lists_a_design_packages_documents_and_serves_them_in_the_sandbox",
+        "ui::a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order"
+      ]
+    }
+  ]
+}

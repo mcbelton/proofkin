@@ -1,6 +1,7 @@
 // A plan card (#1171): `node tests/plan_card.test.cjs overlaps` checks that several overlaps
 // show as one warning line whose Details list each with Run after it; `issue` checks that the
-// card names the plan's own issue and its plan record apart.
+// card names the plan's own issue and its plan record apart; `project` (#1158) checks that a
+// project plan's card groups its pull requests by repository in the order they merge.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -33,11 +34,15 @@ class Node {
 const context = {
   Node,
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
+  state: { projects: [] },
+  taskStatusText: (s) => ({ running: "Running", waiting: "Waiting", done: "Done" })[s.status],
+  showStep: (id) => context.shown.push(id),
+  shown: [],
 };
 const card = vm.runInNewContext(
   ["const waitRequests = new Map();", "const openOverlaps = new Set();",
-    ...["el", "externalLink", "planIssueLinks", "planWaitParts", "overlapWho", "planOverlaps", "waitButton"].map(declaration),
-    "({ parts: planWaitParts, issues: planIssueLinks, openOverlaps })"].join(eol), context);
+    ...["el", "externalLink", "planIssueLinks", "planWaitParts", "overlapWho", "planOverlaps", "waitButton", "planPullGroups"].map(declaration),
+    "({ parts: planWaitParts, issues: planIssueLinks, pulls: planPullGroups, openOverlaps })"].join(eol), context);
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
 const all = (node, test) => [...(test(node) ? [node] : []), ...node.children.flatMap((c) => all(c, test))];
@@ -116,6 +121,50 @@ const cases = {
     // Untracked: none.
     assert.equal(card.issues([{ step: "a" }]).length, 0);
     return "a plan card names its own issue and its plan record apart";
+  },
+
+  project() {
+    // Project shop: its changes land in acme/infra, then acme/api, then acme/web.
+    context.state.projects = [{
+      name: "shop", tracker: "acme/api",
+      repos: ["acme/infra", "acme/api", "acme/web"].map((repo) => ({ repo, folders: [] })),
+    }];
+    const shape = (repo) => ({ project: "shop", repo });
+    const pull = (number, repo) => ({ number, url: `https://github.com/${repo}/pull/${number}` });
+    // As the plan lists them: the web app's first, then the API's and the infrastructure's.
+    const steps = [
+      { id: 11, step: "web", status: "done", shape: shape("acme/web") },
+      { id: 12, step: "web-pr", status: "waiting", pull_request: true, shape: shape("acme/web") },
+      { id: 13, step: "api", status: "done", shape: shape("acme/api") },
+      { id: 14, step: "api-pr", status: "running", pull_request: true, shape: shape("acme/api"),
+        pull: pull(41, "acme/api"), progress: { merge_queue: "1st in the merge queue for acme/api" } },
+      { id: 15, step: "infra-pr", status: "done", pull_request: true, shape: shape("acme/infra"),
+        pull: pull(7, "acme/infra") },
+    ];
+    const box = card.pulls(steps);
+    assert.equal(box.children[0].textContent, "Project shop: its pull requests by repository, in the order they merge");
+    // Each repository's pull requests under it, in the order the project's changes land.
+    const repos = box.children[1].children;
+    assert.deepEqual(repos.map((li) => li.children[0].textContent), ["acme/infra", "acme/api", "acme/web"]);
+    assert.deepEqual(repos.map((li) => li.children[1].children.map((row) => row.textContent)), [
+      ["Step infra-pr · Done · #7"],
+      ["Step api-pr · Running · #41 · 1st in the merge queue for acme/api"],
+      ["Step web-pr · Waiting"],
+    ]);
+    const link = find(repos[1], (n) => n.attrs.target === "_blank");
+    assert.equal(link.attrs.href, "https://github.com/acme/api/pull/41");
+    // A step's name shows it on the card.
+    const step = find(repos[2], (n) => n.tag === "a");
+    step.on.click({ preventDefault() {} });
+    assert.deepEqual(context.shown, [12]);
+
+    // A repository the project doesn't list (it changed since) comes last; a plan outside a
+    // project, or with no pull request step, has no such part.
+    const moved = [{ ...steps[1], shape: shape("acme/old") }, steps[3]];
+    assert.deepEqual(card.pulls(moved).children[1].children.map((li) => li.children[0].textContent), ["acme/api", "acme/old"]);
+    assert.equal(card.pulls(steps.map(({ shape: _, ...s }) => s)), null);
+    assert.equal(card.pulls([steps[0], steps[2]]), null);
+    return "a project plan's card groups its pull requests by repository in the order they merge";
   },
 };
 
