@@ -38,6 +38,20 @@ use tokio::time::{sleep, timeout};
 
 const BRANCH: &str = "p2p/boss/1";
 const CHECK: &str = "both-intents";
+
+/// The next progress of `updates` that says `wanted`.
+async fn next_update(updates: &mut UnboundedReceiver<(String, String)>, wanted: &str) -> String {
+    timeout(wait(), async {
+        loop {
+            let (_, text) = updates.recv().await.expect("the step ended");
+            if text.contains(wanted) {
+                break text;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no progress said {wanted:?}"))
+}
 const WORKER_FAILURE: &str =
     r#"node -e "console.error('error: worker setup'); process.exitCode = 1""#;
 const DEFERRED_CHECK: &str = concat!(
@@ -78,6 +92,7 @@ enum Case {
     BossFailedChecks,
     BossOpenThread,
     BossOwner,
+    BossPaused,
     WrongReportedRepo,
     WrongSavedRepo,
     LegacyReceipt,
@@ -89,6 +104,7 @@ enum Case {
     OutsideFails,
     /// Both sides only added claims to `evidence/claims.json`, with a clashing id.
     Claims,
+    Paused,
 }
 
 impl Case {
@@ -109,6 +125,7 @@ impl Case {
             || matches!(
                 self,
                 Self::BossMerge
+                    | Self::BossPaused
                     | Self::BossNoChecks
                     | Self::BossConflicts
                     | Self::BossFailedChecks
@@ -872,6 +889,16 @@ fn the_boss_merges_a_green_pull_request_when_no_peer_can_take_over() {
     );
 }
 
+/// A paused pull request step makes no review, conflict or CI round, and its boss doesn't
+/// merge it, until it is resumed (#1035).
+#[test]
+fn a_paused_pull_request_step_makes_no_round_and_does_not_merge_until_resumed() {
+    with_fake_gh(
+        "a_paused_pull_request_step_makes_no_round_and_does_not_merge_until_resumed",
+        &[Case::Paused, Case::BossPaused],
+    );
+}
+
 #[test]
 fn the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over() {
     with_fake_gh(
@@ -1415,7 +1442,7 @@ impl StoppedPull<'_> {
                 reply_with_checks(self.gh, &base, &head, "FAILURE");
                 Some("failed GitHub checks need to be fixed")
             }
-            Case::BossMerge => {
+            Case::BossMerge | Case::BossPaused => {
                 reply_with_checks(self.gh, &base, &head, "PENDING");
                 None
             }
@@ -1471,6 +1498,7 @@ impl StoppedPull<'_> {
         } else {
             resume::start(self.boss, self.profile, RUN, &ask).unwrap()
         };
+        let pauses = ready.pauses.clone();
 
         let cancellation = RunCancellation::default();
         let (boss, cancel) = (self.boss.clone(), cancellation.clone());
@@ -1518,6 +1546,25 @@ impl StoppedPull<'_> {
                 self.green(&base, &head).to_string(),
             )
             .unwrap();
+        }
+        if self.case == Case::BossPaused {
+            next_update(&mut updates, "waiting for GitHub checks to finish").await;
+            // Pausing wakes the watch, which then finds the pull request ready to merge.
+            fs::write(
+                self.gh.join("answer.json"),
+                self.green(&base, &head).to_string(),
+            )
+            .unwrap();
+            assert!(pauses.pause_plan("you"));
+            let message = next_update(&mut updates, "paused by the plan's owner").await;
+            assert!(message.contains("ready to merge"), "{message}");
+            sleep(Duration::from_millis(500)).await;
+            assert!(
+                self.merge_calls().is_empty(),
+                "the boss merged a paused pull request step"
+            );
+            assert!(!resumed.is_finished());
+            assert!(pauses.resume_plan());
         }
         if matches!(self.case, Case::BossMerge | Case::BossNoChecks) {
             let waiting = if self.case == Case::BossMerge {
@@ -1589,7 +1636,11 @@ impl StoppedPull<'_> {
             .unwrap()
             .state;
         match self.case {
-            Case::Takeover | Case::AutomaticTakeover | Case::BossMerge | Case::BossNoChecks => {
+            Case::Takeover
+            | Case::AutomaticTakeover
+            | Case::BossMerge
+            | Case::BossNoChecks
+            | Case::BossPaused => {
                 let StepState::Done {
                     peer,
                     output,
@@ -2342,7 +2393,12 @@ async fn run_case(gh: &Path, case: Case) {
 
     let (pulls, repos_path) = test_pulls(&home, &clone, case);
     let resolver = Arc::new(Resolver {
-        case,
+        // A paused step resolves as Resolved does once it is resumed.
+        case: if case == Case::Paused {
+            Case::Resolved
+        } else {
+            case
+        },
         gh: gh.to_owned(),
         calls: AtomicUsize::new(0),
         finish_ci: Notify::new(),
@@ -2486,10 +2542,26 @@ async fn run_case(gh: &Path, case: Case) {
             }),
         )
         .unwrap();
-    let task = tokio::spawn(async move {
-        let mut progress = Vec::new();
-        let done = pending.finish(|p| progress.push(p)).await.unwrap();
-        (done, progress)
+    let (pause, paused) = tokio::sync::watch::channel(false);
+    let pending = if case == Case::Paused {
+        pending.pause_with(paused)
+    } else {
+        pending
+    };
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let task = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            let mut progress = Vec::new();
+            let done = pending
+                .finish(|p| {
+                    seen.lock().unwrap().push(p.text.clone());
+                    progress.push(p);
+                })
+                .await
+                .unwrap();
+            (done, progress)
+        }
     });
     let polled = || pulls.polled.load(Ordering::SeqCst);
     let commented = || pulls.commented.load(Ordering::SeqCst);
@@ -2708,6 +2780,25 @@ async fn run_case(gh: &Path, case: Case) {
     } else {
         &base
     };
+    if case == Case::Paused {
+        pause.send_replace(true);
+        wait_for(case, "the step to say it is paused", || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|text| text.contains("paused by the plan's owner"))
+        })
+        .await;
+        reply(gh, "OPEN", "CONFLICTING", reported_base, &signed);
+        let after = polled();
+        wait_for(case, "three polls while paused", || polled() >= after + 3).await;
+        assert_eq!(commented(), 0, "a paused step made a round");
+        assert!(status_calls(gh).is_empty(), "a paused step set a status");
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
+        assert!(!task.is_finished());
+        pause.send_replace(false);
+    }
     reply(gh, "OPEN", "CONFLICTING", reported_base, &signed);
     let should_comment = !matches!(case, Case::Off | Case::Retargeted);
     if should_comment {
@@ -2737,6 +2828,7 @@ async fn run_case(gh: &Path, case: Case) {
         case,
         Case::Clean
             | Case::Resolved
+            | Case::Paused
             | Case::StaleBase
             | Case::StatusRefused
             | Case::CheckTimeout
@@ -2775,7 +2867,11 @@ async fn run_case(gh: &Path, case: Case) {
                 description,
                 format!("Merged main; {CHECK} passed after a fix commit")
             ),
-            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::CheckTimeout => {
+            Case::Resolved
+            | Case::Paused
+            | Case::StaleBase
+            | Case::StatusRefused
+            | Case::CheckTimeout => {
                 assert_eq!(description, format!("Merged main; {CHECK} passed"));
             }
             Case::Retargeted => assert!(description.contains("out of date")),
@@ -2934,7 +3030,11 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(
         resolver.calls.load(Ordering::SeqCst),
         match case {
-            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
+            Case::Resolved
+            | Case::Paused
+            | Case::StaleBase
+            | Case::StatusRefused
+            | Case::Retargeted => 1,
             Case::Markers
             | Case::CheckTimeout
             | Case::RetryOnNewBase
@@ -3297,6 +3397,7 @@ async fn run_case(gh: &Path, case: Case) {
         checks,
         match case {
             Case::Resolved
+            | Case::Paused
             | Case::StaleBase
             | Case::StatusRefused
             | Case::Retargeted

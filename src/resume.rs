@@ -1331,6 +1331,8 @@ pub struct ReadyResume {
     pub work: Option<Arc<dyn WorkContext>>,
     pub notices: Option<Arc<Notifier>>,
     pub(crate) automatic: Option<Automatic>,
+    /// What its owner pauses of it as it runs (see [`plan::Paused`]).
+    pub pauses: plan::RunPauses,
 }
 
 /// Run `id` of `profile`, made ready to resume as `ask` asks (see [`prepare`]) and checked as
@@ -1391,6 +1393,7 @@ pub(crate) fn ready_with(
         work,
         notices,
         automatic,
+        pauses: plan::RunPauses::default(),
     })
 }
 
@@ -1472,6 +1475,7 @@ impl ReadyResume {
             work_log: WorkLog::with(resumed.workiq.clone()),
             resume,
             cancellation,
+            pauses: self.pauses.clone(),
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.ready),
             owner_profile: Some(self.profile.clone()),

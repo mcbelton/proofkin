@@ -173,6 +173,12 @@ pub enum Message {
     PullRetry {
         task_id: u64,
     },
+    /// Pause this pull request step (no review, conflict or CI round, no merge) or resume
+    /// it (#1035). Older peers ignore it.
+    PullPause {
+        task_id: u64,
+        paused: bool,
+    },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
         shares: Vec<ShareInfo>,

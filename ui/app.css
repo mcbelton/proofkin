@@ -1060,6 +1060,10 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip.waiting[data-wait="external"] .dot { background: var(--info-soft); border: 2px solid var(--info); }
 .step-chip.waiting[data-wait="person"] .dot { background: var(--warn-soft); border: 2px solid var(--warn); }
 .step-chip .chip-who { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A step its owner paused (#1035): the plan's warn tone, and "Paused" on it. */
+.step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
+.step-chip.paused .chip-review { color: var(--warn); }
+.plan-paused .badge.paused { margin-right: 6px; }
 /* The step's name stays on one line (open-pr, not open- / pr); its target gives way first. */
 .step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }

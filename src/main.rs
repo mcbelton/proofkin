@@ -2175,6 +2175,30 @@ examples:
   proofkin plan draft --issue 42 --using claude --profile boss --out issue-42.plan
   proofkin plan draft --from csv.plan --note \"add a review by #qa before the sign-off\" --profile boss --out csv.plan")]
     Draft(Box<PlanDraftArgs>),
+    /// Pause a running plan (no step that hasn't started starts; steps already running
+    /// finish; pull request steps make no round and don't merge), or with --step one of its
+    /// steps (a waiting step is held, a running one stopped, a pull request step makes no
+    /// round), in the profile's running web UI. Nothing but `plan resume` resumes it.
+    Pause {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to pause, not the whole plan.
+        #[arg(long)]
+        step: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Resume a plan paused with `plan pause` where it left off, or with --step a paused
+    /// step (a stopped step starts again alone, reusing the plan's finished work).
+    Resume {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to resume, not the whole plan.
+        #[arg(long)]
+        step: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(ClapArgs)]
@@ -6024,8 +6048,40 @@ fn run_connect(profile: &str, new: bool, off: bool) -> Result<()> {
     Ok(())
 }
 
+/// `proofkin plan pause|resume`: asks the profile's running web UI, which runs the plan.
+async fn pause_plan_command(
+    profile: &str,
+    plan: u64,
+    step: Option<&str>,
+    resume: bool,
+) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    let Some(message) =
+        proofkin::ui::pause_plan_in_running_ui(&profile, plan, step, resume).await?
+    else {
+        anyhow::bail!(
+            "the web UI of '{}' isn't running: its plans run there (start the agent with \
+             `--ui --profile {}`)",
+            profile.name,
+            profile.name
+        );
+    };
+    println!("{message}");
+    Ok(())
+}
+
 async fn run_plan_command(command: PlanCommand) -> Result<()> {
     match command {
+        PlanCommand::Pause {
+            plan,
+            step,
+            profile,
+        } => pause_plan_command(&profile.name, plan, step.as_deref(), false).await?,
+        PlanCommand::Resume {
+            plan,
+            step,
+            profile,
+        } => pause_plan_command(&profile.name, plan, step.as_deref(), true).await?,
         PlanCommand::Retro { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;

@@ -1235,6 +1235,8 @@ struct ServedTasks {
     recent: HashMap<TaskKey, RecentResult>,
     // Only the requester of a currently open pull request step can wake it.
     pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>)>,
+    // Whether the requester paused a pull request step it runs here (#1035).
+    paused_pulls: HashMap<TaskKey, watch::Sender<bool>>,
 }
 
 struct TaskRun {
@@ -1358,18 +1360,26 @@ impl CancelOnDrop {
     }
 
     fn send_pull_retry(&self) -> bool {
+        self.send_to_peer(Message::PullRetry {
+            task_id: self.task_id,
+        })
+    }
+
+    /// Tells the peer whether this pull request step is paused (#1035).
+    fn send_pull_pause(&self, paused: bool) -> bool {
+        self.send_to_peer(Message::PullPause {
+            task_id: self.task_id,
+            paused,
+        })
+    }
+
+    fn send_to_peer(&self, message: Message) -> bool {
         self.inner
             .peers
             .lock()
             .unwrap()
             .get(&self.peer)
-            .is_some_and(|peer| {
-                peer.tx
-                    .send(Message::PullRetry {
-                        task_id: self.task_id,
-                    })
-                    .is_ok()
-            })
+            .is_some_and(|peer| peer.tx.send(message).is_ok())
     }
 }
 
@@ -1403,12 +1413,25 @@ pub struct Delegation {
     guard: CancelOnDrop,
     reply: oneshot::Receiver<Result<Delivered, String>>,
     progress: mpsc::UnboundedReceiver<Progress>,
+    pause: Option<watch::Receiver<bool>>,
 }
+
+/// How often a paused pull request step tells its peer again that it is paused (or, once
+/// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
+const PULL_PAUSE_RESEND: Duration = Duration::from_secs(10);
 
 impl Delegation {
     /// The task's id on the wire (what the peer's log calls it).
     pub fn task_id(&self) -> u64 {
         self.guard.task_id
+    }
+
+    /// A pull request step whose peer makes no review, conflict or CI round, and doesn't
+    /// merge, while `paused` is true (#1035).
+    #[must_use]
+    pub fn pause_with(mut self, paused: watch::Receiver<bool>) -> Self {
+        self.pause = Some(paused);
+        self
     }
 
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
@@ -1436,6 +1459,9 @@ impl Delegation {
         };
         let mut watch: Option<crate::pulls::retry::Watching> = None;
         let mut retry = tokio::time::interval(Duration::from_secs(1));
+        let mut pause = self.pause.take();
+        let mut paused_ever = false;
+        let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
@@ -1446,6 +1472,25 @@ impl Delegation {
                 _ = retry.tick(), if watch.is_some() => {
                     if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
                         watch.clear();
+                    }
+                }
+                changed = async { pause.as_mut().unwrap().changed().await },
+                    if pause.is_some() => {
+                    if changed.is_err() {
+                        pause = None;
+                        continue;
+                    }
+                    let paused = *pause.as_mut().unwrap().borrow_and_update();
+                    paused_ever |= paused;
+                    if paused_ever {
+                        self.guard.send_pull_pause(paused);
+                    }
+                }
+                _ = resend.tick(), if pause.is_some() => {
+                    let paused = *pause.as_ref().unwrap().borrow();
+                    paused_ever |= paused;
+                    if paused_ever {
+                        self.guard.send_pull_pause(paused);
                     }
                 }
             }
@@ -2942,6 +2987,7 @@ impl Agent {
             },
             reply: rx,
             progress,
+            pause: None,
         })
     }
 
@@ -3245,6 +3291,7 @@ impl Agent {
             },
             reply: rx,
             progress,
+            pause: None,
         };
         let work = match self.try_work_in_progress() {
             Ok(work) => work,
@@ -4621,6 +4668,7 @@ impl Inner {
             },
         );
         served.pulls.remove(&key);
+        served.paused_pulls.remove(&key);
         self.served_finished.notify_waiters();
     }
 
@@ -5909,10 +5957,20 @@ impl Inner {
         };
         let mut poll_after = pulls.poll();
         let mut retry_requested = false;
+        // Its requester pauses it (#1035): no round and no merge until it resumes.
+        let mut paused = self
+            .served
+            .lock()
+            .unwrap()
+            .paused_pulls
+            .entry((*id, task_id))
+            .or_insert_with(|| watch::Sender::new(false))
+            .subscribe();
         loop {
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,
+                Ok(()) = paused.changed() => false,
             };
             poll_after = pulls.poll();
             let now = match pulls.status(&share.name, opened.number).await {
@@ -5928,6 +5986,15 @@ impl Inner {
             };
             if matches!(now.state.as_str(), "MERGED" | "CLOSED") {
                 return now.state;
+            }
+            if *paused.borrow_and_update() {
+                report(
+                    &mut last_wait,
+                    "paused by the plan's owner: no review, conflict or CI round until it is \
+                     resumed",
+                    Waiting::Person,
+                );
+                continue;
             }
             let Some(tip) = now.head.as_ref().filter(|tip| tip.branch == ask.branch) else {
                 report(
@@ -10076,6 +10143,17 @@ async fn run_connection(
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
                     {
                         signal.notify_one();
+                    }
+                }
+                Message::PullPause { task_id, paused } => {
+                    let key = (peer_id, task_id);
+                    let mut served = inner.served.lock().unwrap();
+                    if served.running.contains_key(&key) {
+                        served
+                            .paused_pulls
+                            .entry(key)
+                            .or_insert_with(|| watch::Sender::new(false))
+                            .send_replace(paused);
                     }
                 }
                 Message::TaskResult {
