@@ -156,6 +156,17 @@ if (section === "stylesheet") {
   const wide = layoutRow(li, [host, how, remove], 900);
   assert.deepEqual(wide.map((r) => [r.line, r.lines]), [[0, 1], [0, 1], [0, 1]]);
   console.log("ok: in a narrow pane Remove keeps its one-line label and the host name wraps");
+} else if (section === "svgtext") {
+  // #1168: the icons' outline (the bare `svg` rule's stroke) never reaches text in an SVG.
+  assert.equal(declsOf(".pg-svg text").stroke, "none");
+  assert.equal(declsOf("svg text").stroke, "none");
+  assert.equal(declsOf("svg").stroke, "currentColor", "the icons keep their outline");
+  // No rule outlines text: a rule whose subject is a text element leaves stroke unset or none.
+  for (const [sel, decls] of rules) {
+    const subject = sel.split(/[\s>]+/).pop();
+    if (/^text\b/.test(subject) && "stroke" in decls) assert.equal(decls.stroke, "none", sel);
+  }
+  console.log("ok: text in an inline svg has no outline");
 } else {
   throw new Error(`unknown section ${section}`);
 }

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-SVG-TEXT-NO-OUTLINE-1168",
+      "area": "web ui",
+      "claim": "Text in an inline SVG never inherits the line icons' 2px outline (issue #1168): ui/app.css gives `svg text` and the plan graph's `.pg-svg text` stroke: none, no rule outlines text, and the icons keep their outline. Every label of the plan graph (step names, status, kind and who runs it, model and checks, marks, problem badges, the apply label and the issue link) has no stroke, while its boxes keep theirs.",
+      "tests": [
+        "ui::text_in_an_inline_svg_never_inherits_the_icon_outline",
+        "ui::the_plan_graphs_labels_have_no_outline"
+      ]
+    }
+  ]
+}
