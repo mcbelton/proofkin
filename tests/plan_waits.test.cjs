@@ -49,7 +49,8 @@ const context = {
   toast: (text, kind) => toasts.push({ text, kind }),
 };
 const card = vm.runInNewContext(
-  ["const waitRequests = new Map();", ...["el", "planWaitParts", "waitButton", "setWait"].map(declaration),
+  ["const waitRequests = new Map();", "const openOverlaps = new Set();",
+    ...["el", "planWaitParts", "overlapWho", "planOverlaps", "waitButton", "setWait"].map(declaration),
     "({ parts: planWaitParts })"].join(eol), context);
 // The page draws the cards again on each change: here, the parts of plan 9's card.
 let steps = [];
@@ -87,24 +88,23 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   assert.equal(button(drawn[0], "Start without waiting"), undefined, "one Start without waiting, after the last");
   assert.ok(button(drawn[1], "Start without waiting"));
 
-  // The overlap warning: each running plan or open pull request, with Run after it when the
-  // plan can wait for it.
+  // The overlap warning: one line, whose Details list each running plan or open pull request,
+  // with Run after it when the plan can wait for it.
   const overlaps = [
-    { files: ["ui/app.js"], plan: 175, pull: 1082, wait: "plan 175",
-      message: "This plan touches ui/app.js, like plan 175 (open pull request #1082)" },
-    { files: ["README.md"], pull: 1090, message: "This plan touches README.md, like open pull request #1090 (Docs)" },
+    { files: ["ui/app.js"], plan: 175, pull: 1082, wait: "plan 175", sure: { "ui/app.js": 1 },
+      message: "This plan changes ui/app.js, like plan 175 (open pull request #1082)" },
+    { files: ["README.md"], pull: 1090, sure: { "README.md": 1 },
+      message: "This plan changes README.md, like open pull request #1090 (Docs)" },
   ];
   steps = [step({ overlaps })];
   context.renderTasks();
   assert.equal(drawn.length, 1);
-  const list = drawn[0];
-  assert.equal(list.tag, "ul");
+  const list = find(drawn[0], (n) => n.tag === "ul");
   assert.equal(list.className, "plan-overlaps");
   assert.ok(list.attrs["aria-label"]);
   const items = all(list, (n) => n.tag === "li");
   assert.equal(items.length, 2);
-  assert.equal(byClass(items[0], "badge").textContent, "Overlap");
-  assert.ok(items[0].textContent.includes("This plan touches ui/app.js, like plan 175 (open pull request #1082)."));
+  assert.ok(items[0].textContent.includes("This plan changes ui/app.js, like plan 175 (open pull request #1082)."));
   const runAfter = button(items[0], "Run after it");
   assert.ok(runAfter);
   assert.equal(runAfter.attrs["aria-label"], "Run after it: wait for plan 175");

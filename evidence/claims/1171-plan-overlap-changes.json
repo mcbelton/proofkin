@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-CHANGES-1171",
+      "area": "plans",
+      "claim": "A plan's overlap warnings count only the files its steps change: a path named as reading (after Read first, Follow, see, or between as and does, and the list under a Read first: line) isn't counted. Once a step has a commit, the files it changed replace the guess from its text, on this plan's side and on a running plan's; a step with an open pull request, and an open pull request of the repository, count that pull request's diff. Files changed for sure on both sides come first. The plan drafter writes what a step changes apart from what it reads.",
+      "tests": [
+        "lib::plan::waits::a_path_named_after_read_first_follow_or_see_is_not_counted",
+        "lib::plan::waits::a_steps_commit_replaces_its_guess_and_files_changed_on_both_sides_come_first",
+        "lib::plan_draft::the_drafter_writes_what_a_step_changes_apart_from_what_it_reads",
+        "ui::a_plan_that_waits_for_another_starts_once_it_is_done"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-LINE-1171",
+      "area": "web-ui",
+      "claim": "A plan card shows its overlaps as one warning line, such as \"Shares files with 2 plans: ui/app.css (plan 284, #1167), docs/ux-guidelines.md (plan 241). Both run: their pull requests may conflict.\", files changed for sure first. Its Details say that Run after it holds this plan's steps that haven't started until that plan or pull request has merged, and list each overlap with its Run after it button; Details stay open while the card is drawn again.",
+      "tests": [
+        "ui::several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it",
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it"
+      ]
+    },
+    {
+      "id": "PLAN-CARD-ISSUE-1171",
+      "area": "web-ui",
+      "claim": "A plan card's Issue button names the plan's own issue (a step's issue=), such as Issue #1168, and the issue where the boss keeps the plan's record (track:) shows apart as Plan record #996; a plan without an issue of its own shows its record as its Issue, as before.",
+      "tests": [
+        "ui::a_plan_card_names_its_own_issue_and_its_plan_record_apart"
+      ]
+    }
+  ]
+}

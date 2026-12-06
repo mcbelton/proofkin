@@ -3182,7 +3182,6 @@ function planNode(planId, steps, plans = null) {
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
-  const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
   // In a family, only the newest run offers Resume…: an earlier one says why it can't.
   const resume = resumeOffer(steps, state.tasks, state.runs);
@@ -3193,7 +3192,7 @@ function planNode(planId, steps, plans = null) {
       text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps),
     }),
     el("span", { class: "head-actions" },
-      planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
+      ...planIssueLinks(steps),
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
       el("button", {
         type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
@@ -3225,9 +3224,28 @@ function planNode(planId, steps, plans = null) {
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
 }
 
+/** A plan card's links to GitHub (#1171): the issue the plan is for (the one a step names
+ * with `issue=`) as Issue #N, and the issue the boss keeps the plan's record in (from
+ * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue. */
+function planIssueLinks(steps) {
+  const record = steps.find((s) => s.plan_issue)?.plan_issue;
+  const own = steps.find((s) => s.shape?.named_issue && s.issue)?.issue;
+  const link = (issue, text, label) => externalLink(issue.url, text, label, { class: "btn small" });
+  if (!own) return record ? [link(record, `Issue #${record.number}`, `The plan's issue, #${record.number}, on GitHub`)] : [];
+  return [
+    link(own, `Issue #${own.number}`, `The issue this plan is for, #${own.number}, on GitHub`),
+    record && record.number !== own.number
+      ? link(record, `Plan record #${record.number}`, `The issue where the boss keeps the plan's record, #${record.number}, on GitHub`)
+      : null,
+  ];
+}
+
+/** Plans whose overlap Details are open: the cards are drawn again on each change. */
+const openOverlaps = new Set();
+
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting,
- * and the running plans and open pull requests that change the same files, each with Run
- * after it when the plan can wait for it. */
+ * and the running plans and open pull requests that change the same files on one line
+ * (#1171), whose Details list each with Run after it when the plan can wait for it. */
 function planWaitParts(planId, steps) {
   const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
   const waits = paused.waits ?? [];
@@ -3239,17 +3257,59 @@ function planWaitParts(planId, steps) {
       label: "Start without waiting", busy: "Starting…",
       title: "Start the plan's steps now, without waiting for what it waits for",
     }) : null));
-  if (overlaps.length) {
-    parts.push(el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
+  if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
+  return parts;
+}
+
+/** Who else changes a file: `plan 284, #1167`, `plan 241` or `#1090`. */
+function overlapWho(o) {
+  if (o.plan == null) return `#${o.pull}`;
+  return o.pull == null ? `plan ${o.plan}` : `plan ${o.plan}, #${o.pull}`;
+}
+
+/** The overlaps of plan `planId` on one line: each file once with who else changes it, those
+ * both sides change for sure (a commit or a pull request's diff) first; Details lists each
+ * overlap with Run after it. */
+function planOverlaps(planId, overlaps) {
+  const files = new Map();
+  for (const o of overlaps) {
+    for (const file of o.files) {
+      const seen = files.get(file) ?? { sure: 0, who: [], order: files.size };
+      const sure = o.sure?.[file] ?? 0;
+      seen.sure = Math.max(seen.sure, sure);
+      seen.who.push({ name: overlapWho(o), sure });
+      files.set(file, seen);
+    }
+  }
+  const who = (list) => [...list].sort((a, b) => b.sure - a.sure).map((w) => w.name).join("; ");
+  const listed = [...files].sort(([, a], [, b]) => b.sure - a.sure || a.order - b.order)
+    .map(([file, seen]) => `${file} (${who(seen.who)})`).join(", ");
+  const plans = overlaps.filter((o) => o.plan != null).length;
+  const pulls = overlaps.length - plans;
+  const count = (n, what) => n ? `${n} ${what}${n === 1 ? "" : "s"}` : null;
+  const sharers = [count(plans, "plan"), count(pulls, "pull request")].filter(Boolean).join(" and ");
+  const details = el("details", { class: "plan-overlaps-details", open: openOverlaps.has(planId) || undefined },
+    el("summary", { text: "Details" }),
+    el("p", {
+      class: "muted small",
+      text: "Run after it holds this plan's steps that haven't started until that plan or pull request has merged; steps already running finish.",
+    }),
+    el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
       ...overlaps.map((o) => el("li", { class: "task-meta" },
-        el("span", { class: "badge warn", text: "Overlap" }),
         `${o.message}.`,
         o.wait ? waitButton(planId, o.wait, {
           label: "Run after it", busy: "Adding…",
-          title: `No step that hasn't started starts until ${o.wait} is done`,
+          title: `No step that hasn't started starts until ${o.wait} has merged`,
         }) : null))));
-  }
-  return parts;
+  details.addEventListener("toggle", () => {
+    if (details.open) openOverlaps.add(planId);
+    else openOverlaps.delete(planId);
+  });
+  return el("div", { class: "plan-overlap" },
+    el("p", { class: "task-meta" },
+      el("span", { class: "badge warn", text: "Warning" }),
+      `Shares files with ${sharers}: ${listed}. Both run: their pull requests may conflict.`),
+    details);
 }
 
 /** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting): their

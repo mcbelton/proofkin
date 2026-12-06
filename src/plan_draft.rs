@@ -472,6 +472,16 @@ const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
     They are kept as written.\n\n  **How to reproduce**\n  *to confirm*\n\n  **Impact**\n  \
     *to confirm*\n```";
 
+/// What the prompt asks of a step's text about files (#1171): what the step changes, apart
+/// from what it reads, as the overlap warnings count only the files a step changes.
+const STEP_FILES: &str = "## The files a step changes and reads\n\n\
+    In a step's text, name the files the step changes apart from those it only reads: say \
+    what it changes first (\"Change ui/app.css: ...\"), then what to read in a sentence of \
+    its own that starts with \"Read first:\" or \"Follow\" (\"Read first: \
+    docs/ux-guidelines.md.\"). Proofkin warns when running plans change the same files, and \
+    counts only the files a step changes: not those after \"Read first\", \"Follow\" or \
+    \"see\", nor `as ui/x.js does`.";
+
 /// The prompt that asks the model for the plan `request` asks for, knowing what
 /// `available` holds.
 pub fn prompt(request: &Request, available: &Available) -> String {
@@ -558,6 +568,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         "```\n\n",
     );
     text += DESCRIBE;
+    text += "\n\n";
+    text += STEP_FILES;
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
     if available.squads.is_any(ANY_SQUAD) {
@@ -1181,6 +1193,22 @@ mod tests {
         ] {
             assert!(prompt.contains(said), "{said:?} in {prompt}");
         }
+    }
+
+    #[test]
+    fn the_drafter_writes_what_a_step_changes_apart_from_what_it_reads() {
+        let f = fixture();
+        let prompt = prompt(&Request::default(), &f.available);
+        assert!(prompt.contains(STEP_FILES), "{prompt}");
+        // The step text it asks for counts only the file the step changes.
+        let step = "Change ui/app.css: no outline on text. Read first: docs/ux-guidelines.md.";
+        assert!(prompt.contains("(\"Change ui/app.css: ...\")"));
+        assert_eq!(
+            crate::plan::waits::files_changed(step)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["ui/app.css"]
+        );
     }
 
     #[test]
