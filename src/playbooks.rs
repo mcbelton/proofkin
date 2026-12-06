@@ -520,11 +520,11 @@ fn values_in(
         if value.is_empty() || value.contains(['\n', '\r']) {
             bail!("{var} must be a single, non-empty line");
         }
-        if !matches!(
+        let free_text = matches!(
             var.as_str(),
             "audience" | "change" | "findings" | "project" | "spec" | "subject"
-        ) && value.contains(char::is_whitespace)
-        {
+        ) || (name == "e2e" && var == "app");
+        if !free_text && value.contains(char::is_whitespace) {
             bail!("{var} must be a single word, got {value:?}");
         }
         values.insert(var, value);

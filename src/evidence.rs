@@ -1007,7 +1007,8 @@ async fn read_streaming(
         let _ = stream.read_to_end(into).await;
         return;
     };
-    let mut buf = [0u8; 8192];
+    // Keep both pipe buffers out of the check future, even when live output is off.
+    let mut buf = vec![0u8; 8192].into_boxed_slice();
     loop {
         match stream.read(&mut buf).await {
             Ok(0) | Err(_) => break,

@@ -4488,6 +4488,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 ### Running checks on demand
 
 You can run any of a folder's checks on its peer now, without a model step (issue #1038).
+The peer must be serving (`--serve`), but doesn't need a model provider.
 
 - **In the web UI:** choose **Run checks…** on the peer's card. In the dialog, pick the
   folder, tick the checks, and optionally type a pull request's branch. Then choose

@@ -602,8 +602,10 @@ pub struct AgentConfig {
     pub keep_awake_profile: Option<crate::profile::Profile>,
     /// The profile that keeps this agent's pause and its own peers' pauses.
     pub pause_profile: Option<crate::profile::Profile>,
-    /// Runs LLM tasks that allowlisted peers delegate (none: serve nothing).
+    /// Runs LLM tasks that allowlisted peers delegate (none: no model tasks).
     pub executor: Option<Arc<dyn Executor>>,
+    /// Serves on-demand checks even without a model executor or a team runner.
+    pub serve_checks: bool,
     /// Where to record tasks peers ask this agent to run (none: no audit log).
     pub audit: Option<Arc<AuditLog>>,
     /// Folders peers' tasks may run in (each peer only in those granted to it).
@@ -685,6 +687,7 @@ impl AgentConfig {
             keep_awake_profile: None,
             pause_profile: None,
             executor: None,
+            serve_checks: false,
             audit: None,
             shares: ShareStore::default(),
             repos_path: None,
@@ -1860,6 +1863,7 @@ struct Inner {
     keep_awake: Option<crate::keep_awake::Keeper>,
     workspaces: workspace::Workspaces,
     executor: Option<Arc<dyn Executor>>,
+    serve_checks: bool,
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
     repos_path: Option<PathBuf>,
@@ -2049,6 +2053,7 @@ impl Agent {
             workspaces: workspace::Workspaces::new(
                 config.executor.as_deref().and_then(Executor::bridge_pid),
             ),
+            serve_checks: config.serve_checks || config.executor.is_some() || config.team.is_some(),
             executor: config.executor,
             audit: config.audit,
             shares: Mutex::new(config.shares),
@@ -4095,9 +4100,9 @@ impl Inner {
     }
 
     /// Folders `peer` may run tasks in, by name and access (only if it may delegate
-    /// and this agent serves tasks or team plans).
+    /// and this agent serves model tasks, team plans or on-demand checks).
     fn shares_for(&self, peer: &EndpointId) -> Vec<ShareInfo> {
-        if self.executor.is_none() && self.team.is_none() {
+        if !self.serve_checks {
             return Vec::new();
         }
         let trust = self.trust.lock().unwrap();
@@ -5465,6 +5470,9 @@ impl Inner {
             lead::check(task)?;
         }
         if task.check_run.is_some() {
+            if !self.serve_checks {
+                bail!("{} does not serve checks on demand", self.name);
+            }
             return self
                 .run_checks_on_demand(id, from, task_id, task, origin, run)
                 .await;

@@ -20839,6 +20839,7 @@ async fn check_run_page(
 ) {
     let profile = Profile::open_in(home, "boss").unwrap();
     let mut config = AgentConfig::new("worker", SecretKey::generate());
+    config.serve_checks = true;
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     config.trust.allow(signoff_peer_with(

@@ -3449,7 +3449,7 @@ async fn checks_run_on_demand_on_a_branch_stream_their_output_and_sign_the_resul
         .add_with("app", repo.path(), Access::Full, checks, false)
         .unwrap();
     worker.grant("boss", Access::Full, &["app"]);
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker.start_with(|config| config.serve_checks = true).await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
