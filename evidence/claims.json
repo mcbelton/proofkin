@@ -865,18 +865,30 @@
     {
       "id": "UI-3",
       "area": "web ui",
-      "claim": "The web UI's task list outlives a restart: the latest 200 tasks are kept in the profile with long outputs cut, a task the agent stopped in the middle comes back cancelled saying why (reported once), unless it is a step of a plan run that goes on (PLAN-2), task ids go on from the kept ones, and Clear finished lets the finished tasks go while running ones stay.",
+      "claim": "The web UI's task list outlives a restart: the latest 200 tasks are kept in the profile with long outputs cut, a task the agent stopped in the middle comes back cancelled saying why (reported once), unless it is a step of a plan run that goes on (PLAN-2), task ids go on from the kept ones, and Clear finished lets the finished tasks that didn't fail go while running ones stay (UI-3C).",
       "tests": ["ui::tasks_outlive_a_restart_and_finished_ones_can_be_cleared"]
     },
     {
       "id": "UI-3B",
       "area": "web ui",
-      "claim": "Tasks can clear only some finished work: each done, failed or cancelled plan or task card has a checkbox (running and waiting ones and a plan that goes on don't), and once one is ticked a bar offers Clear selected (N), Select failed and Select all finished, with Clear finished still clearing them all. Clearing asks once, saying how many, keeps evidence runs, keeps focus in the panel and tells screen readers what is selected; a refusal shows inline in the agent's words and keeps the picks. DELETE /api/tasks with a list of plan and task IDs clears only those, a plan with all its steps, and refuses the whole list, clearing nothing, when it names nothing, an unknown plan or task, a plan's step or one that hasn't finished; without a list it clears every finished one as before.",
+      "claim": "Tasks can clear only some finished work: each done, failed or cancelled plan or task card has a checkbox (running and waiting ones and a plan that goes on don't),       and once one is ticked a bar offers Clear selected (N), Select failed and Select all finished, with Clear finished still clearing the finished ones that didn't fail (UI-3C). Clearing asks once, saying how many, keeps evidence runs, keeps focus in the panel and tells screen readers what is selected; a refusal shows inline in the agent's words and keeps the picks. DELETE /api/tasks with a list of plan and task IDs clears only those, failed ones included, a plan with all its steps, and refuses the whole list, clearing nothing, when it names nothing, an unknown plan or task, a plan's step or one that hasn't finished; without a list it clears every finished one but failed work (UI-3C).",
       "tests": [
         "ui::delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest",
         "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
       ]
     },
+          {
+            "id": "UI-3C",
+            "area": "web ui",
+            "claim": "Clear finished keeps failed work until the owner clears it by name: DELETE /api/tasks without a body lets done and cancelled plans and tasks go, with their skipped steps, but keeps a task on its own that failed and a plan family (a plan and the runs that resume it) whose newest run failed; a family whose newest run is done or cancelled goes whole, its earlier failed runs with it, and a plan that goes on, or that a going resume continues, stays. Clearing chosen plans and tasks still clears failed ones. The Clear finished button shows only when something that didn't fail can go, its confirmation says failed plans and tasks stay until they are ticked (or picked with Select failed) and cleared with Clear selected, and afterwards the failed ones are left. When the task list grows past its limit (500, and 200 kept across restarts), done and cancelled work goes first, oldest first, and failed work goes, oldest first, only when that isn't enough.",
+            "tests": [
+              "lib::ui::clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go",
+              "lib::ui::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on",
+              "lib::ui::prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work",
+              "lib::ui::the_oldest_finished_tasks_go_first_and_a_plans_steps_together",
+              "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
+            ]
+          },
     {
       "id": "UI-4",
       "area": "ui",
@@ -1787,7 +1799,7 @@
     {
       "id": "INT-1",
       "area": "integrations",
-      "claim": "Other agents connect over MCP (Streamable HTTP: the stateless 2026-07-28 revision, whose headers must match the body, with server/discover; and the initialize-based revisions before it) with the profile's integration token: off until the owner turns it on, valid only for MCP and A2A (and the web UI's token not there), refused from other sites' pages, and dead as soon as it's turned off. Their       tools list peers, delegate tasks to peers (never this machine), check and run plans and return their evidence reports, and their work shows up as the owner's tasks; a delegate, run_plan or get_task call that waits and comes with a progress token and Accept: text/event-stream is answered as a stream of notifications/progress (the work's status each time it changes, with an increasing progress) and then its result, on both revisions, while any other request gets one JSON body; what they send is size-capped, and only the latest finished tasks are kept (the oldest go first, a plan's steps together).",
+      "claim": "Other agents connect over MCP (Streamable HTTP: the stateless 2026-07-28 revision, whose headers must match the body, with server/discover; and the initialize-based revisions before it) with the profile's integration token: off until the owner turns it on, valid only for MCP and A2A (and the web UI's token not there), refused from other sites' pages, and dead as soon as it's turned off. Their       tools list peers, delegate tasks to peers (never this machine), check and run plans and return their evidence reports, and their work shows up as the owner's tasks; a delegate, run_plan or get_task call that waits and comes with a progress token and Accept: text/event-stream is answered as a stream of notifications/progress (the work's status each time it changes, with an increasing progress) and then its result, on both revisions, while any other request gets one JSON body; what they send is size-capped, and only the latest finished tasks are kept (the oldest go first, failed ones last, a plan's steps together).",
       "tests": [
               "connect::mcp_clients_follow_a_task_with_progress_notifications",
         "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a",

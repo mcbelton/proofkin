@@ -88,7 +88,8 @@ const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const FEED_LIMIT: usize = 500;
 /// Most tasks kept for the page (and for other agents' lookups), besides running ones:
-/// the oldest finished ones go first, a plan's steps together once the plan has ended.
+/// the oldest finished ones go first, failed ones last, a plan's steps together once the
+/// plan has ended (see [`prune_tasks`]).
 const TASK_LIMIT: usize = 500;
 /// The latest tasks kept in `tasks.json` across restarts, and how much of each output.
 const KEPT_TASKS: usize = 200;
@@ -1063,41 +1064,105 @@ impl Shared {
 }
 
 /// Lets the oldest finished tasks go until at most `limit` are left (running ones always
-/// stay); a plan's steps go together, once every one of them has finished.
+/// stay): first done and cancelled work, oldest first, then, only while that isn't enough,
+/// failed work (see [`failed_work`]), oldest first. A plan's steps go together, once every
+/// one of them has finished.
 fn prune_tasks(tasks: &mut Vec<TaskView>, limit: usize) {
     if tasks.len() <= limit {
         return;
     }
-    let running: std::collections::HashSet<u64> = tasks
+    let running: HashSet<u64> = tasks
         .iter()
         .filter(|t| !t.finished())
         .filter_map(|t| t.plan)
         .collect();
-    let mut gone = std::collections::HashSet::new();
+    let failed = failed_work(tasks);
+    let mut gone = HashSet::new();
     let mut left = tasks.len();
-    for t in tasks.iter() {
-        if left <= limit {
-            break;
-        }
-        if !t.finished() || gone.contains(&t.id) {
-            continue;
-        }
-        match t.plan {
-            None => {
-                gone.insert(t.id);
-                left -= 1;
+    for failed_too in [false, true] {
+        for t in tasks.iter() {
+            if left <= limit {
+                break;
             }
-            Some(plan) if running.contains(&plan) => {}
-            Some(plan) => {
-                for step in tasks.iter().filter(|s| s.plan == Some(plan)) {
-                    if gone.insert(step.id) {
-                        left -= 1;
+            let held = !failed_too && failed.contains(&t.id);
+            if held || !t.finished() || gone.contains(&t.id) {
+                continue;
+            }
+            match t.plan {
+                None => {
+                    gone.insert(t.id);
+                    left -= 1;
+                }
+                Some(plan) if running.contains(&plan) => {}
+                Some(plan) => {
+                    for step in tasks.iter().filter(|s| s.plan == Some(plan)) {
+                        if gone.insert(step.id) {
+                            left -= 1;
+                        }
                     }
                 }
             }
         }
     }
     tasks.retain(|t| !gone.contains(&t.id));
+}
+
+/// Each plan in `tasks` with the first run of its family: a plan and the runs that resume
+/// it, directly or through other resumes, as Tasks shows them (`planFamilies` in
+/// ui/plan-family.js).
+fn plan_families(tasks: &[TaskView]) -> HashMap<u64, u64> {
+    let plan_of_run: HashMap<&str, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.run.as_deref()?, t.plan?)))
+        .collect();
+    let parent: HashMap<u64, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.plan?, *plan_of_run.get(t.resumes.as_deref()?)?)))
+        .filter(|(plan, parent)| plan != parent)
+        .collect();
+    let mut roots = HashMap::new();
+    for plan in tasks.iter().filter_map(|t| t.plan) {
+        if roots.contains_key(&plan) {
+            continue;
+        }
+        let mut seen = HashSet::from([plan]);
+        let mut root = plan;
+        while let Some(&up) = parent.get(&root) {
+            // Runs can't resume each other in a ring; should the links say so, this one starts.
+            if !seen.insert(up) {
+                root = plan;
+                break;
+            }
+            root = up;
+        }
+        roots.insert(plan, root);
+    }
+    roots
+}
+
+/// The IDs of the failed work in `tasks`: each task on its own that failed, and the steps of
+/// each plan family (see [`plan_families`]) whose newest run has a failed step. A family whose
+/// newest run didn't fail isn't, its earlier failed runs included.
+fn failed_work(tasks: &[TaskView]) -> HashSet<u64> {
+    let roots = plan_families(tasks);
+    let mut newest: HashMap<u64, u64> = HashMap::new();
+    for (&plan, &root) in &roots {
+        let run = newest.entry(root).or_insert(plan);
+        *run = (*run).max(plan);
+    }
+    let failed_plans: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| t.status == "failed")
+        .filter_map(|t| t.plan)
+        .collect();
+    tasks
+        .iter()
+        .filter(|t| match t.plan {
+            None => t.status == "failed",
+            Some(plan) => failed_plans.contains(&newest[&roots[&plan]]),
+        })
+        .map(|t| t.id)
+        .collect()
 }
 
 /// Saves the latest tasks whenever they change (at most once a second), so the list
@@ -3083,10 +3148,11 @@ struct ClearTasksBody {
     tasks: Vec<u64>,
 }
 
-/// Lets finished tasks go: without a body, every finished task (a plan's steps once the
-/// whole plan has ended), while running ones stay; with a list of plans and tasks, only
-/// those (see [`chosen_tasks`]). Other agents can no longer look up work of theirs that
-/// is let go. Evidence runs stay.
+/// Lets finished tasks go: without a body, every done, cancelled or skipped task (a plan's
+/// steps once the whole plan has ended) but failed work (see [`finished_tasks`]), while
+/// running ones stay; with a list of plans and tasks, only those, failed ones included (see
+/// [`chosen_tasks`]). Other agents can no longer look up work of theirs that is let go.
+/// Evidence runs stay.
 async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let chosen = if body.trim_ascii().is_empty() {
         None
@@ -3110,9 +3176,13 @@ async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Valu
     Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
 }
 
-/// The IDs of every finished task but the steps of a plan that goes on, or that a plan going
-/// on resumes, directly or through other resumes: a plan and its resumes go together.
+/// The IDs of every finished task but failed work (see [`failed_work`]: a failed task on its
+/// own, and a plan family whose newest run failed, which stay until the owner clears them by
+/// name) and the steps of a plan that goes on, or that a plan going on resumes, directly or
+/// through other resumes: a plan and its resumes go together. A family whose newest run is
+/// done or cancelled goes whole, its earlier failed runs with it.
 fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
+    let failed = failed_work(tasks);
     let mut going: HashSet<u64> = tasks
         .iter()
         .filter(|t| !t.finished())
@@ -3136,7 +3206,8 @@ fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
     }
     tasks
         .iter()
-        .filter(|t| t.finished() && !t.plan.is_some_and(|p| going.contains(&p)))
+        .filter(|t| t.finished() && !failed.contains(&t.id))
+        .filter(|t| !t.plan.is_some_and(|p| going.contains(&p)))
         .map(|t| t.id)
         .collect()
 }
@@ -7577,23 +7648,94 @@ mod tests {
             task(5, "done", Some(20)),
             task(6, "running", Some(20)),
             task(7, "cancelled", None),
+            task(8, "done", Some(30)),
+            task(9, "skipped", Some(30)),
         ];
-        prune_tasks(&mut tasks, 4);
+        prune_tasks(&mut tasks, 5);
         let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
-        // Plan 10 has ended (both its steps go), then task 4; plan 20 still runs.
-        assert_eq!(ids, [1, 5, 6, 7]);
+        // Task 4, task 7 and plan 30 (both its steps) go; failed plan 10 waits, though older,
+        // and plan 20 still runs.
+        assert_eq!(ids, [1, 2, 3, 5, 6]);
         prune_tasks(&mut tasks, 1);
         let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 5, 6], "running tasks and running plans stay");
     }
 
-    #[test]
-    fn clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on() {
-        let step = |id, status, plan, run: Option<&str>, resumes: Option<&str>| TaskView {
+    fn resume_step(
+        id: u64,
+        status: &'static str,
+        plan: u64,
+        run: Option<&str>,
+        resumes: Option<&str>,
+    ) -> TaskView {
+        TaskView {
             run: run.map(str::to_owned),
             resumes: resumes.map(str::to_owned),
             ..task(id, status, Some(plan))
+        }
+    }
+
+    #[test]
+    fn prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work() {
+        let mut tasks = vec![
+            // Plan 10, the oldest, failed.
+            task(1, "done", Some(10)),
+            task(2, "failed", Some(10)),
+            task(3, "failed", None),
+            // Plan 40 failed, but plan 50 resumed it and is done: the family ended done.
+            resume_step(4, "failed", 40, Some("r4"), None),
+            task(5, "done", None),
+            resume_step(6, "done", 50, Some("r5"), Some("r4")),
+            task(7, "cancelled", None),
+            task(8, "running", None),
+        ];
+        prune_tasks(&mut tasks, 4);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [1, 2, 3, 8], "done and cancelled work goes first");
+        prune_tasks(&mut tasks, 3);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [3, 8], "then the oldest failed plan");
+    }
+
+    #[test]
+    fn clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go() {
+        let tasks = vec![
+            // Failed plan 10 and failed task 3 stay.
+            task(1, "done", Some(10)),
+            task(2, "failed", Some(10)),
+            task(3, "failed", None),
+            // Plan 30 resumed plan 20 and failed too: the family stays whole.
+            resume_step(4, "failed", 20, Some("r2"), None),
+            resume_step(5, "done", 30, Some("r3"), Some("r2")),
+            resume_step(6, "failed", 30, Some("r3"), Some("r2")),
+            // A done plan with a skipped step, a cancelled task and a cancelled plan go.
+            task(7, "done", Some(40)),
+            task(8, "skipped", Some(40)),
+            task(9, "cancelled", None),
+            task(10, "cancelled", Some(70)),
+            // Plan 60 resumed failed plan 50 and is done: the family goes whole.
+            resume_step(11, "failed", 50, Some("r5"), None),
+            resume_step(12, "done", 60, Some("r6"), Some("r5")),
+            task(13, "done", None),
+            task(14, "running", None),
+        ];
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [7, 8, 9, 10, 11, 12, 13]);
+
+        // Chosen by name, failed ones go.
+        let chosen = ClearTasksBody {
+            plans: vec![10, 20, 30],
+            tasks: vec![3],
         };
+        let mut gone: Vec<u64> = chosen_tasks(&tasks, &chosen).unwrap().into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on() {
+        let step = resume_step;
         let tasks = vec![
             // Plan 10 stopped; plan 20 resumed it and stopped; plan 30 resumes that and goes on.
             step(1, "done", 10, Some("r1"), None),

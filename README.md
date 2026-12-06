@@ -4206,20 +4206,29 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
   but a plan's steps come back running: the plan goes on (see
   [squads and plans](#squads-and-plans)).
-  **Clear finished** lets the finished ones go (running ones stay). To clear only some, tick
+  **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
+  ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
+  newest run failed (see below), so you can look at them first, or while the boss waits to
+  resume them. The button shows only when something that didn't fail can go, and its
+  confirmation says so. To clear only some, failed ones included, tick
   the box on each finished plan or task card (done, failed or cancelled; running and waiting
   ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
   selected (N)**, which asks once, saying how many plans and tasks go. A plan goes with its
   steps, and evidence runs stay either way. The boxes are labeled for screen readers, the
   bar's buttons are reached with Tab, and once nothing is selected focus goes back to the
   **Tasks** heading. The page clears them with `DELETE /api/tasks` and a body such as
-  `{"plans": [7], "tasks": [3, 5]}`: only those go, and it refuses the whole list, clearing
-  nothing, if one of them hasn't finished (409), isn't in the list (404) or is a plan's step
-  (400: clear its plan). Without a body it clears every finished one, as **Clear finished** does.
+  `{"plans": [7], "tasks": [3, 5]}`: only those go, failed or not, and it refuses the whole
+  list, clearing nothing, if one of them hasn't finished (409), isn't in the list (404) or is
+  a plan's step (400: clear its plan). Without a body it clears every finished one but the
+  failed ones, as **Clear finished** does.
   A plan and the runs that resume it go together: they show as one card (see
   [Resume…](#web-ui-resume)) with one box, on the outer card, offered once the newest run
   has finished, and both **Clear finished** and **Clear selected** clear the whole family
-  (the agent keeps a plan while a run resuming it goes on).
+  (the agent keeps a plan while a run resuming it goes on). **Clear finished** keeps a family
+  whose newest run failed and clears one whose newest run is done or cancelled whole, its
+  earlier failed runs with it. When the list grows past 500 tasks (200 kept across restarts),
+  the oldest done and cancelled plans and tasks go first; failed ones go, oldest first, only
+  when that isn't enough.
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with three views of
   the same plan:
