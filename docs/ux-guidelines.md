@@ -64,6 +64,12 @@ its definition of done.
   the job beside it, instead of a cramped text box.
 - Dialogs are at most `100vw - 32px` wide and `100vh - 64px` tall; their body
   scrolls (`overscroll-behavior: contain`), their actions stay visible.
+- Long values (host names, paths, ids) wrap anywhere (`overflow-wrap: anywhere`) so
+  they never widen a pane. Buttons never break inside a word: `.btn` sets
+  `overflow-wrap: normal`, so a label wraps between words at most. In a row that pairs
+  wrapping text with an action (allowed web UI hosts, a shared folder's Task limit and
+  Team plan), the action doesn't shrink (`flex: none`), the text takes the rest, and the
+  row wraps (`flex-wrap: wrap`) to put the action under the text in a narrow pane.
 
 ## Design tokens
 
