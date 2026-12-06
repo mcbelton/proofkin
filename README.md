@@ -71,7 +71,8 @@ To host a boss on a server under your own domain, use the container image instea
 
 Run `proofkin --upgrade` (or `proofkin --update`) to install the latest release.
 `proofkin --upgrade 0.32.1` installs that version, even if it's older. The command
-replaces the release binary in place after checking the download against `SHA256SUMS`.
+replaces the release binary in place after checking the download against `SHA256SUMS`
+and its attestation of who built it (below).
 If both the agent and its [sign-in service](#running-an-agent-unattended) are running,
 the command asks the agent to restart through the service when idle. Otherwise, a
 running agent keeps the old version until you restart it. A digital worker started by
@@ -83,7 +84,8 @@ To let an agent update itself, turn on **Install new releases when idle** beside
 `proofkin plans install-releases on --profile boss` (`off` to stop). It is off by
 default. A release build checks GitHub when the agent starts and every four hours
 without holding up work. It announces a newer version in the feed, then waits until
-it is idle to verify its platform download against `SHA256SUMS`, try the binary, and
+it is idle to verify its platform download against `SHA256SUMS` and its attestation, try
+the binary, and
 restart with the same arguments or through its sign-in service. It never installs an
 older version. Failed lookups, downloads and verification leave it running on the
 current version and say why in the feed. A build from source cannot replace itself.
@@ -118,10 +120,60 @@ time in local time when GitHub gives it:
 
 This is the same for `--upgrade`, `--update`, an agent's idle installs and peer upgrades,
 whichever provider the agents use (Copilot, Claude or Codex): upgrades only talk to
-GitHub's releases. An upgrading agent uses the token in its own environment, or the
-GitHub CLI on its own `PATH`, signed in as the user it runs as; set either up before
-starting it. For a peer upgrade, the boss's feed shows the same messages, and says when
-the peer used the GitHub CLI's sign-in.
+GitHub's releases, or to the mirror you name (below). An upgrading agent uses the token in
+its own environment, or the GitHub CLI on its own `PATH`, signed in as the user it runs as;
+set either up before starting it. For a peer upgrade, the boss's feed shows the same
+messages, and says when the peer used the GitHub CLI's sign-in.
+
+**Who built a release.** `SHA256SUMS` sits in the same release as the archives, so it
+shows a download is intact, not who built it. Each release also carries
+`ATTESTATIONS.jsonl`: the [GitHub artifact
+attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations)
+of its archives' build provenance, which its release workflow signs. Before replacing
+anything, `--upgrade`, idle installs and peer upgrades verify it offline with Sigstore's
+public keys, which are built into Proofkin: its certificate must come from Sigstore's
+certificate authority and be recorded in Sigstore's transparency log, its signed
+statement must list the downloaded archive's SHA-256, and the certificate must name the
+repository that built Proofkin, that repository's `.github/workflows/release.yml` and the
+release's tag (`refs/tags/v0.56.0`). A release without `ATTESTATIONS.jsonl`, or with a
+mismatched or forged attestation, is refused before the binary changes, with the reason:
+*v0.56.0's attestation doesn't show that mcbelton/proofkin's release workflow built it: it
+was built from https://github.com/other/proofkin, not https://github.com/mcbelton/proofkin;
+nothing was changed*. So whoever can publish a release can't make peers install a binary
+the release workflow didn't build. Releases published before attestations have none: to
+go back to one, run `proofkin --upgrade-unattested 0.55.0`. It skips the check only for a
+release older than the running one, still checks `SHA256SUMS` and any attestation the
+release has, and agents never skip it. A private repository's attestations are signed by
+GitHub, not Sigstore's public service, so they don't verify; use the installer for private
+copies. You can check a download yourself with
+`gh attestation verify <archive> --repo mcbelton/proofkin`.
+
+**A mirror.** To have agents install only the releases your enterprise vetted, serve
+copies of them from your own GitHub repository or an HTTPS address. Set
+`PROOFKIN_RELEASE_SOURCE` to `owner/name` or `https://...` for everything on a machine,
+`--upgrade` included, or run `proofkin plans release-source <owner/name or https://...>
+--profile boss` for one agent (`default` goes back to the machine's setting, else the
+repository that built Proofkin). That agent's idle installs and the releases a boss asks
+it to install then come from the mirror. A mirror repository has the original releases'
+tags and assets. An address serves `latest`, the tag of the release to install (such as
+`v0.56.0`), and each asset at `<tag>/<file>` (`v0.56.0/SHA256SUMS`,
+`v0.56.0/ATTESTATIONS.jsonl`, `v0.56.0/proofkin-x86_64-unknown-linux-gnu.tar.gz`), and
+never gets a token. Either way, its archives must carry the original attestations, from
+the repository that built Proofkin and its release workflow, for the version asked for:
+a mirror can hold releases back but can't change or relabel them.
+
+**A pinned version.** `proofkin plans upgrade-pin 0.55.0 --profile worker` lets a boss ask
+that agent to install releases up to v0.55.0, none newer (`off` removes the pin). It
+refuses a newer request without downloading anything, and both feeds give the reason:
+*this agent's owner pinned it to v0.55.0 or older, so it doesn't install v0.56.0*. Its
+idle installs stop at the pin too. `proofkin --upgrade` on its machine still installs the
+version you name.
+
+Tests with a fake GitHub, a test certificate authority and a test transparency log prove
+these (claim UPG-4 in `evidence/claims.json`): `an_archive_with_a_valid_attestation_installs`,
+`a_missing_or_mismatched_attestation_is_refused`, `the_mirror_is_used_when_set` and
+`a_boss_cant_move_an_agent_past_its_pinned_version` in `tests/upgrade.rs`, and
+`an_agent_finds_releases_at_the_mirror_its_owner_names` in `src/upgrade.rs`.
 
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:
@@ -339,6 +391,13 @@ Linux and macOS binaries and publishes their archives, each Windows build's
 `proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
 [stacks from a hung agent](#getting-a-stack-from-a-hung-agent); the install scripts and
 `--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all.
+The workflow also attests every archive's build provenance with GitHub artifact
+attestations (`actions/attest-build-provenance`, signed with the workflow's identity
+through Sigstore) and publishes the bundle as `ATTESTATIONS.jsonl`, which `SHA256SUMS`
+covers too. Upgrades refuse an archive that this repository's `release.yml` didn't attest
+for its tag (see [Install](#install-no-source-code-or-rust-needed)), so the attest step
+must stay in the publish job, and a mirror must copy `ATTESTATIONS.jsonl` with the
+archives.
 The same tag builds the [container image](#host-on-a-vps-container-image) for amd64 and
 arm64, smoke-tests it and pushes it as `ghcr.io/mcbelton/proofkin:<version>` (and `latest`
 unless it's a pre-release).
@@ -7446,14 +7505,21 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   with `proofkin open --sign-out`. Refused accounts are named in the feed, and each refusal
   makes new sign-ins wait longer (30 seconds, doubling up to 15 minutes).
 
-- `proofkin --upgrade` trusts the public GitHub releases of the repository that built
-  the binary. It downloads over HTTPS and checks the archive against the release's
-  `SHA256SUMS` (a checksum, not a signature). It runs the verified binary once with
+- `proofkin --upgrade` trusts the releases of the repository that built the binary, or of
+  the mirror its owner names (`PROOFKIN_RELEASE_SOURCE`, `proofkin plans release-source`),
+  only as far as that repository's release workflow attested them. It downloads over HTTPS
+  and checks the archive against the release's `SHA256SUMS` (a checksum, not a signature),
+  then against `ATTESTATIONS.jsonl`: a Sigstore-signed statement, checked offline with
+  Sigstore's public keys built into Proofkin, that `.github/workflows/release.yml` of that
+  repository built this archive for this tag. Without one it refuses, except
+  `--upgrade-unattested` for an older release published before attestations. A boss's
+  request and idle installs follow the same checks, and never install past the version
+  the owner pinned (`proofkin plans upgrade-pin`). It runs the verified binary once with
   `--version` before swapping it in. Only the command line can start an upgrade, not
   the web UI, an MCP tool or a peer message. Its release token (`GH_TOKEN`,
   `GITHUB_TOKEN`, or the GitHub CLI's when GitHub's limit without a token is used up)
-  goes only with the release lookup to GitHub's API, never with the downloads, and is
-  never printed, logged or shown in an error.
+  goes only with the release lookup to GitHub's API, never with the downloads or a
+  mirror's address, and is never printed, logged or shown in an error.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
@@ -8133,6 +8199,9 @@ table covers install, sign-in and connection errors.
 | --- | --- |
 | `this proofkin was built from source` | Update it the way you built it, or use the [installer](#install-no-source-code-or-rust-needed) to switch to a release binary. |
 | `vX.Y.Z has no SHA256SUMS` | This older release can't be checked by `--upgrade`. If you need that version, use the [installer](#install-no-source-code-or-rust-needed). |
+| `vX.Y.Z has no attestation of who built it (ATTESTATIONS.jsonl)` | The release (or a mirror's copy of it) doesn't carry its release workflow's attestation, so upgrades refuse it. If it's an older release published before releases were attested, `proofkin --upgrade-unattested X.Y.Z` installs it after checking its `SHA256SUMS`; agents don't. A mirror must copy `ATTESTATIONS.jsonl` with the archives. See [who built a release](#install-no-source-code-or-rust-needed). |
+| `vX.Y.Z's attestation doesn't show that owner/name's release workflow built it` | The attestation names another repository, workflow or tag, or doesn't verify with Sigstore's keys, so nothing was installed. A mirror's archives must be the original release's, with its attestations; anything else is not that repository's build. |
+| `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
 | `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](#install-no-source-code-or-rust-needed). |
 | `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
 | `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](#install-no-source-code-or-rust-needed) to install into a folder you own. |

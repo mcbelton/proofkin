@@ -3,8 +3,10 @@ name: release
 # Builds Proofkin for Windows, Linux and macOS and publishes the archives as a
 # GitHub release, with each Windows build's proofkin.pdb in an archive of its own
 # (proofkin-<target>-symbols.zip), and the container image as
-# ghcr.io/<repository>:<version> (docs/vps.md). Triggered by pushing a version tag, e.g.
-# `git tag v0.1.0 && git push --tags`.
+# ghcr.io/<repository>:<version> (docs/vps.md). Every archive's build provenance is attested
+# (GitHub artifact attestations, also published as ATTESTATIONS.jsonl): `proofkin --upgrade`
+# and peer upgrades refuse an archive this workflow didn't attest. Triggered by pushing a
+# version tag, e.g. `git tag v0.1.0 && git push --tags`.
 on:
   push:
     tags: ["v*"]
@@ -90,16 +92,29 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    # id-token and attestations: to sign each archive's build provenance with this
+    # workflow's identity (Sigstore) and record it in the repository's attestations.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      - name: Attest the archives' build provenance
+        id: attest
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/proofkin-*
       - name: Write SHA256SUMS
         run: |
-          # Every archive, the symbols archives too.
-          (cd dist && sha256sum proofkin-*) > dist/SHA256SUMS
+          # The attestations as a release asset, which upgrades check before installing.
+          cp "${{ steps.attest.outputs.bundle-path }}" dist/ATTESTATIONS.jsonl
+          # Every archive, the symbols archives too, and the attestations.
+          (cd dist && sha256sum proofkin-* ATTESTATIONS.jsonl) > dist/SHA256SUMS
           sha256sum install.ps1 install.sh >> dist/SHA256SUMS
       - name: Create release
         env:
