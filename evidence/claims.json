@@ -4502,6 +4502,26 @@
       ]
     },
     {
+      "id": "LEAD-15",
+      "area": "lead sessions",
+      "claim": "A lead releases a batch with four release tools, each of which always waits for the owner's approval, even while its session acts on its own: the tool says so, and the turn ends (issue #970). release_notes saves the pull requests merged into the default branch since the last release (or a tag it names), with the issues they close, grouped by kind, as knowledge release-changes, as proofkin release notes writes them. release_bump runs the release playbook's plan (the notes and version for the owner's sign-off, then the version bump's pull request) on a peer's folder, checked as run_plan checks it. release_publish refuses a repository the agent can't read and, once approved, publishes in the background as proofkin release publish does: it tags the default branch's head (or a commit it names) only when its CI is green, waits for the tag's release workflow, checks every asset against SHA256SUMS and publishes the notes as the latest release; the lead wakes with release_published (the release's page, the commit and the assets checked) or release_not_published (why, saying nothing was tagged when CI wasn't green). upgrade_peers asks connected peers on the allowlist that let this agent upgrade them to install the release this agent runs, through the peer upgrade; it is refused, naming each peer and what to do, when this agent doesn't run that release, a peer isn't connected or allowlisted, hasn't said which release it runs or doesn't allow it, and when the batch's live checks prove no claims. The live checks are a plan whose claims are what the batch's issues promise: they are kept under Waiting to start until every peer runs the release (at most 6 hours, saying who didn't), then run, and the lead wakes with their plan and run, whose evidence is the release's proof. Tested against a fake GitHub (tags, releases, workflow runs, assets) and fake peers.",
+      "tests": [
+        "lib::ui::develop::the_release_tools_always_ask_the_owner_even_on_its_own",
+        "lib::ui::develop::release_notes_saves_the_changes_since_the_last_release_once_approved",
+        "lib::ui::develop::release_publish_tags_waits_for_the_workflow_and_publishes_then_wakes_the_lead",
+        "lib::ui::develop::a_release_publish_whose_ci_isnt_green_tags_nothing_and_tells_the_lead",
+        "lib::ui::develop::upgrade_peers_asks_peers_that_allow_it_and_runs_the_live_checks_once_they_upgrade"
+      ]
+    },
+    {
+      "id": "LEAD-16",
+      "area": "web ui",
+      "claim": "The Develop tab's approval cards say what each release tool would do, and that a release tool always asks, even in a session that acts on its own: release_notes the repository, since which release and the knowledge it saves; release_bump the peer's folder, who signs off, the build check and the changes' knowledge; release_publish the repository, the version, the commit it tags, that nothing is tagged unless main's CI is green, and the notes; upgrade_peers the version, the peers and the live checks with their plan's check. What happened names a release published or not published. Tasks › Waiting to start shows the live checks as such, waiting for the peers to run the release, without calling the wait a failure (issue #970).",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
       "id": "MACHINE-RESOURCES-1",
       "area": "squads",
       "claim": "A worker's machine report adds its resources as numbers only, never paths or host names, measured at most every 30 seconds: logical processors, processor use averaged over a minute, total and available memory, free and total space on the volume of the Proofkin home and on each other volume holding the agent's worktrees, and the size of its worktrees with their build caches (measured at most every 10 minutes). The fields are optional: an older agent parses a report with them, and a report without them parses and shows as 'resources not reported' in the web UI's Peers list and /peers. A peer's task doesn't start while available memory is under the memory floor (the larger of 10% of total and 2 GiB) or free disk under the disk floor (the larger of 10% and 10 GiB); a check that needs a check slot waits for the same floors and while the processors are over 90% busy over a minute. Each waits next in line saying why in its live progress ('waiting for memory: 1.4 GiB available, the floor is 2 GiB'), and starts when that clears. Waits that hold no slot (pull request steps waiting for GitHub, sign-offs, team waits) are not held back (issue #977).",

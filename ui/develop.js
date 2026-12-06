@@ -56,13 +56,17 @@ const DEVELOP_TOOLS = {
   file_issue: "File an issue", run_plan: "Run a plan", cancel_task: "Cancel a task",
   run_plan_after: "Run a plan after an issue or pull request", resume_run: "Resume a run",
   cancel_retry: "Cancel an automatic resume", review_pull_request: "Review a pull request",
+  release_notes: "Save the release's changes", release_bump: "Run the release plan",
+  release_publish: "Publish a release", upgrade_peers: "Upgrade peers, then run the live checks",
 };
+const DEVELOP_RELEASE_TOOLS = new Set(["release_notes", "release_bump", "release_publish", "upgrade_peers"]);
 const DEVELOP_ENDED = { failed: "Failed", cancelled: "Cancelled", timed_out: "Timed out" };
 const DEVELOP_EVENTS = {
   pull_opened: "Pull request opened", ci_failed: "CI failed", ci_passed: "CI passed",
   round_finished: "Maintenance round finished", step_failed: "Step failed", step_timed_out: "Step timed out",
   step_cancelled: "Step cancelled", auto_resumed: "Resumed on its own", plan_done: "Plan ended", issue_closed: "Issue closed",
   plan_started: "Waiting plan started", plan_not_started: "Waiting plan not started",
+  release_published: "Release published", release_not_published: "Release not published",
 };
 const DEVELOP_NO_CODEX = "a lead reads through the lead tools, which Codex tasks can't use here";
 const DEVELOP_HINT_HERE = "A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.";
@@ -611,6 +615,41 @@ function developToolsNode(m) {
       el("pre", { class: "develop-result mono", text: call.result ?? "" })))));
 }
 
+/** What a release tool's request holds: its facts, its notes or live checks, and that it
+ * always asks, even in a session that acts on its own. */
+function developReleaseNodes(tool, args, waiting, head, id) {
+  const nodes = [];
+  const repo = args.repo || "The tracker's repository";
+  const facts = (...pairs) => el("dl", { class: "develop-facts" },
+    ...pairs.filter(([, value]) => value).map(([term, value]) => [el("dt", { text: term }), el("dd", { text: value })]));
+  if (tool === "release_notes") {
+    nodes.push(facts(["Repository", repo], ["Since", args.since || "The latest published release"],
+      ["Saved as knowledge", args.topic || "release-changes"]));
+  } else if (tool === "release_bump") {
+    nodes.push(facts(["On", `@${args.peer ?? ""}:${args.folder ?? ""}`], ["Signed off by", args.approver || "You"],
+      ["Build check", args.build || "build"], ["Changes from knowledge", args.list || "release-changes"]));
+    nodes.push(el("p", { class: "small", text: "The release playbook's plan: the peer writes the notes and chooses the version, you sign them off, then it opens the version bump's pull request, merged once its CI is green." }));
+  } else if (tool === "release_publish") {
+    nodes.push(facts(["Repository", repo], ["Version", args.version ?? ""],
+      ["Tags", args.sha ? `Commit ${args.sha}` : "The default branch's head"]));
+    nodes.push(el("p", { class: "small", text: "Nothing is tagged if the tag exists or main's CI isn't green. Then it waits for the release workflow, checks every asset against SHA256SUMS and publishes these notes as the latest release." }));
+    nodes.push(el("div", { class: "develop-issue-body", role: "region", "aria-label": "The release notes" }, markdownShown.note(args.notes ?? "")));
+  } else if (tool === "upgrade_peers") {
+    const peers = Array.isArray(args.peers) ? args.peers.map(String) : [];
+    nodes.push(facts(["Upgrade to", args.version ? `v${String(args.version).replace(/^v/, "")}` : ""],
+      ["Peers", peers.join(", ")]));
+    nodes.push(el("p", { class: "small", text: "Each peer runs proofkin --upgrade. The live checks below wait under Tasks › Waiting to start until every peer runs the release; their run's evidence is the release's proof." }));
+    nodes.push(el("pre", { class: "develop-plan mono", "aria-label": "The live checks", tabindex: "0", text: args.checks ?? "" }));
+    if (waiting) {
+      const box = el("div", { class: "plan-problems", id: `${head}-check`, role: "status" });
+      developCheckNode(id, args.checks ?? "", box);
+      nodes.push(box);
+    }
+  }
+  nodes.push(el("p", { class: "muted small", text: "A release tool always asks you first, even in a session that acts on its own." }));
+  return nodes;
+}
+
 /** A change the lead asks for: what it is, then Approve, Reject (with a note) and, for a
  * plan, Edit; once answered, what was decided. */
 function developApprovalNode(approval, session) {
@@ -669,6 +708,8 @@ function developApprovalNode(approval, session) {
         el("div", { class: "develop-issue-body" }, markdownShown.note(c?.body ?? ""))))));
     }
     what.push(el("p", { class: "muted small", text: "Posted through this profile's GitHub account. A lead never approves or merges a pull request." }));
+  } else if (DEVELOP_RELEASE_TOOLS.has(approval.tool)) {
+    what.push(...developReleaseNodes(approval.tool, args, waiting, head, id));
   }
   const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
     el("h3", { id: `${head}-h`, tabindex: "-1" },
@@ -969,12 +1010,12 @@ function developWaitingNode(w) {
   }, cancelling ? "Cancelling…" : "Cancel");
   return el("li", { class: "task develop-waiting", id: head },
     el("div", { class: "task-top" },
-      el("span", { class: "task-title", id: `${head}-h`, text: `Runs once ${w.waits_for}` }),
+      el("span", { class: "task-title", id: `${head}-h`, text: `${w.live_checks ? "Live checks: run" : "Runs"} once ${w.waits_for}` }),
       el("span", { class: "status waiting", text: "Waiting" })),
     el("p", { class: "task-meta" },
       `${w.summary} · kept by the lead session “${w.session_title || "Untitled"}” · `,
       el("time", { text: stamp(w.created_ms) })),
-    w.problem ? el("p", { class: "warn-text small", text: `Its last check failed: ${w.problem}` }) : null,
+    w.problem ? el("p", { class: w.live_checks ? "muted small" : "warn-text small", text: w.live_checks ? `Still ${w.problem}` : `Its last check failed: ${w.problem}` }) : null,
     el("details", {}, el("summary", { text: "The plan" }),
       el("pre", { class: "develop-plan mono", tabindex: "0", "aria-label": "The plan", text: w.plan ?? "" })),
     el("p", { class: "form-error", id: `${head}-error`, role: "alert", text: developState.waitingErrors.get(w.id) ?? "" }),

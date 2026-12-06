@@ -1,8 +1,11 @@
 //! Plans a lead keeps until an issue closes as completed or a pull request merges
-//! (`run_plan_after`). They are saved in the profile, so they outlive a restart; Tasks lists
-//! them with **Cancel**. Every [`INTERVAL`] (sooner when the tracker sees issues close) the
-//! agent asks GitHub how each one's issue or pull request is: one closed as completed or
-//! merged starts its plan, one closed otherwise drops it, and its session hears either.
+//! (`run_plan_after`), and a release's live checks, kept until the peers it upgrades run the
+//! release (`upgrade_peers`). They are saved in the profile, so they outlive a restart; Tasks
+//! lists them with **Cancel**. Every [`INTERVAL`] (sooner when the tracker sees issues close
+//! or a peer connects) the agent asks GitHub how each one's issue or pull request is: one
+//! closed as completed or merged starts its plan, one closed otherwise drops it, and its
+//! session hears either. Live checks start once every peer they wait for announces the
+//! release, and are dropped when one doesn't by their deadline.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -28,7 +31,7 @@ const INTERVAL: Duration = Duration::from_secs(2 * 60);
 pub(in crate::ui) struct After {
     /// How often, instead of [`INTERVAL`] (tests set a long one, and check by hand).
     pub(super) interval: OnceLock<Duration>,
-    /// Told when issues close, to check sooner.
+    /// Told when issues close or peers connect, to check sooner.
     soon: Arc<Notify>,
     /// Held by the check running.
     checking: tokio::sync::Mutex<()>,
@@ -117,6 +120,78 @@ impl Trigger {
     }
 }
 
+/// What a kept plan waits for: an issue or pull request, or peers to run a release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(in crate::ui) enum Waits {
+    Item(Trigger),
+    Upgrade(Upgrade),
+}
+
+/// Peers asked to upgrade to a release: the batch's live checks wait for them to run it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::ui) struct Upgrade {
+    pub(super) peers: Vec<String>,
+    /// The release, as `X.Y.Z`.
+    pub(super) version: String,
+    /// When the checks stop waiting, in milliseconds since the epoch.
+    pub(super) until_ms: u64,
+}
+
+impl Upgrade {
+    /// "worker runs v1.3.0", "worker and tester run v1.3.0".
+    pub(super) fn describe(&self) -> String {
+        let run = if self.peers.len() == 1 { "runs" } else { "run" };
+        format!("{} {run} v{}", names(&self.peers), self.version)
+    }
+
+    /// The peers that don't announce the release (or a later one) now.
+    fn behind(&self, peers: &[crate::agent::PeerInfo]) -> Vec<String> {
+        let wanted = self.version.parse::<crate::upgrade::Version>().ok();
+        self.peers
+            .iter()
+            .filter(|name| {
+                let running = peers
+                    .iter()
+                    .find(|p| &p.name == *name)
+                    .and_then(|p| p.version.as_deref())
+                    .and_then(|v| v.parse::<crate::upgrade::Version>().ok());
+                !matches!((running, wanted), (Some(running), Some(wanted)) if running >= wanted)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// "a", "a and b", "a, b and c".
+pub(super) fn names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+impl Waits {
+    /// When the plan starts, after "once".
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Self::Item(trigger) => trigger.describe(),
+            Self::Upgrade(upgrade) => upgrade.describe(),
+        }
+    }
+
+    /// What it waits for, after "the plan waiting for".
+    fn what(&self) -> String {
+        match self {
+            Self::Item(trigger) => trigger.item(),
+            Self::Upgrade(upgrade) => {
+                format!("{} to run v{}", names(&upgrade.peers), upgrade.version)
+            }
+        }
+    }
+}
+
 /// A plan waiting to start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct WaitingPlan {
@@ -124,7 +199,7 @@ struct WaitingPlan {
     /// The session that kept it: it follows the run, and hears what became of it.
     origin: Origin,
     plan: String,
-    after: Trigger,
+    after: Waits,
     created_ms: u64,
     /// Why GitHub couldn't be asked the last time, if it couldn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,9 +218,33 @@ impl WaitingPlan {
             "plan": self.plan,
             "after": self.after,
             "waits_for": self.after.describe(),
+            "live_checks": matches!(self.after, Waits::Upgrade(_)),
             "created_ms": self.created_ms,
             "problem": self.problem,
         })
+    }
+
+    /// The change that kept it, and its tool's arguments, as the activity and audit say.
+    fn change(&self) -> (Change, Value) {
+        match &self.after {
+            Waits::Item(trigger) => (
+                Change::RunPlanAfter(self.plan.clone(), trigger.clone()),
+                trigger.arguments(&self.plan),
+            ),
+            Waits::Upgrade(upgrade) => {
+                let arguments = json!({
+                    "version": upgrade.version,
+                    "peers": upgrade.peers,
+                    "checks": self.plan,
+                });
+                let change = Change::Release(super::release::Release::Upgrade {
+                    version: upgrade.version.clone(),
+                    peers: upgrade.peers.clone(),
+                    checks: self.plan.clone(),
+                });
+                (change, arguments)
+            }
+        }
     }
 }
 
@@ -239,7 +338,7 @@ pub(super) async fn keep(
                 id: develop::new_id(),
                 origin: origin.clone(),
                 plan: text.to_owned(),
-                after: trigger.clone(),
+                after: Waits::Item(trigger.clone()),
                 created_ms: now(),
                 problem: None,
             };
@@ -283,8 +382,31 @@ pub(super) async fn keep(
     }
 }
 
+/// Keeps the live checks `text` for session `origin` until the peers of `upgrade` run its
+/// release (see [`super::release`]); checks at once, as they may run it already. Answers the
+/// kept plan's id.
+pub(super) fn keep_live_checks(
+    s: &AppState,
+    origin: &Origin,
+    text: &str,
+    upgrade: Upgrade,
+) -> Result<String> {
+    let waiting = WaitingPlan {
+        id: develop::new_id(),
+        origin: origin.clone(),
+        plan: text.to_owned(),
+        after: Waits::Upgrade(upgrade),
+        created_ms: now(),
+        problem: None,
+    };
+    update(s, |plans| plans.push(waiting.clone()))?;
+    changed(s);
+    soon(s);
+    Ok(waiting.id)
+}
+
 /// Looks at each waiting plan's issue or pull request, and starts or drops the plans whose
-/// one closed.
+/// one closed; and at the peers live checks wait for.
 pub(super) async fn check(s: &AppState) {
     let _one = s.develop.after.checking.lock().await;
     let plans = match load(s) {
@@ -299,15 +421,22 @@ pub(super) async fn check(s: &AppState) {
     };
     let profile = s.profile_now();
     for plan in plans {
+        let trigger = match &plan.after {
+            Waits::Item(trigger) => trigger,
+            Waits::Upgrade(upgrade) => {
+                check_upgrade(s, &plan, upgrade).await;
+                continue;
+            }
+        };
         let asked = s
             .develop
             .github()
             .item_state(
                 &profile,
                 &plan.origin.folder,
-                plan.after.kind,
-                plan.after.repo.as_deref(),
-                plan.after.number,
+                trigger.kind,
+                trigger.repo.as_deref(),
+                trigger.number,
             )
             .await;
         let state = match asked {
@@ -339,10 +468,93 @@ pub(super) async fn check(s: &AppState) {
         if starts {
             start(s, &plan, state).await;
         } else {
-            let why = format!("{} {}", plan.after.item(), state.how());
+            let why = format!("{} {}", trigger.item(), state.how());
             not_started(s, &plan, &why, true);
         }
         changed(s);
+    }
+}
+
+/// Starts live checks `plan` once every peer it waits for runs the release, or drops it
+/// past its deadline.
+async fn check_upgrade(s: &AppState, plan: &WaitingPlan, upgrade: &Upgrade) {
+    let behind = upgrade.behind(&s.agent.peers());
+    let late = now() >= upgrade.until_ms;
+    if !behind.is_empty() && !late {
+        let problem = Some(format!(
+            "waiting for {} to run v{}",
+            names(&behind),
+            upgrade.version
+        ));
+        if plan.problem != problem {
+            set_problem(s, &plan.id, problem);
+        }
+        return;
+    }
+    let plan = match take(s, &plan.id) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return,
+        Err(e) => {
+            s.system(
+                "warn",
+                format!("{VIA}: couldn't take a waiting plan: {e:#}"),
+            );
+            return;
+        }
+    };
+    if behind.is_empty() {
+        start_live_checks(s, &plan, upgrade).await;
+    } else {
+        let hours = upgrade.until_ms.saturating_sub(plan.created_ms) / 3_600_000;
+        let why = format!(
+            "{} didn't run v{} within {hours} hours",
+            names(&behind),
+            upgrade.version
+        );
+        not_started(s, &plan, &why, true);
+    }
+    changed(s);
+}
+
+/// Starts the live checks `plan`: its peers run `upgrade`'s release. Its run's evidence is
+/// the release's proof.
+async fn start_live_checks(s: &AppState, plan: &WaitingPlan, upgrade: &Upgrade) {
+    s.agent.settle_peers().await;
+    let (change, arguments) = plan.change();
+    let session = Some(plan.origin.session.as_str());
+    match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), session) {
+        Ok(started) => {
+            let done = Done {
+                text: format!(
+                    "ran the live checks of v{} as plan {}, as {}",
+                    upgrade.version,
+                    started.plan,
+                    upgrade.describe()
+                ),
+                result: json!({ "plan": started.plan, "run": started.run }),
+            };
+            record(
+                s,
+                &plan.origin,
+                &change,
+                &arguments,
+                Some(started.plan),
+                &Ok(done),
+            );
+            let text = format!(
+                "The live checks of v{} started as plan {} (run {}): {}. Their run's evidence \
+                 is the release's proof.",
+                upgrade.version,
+                started.plan,
+                started.run,
+                upgrade.describe()
+            );
+            tell(s, plan, EventKind::PlanStarted, &text);
+        }
+        Err(e) => {
+            let why = format!("{}, but they couldn't start: {e}", upgrade.describe());
+            not_started(s, plan, &why, true);
+        }
     }
 }
 
@@ -362,9 +574,8 @@ fn set_problem(s: &Shared, id: &str, problem: Option<String>) {
 /// Starts waiting plan `plan`, its issue or pull request being in `state`.
 async fn start(s: &AppState, plan: &WaitingPlan, state: ItemState) {
     s.agent.settle_peers().await;
-    let change = Change::RunPlanAfter(plan.plan.clone(), plan.after.clone());
-    let arguments = plan.after.arguments(&plan.plan);
-    let item = plan.after.item();
+    let (change, arguments) = plan.change();
+    let item = plan.after.what();
     match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), Some(&plan.origin.session)) {
         Ok(started) => {
             let done = Done {
@@ -402,8 +613,7 @@ async fn start(s: &AppState, plan: &WaitingPlan, state: ItemState) {
 /// activity and the audit too.
 fn not_started(s: &AppState, plan: &WaitingPlan, why: &str, recorded: bool) {
     if recorded {
-        let change = Change::RunPlanAfter(plan.plan.clone(), plan.after.clone());
-        let arguments = plan.after.arguments(&plan.plan);
+        let (change, arguments) = plan.change();
         record(
             s,
             &plan.origin,
@@ -477,7 +687,7 @@ pub(in crate::ui) async fn cancel(
         "task",
         format!(
             "Cancelled the plan waiting for {} (lead session \"{}\")",
-            plan.after.item(),
+            plan.after.what(),
             plan.origin.title
         ),
     );

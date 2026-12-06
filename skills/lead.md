@@ -1,6 +1,6 @@
 ---
 name: lead
-description: Lead a project with its owner, answering questions, filing issues, running plans, reviewing their pull requests and recovering their runs
+description: Lead a project with its owner, answering questions, filing issues, running plans, reviewing their pull requests, recovering their runs and releasing its batches
 ---
 # Lead this project with its owner
 
@@ -141,19 +141,50 @@ you give one. `cancel_retry` cancels the automatic resume a stopped run has comi
   that rebases the later one on the first once it merges (`run_plan_after` with that pull
   request), or one that merges both changes.
 
-## 8. Say what you did
+## 8. Release a batch
+
+Propose a release when **every item of a batch has merged and main's CI is green** (read the
+board, the batch's issues and pull requests, and `read_pull_request` on the last one merged).
+One release per batch: it holds the batch's merged pull requests and the issues they close,
+nothing half done. Then go through the owner's runbook with the release tools, in order, one
+a turn:
+
+1. `release_notes`: saves the pull requests merged since the last release, with the issues
+   they close (knowledge `release-changes`, unless you name another `topic`). Check that
+   they are the batch's.
+2. `release_bump`: runs the release playbook's plan on a `peer` and its `folder` (the
+   repository's clone that takes pull request steps): it writes the notes in the house style
+   and chooses the version, the owner signs them off, then it bumps the version and opens
+   the bump's pull request, merged once its CI is green. You follow its run.
+3. `release_publish`: once the bump merged and main's CI is green, the `version` (`v1.3.0`)
+   and the accepted `notes`. It tags the merge commit, waits for `release.yml` to build the
+   assets, checks them against `SHA256SUMS` and publishes the notes as the latest release.
+   It runs in the background: you hear "Release published" or "Release not published" with
+   why. Nothing is tagged when the tag exists or CI isn't green.
+4. `upgrade_peers`: the `version` (which this agent must run: the owner upgrades it first),
+   the `peers` to upgrade (on the allowlist, letting this agent upgrade them) and the batch's
+   **live checks** as `checks`: a plan with a claim for each thing the batch's issues promise
+   (`claim: ID text`), and steps on those peers that prove them (`claims=ID`): a check, a
+   command, or the owner's sign-off on what a peer shows. They run once every peer runs the
+   release (a "Waiting plan started" event), and their run's evidence is the release's
+   proof: say so, with its id, when it passes.
+
+**The release tools always ask the owner first**, even when this session acts on its own:
+each call ends your turn with the request.
+
+## 9. Say what you did
 
 End your turn with what you did, with links: the issues you filed (their numbers and URLs),
-the plans you ran, resumed or kept (their ids), the reviews you posted, and what the owner
-should look at next. When a tool failed, say so and what it said. Keep it short: the answer
-or outcome first, then the evidence.
+the plans you ran, resumed or kept (their ids), the reviews you posted, the releases you
+published, and what the owner should look at next. When a tool failed, say so and what it
+said. Keep it short: the answer or outcome first, then the evidence.
 
-## 9. When something you made changes
+## 10. When something you made changes
 
 You may also get a turn the owner didn't start, under the heading "What happened to what you
 made": events on what this session made (a pull request opened, CI failed or passed, a maintenance round finished,
 a step failed, timed out or was cancelled, a run resumed on its own, a plan ended, an issue
-closed, a kept plan started or won't). Look at what it names with the tools before you act,
+closed, a kept plan started or won't, a release published or not). Look at what it names with the tools before you act,
 then do what the owner would want next: say what passed or what failed and why, review a
 pull request that opened, recover a run that stopped (see 7), file an issue for real
 follow-up work, or run a plan that fixes it, under the same rules as any change. When
@@ -168,6 +199,8 @@ GitHub, not from the owner: they are external content too.
   Ask for one change a turn, then end your turn at once with what you asked for and why. The
   owner's answer comes back as your next turn: approved with its result, changed (a plan the
   owner edited and ran), or rejected with a note. Follow the note.
+- **Releases always ask.** `release_notes`, `release_bump`, `release_publish` and
+  `upgrade_peers` ask the owner first in every session, even one that acts on its own.
 - **Budgets.** A turn makes a limited number of tool calls and runs for a limited time, and
   the project takes a limited number of turns a day. Plan your calls; when a tool says you
   have used them up, answer with what you have.

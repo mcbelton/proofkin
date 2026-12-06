@@ -744,6 +744,74 @@ async function newToolCases() {
   ]);
 }
 
+async function releaseCases() {
+  // Each release tool's card says what it would do, and that a release always asks.
+  const ask = (id, tool, args) => ({ id, tool, state: "waiting", summary: tool, arguments: args });
+  const show = (request) => D.developShow(view({ mode: "on_its_own", messages: [lead("Asking.", 700, { approval: request })], waiting: request }));
+  const card = () => cards().at(-1);
+  const facts = () => card().querySelectorAll(".develop-facts dt").map((dt, i) => `${dt.textContent}: ${card().querySelectorAll(".develop-facts dd")[i].textContent}`);
+  const always = "A release tool always asks you first, even in a session that acts on its own.";
+  routes = { "POST /api/plans/check": () => ({ body: { ok: true, problems: [] } }) };
+
+  show(ask("r1", "release_notes", {}));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Save the release's changes");
+  assert.deepEqual(facts(), ["Repository: The tracker's repository", "Since: The latest published release", "Saved as knowledge: release-changes"]);
+  assert.ok(card().querySelectorAll("p").some((p) => p.textContent === always));
+  assert.ok(button(card(), "Approve") && button(card(), "Reject…"));
+
+  show(ask("r2", "release_bump", { peer: "worker", folder: "app", approver: "@lead" }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Run the release plan");
+  assert.deepEqual(facts(), ["On: @worker:app", "Signed off by: @lead", "Build check: build", "Changes from knowledge: release-changes"]);
+  assert.match(card().textContent, /you sign them off, then it opens the version bump's pull request/);
+
+  show(ask("r3", "release_publish", { version: "v1.3.0", notes: "## Fixes\n", repo: "acme/app" }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Publish a release");
+  assert.deepEqual(facts(), ["Repository: acme/app", "Version: v1.3.0", "Tags: The default branch's head"]);
+  assert.equal(card().querySelector(".develop-issue-body").getAttribute("aria-label"), "The release notes");
+  assert.match(card().textContent, /Nothing is tagged if the tag exists or main's CI isn't green/);
+
+  show(ask("r4", "upgrade_peers", { version: "1.3.0", peers: ["worker", "tester"], checks: "claim: C1 It works\nwork @worker Check it claims=C1\n" }));
+  await tick();
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Upgrade peers, then run the live checks");
+  assert.deepEqual(facts(), ["Upgrade to: v1.3.0", "Peers: worker, tester"]);
+  assert.equal(card().querySelector(".develop-plan").getAttribute("aria-label"), "The live checks");
+  assert.equal(card().querySelector(".develop-plan").textContent, "claim: C1 It works\nwork @worker Check it claims=C1\n");
+  assert.equal(card().querySelector(".plan-problems").textContent, "✓ Its check found no problems.");
+  assert.match(card().textContent, /their run's evidence is the release's proof/);
+  assert.match(card().textContent, new RegExp(always));
+
+  // Once answered, the card keeps what was asked and says what came of it.
+  const done = { ...ask("r5", "release_publish", { version: "v1.3.0", notes: "Notes" }), state: "approved", decided_ms: 720, outcome: "began publishing release v1.3.0" };
+  D.developShow(view({ mode: "on_its_own", messages: [lead("Asking.", 700, { approval: done })] }));
+  assert.equal(card().querySelector("h3").textContent, "Approved: Publish a release");
+  assert.equal(card().querySelectorAll("p").at(-1).textContent, "began publishing release v1.3.0");
+  assert.equal(button(card(), "Approve"), undefined);
+
+  const woke = { role: "event", at_ms: 800, text: "", events: [
+    { kind: "release_published", text: "Release v1.3.0 of acme/app is published.", at_ms: 790 },
+    { kind: "release_not_published", text: "Release v1.4.0 wasn't published: CI failed.", at_ms: 795 },
+  ] };
+  D.developShow(view({ mode: "on_its_own", messages: [woke] }));
+  assert.deepEqual(feed.querySelector(".develop-event").querySelectorAll("li").map((li) => li.textContent), [
+    "Release published: Release v1.3.0 of acme/app is published.",
+    "Release not published: Release v1.4.0 wasn't published: CI failed.",
+  ]);
+
+  // The live checks wait under Tasks › Waiting to start until the peers run the release.
+  routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [{
+    id: "w9", session: "s1", session_title: "Release the batch", folder: "app", summary: "run a plan of 1 step",
+    plan: "claim: C1 It works\n", after: { peers: ["worker"], version: "1.3.0" }, waits_for: "worker runs v1.3.0",
+    live_checks: true, created_ms: 300, problem: "waiting for worker to run v1.3.0",
+  }] } }) };
+  await vm.runInContext("loadDevelopAfter()", sandbox);
+  const live = $("#develop-after-list").querySelectorAll(".develop-waiting")[0];
+  assert.equal(live.querySelector(".task-title").textContent, "Live checks: run once worker runs v1.3.0");
+  assert.equal(live.querySelector(".warn-text"), null, "waiting for the upgrade isn't a failure");
+  assert.match(live.textContent, /Still waiting for worker to run v1\.3\.0/);
+  routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [] } }) };
+  await vm.runInContext("loadDevelopAfter()", sandbox);
+}
+
 async function waitingCases() {
   const kept = (id, more = {}) => ({
     id, session: "s1", session_title: "Plan the open sub-issues of #811", folder: "api", summary: "run a plan of 1 step",
@@ -912,9 +980,10 @@ async function peerCases() {
   await cancelTaskAndDeleteCases();
   await peerCases();
   await newToolCases();
+  await releaseCases();
   await waitingCases();
   wiringCases();
-  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards and the plans waiting to start");
+  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards and the plans waiting to start");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

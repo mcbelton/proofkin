@@ -19,16 +19,20 @@
 //! cancel a task, resume a run, cancel an automatic resume, review a pull request) ask the
 //! owner first: the call ends the turn with a request the owner approves or rejects (`POST
 //! /api/develop/approvals/{id}`), and the outcome is the lead's next turn. A session may let
-//! the lead act on its own instead. Each change is in the activity and the audit, naming the
-//! session. The lead's turns are limited a day, in time and in tool calls (see
-//! [`Settings`]). A review never approves a pull request, and no tool merges one.
+//! the lead act on its own instead. The release tools (see [`release`]: the notes since the
+//! last release, the version bump's plan, publishing the release, upgrading peers with the
+//! batch's live checks) always ask first, even then. Each change is in the activity and the
+//! audit, naming the session. The lead's turns are limited a day, in time and in tool calls
+//! (see [`Settings`]). A review never approves a pull request, and no tool merges one.
 //!
 //! A session follows through on what it made (see [`follow`]): what happens to its plans,
 //! their pull requests and its issues gives its lead a turn of its own. Plans waiting for an
-//! issue or a pull request are kept and started by [`after`].
+//! issue or a pull request, and a release's live checks waiting for its peers to upgrade, are
+//! kept and started by [`after`].
 
 pub(super) mod after;
 pub(super) mod follow;
+mod release;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -68,8 +72,9 @@ use crate::worktree::Worktree;
 
 /// The name a turn's model knows the lead tools by.
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
-/// The lead tools: those that read, then those that plan, then those that change.
-const TOOLS: [&str; 15] = [
+/// The lead tools: those that read, then those that plan, then those that change, then the
+/// release tools.
+const TOOLS: [&str; 19] = [
     "state",
     "board_items",
     "read_issue",
@@ -85,10 +90,14 @@ const TOOLS: [&str; 15] = [
     "resume_run",
     "cancel_retry",
     "review_pull_request",
+    "release_notes",
+    "release_bump",
+    "release_publish",
+    "upgrade_peers",
 ];
 /// The lead tools that change something: they ask the owner first, unless the session lets
-/// the lead act on its own.
-const CHANGE_TOOLS: [&str; 7] = [
+/// the lead act on its own (the release tools ask first even then).
+const CHANGE_TOOLS: [&str; 11] = [
     "file_issue",
     "run_plan",
     "run_plan_after",
@@ -96,6 +105,10 @@ const CHANGE_TOOLS: [&str; 7] = [
     "resume_run",
     "cancel_retry",
     "review_pull_request",
+    "release_notes",
+    "release_bump",
+    "release_publish",
+    "upgrade_peers",
 ];
 /// How tasks and plans the lead started say who asked for them.
 pub(super) const VIA: &str = "Develop";
@@ -134,6 +147,8 @@ pub(super) struct Leads {
     follow: follow::Follow,
     /// How the plans waiting for an issue or pull request are checked.
     after: after::After,
+    /// The releases the lead's `release_publish` is publishing.
+    release: release::Releases,
 }
 
 struct Turn {
@@ -1772,6 +1787,9 @@ fn tools_list() -> Vec<Value> {
             },
         }),
     ]
+    .into_iter()
+    .chain(release::tools())
+    .collect()
 }
 
 fn tool_result(text: String, error: bool) -> Value {
@@ -1862,7 +1880,10 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("resume_run", _) => "Resuming a run".to_owned(),
         ("cancel_retry", _) => "Cancelling an automatic resume".to_owned(),
         ("review_pull_request", Some(n)) => format!("Reviewing pull request #{n}"),
-        _ => format!("Calling {name}"),
+        (name, _) => match release::doing(name) {
+            Some(doing) => doing.to_owned(),
+            None => format!("Calling {name}"),
+        },
     }
 }
 
@@ -1950,6 +1971,8 @@ enum Change {
         repo: Option<String>,
         review: Review,
     },
+    /// A release tool's change: it always asks the owner first.
+    Release(release::Release),
 }
 
 /// The most line comments a review may carry.
@@ -2170,6 +2193,9 @@ impl Change {
                 repo: repo_arg(args)?.map(str::to_owned),
                 review: Review::parse(args)?,
             }),
+            name if release::TOOLS.contains(&name) => {
+                release::Release::parse(name, args).map(Self::Release)
+            }
             other => bail!("{other} makes no change"),
         }
     }
@@ -2234,6 +2260,7 @@ impl Change {
                     if n == 1 { "" } else { "s" }
                 )
             }
+            Self::Release(release) => release.summary(),
         }
     }
 }
@@ -2262,19 +2289,28 @@ fn run_arg(args: &Value) -> Result<String> {
 }
 
 /// A change tool's call: a plan is checked first (refused with its errors). Then it is made
-/// at once when the session lets the lead act on its own; else the owner is asked, which
-/// ends the turn.
+/// at once when the session lets the lead act on its own (never a release tool's: those
+/// always ask); else the owner is asked, which ends the turn.
 async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
     change: Change,
     args: &Value,
 ) -> Result<Value> {
-    if let Change::RunPlan(text) | Change::RunPlanAfter(text, _) = &change {
+    let plan = match &change {
+        Change::RunPlan(text) | Change::RunPlanAfter(text, _) => Some(text.as_str()),
+        Change::Release(release) => release.plan(),
+        _ => None,
+    };
+    if let Some(text) = plan {
         s.agent.settle_peers().await;
         refuse_errors(&super::plan_check(s, text).await)?;
     }
-    if tools.mode == Mode::OnItsOwn {
+    if let Change::Release(release) = &change {
+        release.check(s)?;
+    }
+    let releases = matches!(change, Change::Release(_));
+    if tools.mode == Mode::OnItsOwn && !releases {
         let done = carry_out(s, &tools.origin, &change, args).await?;
         return Ok(json!({ "done": done.text, "result": done.result }));
     }
@@ -2296,9 +2332,14 @@ async fn change_or_ask(
         outcome: None,
         decided_ms: None,
     });
+    let always = if releases && tools.mode == Mode::OnItsOwn {
+        " A release tool always asks first, even when you act on your own."
+    } else {
+        ""
+    };
     Ok(Value::String(format!(
-        "The owner is asked to approve this: {summary}. Your turn ends now; their answer will \
-         be your next message."
+        "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
+         answer will be your next message."
     )))
 }
 
@@ -2311,6 +2352,7 @@ fn tool_of(change: &Change) -> &'static str {
         Change::ResumeRun { .. } => "resume_run",
         Change::CancelRetry(_) => "cancel_retry",
         Change::ReviewPullRequest { .. } => "review_pull_request",
+        Change::Release(release) => release.tool(),
     }
 }
 
@@ -2451,6 +2493,7 @@ async fn carry_out(
             });
             (None, outcome)
         }
+        Change::Release(release) => release::carry_out(s, origin, release, arguments).await,
     };
     record(s, origin, change, arguments, task_id, &outcome);
     outcome
@@ -2677,6 +2720,13 @@ pub(super) trait LeadGithub: Send + Sync {
         repo: Option<&str>,
         number: u64,
     ) -> Result<(String, after::ItemState)>;
+    /// GitHub's APIs as releases of `repo` (none: the tracker's) are read and published, with
+    /// the repository's `owner/name` (see [`crate::release_notes::signed_in`]).
+    fn releases(
+        &self,
+        profile: &Profile,
+        repo: Option<&str>,
+    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)>;
 }
 
 /// A review posted.
@@ -2719,6 +2769,15 @@ const PULL_REQUEST: &str = "query LeadPullRequest($owner: String!, $name: String
 
 #[async_trait]
 impl LeadGithub for LiveGithub {
+    fn releases(
+        &self,
+        profile: &Profile,
+        repo: Option<&str>,
+    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
+        let (api, slug) = crate::release_notes::signed_in(profile, repo)?;
+        Ok((Arc::new(api), slug))
+    }
+
     async fn file_issue(&self, profile: &Profile, issue: &IssueToFile) -> Result<Filed> {
         crate::tracker::open_for(profile, issue.kind)
             .await?
@@ -2997,10 +3056,168 @@ mod tests {
         filed: Mutex<Vec<IssueToFile>>,
         reviews: Mutex<Vec<(Option<String>, Review)>>,
         items: Mutex<HashMap<(after::ItemKind, u64), after::ItemState>>,
+        release: Arc<FakeReleases>,
+    }
+
+    /// The commit at the head of acme/app's main.
+    const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    /// The release asset its release workflow builds.
+    const BUILD: &[u8] = b"the linux build";
+
+    /// GitHub as the release tools read it: acme/app, whose last release is v1.2.0, with one
+    /// pull request merged since; tagging main's head (green, unless `ci_failing`) starts a
+    /// release workflow that passes and drafts release v1.3.0 with an asset and its
+    /// SHA256SUMS. It keeps the calls it was asked, with their bodies.
+    #[derive(Default)]
+    struct FakeReleases {
+        calls: Mutex<Vec<(String, Value)>>,
+        ci_failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeReleases {
+        fn calls(&self) -> Vec<String> {
+            let calls = self.calls.lock().unwrap();
+            calls.iter().map(|(call, _)| call.clone()).collect()
+        }
+
+        fn body(&self, call: &str) -> Value {
+            let calls = self.calls.lock().unwrap();
+            let found = calls.iter().find(|(c, _)| c == call);
+            found.map(|(_, body)| body.clone()).unwrap_or_default()
+        }
+    }
+
+    fn runs_call() -> String {
+        format!("GET repos/acme/app/actions/runs?event=push&head_sha={HEAD}&per_page=100")
+    }
+
+    #[async_trait]
+    impl crate::tracker::Api for FakeReleases {
+        async fn graphql(&self, query: &str, _: Value) -> Result<crate::tracker::Reply> {
+            let name = query.split(['(', ' ']).nth(1).unwrap_or("");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("GRAPHQL {name}"), Value::Null));
+            let state = if self.ci_failing.load(Ordering::SeqCst) {
+                "FAILURE"
+            } else {
+                "SUCCESS"
+            };
+            let answer = match name {
+                "ReleaseRepo" => json!({ "data": { "repository": {
+                    "nameWithOwner": "acme/app",
+                    "defaultBranchRef": { "name": "main" },
+                    "latestRelease": {
+                        "tagName": "v1.2.0",
+                        "tagCommit": {
+                            "oid": "0123456789",
+                            "committedDate": "2025-01-01T00:00:00Z",
+                        },
+                    },
+                } } }),
+                "MergedPulls" => json!({ "data": { "repository": { "pullRequests": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "number": 20,
+                        "title": "Export orders as CSV",
+                        "url": "https://github.com/acme/app/pull/20",
+                        "mergedAt": "2025-02-01T00:00:00Z",
+                        "updatedAt": "2025-02-01T00:00:00Z",
+                        "author": { "login": "alice" },
+                        "mergeCommit": { "oid": HEAD },
+                        "closingIssuesReferences": { "nodes": [{
+                            "number": 11,
+                            "title": "CSV export",
+                            "url": "https://github.com/acme/app/issues/11",
+                            "repository": { "nameWithOwner": "acme/app" },
+                            "labels": { "nodes": [{ "name": "feature" }] },
+                        }] },
+                    }],
+                } } } }),
+                "ReleaseTarget" => json!({ "data": { "repository": {
+                    "name": "app",
+                    "nameWithOwner": "acme/app",
+                    "defaultBranchRef": { "name": "main", "target": { "oid": HEAD } },
+                    "ref": null,
+                } } }),
+                "ReleaseCommit" => json!({ "data": { "repository": { "object": {
+                    "oid": HEAD,
+                    "statusCheckRollup": {
+                        "state": state,
+                        "contexts": { "nodes": [{
+                            "name": "test",
+                            "status": "COMPLETED",
+                            "conclusion": state,
+                        }] },
+                    },
+                } } } }),
+                other => bail!("the fake GitHub has no query {other}"),
+            };
+            Ok(crate::tracker::Reply::from_value(answer))
+        }
+    }
+
+    #[async_trait]
+    impl crate::release_publish::GitHub for FakeReleases {
+        async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value> {
+            let call = format!("{method} {endpoint}");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call.clone(), body.unwrap_or_default()));
+            let asset = |name: &str, id: u64| json!({ "name": name, "id": id });
+            Ok(match call.as_str() {
+                "POST repos/acme/app/git/tags" => json!({ "sha": "tagobject" }),
+                "POST repos/acme/app/git/refs" => json!({}),
+                runs if runs == runs_call() => json!({ "workflow_runs": [{
+                    "name": "release",
+                    "head_branch": "v1.3.0",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/acme/app/actions/runs/5",
+                }] }),
+                "GET repos/acme/app/releases?per_page=30" => json!([{
+                    "id": 7,
+                    "tag_name": "v1.3.0",
+                    "draft": true,
+                    "assets": [asset("SHA256SUMS", 1), asset("app-linux.tar.gz", 2)],
+                }]),
+                "PATCH repos/acme/app/releases/7" => {
+                    json!({ "html_url": "https://github.com/acme/app/releases/tag/v1.3.0" })
+                }
+                "GET repos/acme/app/releases/latest" => json!({ "tag_name": "v1.3.0" }),
+                other => bail!("the fake GitHub has no {other}"),
+            })
+        }
+
+        async fn download(&self, endpoint: &str) -> Result<Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("DOWNLOAD {endpoint}"), Value::Null));
+            let sums = format!("{}  app-linux.tar.gz\n", crate::evidence::sha256_hex(BUILD));
+            match endpoint {
+                "repos/acme/app/releases/assets/1" => Ok(sums.into_bytes()),
+                "repos/acme/app/releases/assets/2" => Ok(BUILD.to_vec()),
+                other => bail!("the fake GitHub has no {other}"),
+            }
+        }
     }
 
     #[async_trait]
     impl LeadGithub for FakeGithub {
+        fn releases(
+            &self,
+            _: &Profile,
+            repo: Option<&str>,
+        ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
+            if let Some(repo) = repo.filter(|repo| *repo != "acme/app") {
+                bail!("this agent isn't signed in to GitHub for {repo}");
+            }
+            Ok((self.release.clone(), "acme/app".to_owned()))
+        }
+
         async fn review_pull_request(
             &self,
             _: &Profile,
@@ -5253,6 +5470,452 @@ mod tests {
                 ) && line.ends_with("pull request acme/app#12 closed without merging")),
             "{feed:?}"
         );
+        f.agent.shutdown().await;
+    }
+
+    /// A batch's live checks: what its issues promise, as claims, and the steps proving them.
+    const LIVE_CHECKS: &str = "claim: LIVE-1 Orders export as CSV\n\
+                               ok approve @me claims=LIVE-1 Confirm the export";
+
+    #[tokio::test]
+    async fn the_release_tools_always_ask_the_owner_even_on_its_own() {
+        let f = fixture(false).await;
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let version = f.agent.version().to_owned();
+        let upgrade = |version: &str, checks: &str| {
+            let peers = ["zed"];
+            json!({ "version": version, "peers": peers, "checks": checks })
+        };
+        f.script(vec![
+            vec![
+                ("release_bump", json!({ "peer": "zed", "folder": "app" })),
+                (
+                    "upgrade_peers",
+                    upgrade(&version, "ok approve @me Confirm the export"),
+                ),
+                ("upgrade_peers", upgrade("9.9.9", LIVE_CHECKS)),
+                ("upgrade_peers", upgrade(&version, LIVE_CHECKS)),
+                ("release_notes", json!({})),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Release the batch").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        let tools = asking["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5, "{asking}");
+        let said = |i: usize| tools[i]["result"].as_str().unwrap().to_owned();
+        for (i, refused) in [
+            (0, "step notes: zed is not connected"),
+            (1, "the live checks prove no claims"),
+            (2, "upgrade it to v9.9.9 first (proofkin --upgrade)"),
+            (3, "zed isn't on this agent's allowlist"),
+        ] {
+            assert_eq!(tools[i]["error"], true, "{asking}");
+            assert!(said(i).contains(refused), "{}", said(i));
+        }
+        assert_eq!(tools[4]["error"], false, "{asking}");
+        assert!(
+            said(4).contains("A release tool always asks first, even when you act on your own."),
+            "{}",
+            said(4)
+        );
+        assert_eq!(asking["approval"]["tool"], "release_notes");
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains(
+                "The release tools (release_notes, release_bump, release_publish, \
+                 upgrade_peers) always ask the owner to approve first"
+            ),
+            "{prompt}"
+        );
+
+        let note = "Not before the batch's last pull request merged.";
+        let reply = f.answer(&request, false, Some(note)).await.unwrap();
+        assert!(reply["result"].is_null());
+        let _ = f.messages(&id, 4).await;
+        let profile = f.server.shared.profile_now();
+        let saved = profile
+            .knowledge()
+            .read_if_exists("release-changes")
+            .unwrap();
+        assert!(
+            saved.is_none(),
+            "nothing is saved when the owner rejects it"
+        );
+        assert!(f.github.release.calls().is_empty(), "GitHub isn't asked");
+        assert!(f.feed().is_empty());
+        assert!(f.audit().is_empty());
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn release_notes_saves_the_changes_since_the_last_release_once_approved() {
+        let f = fixture(false).await;
+        let id = f.session().await;
+        f.script(vec![
+            vec![
+                ("release_notes", json!({ "repo": "acme/lib" })),
+                ("release_notes", json!({})),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Gather the release's changes").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        assert_eq!(asking["tools"][0]["error"], true);
+        let refused = asking["tools"][0]["result"].as_str().unwrap();
+        assert!(
+            refused.contains("isn't signed in to GitHub for acme/lib"),
+            "{refused}"
+        );
+        let summary = "save the changes merged into the tracker's repository since the last \
+                       release as knowledge release-changes, for the release notes";
+        assert_eq!(asking["approval"]["summary"], summary);
+        assert!(f.github.release.calls().is_empty());
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: saved the 1 pull request merged into \
+                 acme/app since v1.2.0 as knowledge release-changes."
+            )
+        );
+        assert_eq!(reply["result"]["pull_requests"], 1);
+        assert_eq!(
+            f.github.release.calls(),
+            ["GRAPHQL ReleaseRepo", "GRAPHQL MergedPulls"]
+        );
+        let profile = f.server.shared.profile_now();
+        let saved = profile.knowledge().read("release-changes").unwrap();
+        for line in [
+            "<!-- source: Develop: the changes merged into acme/app since v1.2.0 -->\n",
+            "# Release notes for acme/app since v1.2.0\n",
+            "## Features\n\n- Export orders as CSV (#20) by @alice\n  - closes #11: CSV export \
+             (feature)\n",
+        ] {
+            assert!(saved.contains(line), "{line:?} in:\n{saved}");
+        }
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        let title = session["title"].as_str().unwrap();
+        assert_eq!(
+            f.feed(),
+            [format!(
+                "Develop: saved the 1 pull request merged into acme/app since v1.2.0 as \
+                 knowledge release-changes (lead session \"{title}\")"
+            )]
+        );
+        assert_eq!(f.audit().len(), 1);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn release_publish_tags_waits_for_the_workflow_and_publishes_then_wakes_the_lead() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        let release = &f.server.shared.develop.release;
+        release.poll.set(Duration::ZERO).unwrap();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let notes = "## Features\n\n- Export orders as CSV (#20)";
+        f.script(vec![
+            vec![(
+                "release_publish",
+                json!({ "version": "1.3.0", "notes": notes }),
+            )],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Publish the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let summary = "publish release v1.3.0 of the tracker's repository: tag the default \
+                       branch's head, wait for its release workflow and publish the notes as \
+                       the latest release";
+        assert_eq!(session["messages"][1]["approval"]["summary"], summary);
+        assert!(
+            f.github.release.calls().is_empty(),
+            "nothing is tagged before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: began publishing v1.3.0 of acme/app: \
+                 it tags the commit, waits for its release workflow and publishes the notes as \
+                 the latest release; you'll hear how it went."
+            )
+        );
+        assert_eq!(reply["result"]["publishing"], true);
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["release_published"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "Release v1.3.0 of acme/app is published as the latest release: \
+                 https://github.com/acme/app/releases/tag/v1.3.0 (commit abcdef0, 1 asset \
+                 matching SHA256SUMS). Upgrade the peers next with upgrade_peers"
+            ),
+            "{text}"
+        );
+        assert_eq!(session["messages"][5]["text"], "Done.");
+        let runs = runs_call();
+        assert_eq!(
+            f.github.release.calls(),
+            [
+                "GRAPHQL ReleaseTarget",
+                "GRAPHQL ReleaseCommit",
+                "POST repos/acme/app/git/tags",
+                "POST repos/acme/app/git/refs",
+                runs.as_str(),
+                "GET repos/acme/app/releases?per_page=30",
+                "DOWNLOAD repos/acme/app/releases/assets/1",
+                "DOWNLOAD repos/acme/app/releases/assets/2",
+                "PATCH repos/acme/app/releases/7",
+                "GET repos/acme/app/releases/latest",
+            ]
+        );
+        let tag = f.github.release.body("POST repos/acme/app/git/tags");
+        assert_eq!(tag["tag"], "v1.3.0");
+        assert_eq!(tag["object"], HEAD);
+        let published = f.github.release.body("PATCH repos/acme/app/releases/7");
+        assert_eq!(published["body"], notes);
+        assert_eq!(published["draft"], false);
+        assert_eq!(published["make_latest"], "true");
+        let title = session["title"].as_str().unwrap();
+        let feed = f.feed();
+        for line in [
+            "Develop: release v1.3.0 of acme/app: tagged commit abcdef0 of main as v1.3.0"
+                .to_owned(),
+            format!(
+                "Develop: published App v1.3.0 as the latest release of acme/app: \
+                 https://github.com/acme/app/releases/tag/v1.3.0 (1 asset matching SHA256SUMS) \
+                 (lead session \"{title}\")"
+            ),
+        ] {
+            assert!(feed.contains(&line), "{line:?} in {feed:?}");
+        }
+        assert_eq!(f.audit().len(), 2, "began publishing, then published");
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_release_publish_whose_ci_isnt_green_tags_nothing_and_tells_the_lead() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        f.github.release.ci_failing.store(true, Ordering::SeqCst);
+        let id = f.session().await;
+        f.script(vec![
+            vec![(
+                "release_publish",
+                json!({ "version": "v1.3.0", "notes": "Notes" }),
+            )],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Publish the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["result"]["publishing"], true, "{reply}");
+
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["release_not_published"], "{session}");
+        let why = "main's CI isn't green on commit abcdef0: its checks failed (test: failure). \
+                   Nothing was tagged";
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "Release v1.3.0 of acme/app wasn't published: {why}"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            f.github.release.calls(),
+            ["GRAPHQL ReleaseTarget", "GRAPHQL ReleaseCommit"],
+            "nothing was tagged"
+        );
+        let feed = f.feed();
+        assert!(
+            feed.iter().any(|line| line.starts_with(
+                "Develop: couldn't publish release v1.3.0 of the tracker's repository"
+            ) && line.ends_with(why)),
+            "{feed:?}"
+        );
+        let audit = f.audit();
+        assert_eq!(audit.len(), 2, "began publishing, then failed");
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry.outcome != crate::audit::Outcome::Done),
+            "{audit:?}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// Connects peer `name`, with key `key`, which runs release `version` and lets this agent
+    /// upgrade it when `can_upgrade`.
+    async fn release_peer(
+        f: &Fixture,
+        name: &str,
+        key: &iroh::SecretKey,
+        version: &str,
+        can_upgrade: bool,
+    ) -> (
+        Agent,
+        tokio::sync::mpsc::UnboundedReceiver<crate::agent::Event>,
+    ) {
+        let mut config = AgentConfig::new(name, key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.version = version.to_owned();
+        config.trust.allow(TrustedPeer {
+            can_upgrade,
+            ..trusted("boss", f.agent.id(), Vec::new())
+        });
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        f.agent.allow(trusted(name, agent.id(), Vec::new()));
+        f.agent.connect(agent.addr()).await.unwrap();
+        let id = agent.id();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let runs = f
+                    .agent
+                    .peers()
+                    .iter()
+                    .any(|peer| peer.name == name && peer.version.as_deref() == Some(version));
+                if runs && f.agent.peer_can_upgrade(id) == can_upgrade {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the peer connects and says which release it runs");
+        (agent, events)
+    }
+
+    #[tokio::test]
+    async fn upgrade_peers_asks_peers_that_allow_it_and_runs_the_live_checks_once_they_upgrade() {
+        let f = fixture_with(false, |config| config.version = "0.99.0".to_owned()).await;
+        gather_for(&f, Duration::from_secs(1));
+        let key = iroh::SecretKey::generate();
+        let (worker, _events) = release_peer(&f, "worker", &key, "0.50.0", true).await;
+        let other = iroh::SecretKey::generate();
+        let (tester, _tester_events) = release_peer(&f, "tester", &other, "0.50.0", false).await;
+        let id = f.session().await;
+        let upgrade =
+            |peers: Value| json!({ "version": "0.99.0", "peers": peers, "checks": LIVE_CHECKS });
+        f.script(vec![
+            vec![
+                ("upgrade_peers", upgrade(json!(["worker", "tester"]))),
+                ("upgrade_peers", upgrade(json!(["worker"]))),
+            ],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Upgrade the peers").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        assert_eq!(asking["tools"][0]["error"], true);
+        let refused = asking["tools"][0]["result"].as_str().unwrap();
+        assert!(
+            refused.contains(
+                "- tester doesn't let this agent upgrade it: on tester, run `proofkin peers \
+                 upgrades boss on`"
+            ),
+            "{refused}"
+        );
+        assert!(!refused.contains("worker"), "{refused}");
+        let summary = "ask worker to upgrade to v0.99.0, then run a plan of 1 step as the \
+                       release's live checks";
+        assert_eq!(asking["approval"]["summary"], summary);
+        assert_eq!(asking["approval"]["arguments"]["checks"], LIVE_CHECKS);
+        assert!(
+            f.agent.upgrade_activity().is_empty(),
+            "no peer is asked before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to {summary}: asked worker to upgrade to v0.99.0, and \
+                 kept the live checks to run once worker runs v0.99.0."
+            )
+        );
+        assert_eq!(reply["result"]["asked"], json!(["worker"]));
+        let asked: Vec<String> = f
+            .agent
+            .upgrade_activity()
+            .into_iter()
+            .map(|activity| activity.text)
+            .collect();
+        assert!(
+            asked.contains(&"Asked worker to upgrade to v0.99.0".to_owned()),
+            "{asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|text| text.contains("tester")),
+            "{asked:?}"
+        );
+        let _ = f.messages(&id, 4).await;
+        after::check(&f.shared()).await;
+        let listed = waiting(&f).await;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["live_checks"], true);
+        assert_eq!(listed[0]["waits_for"], "worker runs v0.99.0");
+        assert_eq!(listed[0]["plan"], LIVE_CHECKS);
+        assert_eq!(listed[0]["problem"], "waiting for worker to run v0.99.0");
+        let started = || {
+            let tasks = f.server.shared.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .find(|t| t.via == Some(VIA))
+                .and_then(|t| t.plan)
+        };
+        assert_eq!(
+            started(),
+            None,
+            "they wait for the worker to run the release"
+        );
+
+        // The worker installs the release and restarts.
+        worker.shutdown().await;
+        let (worker, _events) = release_peer(&f, "worker", &key, "0.99.0", true).await;
+        after::check(&f.shared()).await;
+        assert!(waiting(&f).await.is_empty());
+        let plan = started().expect("the live checks started");
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["plan_started"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "The live checks of v0.99.0 started as plan {plan} (run "
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("worker runs v0.99.0. Their run's evidence is the release's proof."),
+            "{text}"
+        );
+        let title = session["title"].as_str().unwrap();
+        let line = format!(
+            "Develop: ran the live checks of v0.99.0 as plan {plan}, as worker runs v0.99.0 \
+             (lead session \"{title}\")"
+        );
+        let feed = f.feed();
+        assert!(feed.contains(&line), "{line:?} in {feed:?}");
+        worker.shutdown().await;
+        tester.shutdown().await;
         f.agent.shutdown().await;
     }
 }
