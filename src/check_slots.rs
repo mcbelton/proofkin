@@ -614,6 +614,19 @@ impl CheckHistory {
         }
     }
 
+    /// The median time of the check's last finished runs on this machine, in milliseconds.
+    pub fn typical_millis(&self) -> Option<u64> {
+        let durations = read_durations(&self.dir.join("durations.json")).ok()?;
+        let mut finished: Vec<u64> = durations
+            .get(&self.check_id)?
+            .iter()
+            .filter(|run| run.finished)
+            .map(|run| run.millis)
+            .collect();
+        finished.sort_unstable();
+        finished.get(finished.len().checked_sub(1)? / 2).copied()
+    }
+
     pub async fn watch_quick<T>(&self, work: impl Future<Output = T>) -> (T, Option<String>) {
         let deadline = Instant::now() + QUICK_OVERRUN;
         tokio::pin!(work);

@@ -1123,6 +1123,54 @@ impl Worktree {
         self.commit_pull_tree(tree, None, message).await
     }
 
+    /// What the pull request changes since it left `base`, the fetched base commit: the files
+    /// it adds or changes, and the lines its diff adds (at most 20,000).
+    pub(crate) async fn pull_request_change(&self, base: &str) -> Result<(Vec<String>, String)> {
+        let range = format!("{base}...HEAD");
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=d",
+                "-z",
+                &range,
+                "--",
+            ],
+        )
+        .await?;
+        let diff = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--unified=0",
+                &range,
+                "--",
+            ],
+        )
+        .await?;
+        let added = diff
+            .lines()
+            .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+            .take(20_000)
+            .map(|line| &line[1..])
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok((
+            paths
+                .split_terminator(char::from(0u8))
+                .map(str::to_owned)
+                .collect(),
+            added,
+        ))
+    }
+
     /// The files changed by a pull request update, relative to its pinned head.
     pub(crate) async fn pull_changed_files(&self, commit: &str) -> Result<Vec<String>> {
         let paths = git(

@@ -3008,6 +3008,21 @@ ship after ok pr @alice:shop
   test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
   names and relative file paths are taken from the log, at most 30 of each. This needs
   `full` access in the folder.
+- **CI fixes that CI checks faster** (issue #1188): when the pull request's CI ran the
+  failed check in less time than this worker usually takes for the folder's check named
+  like it (its recorded times in `check-slots/durations.json`; the median of its last
+  finished runs), the round leaves that check to CI as above, in any folder: it runs the
+  quick checks and the failing tests CI's log names, pushes, and its comment says **CI
+  verifies the fix**, with both times. In every CI fix, the `failing tests` check runs
+  first, before anything broader; while it fails, the round doesn't run the folder's check
+  named like the failed one.
+- A CI fix checks whether a failing check also fails without its change only when the
+  failure isn't plainly the pull request's own: when every failing test CI's log names is
+  in a file the pull request adds or changes, or the log names a symbol its diff adds
+  (such as `ReferenceError: peerUpgradeWaitText is not defined`), that run is skipped and
+  the round's note says why. Otherwise it runs once, stopped at twice the check's recorded
+  time on the worker (at least 5 minutes, at most the check timeout); a run stopped there
+  counts as unknown.
 - GitHub's CI builds a pull request's head merged into its current base. So when the base
   has commits the head lacks, a review round or CI fix first merges the fetched base into
   its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
