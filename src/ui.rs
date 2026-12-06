@@ -3,7 +3,7 @@
 //! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -234,6 +234,12 @@ struct StepPauses {
     plan: Option<PauseView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<PauseView>,
+    /// What the plan's `wait:` lines still hold it for (#1094).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waits: Vec<crate::plan::WaitOn>,
+    /// The running plans and open pull requests that touch the plan's files (#1094).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overlaps: Vec<crate::plan::Overlap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -256,6 +262,8 @@ impl StepPauses {
         Self {
             plan: paused.plan.as_ref().map(PauseView::from),
             step: paused.steps.get(step).map(PauseView::from),
+            waits: paused.waits.clone(),
+            overlaps: paused.overlaps.clone(),
         }
     }
 
@@ -683,14 +691,23 @@ enum PlanEnd {
     Cancelled,
 }
 
-/// A plan running here: its pauses and moves, the plan as it runs, and its steps' task IDs
-/// (see [`pause_plan`] and [`move_plan_step`]).
+/// A plan running here: the plan as it runs, its pauses, moves and steps' task IDs (see
+/// [`pause_plan`] and [`move_plan_step`]), and what other plans' waits and overlap warnings
+/// see of it (#1094).
 #[derive(Clone)]
 struct PlanControl {
     pauses: crate::plan::RunPauses,
     moves: crate::plan::RunMoves,
     plan: Arc<Plan>,
     steps: HashMap<String, u64>,
+    run: String,
+    resumes: Option<String>,
+    title: String,
+    repo: Option<String>,
+    files: BTreeSet<String>,
+    waits_for: Vec<u64>,
+    /// The plans' tracker repository its `wait: #N` lines name issues of.
+    wait_repo: Option<String>,
 }
 
 type AppState = Arc<Shared>;
@@ -2014,6 +2031,10 @@ async fn start_inner(
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
+        .route(
+            "/api/plans/{id}/waits",
+            post(add_wait_route).delete(stop_waiting_route),
+        )
         .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
         .route("/api/plans/{id}/steps/{step}/move", post(move_step_route))
         .route(
@@ -4134,6 +4155,23 @@ fn start_plan(
     start_plan_for(s, text, via, None)
 }
 
+/// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`]): each as an
+/// error.
+fn wait_problems(s: &Shared, profile: &crate::profile::Profile, plan: &Plan) -> Vec<String> {
+    if plan.waits.is_empty() {
+        return Vec::new();
+    }
+    let repo = match tracker::plans_repository(profile, plan) {
+        Ok(repo) => repo,
+        Err(e) => return vec![format!("{e:#}")],
+    };
+    let running = running_plans(s);
+    let runs_dir = s.info.profile.runs_dir();
+    crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
+        crate::plan::waits::known_plan(&runs_dir, &running, n)
+    })
+}
+
 /// Starts plan `text` (see [`start_plan`]); lead session `session` asked for it, and follows
 /// through on its run.
 fn start_plan_for(
@@ -4149,6 +4187,13 @@ fn start_plan_for(
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
     tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
+    let wait_errors = wait_problems(s, &profile, &plan);
+    if !wait_errors.is_empty() {
+        return Err(format!(
+            "the plan was not started:\n{}",
+            wait_errors.join("\n")
+        ));
+    }
     let kb = profile.knowledge();
     let skills = profile.skills();
     let squads_now = s.squads.lock().unwrap().clone();
@@ -4190,6 +4235,16 @@ fn start_plan_for(
         started: crate::runs::unix_now(),
         plan: plan_id,
         steps: ids.clone(),
+        // Nothing starts before what it waits for is looked at (#1094).
+        paused: crate::plan::Paused {
+            waits: plan
+                .waits
+                .iter()
+                .cloned()
+                .map(crate::plan::WaitOn::new)
+                .collect(),
+            ..Default::default()
+        },
         ..PlanProgress::default()
     };
     if let Some(session) = session {
@@ -4806,6 +4861,110 @@ async fn move_step_route(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AddWait {
+    wait: String,
+}
+
+/// **Run after it** on a running plan's card (#1094): holds it until what `wait` names is
+/// done.
+async fn add_wait_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+    Json(ask): Json<AddWait>,
+) -> Result<Json<Value>, ApiError> {
+    let message = add_wait(&s, id, &ask.wait)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// **Start without waiting** on a waiting plan's card (#1094).
+async fn stop_waiting_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let control = running_plan_control(&s, id)?;
+    if !control.pauses.stop_waiting() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("plan {id} doesn't wait") })),
+        ));
+    }
+    if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
+        control.waits_for.clear();
+    }
+    s.system("info", format!("Plan {id} starts without waiting"));
+    Ok(Json(
+        json!({ "message": format!("Plan {id} starts without waiting.") }),
+    ))
+}
+
+/// The plan running here as `id`, or 404.
+fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiError> {
+    shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("plan {id} isn't running here") })),
+            )
+        })
+}
+
+/// Holds running plan `plan` until `text` (a `wait:` line's value) is done, as the plan
+/// check would check that line; a wait that would never end is refused.
+fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> {
+    use crate::plan::{Wait, waits};
+    let wait = Wait::parse(text).map_err(|e| bad_request(format!("{e:#}")))?;
+    let control = running_plan_control(shared, plan)?;
+    if let Wait::Plan(n) = wait {
+        if n == plan {
+            return Err(bad_request(format!("plan {plan} can't wait for itself")));
+        }
+        let waiting: BTreeMap<u64, Vec<u64>> = shared
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, control)| (*id, control.waits_for.clone()))
+            .collect();
+        if waits::waits_through(&waiting, n, plan) {
+            return Err(bad_request(format!(
+                "plan {n} waits for plan {plan}: waiting for it would never end"
+            )));
+        }
+    }
+    let running = running_plans(shared);
+    let runs_dir = shared.info.profile.runs_dir();
+    let errors = waits::check(
+        std::slice::from_ref(&wait),
+        control.wait_repo.as_deref(),
+        |n| waits::known_plan(&runs_dir, &running, n),
+    );
+    if let Some(error) = errors.into_iter().next() {
+        return Err(bad_request(error));
+    }
+    if !control.pauses.wait_for(wait.clone()) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("plan {plan} already waits for {wait}") })),
+        ));
+    }
+    if let Wait::Plan(n) = wait
+        && let Some(control) = shared.plans.lock().unwrap().get_mut(&plan)
+    {
+        control.waits_for.push(n);
+    }
+    Ok(format!(
+        "Plan {plan} waits for {wait}: no step starts until it is done; steps already running \
+         finish."
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RetryPullRequest {
     pr: Option<String>,
     // A stopped step's card names its run, even if it failed before opening a PR.
@@ -5058,6 +5217,14 @@ fn spawn_plan(
     let pauses = crate::plan::RunPauses::new(progress.paused.clone());
     // And its steps stay where they were moved (#1050).
     let moves = crate::plan::RunMoves::new(progress.moves.clone());
+    let repo = {
+        let squads = shared.squads.lock().unwrap().clone();
+        crate::plan::work_repo(&plan, &shared.agent.peers(), &squads)
+            .map(|(_, slug)| slug.to_ascii_lowercase())
+    };
+    let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
+        .ok()
+        .flatten();
     shared.plans.lock().unwrap().insert(
         progress.plan,
         PlanControl {
@@ -5065,6 +5232,13 @@ fn spawn_plan(
             moves: moves.clone(),
             plan: Arc::new(ready.clone()),
             steps: progress.steps.clone(),
+            run: progress.run_id.clone(),
+            resumes: progress.resumes.as_ref().map(|r| r.run.clone()),
+            title: crate::plan::waits::plan_title(&plan),
+            repo,
+            files: crate::plan::waits::plan_files(&plan),
+            waits_for: plan_waits_for(&plan.waits),
+            wait_repo,
         },
     );
     {
@@ -5096,6 +5270,230 @@ fn spawn_plan(
             start,
         },
     ))
+}
+
+/// The plans `waits` waits for (its `wait: plan N` lines).
+fn plan_waits_for(waits: &[crate::plan::Wait]) -> Vec<u64> {
+    waits
+        .iter()
+        .filter_map(|w| match w {
+            crate::plan::Wait::Plan(n) => Some(*n),
+            crate::plan::Wait::Issue(_) => None,
+        })
+        .collect()
+}
+
+/// The plans running here as other plans' waits and overlap warnings see them (#1094).
+fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running> {
+    let plans: Vec<(u64, PlanControl)> = shared
+        .plans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, control)| (*id, control.clone()))
+        .collect();
+    let tasks = shared.tasks.lock().unwrap();
+    let mut running: Vec<_> = plans
+        .into_iter()
+        .map(|(plan, control)| {
+            let mut pulls: Vec<u64> = control
+                .steps
+                .values()
+                .filter_map(|id| Some(tasks.iter().find(|t| t.id == *id)?.pull.as_ref()?.number))
+                .collect();
+            pulls.sort_unstable();
+            pulls.dedup();
+            crate::plan::waits::Running {
+                plan,
+                run: control.run,
+                resumes: control.resumes,
+                title: control.title,
+                repo: control.repo,
+                files: control.files,
+                pulls,
+                waits_for: control.waits_for,
+            }
+        })
+        .collect();
+    running.sort_by_key(|r| r.plan);
+    running
+}
+
+/// How often a waiting plan asks GitHub again about the issues it waits for.
+const WAIT_POLL: Duration = Duration::from_secs(60);
+
+/// Holds plan `plan_id` while its `wait:` lines aren't met (#1094): looks at what each waits
+/// for when the plans here change and every [`WAIT_POLL`], has the card say where each is,
+/// and lets the plan start once all are met. `repo` is the plans' tracker repository.
+async fn watch_waits(
+    shared: AppState,
+    plan_id: u64,
+    repo: Option<String>,
+    pauses: crate::plan::RunPauses,
+) {
+    use crate::plan::waits::{self, Status};
+    let runs_dir = shared.info.profile.runs_dir();
+    let mut changes = pauses.subscribe();
+    // The titles of the plans waited for that were seen running: one that just ended is
+    // saved a moment later.
+    let mut seen_running: HashMap<u64, String> = HashMap::new();
+    let mut issues: HashMap<String, (std::time::Instant, Status)> = HashMap::new();
+    loop {
+        // Made before looking, so a change while it looks wakes it.
+        let changed_tasks = shared.changed.notified();
+        let waiting = changes.borrow_and_update().waits.clone();
+        if waiting.is_empty() {
+            // Nothing to wait for now; a wait added later wakes it.
+            if changes.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let running = running_plans(&shared);
+        for r in &running {
+            seen_running.insert(r.plan, r.title.clone());
+        }
+        let mut seen = Vec::new();
+        for on in &waiting {
+            let status = match &on.wait {
+                crate::plan::Wait::Plan(n) => waits::plan_status(
+                    &runs_dir,
+                    &running,
+                    *n,
+                    seen_running.get(n).map(String::as_str),
+                ),
+                crate::plan::Wait::Issue(issue) => match issues.get(&on.wait.to_string()) {
+                    Some((at, status)) if at.elapsed() < WAIT_POLL => status.clone(),
+                    _ => {
+                        let status = issue_wait_status(&shared, issue, repo.as_deref()).await;
+                        let at = std::time::Instant::now();
+                        issues.insert(on.wait.to_string(), (at, status.clone()));
+                        status
+                    }
+                },
+            };
+            seen.push((on.wait.clone(), status));
+        }
+        let (met, blocked) = pauses.saw(seen);
+        for text in blocked {
+            shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
+        }
+        if !met.is_empty() && pauses.waits().is_empty() {
+            let met: Vec<String> = met.iter().map(ToString::to_string).collect();
+            shared.system(
+                "info",
+                format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
+            );
+        }
+        let follows_plans = pauses
+            .waits()
+            .iter()
+            .any(|w| !w.blocked && matches!(w.wait, crate::plan::Wait::Plan(_)));
+        // Its own change above wakes it once more; that look changes nothing.
+        let tasks_changed = async {
+            if follows_plans {
+                changed_tasks.await;
+                // A plan ends with a burst of changes: look once they settle.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(WAIT_POLL) => {}
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tasks_changed => {}
+        }
+    }
+}
+
+/// Where a wait for `issue` (in the plans' tracker repository `repo`) is, as GitHub says.
+async fn issue_wait_status(
+    shared: &Shared,
+    issue: &crate::plan::NamedIssue,
+    repo: Option<&str>,
+) -> crate::plan::waits::Status {
+    use crate::plan::waits::{self, Status};
+    let Some(repo) = issue.repo().or(repo) else {
+        return Status::Blocked(format!(
+            "Waiting for you: {issue} needs the plans' tracker repository"
+        ));
+    };
+    let seen = match shared.profile_now().github() {
+        Ok(creds) => {
+            let api = crate::tracker::GhApi::new(creds);
+            waits::read_issue(&api, repo, issue.number()).await
+        }
+        Err(e) => Err(e),
+    };
+    waits::issue_status(issue, repo, seen)
+}
+
+/// The running plans (not plan `this`) and the open pull requests of its repository that
+/// touch the files `plan`'s steps name (#1094). The plan can wait for a pull request only in
+/// the plans' tracker repository, `tracker_repo`.
+async fn plan_overlaps(
+    shared: &Shared,
+    plan: &Plan,
+    this: Option<u64>,
+    tracker_repo: Option<&str>,
+) -> Vec<crate::plan::Overlap> {
+    let files = crate::plan::waits::plan_files(plan);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let work = {
+        let squads = shared.squads.lock().unwrap().clone();
+        crate::plan::work_repo(plan, &shared.agent.peers(), &squads)
+            .map(|(host, slug)| (host.to_owned(), slug.to_owned()))
+    };
+    let running: Vec<_> = running_plans(shared)
+        .into_iter()
+        .filter(|r| {
+            Some(r.plan) != this
+                && match (&r.repo, &work) {
+                    (Some(theirs), Some((_, mine))) => theirs.eq_ignore_ascii_case(mine),
+                    _ => true,
+                }
+        })
+        .collect();
+    let pulls = match &work {
+        Some((host, slug)) => open_pulls_of(shared, host, slug).await,
+        None => Vec::new(),
+    };
+    let waitable = matches!(
+        (&work, tracker_repo),
+        (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)
+    );
+    crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable)
+}
+
+/// The open pull requests of `slug` on `host`, if the profile is signed in there; none when
+/// GitHub can't be asked (the overlap warning is a hint).
+async fn open_pulls_of(
+    shared: &Shared,
+    host: &str,
+    slug: &str,
+) -> Vec<crate::plan::waits::OpenPull> {
+    let Ok(creds) = shared.profile_now().github() else {
+        return Vec::new();
+    };
+    if !creds.host.eq_ignore_ascii_case(host) {
+        return Vec::new();
+    }
+    let api = crate::tracker::GhApi::new(creds);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::plan::waits::open_pulls(&api, slug),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
 }
 
 /// A plan run in progress, kept in the profile as its steps are sent and end (see
@@ -5417,7 +5815,12 @@ async fn run_plan_here(
                 show_pauses(&shared, &steps, paused);
             }
             if let Some(notice) = &notice {
-                notice.paused(paused);
+                // The plan record says what its owner paused; waits and overlaps are the card's.
+                notice.paused(&crate::plan::Paused {
+                    plan: paused.plan.clone(),
+                    steps: paused.steps.clone(),
+                    ..Default::default()
+                });
             }
         };
         pauses.set_keep(keep);
@@ -5439,6 +5842,24 @@ async fn run_plan_here(
             }
         });
     }
+    // What it waits for holds it until met (#1094); the plans and open pull requests that
+    // touch its files show on its card as it starts.
+    let wait_repo = crate::tracker::plans_repository(&profile, &plan)
+        .ok()
+        .flatten();
+    let watcher = tokio::spawn(watch_waits(
+        shared.clone(),
+        plan_id,
+        wait_repo.clone(),
+        pauses.clone(),
+    ));
+    let overlaps = (!restarted && resuming.is_none()).then(|| {
+        let (shared, plan, pauses) = (shared.clone(), plan.clone(), pauses.clone());
+        tokio::spawn(async move {
+            let found = plan_overlaps(&shared, &plan, Some(plan_id), wait_repo.as_deref()).await;
+            pauses.set_overlaps(found);
+        })
+    });
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -5567,6 +5988,10 @@ async fn run_plan_here(
     )
     .await;
     // An ended plan has nothing left to pause, resume or move.
+    watcher.abort();
+    if let Some(overlaps) = overlaps {
+        overlaps.abort();
+    }
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
     shared.plans.lock().unwrap().remove(&plan_id);
@@ -6278,6 +6703,26 @@ async fn plan_check(s: &Shared, text: &str) -> Value {
     );
     problems.extend(tracker::check(&profile, &plan).await);
     problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
+    // Its waits, and the running plans and open pull requests that touch its files (#1094).
+    problems.extend(
+        wait_problems(s, &profile, &plan)
+            .into_iter()
+            .map(|message| crate::plan::Problem {
+                step: None,
+                claim: None,
+                code: Some("plan_wait"),
+                error: true,
+                message,
+                fixes: Vec::new(),
+            }),
+    );
+    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
+    problems.extend(
+        plan_overlaps(s, &plan, None, tracker_repo.as_deref())
+            .await
+            .iter()
+            .map(crate::plan::Overlap::problem),
+    );
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,

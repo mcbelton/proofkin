@@ -1,0 +1,1123 @@
+//! Plans that wait for an issue or another plan (#1094), and the files a plan's steps name.
+//!
+//! A `wait:` line holds the whole plan: `wait: #N` (or `owner/repo#N`, in the plans' tracker
+//! repository) until that issue is closed as completed (a pull request: merged), `wait: plan
+//! N` until plan N has finished with its pull requests merged. While one isn't met, no step of
+//! the plan starts (see [`super::Paused::waits`]); when one fails, or its issue is closed as
+//! not planned, the plan waits for its owner and says why.
+//!
+//! Plans that change the same files make conflicting pull requests: when a plan is checked or
+//! started, the files its steps name are compared with those of the running plans and the
+//! open pull requests of its repository, and each overlap is shown as a warning with a fix
+//! that adds the `wait:` line (see [`overlaps`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{Edit, Fix, NamedIssue, Plan, Problem, StepState};
+use crate::runs::RunRecord;
+use crate::tracker::Api;
+
+/// What a `wait:` line holds its plan for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum Wait {
+    /// `wait: #N` or `wait: owner/repo#N`: until the issue is closed as completed, or the pull
+    /// request merged.
+    Issue(NamedIssue),
+    /// `wait: plan N`: until plan N has finished and its pull requests merged.
+    Plan(u64),
+}
+
+impl Wait {
+    /// Reads what follows `wait:`.
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        let word = text.split_whitespace().next().unwrap_or_default();
+        if word.eq_ignore_ascii_case("plan") {
+            let number = text[word.len()..].trim();
+            return number
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(Self::Plan)
+                .ok_or_else(|| {
+                    anyhow!("wait: plan needs the plan's number, e.g. wait: plan 187, got {text:?}")
+                });
+        }
+        NamedIssue::parse(text).map(Self::Issue).ok_or_else(|| {
+            anyhow!(
+                "wait: takes an issue (#N or owner/repo#N) or a plan (plan N) to wait for, \
+                 got {text:?}"
+            )
+        })
+    }
+
+    /// Whether this waits for issue or pull request `number` of the plans' repository.
+    fn is_issue(&self, number: u64) -> bool {
+        matches!(self, Self::Issue(issue) if issue.number() == number)
+    }
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Issue(issue) => write!(f, "{issue}"),
+            Self::Plan(n) => write!(f, "plan {n}"),
+        }
+    }
+}
+
+impl From<Wait> for String {
+    fn from(wait: Wait) -> Self {
+        wait.to_string()
+    }
+}
+
+impl TryFrom<String> for Wait {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        Self::parse(&text)
+    }
+}
+
+/// Reads a `wait:` line's value into `waits`; the same wait twice is refused.
+pub(crate) fn parse_line(rest: &str, waits: &mut Vec<Wait>) -> Result<()> {
+    let wait = Wait::parse(rest)?;
+    if waits.contains(&wait) {
+        bail!("wait: {wait} is given twice");
+    }
+    waits.push(wait);
+    Ok(())
+}
+
+/// A wait of a running plan as its card shows it: what it says, and whether it waits for its
+/// owner (what it waits for failed or was closed as not planned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitOn {
+    pub wait: Wait,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+}
+
+impl WaitOn {
+    /// A wait not looked at yet.
+    pub fn new(wait: Wait) -> Self {
+        let text = format!("Waiting for {wait}");
+        Self {
+            wait,
+            text,
+            blocked: false,
+        }
+    }
+}
+
+/// Where a wait is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Not yet: what the card says.
+    Waiting(String),
+    /// What it waits for failed, or was closed as not planned: the plan waits for its owner.
+    Blocked(String),
+    /// Done: the plan stops waiting for it.
+    Met,
+}
+
+/// Checks `wait:` lines: a bare `#N` needs the plans' tracker repository `repo`, a named
+/// issue must be in it, and a plan must be known (`known_plan`). The problems, as errors.
+pub fn check(waits: &[Wait], repo: Option<&str>, known_plan: impl Fn(u64) -> bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    for wait in waits {
+        match wait {
+            Wait::Issue(NamedIssue::Local(n)) if repo.is_none() => errors.push(format!(
+                "wait: #{n} needs the plans' tracker repository: add tracker: owner/repo, or \
+                 link a tracker"
+            )),
+            Wait::Issue(NamedIssue::Qualified { repo: named, .. })
+                if !repo.is_some_and(|repo| repo.eq_ignore_ascii_case(named)) =>
+            {
+                errors.push(format!(
+                    "wait: {wait} is outside the plans' tracker repository ({}): a plan waits \
+                     for issues of its tracker repository",
+                    repo.unwrap_or("none")
+                ));
+            }
+            Wait::Plan(n) if !known_plan(*n) => errors.push(format!(
+                "wait: there is no plan {n}: name a plan that is running or ran here"
+            )),
+            _ => {}
+        }
+    }
+    errors
+}
+
+/// The plans `waiting` waits for, by plan, as `wait: plan N` lines say: whether plan `from`
+/// waits, directly or through others, for plan `to` (a wait the other way would never end).
+pub fn waits_through(waiting: &BTreeMap<u64, Vec<u64>>, from: u64, to: u64) -> bool {
+    let mut seen = HashSet::new();
+    let mut next = vec![from];
+    while let Some(plan) = next.pop() {
+        if plan == to {
+            return true;
+        }
+        if seen.insert(plan) {
+            next.extend(waiting.get(&plan).into_iter().flatten().copied());
+        }
+    }
+    false
+}
+
+/// What GitHub says of the issue or pull request a wait names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueSeen {
+    pub title: String,
+    pub pull_request: bool,
+    pub open: bool,
+    pub merged: bool,
+    /// Why a closed issue was closed: `COMPLETED`, `NOT_PLANNED` or `DUPLICATE`.
+    pub reason: Option<String>,
+}
+
+const ISSUE_QUERY: &str = "query WaitIssue($owner: String!, $name: String!, $number: Int!) { \
+    repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) { \
+    __typename ... on Issue { title state stateReason } \
+    ... on PullRequest { title state merged } } } }";
+
+/// Issue or pull request `number` of `repo`, or none when it has none.
+pub async fn read_issue(api: &dyn Api, repo: &str, number: u64) -> Result<Option<IssueSeen>> {
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow!("{repo} isn't owner/repo"))?;
+    let reply = api
+        .graphql(
+            ISSUE_QUERY,
+            json!({ "owner": owner, "name": name, "number": number }),
+        )
+        .await?;
+    let node = &reply.data["repository"]["issueOrPullRequest"];
+    if node.is_null() {
+        return match reply.errors.first() {
+            Some(error) if error.kind.as_deref() != Some("NOT_FOUND") => {
+                Err(anyhow!("{}", error.message))
+            }
+            _ => Ok(None),
+        };
+    }
+    let text = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
+    Ok(Some(IssueSeen {
+        title: text("title"),
+        pull_request: node["__typename"] == "PullRequest",
+        open: node["state"] == "OPEN",
+        merged: node["merged"].as_bool().unwrap_or(false),
+        reason: node["stateReason"].as_str().map(str::to_owned),
+    }))
+}
+
+/// Where a wait for issue `issue` is, from what GitHub said of it (`seen`; an error when it
+/// couldn't be asked) in the plans' repository `repo`.
+pub fn issue_status(issue: &NamedIssue, repo: &str, seen: Result<Option<IssueSeen>>) -> Status {
+    let seen = match seen {
+        Ok(Some(seen)) => seen,
+        Ok(None) => {
+            return Status::Blocked(format!(
+                "Waiting for you: there is no issue or pull request {issue} in {repo}"
+            ));
+        }
+        Err(e) => {
+            return Status::Waiting(format!(
+                "Waiting for {issue} to merge (GitHub couldn't be asked: {e:#}; it is asked \
+                 again in a minute)"
+            ));
+        }
+    };
+    let named = format!("{issue} ({})", seen.title);
+    if seen.open {
+        return Status::Waiting(format!("Waiting for {named} to merge"));
+    }
+    if seen.pull_request {
+        return if seen.merged {
+            Status::Met
+        } else {
+            Status::Blocked(format!(
+                "Waiting for you: pull request {named} was closed without being merged"
+            ))
+        };
+    }
+    match seen.reason.as_deref() {
+        Some("NOT_PLANNED") => Status::Blocked(format!(
+            "Waiting for you: {named} was closed as not planned"
+        )),
+        Some("DUPLICATE") => Status::Blocked(format!(
+            "Waiting for you: {named} was closed as a duplicate"
+        )),
+        _ => Status::Met,
+    }
+}
+
+/// A plan running here, as waits and overlaps see it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Running {
+    pub plan: u64,
+    pub run: String,
+    /// The run it resumes, if it resumes one.
+    pub resumes: Option<String>,
+    pub title: String,
+    /// The repository it works in, and the files its steps name.
+    pub repo: Option<String>,
+    pub files: BTreeSet<String>,
+    /// Its open pull requests.
+    pub pulls: Vec<u64>,
+    /// The plans its `wait: plan N` lines wait for.
+    pub waits_for: Vec<u64>,
+}
+
+/// A saved run as a wait reads it: only its id, plan and the run it resumes.
+#[derive(Debug, Clone, Deserialize)]
+struct Saved {
+    id: String,
+    #[serde(default)]
+    plan: Option<u64>,
+    #[serde(default)]
+    resumes: Option<String>,
+}
+
+fn saved_runs(runs_dir: &Path) -> Vec<Saved> {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let bytes = std::fs::read(entry.path().join("run.json")).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .collect()
+}
+
+/// Whether plan `n` is running here or ran here (its run is saved in `runs_dir`).
+pub fn known_plan(runs_dir: &Path, running: &[Running], n: u64) -> bool {
+    running.iter().any(|r| r.plan == n) || saved_runs(runs_dir).iter().any(|s| s.plan == Some(n))
+}
+
+/// Why a finished run doesn't count as done with its pull requests merged, if it doesn't.
+pub fn run_problem(run: &RunRecord) -> Option<String> {
+    if run.cancelled() {
+        return Some("was cancelled".to_owned());
+    }
+    for s in &run.steps {
+        let id = &s.step.id;
+        match &s.state {
+            StepState::Done { .. } if s.step.pr => {
+                if let Some(outcome) = crate::runs::step_outcome(&s.state, true)
+                    && outcome.contains("closed without being merged")
+                {
+                    return Some(format!("failed: its {outcome}"));
+                }
+            }
+            StepState::Done { .. } => {}
+            StepState::Failed { .. } => return Some(format!("failed: step {id} failed")),
+            StepState::Skipped { .. } => return Some(format!("failed: step {id} was skipped")),
+            _ => return Some(format!("ended before step {id} did")),
+        }
+    }
+    None
+}
+
+/// The newest of `runs` (run ids sort by when they started).
+fn newest<'a>(runs: impl Iterator<Item = &'a Saved>) -> Option<&'a Saved> {
+    runs.max_by(|a, b| a.id.cmp(&b.id))
+}
+
+/// Where a wait for plan `n` is: running here (or resumed by a plan running here), done with
+/// its pull requests merged, or ended otherwise. `was_running` is its title when the wait saw
+/// it running before: a plan that just ended is saved a moment later.
+pub fn plan_status(
+    runs_dir: &Path,
+    running: &[Running],
+    n: u64,
+    was_running: Option<&str>,
+) -> Status {
+    let finish = "to finish and merge its pull requests";
+    if let Some(r) = running.iter().find(|r| r.plan == n) {
+        return Status::Waiting(format!("Waiting for plan {n} ({}) {finish}", r.title));
+    }
+    let saved = saved_runs(runs_dir);
+    let Some(mut run) = newest(saved.iter().filter(|s| s.plan == Some(n))) else {
+        return match was_running {
+            Some(title) => Status::Waiting(format!("Waiting for plan {n} ({title}) {finish}")),
+            None => Status::Blocked(format!("Waiting for you: there is no plan {n}")),
+        };
+    };
+    // A run that was resumed goes on in the run that resumes it.
+    let mut seen = HashSet::new();
+    loop {
+        if let Some(r) = running
+            .iter()
+            .find(|r| r.resumes.as_deref() == Some(run.id.as_str()))
+        {
+            return Status::Waiting(format!(
+                "Waiting for plan {n}, resumed as plan {} ({}), {finish}",
+                r.plan, r.title
+            ));
+        }
+        let by = newest(
+            saved
+                .iter()
+                .filter(|s| s.resumes.as_deref() == Some(run.id.as_str())),
+        );
+        match by {
+            Some(by) if seen.insert(by.id.clone()) => run = by,
+            _ => break,
+        }
+    }
+    let record = match RunRecord::load(runs_dir, &run.id) {
+        Ok(record) => record,
+        Err(e) => {
+            return Status::Blocked(format!(
+                "Waiting for you: plan {n}'s run {} can't be read: {e:#}",
+                run.id
+            ));
+        }
+    };
+    match run_problem(&record) {
+        None => Status::Met,
+        Some(why) => {
+            let resumed = match record.plan {
+                Some(plan) if plan != n => format!(", resumed as plan {plan}"),
+                _ => String::new(),
+            };
+            Status::Blocked(format!(
+                "Waiting for you: plan {n} ({}){resumed} {why}",
+                record.title()
+            ))
+        }
+    }
+}
+
+/// What a plan is about, in a line: its summary, else its first claim, else its first step.
+pub fn plan_title(plan: &Plan) -> String {
+    let text = plan
+        .about
+        .as_deref()
+        .and_then(|about| about.lines().next())
+        .or_else(|| plan.claims.first().map(|c| c.text.as_str()))
+        .or_else(|| plan.steps.first().map(|s| s.prompt.as_str()))
+        .unwrap_or_default();
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(79).collect::<String>())
+    } else {
+        line
+    }
+}
+
+/// File extensions a bare file name (without a folder) is taken as a file by.
+const FILE_EXTENSIONS: &[&str] = &[
+    "c", "cjs", "cpp", "cs", "css", "go", "h", "html", "java", "js", "json", "jsx", "lock", "md",
+    "mjs", "ps1", "py", "rs", "sh", "toml", "ts", "tsx", "txt", "yaml", "yml",
+];
+
+/// The file paths `text` names, as written (`src/plan.rs`, `ui/app.js`, `README.md`): words
+/// with a file extension, and a folder or a known extension. Links and addresses are not.
+pub fn files_named(text: &str) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')) {
+        if word.contains("://") || word.contains('@') {
+            continue;
+        }
+        let word = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '[' | ']' | '<' | '>' | '*' | '{' | '}'
+            )
+        });
+        let word = word.trim_end_matches(['.', ':', '!', '?']);
+        // A line number after it: src/plan.rs:42.
+        let word = match word.rsplit_once(':') {
+            Some((path, line)) if line.bytes().all(|b| b.is_ascii_digit()) => path,
+            _ => word,
+        };
+        let path = word.replace('\\', "/");
+        let path = path.trim_start_matches("./");
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let extension_like = !extension.is_empty()
+            && extension.len() <= 8
+            && extension.starts_with(|c: char| c.is_ascii_alphabetic())
+            && extension.chars().all(|c| c.is_ascii_alphanumeric());
+        let in_folder = path.contains('/') && !path.starts_with('/') && !path.contains("//");
+        if stem.is_empty()
+            || !extension_like
+            || !(in_folder || FILE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+            || !path
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+        {
+            continue;
+        }
+        files.insert(path.to_owned());
+    }
+    files
+}
+
+/// The files the steps of `plan` name (see [`files_named`]).
+pub fn plan_files(plan: &Plan) -> BTreeSet<String> {
+    plan.steps
+        .iter()
+        .flat_map(|step| files_named(&step.prompt))
+        .collect()
+}
+
+/// Whether two file paths name the same file: the same path, or a bare name and a path that
+/// ends with it.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+/// A pull request open in a repository, and the files it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPull {
+    pub number: u64,
+    pub title: String,
+    pub files: BTreeSet<String>,
+}
+
+const PULLS_QUERY: &str = "query WaitPulls($owner: String!, $name: String!) { \
+    repository(owner: $owner, name: $name) { pullRequests(states: OPEN, first: 50, \
+    orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title \
+    files(first: 100) { nodes { path } } } } } }";
+
+/// The open pull requests of `repo` (the 50 updated last), with the files they change.
+pub async fn open_pulls(api: &dyn Api, repo: &str) -> Result<Vec<OpenPull>> {
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow!("{repo} isn't owner/repo"))?;
+    let reply = api
+        .graphql(PULLS_QUERY, json!({ "owner": owner, "name": name }))
+        .await?;
+    if let Some(error) = reply.errors.first() {
+        bail!("{}", error.message);
+    }
+    let nodes = reply.data["repository"]["pullRequests"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok(nodes
+        .iter()
+        .filter_map(|node| {
+            Some(OpenPull {
+                number: node["number"].as_u64()?,
+                title: node["title"].as_str().unwrap_or_default().to_owned(),
+                files: node["files"]["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f["path"].as_str().map(str::to_owned))
+                    .collect(),
+            })
+        })
+        .collect())
+}
+
+/// Files a plan shares with a running plan or an open pull request, and how to run after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overlap {
+    /// The files both touch.
+    pub files: Vec<String>,
+    /// The running plan that touches them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    /// The open pull request (the running plan's, or one of its own) that touches them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<u64>,
+    /// What the warning says.
+    pub message: String,
+    /// The `wait:` line **Run after it** adds; none when the plan can't wait for it (a pull
+    /// request outside the plans' tracker repository).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+}
+
+impl Overlap {
+    /// The plan check's warning, with **Run after it** when the plan can wait for it.
+    pub fn problem(&self) -> Problem {
+        Problem {
+            step: None,
+            claim: None,
+            code: Some("plan_overlap"),
+            error: false,
+            message: self.message.clone(),
+            fixes: self
+                .wait
+                .iter()
+                .map(|wait| Fix {
+                    label: "Run after it".to_owned(),
+                    edits: vec![Edit::AddHeader {
+                        header: "wait",
+                        value: wait.to_string(),
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether waiting for `wait` waits for what this overlaps with.
+    pub fn waited_by(&self, wait: &Wait) -> bool {
+        match wait {
+            Wait::Plan(n) => self.plan == Some(*n),
+            Wait::Issue(issue) => self.pull == Some(issue.number()),
+        }
+    }
+}
+
+/// Where the files of a plan (`files`, waiting for `waits`) overlap with those of the plans
+/// running beside it (`running`, not itself) and the open pull requests of its repository
+/// (`pulls`): one overlap for each, a running plan with its open pull requests.
+/// `pulls_waitable` says whether those pull requests are in the plans' tracker repository,
+/// so that the plan can wait for one.
+pub fn overlaps(
+    files: &BTreeSet<String>,
+    waits: &[Wait],
+    running: &[Running],
+    pulls: &[OpenPull],
+    pulls_waitable: bool,
+) -> Vec<Overlap> {
+    let shared = |theirs: &BTreeSet<String>| -> Vec<String> {
+        files
+            .iter()
+            .filter_map(|mine| {
+                theirs
+                    .iter()
+                    .find(|theirs| same_file(mine, theirs))
+                    .map(|theirs| {
+                        if theirs.len() > mine.len() {
+                            theirs
+                        } else {
+                            mine
+                        }
+                    })
+                    .cloned()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let touches = |files: &[String]| format!("This plan touches {}", files.join(", "));
+    let mut found = Vec::new();
+    let mut theirs: BTreeSet<u64> = BTreeSet::new();
+    for plan in running {
+        let mut touched = plan.files.clone();
+        let own: Vec<&OpenPull> = pulls
+            .iter()
+            .filter(|p| plan.pulls.contains(&p.number))
+            .collect();
+        for pull in &own {
+            touched.extend(pull.files.iter().cloned());
+            theirs.insert(pull.number);
+        }
+        let wait = Wait::Plan(plan.plan);
+        let both = shared(&touched);
+        if both.is_empty() || waits.contains(&wait) {
+            continue;
+        }
+        let what = match own.first() {
+            Some(pull) => format!("open pull request #{}", pull.number),
+            None => plan.title.clone(),
+        };
+        found.push(Overlap {
+            message: format!("{}, like plan {} ({what})", touches(&both), plan.plan),
+            files: both,
+            plan: Some(plan.plan),
+            pull: own.first().map(|p| p.number),
+            wait: Some(wait),
+        });
+    }
+    for pull in pulls.iter().filter(|p| !theirs.contains(&p.number)) {
+        let both = shared(&pull.files);
+        if both.is_empty() || waits.iter().any(|w| w.is_issue(pull.number)) {
+            continue;
+        }
+        found.push(Overlap {
+            message: format!(
+                "{}, like open pull request #{} ({})",
+                touches(&both),
+                pull.number,
+                pull.title
+            ),
+            files: both,
+            plan: None,
+            pull: Some(pull.number),
+            wait: pulls_waitable.then_some(Wait::Issue(NamedIssue::Local(pull.number))),
+        });
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::Kind;
+    use crate::tracker::{GqlError, Reply};
+    use async_trait::async_trait;
+    use serde_json::Value;
+
+    #[test]
+    fn wait_lines_parse_into_issues_and_plans_and_refuse_anything_else() {
+        let plan = Plan::parse(
+            "kind: feature\nwait: #1037\nwait: acme/app#12\nwait: plan 187\na @w:f Do it",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.waits,
+            vec![
+                Wait::Issue(NamedIssue::Local(1037)),
+                Wait::Issue(NamedIssue::Qualified {
+                    repo: "acme/app".into(),
+                    number: 12
+                }),
+                Wait::Plan(187),
+            ]
+        );
+        assert_eq!(plan.kind, Some(Kind::Feature));
+        assert_eq!(
+            plan.waits
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["#1037", "acme/app#12", "plan 187"]
+        );
+        // As a string, both ways.
+        let json = serde_json::to_string(&plan.waits).unwrap();
+        assert_eq!(json, r##"["#1037","acme/app#12","plan 187"]"##);
+        assert_eq!(
+            serde_json::from_str::<Vec<Wait>>(&json).unwrap(),
+            plan.waits
+        );
+
+        for (text, said) in [
+            ("wait: soon\na @w:f Do", "line 1: wait: takes an issue"),
+            (
+                "wait: plan\na @w:f Do",
+                "line 1: wait: plan needs the plan's number",
+            ),
+            (
+                "wait: plan 0\na @w:f Do",
+                "wait: plan needs the plan's number",
+            ),
+            (
+                "wait: #3\nwait: 3\na @w:f Do",
+                "line 2: wait: #3 is given twice",
+            ),
+            (
+                "wait: plan 4\nwait: Plan 4\na @w:f Do",
+                "line 2: wait: plan 4 is given twice",
+            ),
+        ] {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(said), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_wait_check_refuses_an_unknown_plan_and_an_issue_outside_the_tracker_repository() {
+        let plan = Plan::parse(
+            "wait: #5\nwait: Acme/App#6\nwait: other/repo#7\nwait: plan 3\nwait: plan 9\n\
+             a @w:f Do",
+        )
+        .unwrap();
+        let errors = check(&plan.waits, Some("acme/app"), |n| n == 3);
+        assert_eq!(errors.len(), 2, "{errors:#?}");
+        assert!(
+            errors[0].starts_with(
+                "wait: other/repo#7 is outside the plans' tracker repository (acme/app)"
+            ),
+            "{}",
+            errors[0]
+        );
+        assert!(
+            errors[1].starts_with("wait: there is no plan 9"),
+            "{}",
+            errors[1]
+        );
+
+        // Without a tracker repository, a bare number names nothing.
+        let errors = check(&plan.waits, None, |_| true);
+        assert!(errors[0].starts_with("wait: #5 needs the plans' tracker repository"));
+        assert!(errors[1].contains("Acme/App#6 is outside"), "{errors:#?}");
+
+        // Run after it refuses a wait that would never end.
+        let waiting = BTreeMap::from([(5, vec![4]), (4, vec![3])]);
+        assert!(waits_through(&waiting, 5, 3));
+        assert!(!waits_through(&waiting, 3, 5));
+    }
+
+    #[test]
+    fn an_issue_wait_is_met_when_it_closes_as_completed_and_waits_for_the_owner_otherwise() {
+        let issue = NamedIssue::Local(1037);
+        let seen = |open, pull_request, merged, reason: Option<&str>| {
+            Ok(Some(IssueSeen {
+                title: "Settings page".into(),
+                pull_request,
+                open,
+                merged,
+                reason: reason.map(str::to_owned),
+            }))
+        };
+        assert_eq!(
+            issue_status(&issue, "acme/app", seen(true, false, false, None)),
+            Status::Waiting("Waiting for #1037 (Settings page) to merge".into())
+        );
+        assert_eq!(
+            issue_status(
+                &issue,
+                "acme/app",
+                seen(false, false, false, Some("COMPLETED"))
+            ),
+            Status::Met
+        );
+        assert_eq!(
+            issue_status(
+                &issue,
+                "acme/app",
+                seen(false, false, false, Some("NOT_PLANNED"))
+            ),
+            Status::Blocked(
+                "Waiting for you: #1037 (Settings page) was closed as not planned".into()
+            )
+        );
+        assert_eq!(
+            issue_status(&issue, "acme/app", seen(false, true, true, None)),
+            Status::Met
+        );
+        assert_eq!(
+            issue_status(&issue, "acme/app", seen(false, true, false, None)),
+            Status::Blocked(
+                "Waiting for you: pull request #1037 (Settings page) was closed without being \
+                 merged"
+                    .into()
+            )
+        );
+        assert_eq!(
+            issue_status(&issue, "acme/app", Ok(None)),
+            Status::Blocked(
+                "Waiting for you: there is no issue or pull request #1037 in acme/app".into()
+            )
+        );
+        // GitHub unreachable: it keeps waiting, and asks again.
+        let Status::Waiting(text) = issue_status(&issue, "acme/app", Err(anyhow!("offline")))
+        else {
+            panic!("an unreadable issue keeps waiting")
+        };
+        assert!(text.contains("GitHub couldn't be asked: offline"), "{text}");
+    }
+
+    struct Fake(Value, Vec<GqlError>);
+
+    #[async_trait]
+    impl Api for Fake {
+        async fn graphql(&self, _query: &str, _variables: Value) -> Result<Reply> {
+            Ok(Reply {
+                data: self.0.clone(),
+                errors: self.1.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn github_says_what_a_wait_and_the_open_pull_requests_are() {
+        let issue = Fake(
+            json!({ "repository": { "issueOrPullRequest": {
+                "__typename": "Issue", "title": "Settings page", "state": "CLOSED",
+                "stateReason": "NOT_PLANNED",
+            } } }),
+            Vec::new(),
+        );
+        let seen = read_issue(&issue, "acme/app", 1037).await.unwrap().unwrap();
+        assert!(!seen.open && !seen.pull_request);
+        assert_eq!(seen.reason.as_deref(), Some("NOT_PLANNED"));
+        let missing = Fake(
+            json!({ "repository": { "issueOrPullRequest": null } }),
+            vec![GqlError {
+                message: "Could not resolve".into(),
+                kind: Some("NOT_FOUND".into()),
+                path: Vec::new(),
+            }],
+        );
+        assert_eq!(read_issue(&missing, "acme/app", 9).await.unwrap(), None);
+        let pulls = Fake(
+            json!({ "repository": { "pullRequests": { "nodes": [
+                { "number": 1082, "title": "Plan card", "files": { "nodes": [
+                    { "path": "ui/app.js" }, { "path": "ui/app.css" },
+                ] } },
+            ] } } }),
+            Vec::new(),
+        );
+        let open = open_pulls(&pulls, "acme/app").await.unwrap();
+        assert_eq!(open[0].number, 1082);
+        assert_eq!(
+            open[0].files,
+            BTreeSet::from(["ui/app.css".to_owned(), "ui/app.js".to_owned()])
+        );
+    }
+
+    /// Saves a run of plan `plan` (resuming `resumes`) whose steps ended as `states` says.
+    fn saved(
+        dir: &Path,
+        text: &str,
+        plan: u64,
+        resumes: Option<&str>,
+        states: &[(&str, StepState)],
+    ) -> String {
+        let parsed = Plan::parse(text).unwrap();
+        let states = states
+            .iter()
+            .map(|(id, state)| ((*id).to_owned(), state.clone()))
+            .collect();
+        let mut run = RunRecord::new("boss", "id", text, &parsed, &states, 1);
+        run.id = format!("run-{plan}");
+        run.plan = Some(plan);
+        run.resumes = resumes.map(str::to_owned);
+        run.save(dir).unwrap();
+        run.id
+    }
+
+    fn done(output: &str) -> StepState {
+        StepState::Done {
+            peer: "w".into(),
+            output: output.into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_plan_wait_is_met_once_the_plan_is_done_with_its_pull_requests_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "make @w:f Change ui/app.js\nship after make pr @w:f Open it";
+        let running = vec![Running {
+            plan: 7,
+            run: "run-7".into(),
+            title: "Change ui/app.js".into(),
+            ..Running::default()
+        }];
+        assert_eq!(
+            plan_status(dir.path(), &running, 7, None),
+            Status::Waiting(
+                "Waiting for plan 7 (Change ui/app.js) to finish and merge its pull requests"
+                    .into()
+            )
+        );
+        // Just ended, not saved yet: it still waits.
+        assert!(matches!(
+            plan_status(dir.path(), &[], 7, Some("Change ui/app.js")),
+            Status::Waiting(_)
+        ));
+        assert!(!known_plan(dir.path(), &[], 7));
+        assert!(known_plan(dir.path(), &running, 7));
+
+        saved(
+            dir.path(),
+            text,
+            7,
+            None,
+            &[
+                ("make", done("changed")),
+                ("ship", done("Pull request #12 was merged: https://x")),
+            ],
+        );
+        assert!(known_plan(dir.path(), &[], 7));
+        assert_eq!(plan_status(dir.path(), &[], 7, None), Status::Met);
+        assert_eq!(
+            plan_status(dir.path(), &[], 8, None),
+            Status::Blocked("Waiting for you: there is no plan 8".into())
+        );
+    }
+
+    #[test]
+    fn a_failed_or_unmerged_plan_leaves_the_wait_for_the_owner_until_a_resume_finishes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "make @w:f Change ui/app.js\nship after make pr @w:f Open it";
+        let failed = saved(
+            dir.path(),
+            text,
+            7,
+            None,
+            &[
+                ("make", StepState::failed(Some("w".into()), "boom".into())),
+                ("ship", StepState::Skipped { reason: "x".into() }),
+            ],
+        );
+        assert_eq!(
+            plan_status(dir.path(), &[], 7, None),
+            Status::Blocked(
+                "Waiting for you: plan 7 (Change ui/app.js) failed: step make failed".into()
+            )
+        );
+        // Resumed as plan 9: it waits for that run.
+        let resuming = vec![Running {
+            plan: 9,
+            run: "run-9".into(),
+            resumes: Some(failed.clone()),
+            title: "Change ui/app.js".into(),
+            ..Running::default()
+        }];
+        assert_eq!(
+            plan_status(dir.path(), &resuming, 7, None),
+            Status::Waiting(
+                "Waiting for plan 7, resumed as plan 9 (Change ui/app.js), to finish and merge \
+                 its pull requests"
+                    .into()
+            )
+        );
+        // Its pull request was closed without being merged.
+        saved(
+            dir.path(),
+            text,
+            9,
+            Some(&failed),
+            &[
+                ("make", done("changed")),
+                (
+                    "ship",
+                    done("Pull request #12 was closed without being merged: https://x"),
+                ),
+            ],
+        );
+        assert_eq!(
+            plan_status(dir.path(), &[], 7, None),
+            Status::Blocked(
+                "Waiting for you: plan 7 (Change ui/app.js), resumed as plan 9 failed: its pull \
+                 request #12 closed without being merged"
+                    .into()
+            )
+        );
+        let dir = tempfile::tempdir().unwrap();
+        saved(
+            dir.path(),
+            text,
+            7,
+            None,
+            &[(
+                "make",
+                StepState::Cancelled {
+                    peer: None,
+                    by: "you".into(),
+                },
+            )],
+        );
+        let Status::Blocked(text) = plan_status(dir.path(), &[], 7, None) else {
+            panic!("a cancelled plan waits for the owner")
+        };
+        assert!(text.ends_with("was cancelled"), "{text}");
+    }
+
+    #[test]
+    fn the_files_a_step_names_are_paths_in_its_text() {
+        let files = files_named(
+            "Change `src/plan.rs` and ui/app.js (the card), README.md, then \
+             tests/ui.rs:42. See https://github.com/acme/app/blob/main/x.rs, \
+             owner/repo, e.g. v1.2, a@b.md and C:\\work\\notes.txt.",
+        );
+        assert_eq!(
+            files.into_iter().collect::<Vec<_>>(),
+            ["README.md", "src/plan.rs", "tests/ui.rs", "ui/app.js"]
+        );
+    }
+
+    #[test]
+    fn the_overlap_check_lists_the_shared_files_and_who_touches_them_with_run_after_it() {
+        let plan = Plan::parse(
+            "a @w:f Change ui/app.js and src/plan.rs\nb @w:f Then docs/x.md and plan.rs",
+        )
+        .unwrap();
+        let files = plan_files(&plan);
+        let running = vec![
+            Running {
+                plan: 175,
+                title: "Plan card".into(),
+                files: BTreeSet::from(["ui/index.html".to_owned()]),
+                pulls: vec![1082],
+                ..Running::default()
+            },
+            Running {
+                plan: 176,
+                title: "Parser".into(),
+                files: BTreeSet::from(["src/plan.rs".to_owned()]),
+                ..Running::default()
+            },
+            Running {
+                plan: 177,
+                title: "Elsewhere".into(),
+                files: BTreeSet::from(["src/runs.rs".to_owned()]),
+                ..Running::default()
+            },
+        ];
+        let pulls = vec![
+            OpenPull {
+                number: 1082,
+                title: "Plan card".into(),
+                files: BTreeSet::from(["ui/app.js".to_owned()]),
+            },
+            OpenPull {
+                number: 1090,
+                title: "Docs".into(),
+                files: BTreeSet::from(["docs/x.md".to_owned(), "README.md".to_owned()]),
+            },
+        ];
+        let found = overlaps(&files, &[], &running, &pulls, true);
+        let messages: Vec<&str> = found.iter().map(|o| o.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "This plan touches ui/app.js, like plan 175 (open pull request #1082)",
+                "This plan touches src/plan.rs, like plan 176 (Parser)",
+                "This plan touches docs/x.md, like open pull request #1090 (Docs)",
+            ]
+        );
+        assert_eq!(found[0].files, ["ui/app.js"]);
+        assert_eq!((found[0].plan, found[0].pull), (Some(175), Some(1082)));
+
+        // Run after it adds the wait: line for the plan, or the pull request.
+        let fix = &found[0].problem().fixes[0];
+        assert_eq!(fix.label, "Run after it");
+        assert_eq!(
+            fix.edits,
+            [Edit::AddHeader {
+                header: "wait",
+                value: "plan 175".into()
+            }]
+        );
+        let problem = found[2].problem();
+        assert!(!problem.error);
+        assert_eq!(problem.code, Some("plan_overlap"));
+        assert_eq!(
+            problem.fixes[0].edits,
+            [Edit::AddHeader {
+                header: "wait",
+                value: "#1090".into()
+            }]
+        );
+        // A pull request outside the plans' tracker repository can't be waited for.
+        let elsewhere = overlaps(&files, &[], &[], &pulls, false);
+        assert!(elsewhere.iter().all(|o| o.wait.is_none()));
+        assert!(elsewhere.iter().all(|o| o.problem().fixes.is_empty()));
+
+        // What it already waits for is no overlap.
+        let waits = [Wait::Plan(175), Wait::Issue(NamedIssue::Local(1090))];
+        let left = overlaps(&files, &waits, &running, &pulls, true);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].plan, Some(176));
+        assert!(left[0].waited_by(&Wait::Plan(176)));
+    }
+}

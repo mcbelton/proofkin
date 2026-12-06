@@ -1083,6 +1083,11 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
 .step-chip.paused .chip-review { color: var(--warn); }
 .plan-paused .badge.paused { margin-right: 6px; }
+/* What a plan waits for, and the plans and pull requests that change the same files (#1094). */
+.plan-waits .badge, .plan-overlaps .badge { margin-right: 6px; }
+.plan-waits .btn, .plan-overlaps .btn { margin-left: 8px; }
+.plan-overlaps { list-style: none; margin: 4px 0; padding: 0; }
+.plan-overlaps > li { margin: 2px 0; }
 /* The step's name stays on one line (open-pr, not open- / pr); its target gives way first. */
 .step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }

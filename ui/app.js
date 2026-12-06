@@ -2705,7 +2705,74 @@ function planNode(planId, steps, plans = null) {
   },
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
+    ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+}
+
+/** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting,
+ * and the running plans and open pull requests that change the same files, each with Run
+ * after it when the plan can wait for it. */
+function planWaitParts(planId, steps) {
+  const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
+  const waits = paused.waits ?? [];
+  const overlaps = paused.overlaps ?? [];
+  const parts = waits.map((w, i) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
+    `${w.text}.`,
+    i === waits.length - 1 ? waitButton(planId, null, {
+      label: "Start without waiting", busy: "Starting…",
+      title: "Start the plan's steps now, without waiting for what it waits for",
+    }) : null));
+  if (overlaps.length) {
+    parts.push(el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
+      ...overlaps.map((o) => el("li", { class: "task-meta" },
+        el("span", { class: "badge warn", text: "Overlap" }),
+        `${o.message}.`,
+        o.wait ? waitButton(planId, o.wait, {
+          label: "Run after it", busy: "Adding…",
+          title: `No step that hasn't started starts until ${o.wait} is done`,
+        }) : null))));
+  }
+  return parts;
+}
+
+/** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting): their
+ * button stays disabled and says so while the cards are drawn again. */
+const waitRequests = new Map();
+
+/** The button that has plan `planId` wait for `wait` (a `wait:` line's value), or, without
+ * one, start without waiting. */
+function waitButton(planId, wait, { label, busy, title }) {
+  const key = `${planId}:${wait ?? ""}`;
+  const going = waitRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-wait-for": key, title,
+    "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
+    disabled: going ? true : undefined,
+    onclick: () => setWait(planId, wait, busy),
+  }, going ?? label);
+}
+
+/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. */
+async function setWait(planId, wait, busy) {
+  const key = `${planId}:${wait ?? ""}`;
+  if (waitRequests.has(key)) return;
+  const refocus = () => document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+  waitRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const result = await api(`/api/plans/${planId}/waits`, wait
+      ? { method: "POST", body: JSON.stringify({ wait }) }
+      : { method: "DELETE" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    waitRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 /** Who paused a plan or a step and when, with what that means. */
