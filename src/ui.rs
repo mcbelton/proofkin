@@ -2052,6 +2052,10 @@ async fn start_inner(
             get(merge_freeze_setting).put(change_merge_freeze_setting),
         )
         .route(
+            "/api/plans/cancel-ci-on-conflict",
+            get(cancel_ci_setting).put(change_cancel_ci_setting),
+        )
+        .route(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
@@ -4621,6 +4625,26 @@ async fn change_merge_queue_setting(
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "mode": setting.mode })))
+}
+
+async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "enabled": !profile.config.plan_cancel_ci_on_conflict_off }),
+    ))
+}
+
+async fn change_cancel_ci_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_cancel_ci_on_conflict(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
 #[derive(Deserialize)]

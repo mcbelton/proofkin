@@ -2239,6 +2239,15 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Cancel a pull request's queued and running CI while it conflicts with its base (on,
+    /// the default): the conflict round's merge replaces that head. Off leaves it running,
+    /// for a repository whose required checks come from elsewhere.
+    CancelCiOnConflict {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Where the checks a folder's pull request CI also runs go (`share checks --ci`): on
     /// the worker (local), left to the pull request's CI (ci), or whichever typically
     /// finished faster (auto). A plan's `checks:` line overrides it.
@@ -6370,6 +6379,24 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 "The boss's automatic merges for '{}' go {how}.",
                 profile.name
             );
+        }
+        PlanCommand::CancelCiOnConflict { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_plan_cancel_ci_on_conflict(enabled)?;
+            if enabled {
+                println!(
+                    "Pull request steps for '{}' cancel their pull request's CI while it \
+                     conflicts with its base.",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "Pull request steps for '{}' leave their pull request's CI running while it \
+                     conflicts with its base.",
+                    profile.name
+                );
+            }
         }
         PlanCommand::Checks { setting, profile } => {
             let profile = Profile::open(&profile.name)?;

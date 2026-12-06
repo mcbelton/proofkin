@@ -5687,6 +5687,43 @@ async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both
     server.stopped().await.unwrap();
 }
 
+/// Issue #1145: the Settings page's switch for cancelling a conflicting pull request's CI: on
+/// by default, each value saved to the profile, a bad body refused in the server's words.
+#[tokio::test]
+async fn the_cancel_ci_on_conflict_setting_defaults_to_on_and_persists_both_values() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/cancel-ci-on-conflict";
+    let off = || {
+        profile
+            .reload()
+            .unwrap()
+            .config
+            .plan_cancel_ci_on_conflict_off
+    };
+    assert_eq!(page.call("GET", path, None).await.json()["enabled"], true);
+    assert!(!off());
+    for enabled in [false, true] {
+        let response = page
+            .call("PUT", path, Some(json!({ "enabled": enabled })))
+            .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["enabled"], enabled);
+        assert_eq!(off(), !enabled);
+        let now = page.call("GET", path, None).await.json();
+        assert_eq!(now["enabled"], enabled);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "enabled": "sometimes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert!(!off());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// Issue #1093: a queued pull request's plan card shows its place in its repository's merge
 /// queue while it runs, and the Settings page's switch says what it does, "Saving…" while it
 /// saves, and a refusal inline (tests/merge_queue.test.cjs, run in node).

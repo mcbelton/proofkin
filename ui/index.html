@@ -682,6 +682,13 @@
             <p class="muted small setting-what" id="plan-merge-queue-hint">With automatic merges: merge ready pull requests one at a time per repository, in the order they became ready, each only once its CI ran on the latest main. Turned off, each merges as soon as its CI passed.</p>
             <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
           </section>
+          <section class="card setting" aria-labelledby="setting-cancel-ci-h" data-setting="cancel-ci">
+            <div class="card-head"><h3 id="setting-cancel-ci-h">Cancel CI on conflicts</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-cancel-ci" aria-describedby="plan-cancel-ci-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-cancel-ci-hint">When a plan's pull request starts conflicting with main, its step cancels the pull request's queued and running CI on that head, which can't merge: CI runs again on the conflict's resolution. Turn it off for a repository whose required checks come from elsewhere.</p>
+            <p class="form-error" id="plan-cancel-ci-error" role="alert"></p>
+          </section>
         </section>
         <section class="settings-section" id="settings-workiq" aria-labelledby="settings-workiq-h">
           <h2 id="settings-workiq-h" tabindex="-1">Work IQ and notices</h2>

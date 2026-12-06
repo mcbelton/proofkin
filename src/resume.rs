@@ -434,6 +434,7 @@ impl ContinuedPull {
             update_off: step.update_off,
             comments_off: step.comments_off,
             ci_off: step.ci_off,
+            ci_cancel_off: false,
             draft: step.draft,
             retry_profile: None,
             takeover: Some(Box::new(self.request.clone())),

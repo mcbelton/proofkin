@@ -141,6 +141,10 @@ pub struct PullRequestAsk {
     /// Whether to leave failing required checks for people to fix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ci_off: bool,
+    /// Whether to leave the pull request's CI running on a head that conflicts with its
+    /// base, instead of cancelling it (the boss's `plans cancel-ci-on-conflict off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ci_cancel_off: bool,
     /// Open as a draft and mark it ready for review once the draft's work is ready.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
@@ -621,6 +625,12 @@ pub trait PullRequests: Send + Sync {
         Ok(None)
     }
 
+    /// Cancels the queued and running `pull_request` workflow runs on the pull request's
+    /// `head`, answering how many it cancelled.
+    async fn cancel_ci(&self, _share: &str, _number: u64, _head: &str) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Restores the Copilot request across attempts. After a step's own push, `head`
     /// also gives permission to ask on that commit, if this profile has opted in.
     async fn copilot_review(
@@ -1078,6 +1088,11 @@ impl PullRequests for ProfilePulls {
         ci::failed_check(&repo, creds, number, head).await
     }
 
+    async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {
+        let (repo, creds) = self.linked(share)?;
+        ci::cancel_runs(&repo, creds, head).await
+    }
+
     async fn copilot_review(
         &self,
         share: &str,
@@ -1282,6 +1297,7 @@ mod tests {
             update_off: false,
             comments_off: false,
             ci_off: false,
+            ci_cancel_off: false,
             draft: false,
             retry_profile: None,
             takeover: None,

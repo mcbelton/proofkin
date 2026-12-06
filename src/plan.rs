@@ -4739,6 +4739,7 @@ pub(crate) fn pr_ask(
         update_off: step.update_off,
         comments_off: step.comments_off,
         ci_off: step.ci_off,
+        ci_cancel_off: false,
         draft: step.draft,
         retry_profile: None,
         takeover: None,
@@ -5077,6 +5078,7 @@ pub fn run_pull_request(
         update_off: true,
         comments_off: true,
         ci_off: true,
+        ci_cancel_off: true,
         draft: false,
         retry_profile: None,
         takeover: None,
@@ -8101,6 +8103,13 @@ pub(crate) async fn run_plan_reporting(
                                         profile.reload().is_ok_and(|profile| {
                                             profile.config.plan_merge
                                                 == crate::profile::PlanMerge::Auto
+                                        })
+                                    });
+                                // Cancelling CI on a conflicting head is this boss's setting.
+                                ask.ci_cancel_off =
+                                    ctx.owner_profile.as_ref().is_some_and(|profile| {
+                                        profile.reload().is_ok_and(|profile| {
+                                            profile.config.plan_cancel_ci_on_conflict_off
                                         })
                                     });
                                 task.title = Some(ask.title.clone());

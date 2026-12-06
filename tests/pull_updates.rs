@@ -2577,6 +2577,7 @@ async fn run_case(gh: &Path, case: Case) {
         update_off: case == Case::Off,
         comments_off: !case.reviews(),
         ci_off: false,
+        ci_cancel_off: false,
         draft: false,
         retry_profile: None,
         takeover: None,

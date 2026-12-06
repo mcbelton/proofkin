@@ -72,7 +72,7 @@ function earlyPage() {
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
-    loadMergeFreezeSetting: noop,
+    loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop,
   };

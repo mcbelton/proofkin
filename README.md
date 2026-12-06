@@ -1036,6 +1036,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
+| `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
@@ -2517,6 +2518,24 @@ ship after ok pr @alice:shop
   The signed work is still the earlier commit: the comment makes clear that the base
   update came after the sign-offs. Updating the branch doesn't itself merge the pull
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
+- **CI on a conflicting head is cancelled.** A head that conflicts can't merge: the
+  conflict round's merge replaces it, and CI runs again there. So when GitHub reports the
+  pull request conflicting (`mergeable` `CONFLICTING`), whether the step starts a conflict
+  round or waits for a person to resolve it (`update=off`), the folder's agent cancels
+  that head's queued and running GitHub Actions runs of the `pull_request` event, with the
+  step's GitHub credentials, once per head, so they don't hold runners other pull
+  requests' CI is waiting for. The step's progress and the pull request's `proofkin`
+  status say so, e.g. "CI on `177bed4` cancelled: the pull request conflicts with main".
+  Runs it cancelled aren't failures: no CI-fix round starts for them, and the step waits
+  for CI on the new head. While the pull request conflicts, no CI-fix round starts for a
+  failure on that head either: the conflict is resolved first, and CI runs again on the
+  result. A run a person or GitHub cancelled is treated as before: a cancelled check
+  isn't fixed, and the step waits for the failed checks to be fixed. The switch is the
+  boss's, on by default: `proofkin plans cancel-ci-on-conflict off --profile boss` (or
+  **Cancel CI on conflicts** in Settings, under GitHub) leaves the CI running, for a
+  repository whose required checks come from elsewhere; `on` turns it back on. The
+  settings API is `GET`/`PUT /api/plans/cancel-ci-on-conflict` with `{"enabled": true}`
+  or `{"enabled": false}`.
 - While it waits, the step reads GitHub review threads. It only acts on unresolved threads
   started by someone with write, maintain or admin access to the repository, or by Copilot's
   code reviewer. A thread is new if its latest comment is from one of those accounts and
@@ -2542,7 +2561,8 @@ ship after ok pr @alice:shop
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
-- If a required CI check fails on the pull request's current head, the folder's agent gives
+- If a required CI check fails on the pull request's current head, and that head doesn't
+  conflict with its base, the folder's agent gives
   its model the failed job's name and the last 200 lines of its GitHub Actions failure log
   (redacted, as external content) in a worktree of the pull request's branch. If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
