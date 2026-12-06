@@ -359,6 +359,10 @@ Pushing a version tag yourself starts the same build, without the checks or the 
 git tag v0.1.1; git push origin v0.1.1
 ```
 
+A Develop lead can run these steps for a batch, each with your approval, and then upgrade
+the peers and run the batch's live checks on them (see
+[Releasing a batch](#releasing-a-batch)).
+
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs fmt, clippy and the tests on every push,
 and builds and smoke-tests the container image.
 
@@ -5319,7 +5323,9 @@ completed"), the size of its plan, the session that kept it and when, its plan (
 and why its last check failed, if it did. **Cancel** drops it: the plan won't start, and
 the lead hears so. It says "Cancelling…" while it runs; an error shows under the plan in
 the agent's words, with focus kept on **Cancel**, and once it is done focus moves to the
-next plan's **Cancel**. This list follows [docs/ux-guidelines.md](docs/ux-guidelines.md)
+next plan's **Cancel**. Live checks a lead keeps with `upgrade_peers` show there too, as
+"Live checks: run once worker runs v1.3.0", with whom they still wait for as plain text,
+not as a failed check. This list follows [docs/ux-guidelines.md](docs/ux-guidelines.md)
 too: plain JavaScript and CSS, text set as text, buttons reached and used from the
 keyboard, times in your own format, and the theme's colors in both themes.
 
@@ -5339,7 +5345,7 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`. The outcome goes back to the lead as its next turn. |
-| `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, created_ms, problem}]}`. |
+| `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
 | `POST /api/develop/settings` | Sets the budgets: `{"turns_per_day", "turn_minutes", "tool_calls"}`. The page doesn't change them. |
@@ -5385,17 +5391,21 @@ kept plans change.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
   - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
     account.
+  - `release_notes`, `release_bump`, `release_publish` and `upgrade_peers`: release a
+    batch (see [Releasing a batch](#releasing-a-batch)). They always ask you first.
 
   Nothing else: no shell, no writes in the checkout, no approving or merging pull
-  requests, no releases, no peer settings or allowlists, no secrets.
+  requests, no releases but through the release tools, no peer settings or allowlists, no
+  secrets.
 - **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
-  `cancel_retry` and `review_pull_request` change things. While the
+  `cancel_retry`, `review_pull_request` and the four release tools change things. While the
   session asks first (the default), such a call ends the lead's turn with a request for
   approval: the change isn't made until you approve it. One request waits at a time, and
   the session takes no new message until you answer it. Approve it, or reject it with a
   note; for a plan, editing it in the plan editor and running it from there approves it
   too. Your answer, with what the change did, goes back to the lead as its next turn. A
-  session set to act on its own makes its changes at once.
+  session set to act on its own makes its changes at once, except the release tools: they
+  always wait for your approval.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
@@ -5460,7 +5470,9 @@ comes through the agent's own event flow:
 - a step failed, timed out or was cancelled;
 - a run resumed on its own (an automatic resume);
 - a plan ended, with its verdict;
-- an issue closed (as the tracker's settling and sync see it).
+- an issue closed (as the tracker's settling and sync see it);
+- a release it asked for was published or wasn't (**Release published**, **Release not
+  published**).
 
 Each is told once. Events are gathered for 2 minutes after the first, then wake the lead
 for a turn of its own, with all of them as its message (as external content, never as
@@ -5536,6 +5548,57 @@ theme's colors in both themes.
   - A peer that went offline: resume on another peer that shares the folder.
   - Parallel pull requests that conflict: say so, and plan the fix.
 
+### Releasing a batch
+
+A lead releases a batch with four release tools, the steps of [Releasing](#releasing).
+Each **always** waits for your approval, even in a session that acts on its own: the call
+ends the lead's turn, and your answer is its next message (issue
+[#970](https://github.com/mcbelton/proofkin/issues/970)).
+
+- **`release_notes`** saves the pull requests merged into the default branch since the last
+  release (or the tag in `since`), with the issues they close, grouped by kind, as
+  knowledge `release-changes` (or `topic`), as `proofkin release notes` lists them. It reads
+  the tracker's repository, or `repo`, through the profile's GitHub account.
+- **`release_bump`** runs the built-in `release` playbook's plan on a peer's folder (`peer`,
+  `folder`, and `build`, `approver` and `list` as the playbook takes them), checked as
+  `run_plan` checks it: the peer writes the notes and chooses the version from the saved
+  changes, you sign them off, then it bumps the version and opens the pull request, which
+  merges once its CI is green. The session follows the plan.
+- **`release_publish`** publishes `version` with the accepted `notes`, as `proofkin release
+  publish` does: it tags the default branch's head (the bump's merge commit, or `sha`), but
+  only when the tag doesn't exist and that commit's CI is green; then it waits for the tag's
+  release workflow (at most 90 minutes), checks every asset against `SHA256SUMS` and
+  publishes the notes as the latest release. It runs in the background: the activity feed
+  shows its progress, and the lead wakes with **Release published** (its page, the commit
+  and the assets checked) or **Release not published** (why; "Nothing was tagged" when CI
+  wasn't green). One release of a repository is published at a time. Publishing is kept in
+  memory: if the agent restarts while it runs, the lead isn't told, so look at the release
+  on GitHub and finish it with `proofkin release publish` if it needs to be.
+- **`upgrade_peers`** asks the chosen peers to run the release this agent runs (`version`),
+  through the peer upgrade (`proofkin --upgrade` on the peer). Each must
+  be connected, on the allowlist, say which release it runs, and let this agent upgrade it;
+  otherwise the call is refused, naming each peer and what to do. It is refused too when
+  this agent doesn't run `version` yet. Peers that run it already aren't asked again.
+- **Live checks**: `upgrade_peers` takes the batch's live checks (`checks`), a plan whose
+  claims are what the batch's issues promise, with steps that prove them on those peers; a
+  plan with no claims is refused. They are kept, checked as `run_plan` checks them, in
+  Tasks under **Waiting to start** until every peer runs the release, then run, and the
+  lead wakes with **Waiting plan started**, naming the plan and run: that run's evidence
+  is the release's proof. The agent looks when a peer connects and every 2 minutes. A peer
+  that doesn't run the release within 6 hours drops the live checks, and the lead wakes
+  with **Waiting plan not started**, saying who didn't.
+
+[skills/lead.md](skills/lead.md) tells the lead when to propose a release: once a batch's
+items have merged and main's CI is green. The release holds the batch's merged pull
+requests and their issues, and there is one release per batch. It goes release_notes,
+release_bump, release_publish once the bump merged, then upgrade_peers with the live
+checks, and reports the live checks' evidence. On the cards, each release tool says what it
+would do (the repository and versions, the peers, the notes and the live checks with their
+plan's check) and that a release tool always asks. Like the rest of the pane, they follow
+[docs/ux-guidelines.md](docs/ux-guidelines.md): plain JavaScript and CSS, text set as text,
+named groups and regions, buttons used from the keyboard, focus kept, and the theme's
+colors (WCAG AA) in both themes.
+
 ### Safety
 
 - What the tools return (issues, pull requests, diffs, logs, run results, lessons)
@@ -5547,7 +5610,8 @@ theme's colors in both themes.
   `Develop: filed #12 "Title" (lead session "…")`, `Develop: ran plan P (lead session "…")`,
   `Develop: cancelled task 7 (…)`, `Develop: resumed run R as plan P (run R2) (…)`,
   `Develop: cancelled the automatic resume of run R (…)`,
-  `Develop: commented on pull request acme/app#12 with 2 line comments (…)`, or
+  `Develop: commented on pull request acme/app#12 with 2 line comments (…)`,
+  `Develop: published … as the latest release of acme/app: … (…)`, or
   `Develop: couldn't …` with the error. The tasks of a plan it ran say they were asked by
   a lead session.
 

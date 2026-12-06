@@ -1561,6 +1561,8 @@ async fn start_inner(
                 Event::PeerConnected { name, .. } => {
                     pump.system("join", format!("{name} connected"));
                     pump.broadcast_peers();
+                    // Live checks may wait for this peer to run a new release.
+                    develop::after::soon(&pump);
                 }
                 Event::PeerDisconnected { name, .. } => {
                     pump.system("leave", format!("{name} disconnected"));

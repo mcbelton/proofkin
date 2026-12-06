@@ -522,7 +522,7 @@ fn run_state(run: &Value) -> String {
 }
 
 /// `version` if it is `vX.Y.Z`.
-fn version(version: &str) -> Result<String> {
+pub(crate) fn version(version: &str) -> Result<String> {
     let numbers: Vec<&str> = version
         .strip_prefix('v')
         .map(|rest| rest.split('.').collect())
@@ -538,7 +538,7 @@ fn version(version: &str) -> Result<String> {
 }
 
 /// `sha` if it is a commit id or the start of one.
-fn commit_id(sha: &str) -> Result<String> {
+pub(crate) fn commit_id(sha: &str) -> Result<String> {
     let sha = sha.trim();
     if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} isn't a commit id");

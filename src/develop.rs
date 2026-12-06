@@ -6,7 +6,8 @@
 //! It changes nothing in the folder; its change tools (file an issue, run a plan now or once
 //! an issue or pull request closes, cancel a task, resume a run, cancel an automatic resume,
 //! review a pull request) ask the owner first unless the session lets the lead act on its own
-//! (see [`Mode`] and [`Approval`]).
+//! (see [`Mode`] and [`Approval`]). The release tools (release notes, the version bump's plan,
+//! publishing a release, upgrading peers) always ask first.
 //!
 //! Sessions are kept in the profile's `develop` folder, one owner-only JSON file each,
 //! written atomically under a lock: at most [`MAX_SESSIONS`] sessions of at most
@@ -164,6 +165,10 @@ pub enum EventKind {
     /// A plan waiting for an issue or pull request won't start: it closed otherwise, the
     /// owner cancelled it, or it couldn't start.
     PlanNotStarted,
+    /// A release the lead asked to publish (`release_publish`) is published as the latest.
+    ReleasePublished,
+    /// A release the lead asked to publish wasn't published: why.
+    ReleaseNotPublished,
 }
 
 /// One thing that happened, in plain words.
@@ -798,13 +803,16 @@ pub fn prompt(session: &Session, checkout: &str, earlier: &[Message], question: 
     let changes = match session.mode {
         Mode::AskFirst => {
             "Changes: ask first. A change tool (file_issue, run_plan, run_plan_after, \
-             cancel_task, resume_run, cancel_retry, review_pull_request) asks the owner to \
-             approve the change and ends your turn; their answer is your next message."
+             cancel_task, resume_run, cancel_retry, review_pull_request, release_notes, \
+             release_bump, release_publish, upgrade_peers) asks the owner to approve the change \
+             and ends your turn; their answer is your next message."
         }
         Mode::OnItsOwn => {
             "Changes: on your own. The change tools (file_issue, run_plan, run_plan_after, \
              cancel_task, resume_run, cancel_retry, review_pull_request) make their change at \
-             once; say what you changed."
+             once; say what you changed. The release tools (release_notes, release_bump, \
+             release_publish, upgrade_peers) always ask the owner to approve first and end \
+             your turn; their answer is your next message."
         }
     };
     let woken = session
