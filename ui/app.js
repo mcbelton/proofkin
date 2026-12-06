@@ -879,13 +879,19 @@ function machineResources(r) {
 const peerUpgradePending = new Set();
 const peerUpgradeErrors = new Map();
 
-async function requestPeerUpgrade(peer) {
+async function requestPeerUpgrade(peer, now = false) {
+  if (now && !(await confirmDialog({
+    title: `Upgrade ${peer.name} now?`,
+    body: `It stops the tasks it runs for peers now, installs Proofkin v${peer.upgrade_to} and restarts, as proofkin --upgrade does on its machine. The plans that sent those tasks see them stopped. Its own work still ends first.`,
+    confirm: "Upgrade now",
+    danger: true,
+  }))) return;
   peerUpgradePending.add(peer.id);
   peerUpgradeErrors.delete(peer.id);
   renderPeers();
   try {
     await api("/api/peers/upgrade", {
-      method: "POST", body: JSON.stringify({ peer: peer.id }),
+      method: "POST", body: JSON.stringify(now ? { peer: peer.id, now: true } : { peer: peer.id }),
     });
   } catch (err) {
     peerUpgradeErrors.set(peer.id, err.message);
@@ -893,6 +899,31 @@ async function requestPeerUpgrade(peer) {
     peerUpgradePending.delete(peer.id);
     renderPeers();
   }
+}
+
+// How long an upgrade request has waited: "45 min", "2 h 5 min".
+function upgradeWaited(sinceMs, nowMs = Date.now()) {
+  const minutes = Math.max(0, Math.floor((nowMs - sinceMs) / 60000));
+  if (minutes < 1) return "less than a minute";
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (!h) return `${m} min`;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+// What its accepted upgrade request is doing, how long it has waited, and, while it drains,
+// how many of this boss's steps it still has.
+function peerUpgradeWaitText(p, nowMs = Date.now()) {
+  const wait = p.upgrade_wait;
+  if (!wait) return null;
+  if (wait.installing) return `installing v${wait.version}`;
+  const waited = `waited ${upgradeWaited(wait.since_ms, nowMs)}`;
+  if (wait.now) return `stopping its tasks to upgrade to v${wait.version} now · ${waited}`;
+  if (wait.draining) {
+    const left = wait.steps_left === 1 ? "1 step left" : `${wait.steps_left} steps left`;
+    return `draining to upgrade to v${wait.version} · ${left} · ${waited}`;
+  }
+  return `upgrading to v${wait.version} when idle · ${waited}`;
 }
 
 const peerPausePending = new Set();
@@ -1058,7 +1089,17 @@ function renderPeers() {
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
         onclick: () => requestPeerUpgrade(p),
       }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
+      // Upgrade now: what proofkin --upgrade does on it, for a peer that lets this boss
+      // control it.
+      p.older_than_boss && p.upgrade_requests && p.can_control && !p.availability?.standby
+        && !p.upgrade_wait?.installing && !p.upgrade_wait?.now ? el("button", {
+          type: "button", class: "btn small danger",
+          title: "Stop the tasks it runs for peers, install this boss's release and restart it",
+          disabled: peerUpgradePending.has(p.id),
+          onclick: () => requestPeerUpgrade(p, true),
+        }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
     ].filter(Boolean);
+    const upgradeWait = peerUpgradeWaitText(p);
     // Compact: its name and what it's doing, then its version and status. What it is, its
     // machine, hints and actions open with Details.
     const open = peerDetailsOpen.has(p.id);
@@ -1074,6 +1115,13 @@ function renderPeers() {
         el("span", { class: "peer-meta" },
           p.version ? `Proofkin v${p.version}` : "Version not reported",
           p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
+          upgradeWait ? el("span", {
+            class: p.upgrade_wait.draining ? "warn-text" : null,
+            title: p.upgrade_wait.draining
+              ? "No new squad, #any or fallback steps go to it until it upgrades; steps named for it and the work it has go on"
+              : null,
+            text: ` · ${upgradeWait}`,
+          }) : null,
           p.availability?.service ? el("span", {
             title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
             text: " · restarts on its own",
@@ -1089,7 +1137,7 @@ function renderPeers() {
           p.role ? peerDescription(p) : null,
           machineLine(p),
           peerToolchainWarnings(p),
-          p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
+          p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
             ? "Upgrading when idle" : "Installing upgrade" }) : null,
           p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
             p.upgrade_requests

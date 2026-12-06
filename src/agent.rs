@@ -51,7 +51,7 @@ mod workspace;
 pub use lead::LeadCall;
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
-pub use peer_upgrade::UpgradeActivity;
+pub use peer_upgrade::{UpgradeActivity, UpgradeWait};
 
 #[derive(Clone, Copy)]
 enum PullTask<'a> {
@@ -1325,6 +1325,8 @@ enum TaskStop {
     RequesterAbsent,
     NotReplayed,
     Standby,
+    /// Upgrade now: its agent installs a release without waiting for its tasks to end.
+    Upgrade,
     Shutdown,
 }
 
@@ -2447,6 +2449,17 @@ impl Agent {
                 .collect(),
             history,
         }
+    }
+
+    /// Plan steps this agent sent `peer` and is still waiting for.
+    pub fn pending_steps_to(&self, peer: EndpointId) -> usize {
+        self.inner
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.peer == peer && p.is_plan_step())
+            .count()
     }
 
     /// Tasks (and approvals) this agent sent `peer` and is still waiting for.
@@ -5491,6 +5504,11 @@ impl Inner {
                     }
                     Ok(TaskStop::Standby) => {
                         let reason = format!("{} went offline before it finished the task", self.name);
+                        machine_stop = Some(reason.clone());
+                        reason
+                    }
+                    Ok(TaskStop::Upgrade) => {
+                        let reason = format!("{} stopped the task to install an upgrade now", self.name);
                         machine_stop = Some(reason.clone());
                         reason
                     }
@@ -10645,7 +10663,10 @@ async fn run_connection(
                     }
                 }
                 Message::UpgradeRequest { request_id, version } => {
-                    inner.receive_upgrade(peer_id, conn_id, request_id, &version);
+                    inner.receive_upgrade(peer_id, conn_id, request_id, &version, false);
+                }
+                Message::UpgradeNow { request_id, version } => {
+                    inner.receive_upgrade(peer_id, conn_id, request_id, &version, true);
                 }
                 Message::UpgradePermission { allowed } => {
                     inner.upgrade_permission(peer_id, conn_id, allowed);

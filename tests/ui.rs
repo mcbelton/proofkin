@@ -1006,7 +1006,10 @@ async fn an_unanswered_upgrade_request_warns_once_in_the_feed_after_ten_seconds(
     answering
         .send(proofkin::Message::UpgradeStatus {
             request_id,
-            status: proofkin::protocol::UpgradeStatus::Waiting,
+            status: proofkin::protocol::UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
         })
         .await;
     wait_until("answering accepted the request", || {
@@ -1162,7 +1165,10 @@ async fn plans_ask_allowed_older_peers_once_per_version() {
     allowed
         .send(proofkin::Message::UpgradeStatus {
             request_id,
-            status: UpgradeStatus::Waiting,
+            status: UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
         })
         .await;
     tokio::time::timeout(wait(), async {
@@ -14958,6 +14964,25 @@ fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = std::process::Command::new("node")
         .arg(root.join("tests").join("peer-upgrade.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer upgrade card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A peer card says how long its upgrade request waited and, while the peer drains, how many
+/// of this boss's steps it has left; Upgrade now, offered only with control permission, asks
+/// first and then asks the peer to upgrade now (tests/peer-upgrade-drain.test.cjs).
+#[test]
+fn peer_cards_say_how_long_an_upgrade_waited_and_offer_upgrade_now_with_control() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-upgrade-drain.test.cjs"))
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the peer upgrade card tests");
