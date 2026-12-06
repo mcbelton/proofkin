@@ -25,8 +25,8 @@ comments.
 
 ## In this tree
 
-`mermaid.min.js` here is a placeholder until step 2 is done: this change was made without
-network access, so the bundle couldn't be fetched. With the placeholder, the Documents view
-works and each diagram shows its Mermaid source with the note that this build has no Mermaid.
+`mermaid.min.js` is `package/dist/mermaid.min.js` from `npm pack mermaid@11.4.1` (the
+tarball's SHA-1 `577fad5c31a01a06d9f793e298d411f1379eecc8` is the one the npm registry
+lists), unchanged. `.gitattributes` keeps the files here byte for byte on every checkout.
 
-SHA-256 of `mermaid.min.js`: (to be written with step 3)
+SHA-256 of `mermaid.min.js`: `a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e`

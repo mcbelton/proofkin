@@ -116,8 +116,13 @@ const docsReader = (() => {
     return svg;
   }
 
+  /// Mermaid writes its SVG as HTML, so a prefix it uses can be undeclared: C4's person icon
+  /// has an xlink:href, which XML refuses unless the svg element declares xlink.
   function parseSvg(text) {
-    const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
+    const svg = String(text);
+    const declared = /^\s*<svg\b[^>]*\sxmlns:xlink\s*=/.test(svg);
+    const source = declared ? svg : svg.replace(/^\s*<svg\b/, '<svg xmlns:xlink="http://www.w3.org/1999/xlink"');
+    const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
     const root = parsed.documentElement;
     if (!root || root.localName !== "svg" || parsed.getElementsByTagName("parsererror").length) {
       throw new Error("the diagram's SVG doesn't parse");

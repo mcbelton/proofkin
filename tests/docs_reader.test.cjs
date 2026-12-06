@@ -156,6 +156,27 @@ const text = [
   assert.strictEqual(configs[0].htmlLabels, false);
   assert.strictEqual(configs[0].theme, "default");
   assert.strictEqual(real.config("dark").theme, "dark");
+
+  // Mermaid writes its SVG as HTML: C4's person icon has an xlink:href whose prefix the svg
+  // element doesn't declare. XML refuses that, as it refuses a prefix declared twice (as this
+  // parser does), so the reader declares xlink when the SVG doesn't.
+  context.DOMParser = class {
+    parseFromString(text) {
+      const root = /^<svg\b[^>]*>/.exec(text)?.[0] ?? "";
+      const declared = root.match(/\sxmlns:xlink=/g)?.length ?? 0;
+      const refused = declared > 1 || (declared === 0 && /\sxlink:href=/.test(text));
+      const svg = new Element("svg");
+      return { documentElement: svg, getElementsByTagName: (tag) => (tag === "parsererror" && refused ? [svg] : []) };
+    }
+  };
+  document.importNode ??= (node) => node;
+  for (const svg of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="data:image/png;base64,AA=="></image></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="#a"></use></svg>',
+  ]) {
+    const c4 = docsReader.mermaidRenderer({ initialize() {}, render: async () => ({ svg }) });
+    assert.strictEqual((await c4.render("C4Context", "light")).localName, "svg", svg);
+  }
   assert.strictEqual(docsReader.themeFromHash("#theme=dark"), "dark");
   assert.strictEqual(docsReader.themeFromHash("#x"), null);
 
