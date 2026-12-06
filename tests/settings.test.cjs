@@ -168,6 +168,8 @@ answer("PUT /api/plans/checks", (body) => body);
 answer("GET /api/plans/upgrade-peers", { enabled: true });
 answer("GET /api/plans/install-releases", { enabled: false });
 answer("PUT /api/plans/install-releases", (body) => body);
+answer("GET /api/plans/work-off", { enabled: false });
+answer("PUT /api/plans/work-off", (body) => body);
 answer("GET /api/plans/keep-awake", { mode: "plugged-in", status: "idle" });
 answer("PUT /api/plans/keep-awake", (body) => ({ mode: body.mode, status: "idle" }));
 answer("PUT /api/pause", (body) => ({ paused: body.paused, standby: false }));
@@ -241,6 +243,7 @@ run(slice("let taskLimitFolder = null;", "/// Runs a team plan request"), "app.j
 run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-upgrade-peers", "plan-install-releases",
+  "plan-work-off",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
@@ -316,7 +319,7 @@ async function sectionsCases() {
   }
   const expected = {
     identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", "install-releases": "Off",
-    "upgrade-peers": "On", "auto-resume": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
+    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
@@ -340,6 +343,11 @@ async function sectionsCases() {
   assert.deepEqual(await writes(() => fire($("#plan-install-releases"), "click")),
     [{ method: "PUT", path: "/api/plans/install-releases", body: { enabled: true } }]);
   assert.equal($("#plan-install-releases").textContent, "Stop installing new releases when idle");
+  assert.deepEqual(await writes(() => fire($("#plan-work-off"), "click")),
+    [{ method: "PUT", path: "/api/plans/work-off", body: { enabled: true } }]);
+  assert.equal($("#plan-work-off").textContent, "Let work run on this machine");
+  S.settingsRefresh();
+  assert.equal(nowValue("work-off"), "On");
   assert.deepEqual(await writes(() => fire($("#pause-agent"), "click")),
     [{ method: "PUT", path: "/api/pause", body: { paused: true } }]);
   S.settingsRefresh();
@@ -601,7 +609,8 @@ async function mainCases() {
   const moved = ["facts", "ticket", "copy-ticket", "trust-list", "add-peer-btn", "squad-list", "github", "link-repo-btn",
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
-    "plan-merge", "plan-merge-queue", "plan-upgrade-peers", "plan-install-releases", "plan-checks-control"];
+    "plan-merge", "plan-merge-queue", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
+    "plan-checks-control"];
   for (const id of moved) {
     const node = document.getElementById(id);
     assert.ok(node, `#${id} is on the page`);

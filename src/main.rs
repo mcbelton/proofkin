@@ -104,6 +104,9 @@ enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// This machine, as the boss's plans see it.
+    #[command(subcommand)]
+    Machine(MachineCommand),
     /// Run an agent at sign-in and restart it after a failure (this machine only).
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -766,6 +769,24 @@ written, read back and cleaned up.")]
 enum Switch {
     On,
     Off,
+}
+
+#[derive(Subcommand)]
+enum MachineCommand {
+    /// Whether the profile's plans may send work to agents on this machine. With `off`, no
+    /// squad, #any or fallback step ever goes to an agent on the boss's own machine, even
+    /// when no other member can run it: such a step waits and says why. Steps pinned to a
+    /// peer on this machine still run there.
+    #[command(after_help = "\
+examples:
+  proofkin machine work off --profile boss
+  proofkin machine work on --profile boss")]
+    Work {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// Where sign-off notices go.
@@ -2208,6 +2229,23 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Move a step of a running plan that hasn't started (waiting, or queued on its peer for
+    /// a free slot) to another peer or squad that can run it, in the profile's running web
+    /// UI. It keeps its folder; the pull request steps that open its branch go with it.
+    #[command(after_help = "\
+examples:
+  proofkin plan move 12 build @belton-devbox-office2 --profile boss
+  proofkin plan move 12 build #devboxes --profile boss")]
+    Move {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to move.
+        step: String,
+        /// Where it goes: @peer or #squad.
+        to: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(ClapArgs)]
@@ -3384,6 +3422,23 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Online { profile }) => {
             Profile::open(&profile.name)?.set_paused(false)?;
             println!("{} is set to online", profile.name);
+            Ok(())
+        }
+        Some(Command::Machine(MachineCommand::Work { setting, profile })) => {
+            let off = setting == Switch::Off;
+            Profile::open(&profile.name)?.set_work_off(off)?;
+            if off {
+                println!(
+                    "{}'s plans keep work off this machine: squad, #any and fallback steps \
+                     never go to an agent here",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "{}'s plans may send work to agents on this machine",
+                    profile.name
+                );
+            }
             Ok(())
         }
         Some(Command::Service(command)) => run_service(command).await,
@@ -6091,6 +6146,25 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             step,
             profile,
         } => pause_plan_command(&profile.name, plan, step.as_deref(), true).await?,
+        PlanCommand::Move {
+            plan,
+            step,
+            to,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let Some(message) =
+                proofkin::ui::move_step_in_running_ui(&profile, plan, &step, &to).await?
+            else {
+                anyhow::bail!(
+                    "the web UI of '{}' isn't running: its plans run there (start the agent \
+                     with `--ui --profile {}`)",
+                    profile.name,
+                    profile.name
+                );
+            };
+            println!("{message}");
+        }
         PlanCommand::Retro { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;

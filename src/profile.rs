@@ -467,6 +467,11 @@ pub struct ProfileConfig {
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
     pub plan_checks: PlanChecks,
+    /// Keep work off this machine (`proofkin machine work off`): no squad, `#any` or
+    /// fallback step of this boss's plans goes to an agent on the boss's own machine, even
+    /// when no member elsewhere can run it; such a step waits and says why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_off: bool,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -924,6 +929,15 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_checks = mode;
+        profile.write_config()
+    }
+
+    /// Keeps work off this machine, or lets it run here again (see
+    /// [`ProfileConfig::work_off`]).
+    pub fn set_work_off(&self, off: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.work_off = off;
         profile.write_config()
     }
 

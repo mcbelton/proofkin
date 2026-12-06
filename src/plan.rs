@@ -348,6 +348,39 @@ pub struct Step {
     /// made, merged or not, applied in its worktree first (see [`base_patch`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Where a step pinned to a peer goes when it can't start there (`@peer:folder or
+    /// #squad`, with `move-after=N`): see [`Fallback`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+}
+
+/// How long a pinned step with a fallback waits on its peer before it moves, unless it says
+/// (`move-after=`), in minutes.
+pub const DEFAULT_MOVE_AFTER: u64 = 10;
+/// The longest `move-after=` a step may have, in minutes (a day).
+pub const MAX_MOVE_AFTER: u64 = 24 * 60;
+
+/// A pinned step's fallback (`@peer:folder or #squad move-after=N`): while its peer isn't
+/// connected it goes to the squad at once; while it waits there for a free slot, or for the
+/// peer to resume, it moves to the squad after `move_after` minutes (default
+/// [`DEFAULT_MOVE_AFTER`]), as a held-back squad step moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fallback {
+    pub squad: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_after: Option<u64>,
+}
+
+impl Fallback {
+    /// How many minutes the step waits on its peer before it moves.
+    pub fn minutes(&self) -> u64 {
+        self.move_after.unwrap_or(DEFAULT_MOVE_AFTER)
+    }
+
+    /// How long the step waits on its peer before it moves, with minutes of `minute`.
+    fn wait(&self, minute: Duration) -> Duration {
+        minute * u32::try_from(self.minutes()).unwrap_or(u32::MAX)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1651,7 +1684,7 @@ its own sign-offs to the boss's model.
 folder's pull request CI also runs, at most one: `local` on the worker, `ci` left to the pull \
 request's CI, `auto` wherever they finished faster in recent runs (CI while either time is \
 unknown). Without it, the profile's setting decides (`local` by default).
-- A step: `id [after a,b] [approve|team|pr] who [using provider] [options] what to do`.
+- A step: `id [after a,b] [approve|team|pr] who [or #squad] [using provider] [options] what to do`.
 
 A step's id is letters, digits, '-', '_' or '.', and unique in the plan. `after a,b` runs it \
 once steps a and b are done, and gives it their results; steps run in parallel where they \
@@ -1667,6 +1700,10 @@ folder).
 connected peer that can run the step there (`#any` alone: its data folder).
 - `using copilot`, `using claude` or `using codex`, after who runs it, picks the provider \
 (default: copilot): the peer must run it.
+- `@peer:folder or #squad`: a fallback for a step pinned to a peer: while the peer isn't \
+connected the step goes to the squad at once, and while it waits on the peer for a free slot \
+(or for the peer to resume) it moves to the squad after `move-after=N` minutes (1 to 1440, \
+default 10). Not for sign-offs, pull request, team or `@workiq` steps.
 
 A model step's options are `key=value` words after who runs it and before what to do (the \
 first word that isn't one starts what to do). Lists are a,b, and add up when repeated; the \
@@ -1966,6 +2003,39 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     } else {
         Target::Squad(name.to_owned())
     };
+    // `or #squad`: where it goes when it can't start on its peer.
+    let mut fallback: Option<Fallback> = None;
+    if words.peek() == Some(&"or") && words.clone().nth(1).is_some_and(|w| w.starts_with('#')) {
+        words.next();
+        let given = words.next().expect("peeked");
+        let squad = &given[1..];
+        if squad.contains(':') {
+            bail!(
+                "'or {given}' takes no folder: the step runs in its own folder there; write or #{}",
+                squad.split(':').next().unwrap_or_default()
+            );
+        }
+        validate_name(squad).map_err(|_| anyhow!("invalid squad {given:?} after 'or'"))?;
+        let pinned = matches!(&target, Target::Peer(peer) if peer != "me");
+        let kind = if approve {
+            Some("a sign-off needs its person")
+        } else if pr {
+            Some("a pull request step stays with the peer that holds its branch")
+        } else if team {
+            Some("a team step needs its lead")
+        } else if !pinned {
+            Some("only a step pinned to a peer (@peer:folder) has a fallback squad")
+        } else {
+            None
+        };
+        if let Some(why) = kind {
+            bail!("step '{id}' can't have 'or {given}': {why}");
+        }
+        fallback = Some(Fallback {
+            squad: squad.to_owned(),
+            move_after: None,
+        });
+    }
     let mut provider = Provider::Copilot;
     let mut using = false;
     let (mut checks, mut attempts, mut claims, mut apply) = (Vec::new(), None, Vec::new(), None);
@@ -2012,11 +2082,26 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "ci"
                         | "draft"
                         | "merge"
+                        | "move-after"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
                 }
                 match key {
+                    "move-after" => {
+                        let Some(fallback) = &mut fallback else {
+                            bail!(
+                                "move-after= is for a step with a fallback squad (@peer:folder or #squad move-after=N): how many minutes it waits on its peer first"
+                            );
+                        };
+                        let n: u64 = value.parse().map_err(|_| {
+                            anyhow!("move-after= needs a number of minutes, got {value:?}")
+                        })?;
+                        if !(1..=MAX_MOVE_AFTER).contains(&n) {
+                            bail!("move-after= must be between 1 and {MAX_MOVE_AFTER} minutes");
+                        }
+                        fallback.move_after = Some(n);
+                    }
                     "delegate" => {
                         if !approve && !pr {
                             bail!("delegate=off is only for sign-offs and pull request steps");
@@ -2325,6 +2410,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         merge_owner,
         changes,
         base,
+        fallback,
     };
     if let Some(why) = step.workiq_refusal() {
         bail!("{why}");
@@ -3226,6 +3312,27 @@ pub fn preflight(
             }
             Target::Peer(name) => {
                 let found: Vec<&PeerInfo> = peers.iter().filter(|p| &p.name == name).collect();
+                if let Some(fallback) = &step.fallback
+                    && squads.online(&fallback.squad, peers).is_none()
+                {
+                    report(
+                        Some(step),
+                        true,
+                        format!("its fallback #{} is not a squad", fallback.squad),
+                    );
+                } else if let Some(fallback) = &step.fallback
+                    && found.is_empty()
+                {
+                    report(
+                        Some(step),
+                        false,
+                        format!(
+                            "{name} is not connected: it goes to #{} instead",
+                            fallback.squad
+                        ),
+                    );
+                    continue;
+                }
                 if found.is_empty() {
                     if !step.approve && recipients.trust.get_by_name(name).is_some_and(|p| p.paused)
                     {
@@ -3767,6 +3874,7 @@ pub fn choose_peer(
         checked_work_by,
         history,
         None,
+        false,
         |_| None,
     )
 }
@@ -3800,6 +3908,7 @@ fn choose_peer_with(
     checked_work_by: Option<&str>,
     history: &CheckHistory,
     own_machine: Option<&str>,
+    work_off: bool,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
@@ -3843,10 +3952,19 @@ fn choose_peer_with(
                 .filter(|p| refusal(p).is_none())
                 .collect();
             let mut pool = allowing(step, able);
-            // Not on the boss's own machine, if a member elsewhere can run it.
+            // Not on the boss's own machine, if a member elsewhere can run it; never, with
+            // work kept off it.
+            let mut kept_off: Vec<String> = Vec::new();
             if let Some(own) = own_machine {
                 let elsewhere = |p: &&PeerInfo| p.machine.as_ref().is_none_or(|m| m.id != own);
-                if pool.iter().any(elsewhere) {
+                if work_off {
+                    kept_off = pool
+                        .iter()
+                        .filter(|p| !elsewhere(p))
+                        .map(|p| p.name.clone())
+                        .collect();
+                    pool.retain(elsewhere);
+                } else if pool.iter().any(elsewhere) {
                     pool.retain(elsewhere);
                 }
             }
@@ -3908,6 +4026,14 @@ fn choose_peer_with(
                 return Err(PausedSquad(format!(
                     "waiting for a member of #{name} to {action}: {}",
                     paused.join("; ")
+                ))
+                .into());
+            }
+            if best.is_none() && !kept_off.is_empty() {
+                return Err(PausedSquad(format!(
+                    "waiting: work is kept off this machine ({} {} on it) and no member of #{name} elsewhere can run it; proofkin machine work on lets it run here",
+                    kept_off.join(", "),
+                    if kept_off.len() == 1 { "is" } else { "are" }
                 ))
                 .into());
             }
@@ -5295,6 +5421,166 @@ impl RunPauses {
     }
 }
 
+/// Where a plan run's steps that hadn't started were moved, by step (#1050): by their
+/// owner (Move to…, `proofkin plan move`), or by their fallback (`@peer or #squad`). Kept
+/// with the run, so a move holds across restarts.
+pub type Moves = BTreeMap<String, Target>;
+
+type KeepMoves = Arc<dyn Fn(&Moves) + Send + Sync>;
+
+/// A plan run's moves (see [`Moves`]): its owner or its runner changes them, its runner
+/// follows them. Each change is handed to the function [`RunMoves::set_keep`] gave.
+#[derive(Clone)]
+pub struct RunMoves {
+    tx: Arc<tokio::sync::watch::Sender<Moves>>,
+    changing: Arc<Mutex<()>>,
+    keep: Arc<Mutex<Option<KeepMoves>>>,
+}
+
+impl std::fmt::Debug for RunMoves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RunMoves").field(&self.now()).finish()
+    }
+}
+
+impl Default for RunMoves {
+    fn default() -> Self {
+        Self::new(Moves::new())
+    }
+}
+
+impl RunMoves {
+    pub fn new(moves: Moves) -> Self {
+        Self {
+            tx: Arc::new(tokio::sync::watch::Sender::new(moves)),
+            changing: Arc::default(),
+            keep: Arc::default(),
+        }
+    }
+
+    /// Where each moved step goes now.
+    pub fn now(&self) -> Moves {
+        self.tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Moves> {
+        self.tx.subscribe()
+    }
+
+    /// Has `keep` save the moves now, then each change (never two at once).
+    pub fn set_keep(&self, keep: impl Fn(&Moves) + Send + Sync + 'static) {
+        let _changing = self.changing.lock().unwrap();
+        keep(&self.now());
+        *self.keep.lock().unwrap() = Some(Arc::new(keep));
+    }
+
+    /// Moves step `id` to `to`; false if it already goes there.
+    pub fn move_step(&self, id: &str, to: Target) -> bool {
+        let _changing = self.changing.lock().unwrap();
+        let changed = self.tx.send_if_modified(|moves| {
+            if moves.get(id) == Some(&to) {
+                return false;
+            }
+            moves.insert(id.to_owned(), to);
+            true
+        });
+        if changed {
+            let now = self.now();
+            let keep = self.keep.lock().unwrap().clone();
+            if let Some(keep) = keep {
+                keep(&now);
+            }
+        }
+        changed
+    }
+}
+
+/// Why step `step` of `plan` can't move to `to` (Move to…, #1050), with `peers` connected:
+/// it must be a step a model runs on a peer (not a sign-off, pull request, team,
+/// availability or `@workiq` step), and `to` must be able to run it (provider, folder,
+/// checks and access), and the pull request steps that open its branch with it.
+pub fn move_refusal(
+    plan: &Plan,
+    step: &Step,
+    to: &Target,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> Option<String> {
+    let kind = if step.approve {
+        Some("a sign-off waits for its person")
+    } else if step.pr {
+        Some("a pull request step stays with the peer that holds its branch")
+    } else if step.team.is_some() {
+        Some("a team step needs its lead")
+    } else if step.availability.is_some() {
+        Some("an availability step changes its own peer")
+    } else if step.is_workiq() {
+        Some("a @workiq step is asked of Work IQ")
+    } else {
+        None
+    };
+    if let Some(why) = kind {
+        return Some(format!("step {} can't move: {why}", step.id));
+    }
+    // The pull request steps that open its branch go with it to the peer that makes it.
+    let follow: Vec<&Step> = plan
+        .steps
+        .iter()
+        .filter(|pr| pr.pr && pr_branch_sources(plan, pr).iter().any(|s| s.id == step.id))
+        .collect();
+    let refusal = |peer: &PeerInfo| {
+        unable(step, peer).or_else(|| {
+            follow.iter().find_map(|pr| {
+                unable(pr, peer).map(|why| format!("for pull request step {} ({why})", pr.id))
+            })
+        })
+    };
+    match to {
+        Target::Workiq => Some("a step moves to a peer or a squad, not @workiq".to_owned()),
+        Target::Peer(name) if name == "me" => {
+            Some("@me can only approve; a step moves to a peer or a squad".to_owned())
+        }
+        Target::Peer(name) => match peers.iter().find(|p| &p.name == name) {
+            None => Some(format!("{name} is not connected")),
+            Some(peer) => refusal(peer),
+        },
+        Target::Squad(name) => match squads.online(name, peers) {
+            None => Some(format!("there is no squad #{name}")),
+            Some(online) if online.is_empty() => Some(format!("no member of #{name} is online")),
+            Some(online) => {
+                let reasons: Vec<String> = online.iter().filter_map(|p| refusal(p)).collect();
+                (reasons.len() == online.len()).then(|| {
+                    format!(
+                        "no online member of #{name} can run it: {}",
+                        reasons.join("; ")
+                    )
+                })
+            }
+        },
+    }
+}
+
+/// Where Move to… sends a step: `@peer` or `#squad`, without a folder (it keeps its own).
+pub fn parse_move_target(text: &str) -> Result<Target> {
+    let text = text.trim();
+    let Some(name) = text.strip_prefix('@').or_else(|| text.strip_prefix('#')) else {
+        bail!("say where it goes: @peer or #squad, got {text:?}");
+    };
+    if name.contains(':') {
+        bail!("a moved step keeps its folder: give @peer or #squad without one, got {text:?}");
+    }
+    validate_name(name).map_err(|_| anyhow!("invalid peer or squad {text:?}"))?;
+    Ok(if text.starts_with('@') {
+        if name == WORKIQ_TARGET {
+            Target::Workiq
+        } else {
+            Target::Peer(name.to_owned())
+        }
+    } else {
+        Target::Squad(name.to_owned())
+    })
+}
+
 /// A running step its owner stopped by pausing it (#1035): it waits until resumed.
 #[derive(Debug)]
 pub struct StepStopped;
@@ -5345,6 +5631,12 @@ pub struct RunContext {
     pub cancellation: RunCancellation,
     /// What its owner paused of it (see [`Paused`]).
     pub pauses: RunPauses,
+    /// Where its owner, or a pinned step's fallback, moved steps that hadn't started (see
+    /// [`Moves`]).
+    pub moves: RunMoves,
+    /// How long one minute of `move-after=` lasts (none: a minute); tests shorten it.
+    #[doc(hidden)]
+    pub fallback_minute: Option<Duration>,
     /// Where each `approve @me` sign-off is also told in Microsoft 365, when the profile
     /// turned that on (see [`notices`]).
     pub notices: Option<Arc<Notifier>>,
@@ -5681,6 +5973,8 @@ struct MachineWait {
     why: String,
     looked: Option<std::time::Instant>,
     mover: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Its peer said it started on it: it no longer moves (#1050).
+    started: bool,
 }
 
 impl MachineWait {
@@ -5690,6 +5984,7 @@ impl MachineWait {
             why: String::new(),
             looked: None,
             mover: Some(mover),
+            started: false,
         }
     }
 
@@ -5702,6 +5997,12 @@ impl MachineWait {
         } else {
             self.since = None;
             self.looked = None;
+        }
+        if !matches!(
+            progress.phase,
+            Phase::Queued | Phase::PeerPaused | Phase::Reconnecting
+        ) {
+            self.started = true;
         }
     }
 
@@ -5732,9 +6033,103 @@ impl MachineWait {
             RESOURCE_WAIT_MOVE.as_secs() / 60,
             self.why
         );
+        self.move_away_with(why)
+    }
+
+    /// Takes the step back from its peer, unless it started there, saying `why` (#1050).
+    fn take_back(&mut self, why: String) -> bool {
+        !self.started && self.move_away_with(why)
+    }
+
+    fn move_away_with(&mut self, why: String) -> bool {
         self.mover
             .take()
             .is_some_and(|mover| mover.send(why).is_ok())
+    }
+}
+
+/// Where steps that haven't started go (#1050): `@peer` or `#squad` (see [`Moves`]), and
+/// for a pull request step, the peer that made a moved step's branch.
+fn routed<'a>(
+    plan: &Plan,
+    step: &'a Step,
+    moved: &Moves,
+    states: &BTreeMap<String, StepState>,
+) -> std::borrow::Cow<'a, Step> {
+    let to = if step.pr {
+        pr_branch_sources(plan, step)
+            .iter()
+            .filter(|source| moved.contains_key(&source.id))
+            .find_map(|source| match states.get(&source.id) {
+                Some(StepState::Done { peer, .. }) => Some(Target::Peer(peer.clone())),
+                _ => None,
+            })
+    } else {
+        moved.get(&step.id).cloned()
+    };
+    match to {
+        Some(target) if target != step.target => std::borrow::Cow::Owned(Step {
+            target,
+            ..step.clone()
+        }),
+        _ => std::borrow::Cow::Borrowed(step),
+    }
+}
+
+/// The clocks of steps pinned to a peer with a fallback squad (`@peer or #squad`, #1050):
+/// since when each waits on its peer, for a free slot or for the peer to resume.
+#[derive(Default)]
+struct PinWaits(HashMap<String, std::time::Instant>);
+
+impl PinWaits {
+    /// The steps whose wait on their peer reached their `move-after=` at `now` (with
+    /// minutes of `minute`), with why they move; steps in `moved` already moved.
+    fn due(
+        &mut self,
+        plan: &Plan,
+        states: &BTreeMap<String, StepState>,
+        moved: &Moves,
+        now: std::time::Instant,
+        minute: Duration,
+    ) -> Vec<(String, Target, String)> {
+        let mut due = Vec::new();
+        for step in &plan.steps {
+            let (Some(fallback), Target::Peer(peer)) = (&step.fallback, &step.target) else {
+                continue;
+            };
+            let waiting = match states.get(&step.id) {
+                _ if moved.contains_key(&step.id) => None,
+                Some(StepState::WaitingForPeer { progress }) => Some(progress),
+                Some(StepState::Running {
+                    progress: Some(progress),
+                    ..
+                }) if matches!(progress.phase, Phase::Queued | Phase::PeerPaused) => Some(progress),
+                _ => None,
+            };
+            let Some(progress) = waiting else {
+                self.0.remove(&step.id);
+                continue;
+            };
+            let since = *self.0.entry(step.id.clone()).or_insert(now);
+            if now.duration_since(since) >= fallback.wait(minute) {
+                self.0.remove(&step.id);
+                let minutes = fallback.minutes();
+                due.push((
+                    step.id.clone(),
+                    Target::Squad(fallback.squad.clone()),
+                    format!(
+                        "it waited {minutes} minute{} on {peer}: {}",
+                        if minutes == 1 { "" } else { "s" },
+                        crate::runs::one_line(&progress.text)
+                    ),
+                ));
+            }
+        }
+        due
+    }
+
+    fn any(&self) -> bool {
+        !self.0.is_empty()
     }
 }
 
@@ -6406,6 +6801,7 @@ fn pick_peer(
         maker,
         history,
         agent.machine_id().as_deref(),
+        agent.work_off(),
         route_refusal,
     )
 }
@@ -6619,6 +7015,12 @@ pub(crate) async fn run_plan_reporting(
         });
     let plan = resolved.as_ref().unwrap_or(plan);
     let pr_routes = PullRequestRoutes::new(plan, squads);
+    // A step moved elsewhere (#1050) takes its pull request steps with it.
+    let moved_away = |step: &Step| {
+        plan.steps
+            .iter()
+            .any(|s| s.id == step.id && s.target != step.target)
+    };
     let pick_for_step = |step: &Step,
                          states: &BTreeMap<String, StepState>,
                          route: Option<&StepRoute>,
@@ -6639,6 +7041,8 @@ pub(crate) async fn run_plan_reporting(
                             peer.name
                         )
                     })
+                } else if moved_away(step) {
+                    None
                 } else {
                     pr_routes.refusal(step, peer, Some(states))
                 }
@@ -6714,7 +7118,49 @@ pub(crate) async fn run_plan_reporting(
     let mut asked_texts: HashMap<String, String> = HashMap::new();
     // Its owner pausing or resuming it, or one of its steps, wakes it (#1035).
     let mut pause_changes = ctx.pauses.subscribe();
+    // Where steps that hadn't started were moved, as this run applied it (#1050), and the
+    // running steps taken back from their peer to move: where to, and why.
+    let mut targets = ctx.moves.now();
+    let mut moving: HashMap<String, (Target, String)> = HashMap::new();
+    let mut pin_waits = PinWaits::default();
+    let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
+    let mut move_changes = ctx.moves.subscribe();
     'run: loop {
+        // Its owner moved steps that hadn't started (#1050): one waiting goes there now, one
+        // queued on its peer is taken back first.
+        for (id, to) in ctx.moves.now() {
+            if targets.get(&id) == Some(&to) {
+                continue;
+            }
+            if let Some((going, _)) = moving.get_mut(&id) {
+                *going = to;
+                continue;
+            }
+            match states.get(&id) {
+                Some(StepState::Running { peer, .. }) => {
+                    let why = format!("by you from {peer}");
+                    let taken = machine_waits
+                        .get_mut(&id)
+                        .is_some_and(|wait| wait.take_back(why.clone()));
+                    if taken {
+                        moving.insert(id, (to, why));
+                    } else {
+                        targets.insert(id, to);
+                    }
+                }
+                Some(StepState::Waiting | StepState::WaitingForPeer { .. }) => {
+                    routes.entry(id.clone()).or_default().moved = Some("by you".to_owned());
+                    targets.insert(id.clone(), to);
+                    if !matches!(states[&id], StepState::Waiting) {
+                        on_update(&id, &StepState::Waiting, None);
+                        states.insert(id, StepState::Waiting);
+                    }
+                }
+                _ => {
+                    targets.insert(id, to);
+                }
+            }
+        }
         // Skip steps whose prerequisites failed; start steps whose prerequisites are done.
         let mut changed = true;
         while changed {
@@ -6729,6 +7175,8 @@ pub(crate) async fn run_plan_reporting(
                 ) {
                     continue;
                 }
+                let routed_step = routed(plan, step, &targets, &states);
+                let step = &*routed_step;
                 if let Some(dep) = step.after.iter().find(|d| {
                     matches!(
                         states[*d],
@@ -7171,6 +7619,21 @@ pub(crate) async fn run_plan_reporting(
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;
                         }
+                        // A pinned step whose peer isn't connected goes to its fallback.
+                        Err(error)
+                            if error.is::<PeerGone>()
+                                && step.fallback.is_some()
+                                && !targets.contains_key(&step.id) =>
+                        {
+                            let squad = step.fallback.as_ref().expect("a fallback").squad.clone();
+                            let to = Target::Squad(squad);
+                            routes.entry(step.id.clone()).or_default().moved =
+                                Some(format!("{error:#}"));
+                            targets.insert(step.id.clone(), to.clone());
+                            ctx.moves.move_step(&step.id, to);
+                            changed = true;
+                            continue;
+                        }
                         Err(error)
                             if error.is::<PeerGone>()
                                 && matches!(states[&step.id], StepState::WaitingForPeer { .. }) =>
@@ -7245,11 +7708,13 @@ pub(crate) async fn run_plan_reporting(
                         .with_checks(step.checks.clone(), step.attempts);
                     if step.runs_model() {
                         let before = ancestors(plan, &step.id);
+                        // A moved step's pull request steps follow it to its peer (#1050).
+                        let moved = targets.contains_key(&step.id);
                         task.refresh_before_start =
                             plan.steps.iter().any(|s| s.pr && before.contains(&s.id));
                         task.for_pull_request = plan.steps.iter().any(|later| {
                             later.pr
-                                && pr_routes.includes(&later.target, &peer)
+                                && (moved || pr_routes.includes(&later.target, &peer))
                                 && pr_sources(plan, later)
                                     .iter()
                                     .any(|source| source.id == step.id)
@@ -7259,7 +7724,7 @@ pub(crate) async fn run_plan_reporting(
                                 later.runs_model() && later.apply.as_ref() == Some(&step.id);
                             let opens = || {
                                 later.pr
-                                    && pr_routes.includes(&later.target, &peer)
+                                    && (moved || pr_routes.includes(&later.target, &peer))
                                     && pr_branch_sources(plan, later)
                                         .iter()
                                         .any(|source| source.id == step.id)
@@ -7478,7 +7943,10 @@ pub(crate) async fn run_plan_reporting(
                     } else {
                         Box::pin(delegation.finish(progress))
                     };
-                    if matches!(step.target, Target::Squad(_)) {
+                    // Any step but a pull request or team step can be taken back while it
+                    // waits on its peer: to move (a squad step held back, #977; a step
+                    // moved by its owner or to its fallback, #1050).
+                    if !step.pr && step.team.is_none() {
                         let (mover, moved) = tokio::sync::oneshot::channel();
                         machine_waits.insert(step.id.clone(), MachineWait::new(mover));
                         let work: Work = Box::pin(unless_moved(work, moved));
@@ -7544,14 +8012,18 @@ pub(crate) async fn run_plan_reporting(
         // A squad step held back on its member's machine for long moves, if another can run it.
         let now = std::time::Instant::now();
         for (id, wait) in &mut machine_waits {
-            if !wait.due(now) {
-                continue;
-            }
             let (Some(step), Some(StepState::Running { peer, .. })) =
                 (plan.steps.iter().find(|s| &s.id == id), states.get(id))
             else {
                 continue;
             };
+            let step = routed(plan, step, &targets, &states);
+            if !matches!(step.target, Target::Squad(_)) || moving.contains_key(id) {
+                continue;
+            }
+            if !wait.due(now) {
+                continue;
+            }
             let mut route = StepRoute {
                 tried: routes.get(id).map(|r| r.tried.clone()).unwrap_or_default(),
                 ..StepRoute::default()
@@ -7563,7 +8035,7 @@ pub(crate) async fn run_plan_reporting(
                 .find(|p| &p.name == peer)
                 .and_then(|p| p.machine)
                 .map(|m| m.id);
-            let elsewhere = pick_for_step(step, &states, Some(&route), &history).is_ok_and(|c| {
+            let elsewhere = pick_for_step(&step, &states, Some(&route), &history).is_ok_and(|c| {
                 c.peer.machine.as_ref().is_none_or(|m| {
                     m.under_floor().is_none() && held.as_deref() != Some(m.id.as_str())
                 })
@@ -7571,6 +8043,32 @@ pub(crate) async fn run_plan_reporting(
             if elsewhere {
                 wait.move_away();
             }
+        }
+        // A pinned step that waited on its peer for its `move-after=` goes to its fallback.
+        let mut fell_back = false;
+        for (id, to, why) in pin_waits.due(plan, &states, &targets, now, minute) {
+            if moving.contains_key(&id) {
+                continue;
+            }
+            if matches!(states[&id], StepState::Running { .. }) {
+                let taken = machine_waits
+                    .get_mut(&id)
+                    .is_some_and(|wait| wait.take_back(why.clone()));
+                if taken {
+                    moving.insert(id.clone(), (to.clone(), why));
+                    ctx.moves.move_step(&id, to);
+                }
+                continue;
+            }
+            routes.entry(id.clone()).or_default().moved = Some(why);
+            targets.insert(id.clone(), to.clone());
+            ctx.moves.move_step(&id, to);
+            on_update(&id, &StepState::Waiting, None);
+            states.insert(id, StepState::Waiting);
+            fell_back = true;
+        }
+        if fell_back {
+            continue 'run;
         }
         let machine_waiting = machine_waits.values().any(MachineWait::waiting);
         for id in merges.start_ready(agent, ctx, plan, &states) {
@@ -7591,7 +8089,9 @@ pub(crate) async fn run_plan_reporting(
             _ = ctx.cancellation.cancelled() => break,
             () = interruption.wait() => break,
             Ok(()) = pause_changes.changed() => {}
-            () = tokio::time::sleep(Duration::from_secs(1)), if waiting || machine_waiting => {}
+            Ok(()) = move_changes.changed() => {}
+            () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
+                if waiting || machine_waiting || pin_waits.any() => {}
             // Queued pull requests watch for their turn.
             () = tokio::time::sleep(merge_queue::POLL), if merges.queued() => {}
             joined = running.join_next(), if !running.is_empty() => {
@@ -7599,7 +8099,21 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 };
                 machine_waits.remove(&id);
-                let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
+                // Taken back from its peer to move (#1050): it goes there next.
+                if let Some((to, why)) = moving.remove(&id) {
+                    targets.insert(id.clone(), to);
+                    if result.as_ref().is_err_and(|e| e.is::<PeerGone>()) {
+                        ctx.retro.moved(&id);
+                        notes.remove(&id);
+                        routes.entry(id.clone()).or_default().moved = Some(why);
+                        on_update(&id, &StepState::Waiting, None);
+                        states.insert(id, StepState::Waiting);
+                        continue;
+                    }
+                }
+                let original = plan.steps.iter().find(|s| s.id == id).expect("known step");
+                let routed_step = routed(plan, original, &targets, &states);
+                let step = &*routed_step;
                 merges.stop(&id);
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).
                 if result.as_ref().is_err_and(|e| e.is::<StepStopped>()) {
@@ -7614,6 +8128,20 @@ pub(crate) async fn run_plan_reporting(
                     .and_then(|delivered| PeerPaused::from_refusal(agent, &peer, &delivered.output));
                 if matches!(step.target, Target::Peer(_)) && let Some(pause) = &blocked {
                     wait_for_peer(&id, &mut states, pause.waiting(), &mut on_update);
+                    continue;
+                }
+                // A pinned step its peer refused, or whose peer left, goes to its fallback.
+                if let (Some(fallback), Target::Peer(_)) = (&step.fallback, &step.target)
+                    && let Some(why) = movable(&result)
+                {
+                    let to = Target::Squad(fallback.squad.clone());
+                    ctx.retro.moved(&id);
+                    notes.remove(&id);
+                    routes.entry(id.clone()).or_default().moved = Some(format!("{peer}: {why}"));
+                    targets.insert(id.clone(), to.clone());
+                    ctx.moves.move_step(&id, to);
+                    on_update(&id, &StepState::Waiting, None);
+                    states.insert(id, StepState::Waiting);
                     continue;
                 }
                 let handed = routes.get(&id).is_some_and(|route| route.handoff.is_some());
@@ -11416,6 +11944,7 @@ p after a pr @bob:app {option}"
                 None,
                 &history,
                 own,
+                false,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .unwrap()
@@ -11429,6 +11958,250 @@ p after a pr @bob:app {option}"
             "w1",
             "the only member that can run it"
         );
+    }
+
+    /// With work kept off this machine (`proofkin machine work off`), a squad or `#any`
+    /// step never goes to an agent on the boss's own machine, even when no member elsewhere
+    /// can run it: it waits, saying why. A step named for that agent still goes to it.
+    #[test]
+    fn with_work_off_no_squad_step_goes_to_an_agent_on_the_boss_machine() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].machine = Some(machine_with("boss-machine", (12, 16), (400, 500), 10));
+        peers[1].machine = Some(machine_with("elsewhere", (4, 16), (100, 500), 50));
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let choose = |text: &str, refused: Option<&str>| {
+            let step = Plan::parse(text).unwrap().steps.remove(0);
+            choose_peer_with(
+                &step,
+                &peers,
+                &squads,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                &history,
+                Some("boss-machine"),
+                true,
+                |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
+            )
+            .map(|choice| choice.peer.name)
+        };
+        assert_eq!(choose("work #any:app check it", None).unwrap(), "w2");
+        let error = choose("work #any:app check it", Some("w2")).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some(
+                "waiting: work is kept off this machine (w1 is on it) and no member of #any elsewhere can run it; proofkin machine work on lets it run here"
+            )
+        );
+        assert_eq!(choose("work @w1:app check it", None).unwrap(), "w1");
+    }
+
+    /// `@peer:folder or #squad move-after=N` gives a step pinned to a peer a fallback squad
+    /// (10 minutes when it doesn't say); a squad, sign-off or pull request step has none,
+    /// `move-after=` needs one, and `or` before words that aren't a squad is what to do.
+    #[test]
+    fn a_pinned_step_takes_a_fallback_squad_and_how_long_it_waits_on_its_peer() {
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let pinned = step("build @w1:app or #devboxes move-after=5 verify=test Build it");
+        assert_eq!(pinned.target, Target::Peer("w1".into()));
+        assert_eq!(pinned.share.as_deref(), Some("app"));
+        assert_eq!(pinned.checks, ["test"]);
+        assert_eq!(pinned.prompt, "Build it");
+        let fallback = pinned.fallback.unwrap();
+        assert_eq!(
+            (fallback.squad.as_str(), fallback.minutes()),
+            ("devboxes", 5)
+        );
+        let default = step("build @w1:app or #devboxes Build it")
+            .fallback
+            .unwrap();
+        assert_eq!(default.minutes(), DEFAULT_MOVE_AFTER);
+        let plain = step("build @w1:app or else Build it");
+        assert_eq!(
+            (plain.fallback, plain.prompt.as_str()),
+            (None, "or else Build it")
+        );
+        for (text, error) in [
+            (
+                "build #qa:app or #devboxes Build it",
+                "only a step pinned to a peer",
+            ),
+            (
+                "build @w1:app move-after=5 Build it",
+                "move-after= is for a step with a fallback",
+            ),
+            ("build @w1:app or #devboxes:app Build it", "takes no folder"),
+            (
+                "build @w1:app or #devboxes move-after=0 Build it",
+                "between 1 and 1440",
+            ),
+            (
+                "ok approve @w1 or #qa Check it",
+                "a sign-off needs its person",
+            ),
+            (
+                "a @w1:app Do it\nship after a pr @w1:app or #qa",
+                "stays with the peer that holds its branch",
+            ),
+        ] {
+            let refused = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(refused.contains(error), "{text}: {refused}");
+        }
+    }
+
+    /// A pinned step with a fallback waits on its peer (queued for a free slot, or for the
+    /// peer to resume) for its `move-after=` minutes, then moves to its squad, saying why.
+    /// Once its peer works on it the clock stops, and a step already moved doesn't count.
+    #[test]
+    fn a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes() {
+        let plan =
+            Plan::parse("build @w1:app or #devboxes move-after=5 Build it\nother @w1:app Do it")
+                .unwrap();
+        let minute = Duration::from_secs(60);
+        let start = std::time::Instant::now();
+        let running = |phase: Phase, text: &str| StepState::Running {
+            peer: "w1".into(),
+            progress: Some(Progress::new(phase, text)),
+        };
+        let mut states = BTreeMap::from([
+            (
+                "build".to_owned(),
+                running(Phase::Queued, "waiting for a slot"),
+            ),
+            (
+                "other".to_owned(),
+                running(Phase::Queued, "waiting for a slot"),
+            ),
+        ]);
+        let mut waits = PinWaits::default();
+        let none = Moves::new();
+        assert!(waits.due(&plan, &states, &none, start, minute).is_empty());
+        assert!(waits.any(), "its clock runs");
+        let almost = start + 5 * minute - Duration::from_secs(1);
+        assert!(waits.due(&plan, &states, &none, almost, minute).is_empty());
+        // Its peer starts on it: the clock stops, and starts again when it waits once more.
+        states.insert("build".into(), running(Phase::Running, "working"));
+        assert!(waits.due(&plan, &states, &none, almost, minute).is_empty());
+        assert!(!waits.any(), "a step without a fallback has no clock");
+        let again = start + 6 * minute;
+        states.insert(
+            "build".into(),
+            StepState::WaitingForPeer {
+                progress: Progress::new(Phase::PeerPaused, "w1 is paused"),
+            },
+        );
+        assert!(waits.due(&plan, &states, &none, again, minute).is_empty());
+        let late = again + 5 * minute - Duration::from_secs(1);
+        assert!(waits.due(&plan, &states, &none, late, minute).is_empty());
+        let moved = Moves::from([("build".to_owned(), Target::Squad("devboxes".into()))]);
+        assert!(
+            waits
+                .due(&plan, &states, &moved, again + 5 * minute, minute)
+                .is_empty(),
+            "a step already moved doesn't move again"
+        );
+        assert!(waits.due(&plan, &states, &none, again, minute).is_empty());
+        assert_eq!(
+            waits.due(&plan, &states, &none, again + 5 * minute, minute),
+            [(
+                "build".to_owned(),
+                Target::Squad("devboxes".into()),
+                "it waited 5 minutes on w1: w1 is paused".to_owned(),
+            )]
+        );
+    }
+
+    /// Move to… (#1050): a moved step goes where it was moved, and the pull request step that
+    /// opens its branch goes to the peer that made it, once it has; a step that wasn't moved
+    /// keeps its own target.
+    #[test]
+    fn a_moved_steps_pull_request_step_follows_the_peer_that_made_its_branch() {
+        let plan = Plan::parse("build @w1:app Build it\nship after build pr @w1:app").unwrap();
+        let (build, ship) = (&plan.steps[0], &plan.steps[1]);
+        let done = |peer: &str| StepState::Done {
+            peer: peer.into(),
+            output: "built".into(),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let w = |name: &str| Target::Peer(name.into());
+        let mut states = BTreeMap::new();
+        let none = Moves::new();
+        assert_eq!(routed(&plan, build, &none, &states).target, w("w1"));
+        let to_w2 = Moves::from([("build".to_owned(), w("w2"))]);
+        assert_eq!(routed(&plan, build, &to_w2, &states).target, w("w2"));
+        assert_eq!(
+            routed(&plan, ship, &to_w2, &states).target,
+            w("w1"),
+            "not made yet"
+        );
+        states.insert("build".to_owned(), done("w2"));
+        assert_eq!(routed(&plan, ship, &to_w2, &states).target, w("w2"));
+        let to_squad = Moves::from([("build".to_owned(), Target::Squad("any".into()))]);
+        states.insert("build".to_owned(), done("w3"));
+        assert_eq!(routed(&plan, ship, &to_squad, &states).target, w("w3"));
+        assert_eq!(routed(&plan, ship, &none, &states).target, w("w1"));
+    }
+
+    /// Move to… takes `@peer` or `#squad` with no folder, and refuses a step that isn't a model
+    /// step on a peer (a pull request step stays with its branch), a peer that isn't connected
+    /// or can't run it, and a peer that can't take the pull request step that follows it.
+    #[test]
+    fn move_to_refuses_a_pull_request_step_and_a_peer_that_cant_run_the_step() {
+        assert_eq!(parse_move_target("@w2").unwrap(), Target::Peer("w2".into()));
+        assert_eq!(
+            parse_move_target(" #any ").unwrap(),
+            Target::Squad("any".into())
+        );
+        for bad in ["w2", "@w2:app", "#", ""] {
+            assert!(parse_move_target(bad).is_err(), "{bad}");
+        }
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+        }
+        peers[2].shares.retain(|s| s.name != "app");
+        let squads = SquadStore::default();
+        let plan = Plan::parse(
+            "build @w1:app verify=test Build it\nship after build pr @w1:app\n\
+             ok after build approve @me Check it",
+        )
+        .unwrap();
+        let refusal = |id: &str, to: &str| {
+            let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+            move_refusal(
+                &plan,
+                step,
+                &parse_move_target(to).unwrap(),
+                &peers,
+                &squads,
+            )
+        };
+        assert_eq!(refusal("build", "@w2"), None);
+        assert_eq!(refusal("build", "#any"), None);
+        assert_eq!(
+            refusal("ship", "@w2").as_deref(),
+            Some(
+                "step ship can't move: a pull request step stays with the peer that holds its branch"
+            )
+        );
+        assert!(refusal("ok", "@w2").unwrap().contains("a sign-off"));
+        assert_eq!(
+            refusal("build", "@w9").as_deref(),
+            Some("w9 is not connected")
+        );
+        assert!(refusal("build", "@w3").unwrap().contains("app"));
+        assert!(refusal("build", "@me").is_some());
+        // A pull request step that needs more than the step does: the peer must take it too.
+        peers[1].shares[0].pull_requests = false;
+        let build = &plan.steps[0];
+        let follow = move_refusal(&plan, build, &Target::Peer("w2".into()), &peers, &squads)
+            .unwrap_or_default();
+        assert!(follow.contains("for pull request step ship"), "{follow}");
     }
 
     /// A squad step waiting on its member's machine (memory, disk, processors or the task

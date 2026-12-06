@@ -1799,6 +1799,8 @@ struct Inner {
     next_conn_id: AtomicU64,
     shutdown: watch::Sender<bool>,
     paused: AtomicBool,
+    /// Keep the work of this boss's plans off its own machine (see [`Agent::work_off`]).
+    work_off: AtomicBool,
     keep_awake: Option<crate::keep_awake::Keeper>,
     workspaces: workspace::Workspaces,
     executor: Option<Arc<dyn Executor>>,
@@ -1978,6 +1980,7 @@ impl Agent {
             next_conn_id: AtomicU64::new(0),
             shutdown: watch::Sender::new(false),
             paused: AtomicBool::new(paused),
+            work_off: AtomicBool::new(pause_profile.as_ref().is_some_and(|p| p.config.work_off)),
             keep_awake: config.keep_awake_profile.and_then(|profile| {
                 match crate::keep_awake::Keeper::start(profile) {
                     Ok(keeper) => Some(keeper),
@@ -2183,6 +2186,18 @@ impl Agent {
             .machine
             .as_ref()
             .map(|machine| machine.id().to_owned())
+    }
+
+    /// Whether its plans keep work off this machine: no squad, `#any` or fallback step goes
+    /// to an agent with its machine ID, even when no member elsewhere can run it. Its
+    /// profile's setting (`proofkin machine work off`), read again as it changes.
+    pub fn work_off(&self) -> bool {
+        self.inner.work_off.load(Ordering::Relaxed)
+    }
+
+    /// Keeps work off this machine, or lets it run here, until its profile says otherwise.
+    pub fn set_work_off(&self, off: bool) {
+        self.inner.work_off.store(off, Ordering::Relaxed);
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {

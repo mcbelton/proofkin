@@ -28,7 +28,7 @@ const planText = (() => {
   const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "move-after"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
   // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort or search.
   const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base"]);
@@ -90,6 +90,7 @@ const planText = (() => {
       ci: "ci=off leaves failing checks to people",
       draft: "draft=on opens a draft, marked ready once checks and reviews allow it",
       merge: "merge=owner leaves the merge to the owner",
+      "move-after": "minutes a step waits on its peer before going to its fallback squad (or #squad)",
     },
     kinds: {
       approve: "a sign-off: a person approves the work so far before the steps after it go on",
@@ -106,10 +107,15 @@ const planText = (() => {
     },
   };
 
+  // `or` before a pinned step's fallback squad (not a step kind: it only reads so before #squad).
+  const FALLBACK_MEANING = "or #squad: where the step goes if it waits on its peer for move-after= minutes";
+
   /// Whether `step` (as parseStep reads it) takes option `key`: the parser refuses the others.
   function takesOption(step, key) {
     const option = LISTS.get(key) ?? key;
     if (!OPTION_KEYS.has(key) || step.availability) return false;
+    // How long a pinned step waits on its peer is only for a step with a fallback squad.
+    if (option === "move-after") return Boolean(step.fallback);
     if (step.pr) return IN_PR.has(option);
     if (PR_ONLY.has(option)) return false;
     if ((option === "changes" || option === "delegate") && !step.approve) return false;
@@ -155,6 +161,8 @@ const planText = (() => {
     mergeOption: "Only a pull request step can leave merging to the owner (merge=owner).",
     mergeValue: "Use merge=owner to leave the merge to the owner.",
     changesOption: "Only a sign-off says how often its approver may ask for changes (changes=).",
+    moveAfterOption: "move-after= is for a step with a fallback squad (@peer:folder or #squad move-after=N).",
+    fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
     ownStep: (id) => `Step ${id} can't wait for itself.`,
   };
 
@@ -265,6 +273,11 @@ const planText = (() => {
         step.availability = word;
       } else if (isTarget(word) && !step.target) {
         step.target = word;
+      } else if (word === "or" && step.target && words[i - 1] === step.target && !step.fallback
+        && !step.availability && /^#./.test(next ?? "")) {
+        // A pinned step's fallback squad: `@peer:folder or #squad`.
+        step.fallback = next;
+        i++;
       } else if (step.availability) {
         if (step.availability === "offline" && step.target && word === "now" && !step.now) step.now = true;
         else break;
@@ -288,7 +301,7 @@ const planText = (() => {
 
   /// A step as plan text, its parts in the order the parser reads them.
   const formatStep = (s) => [s.id, s.after.length ? `after ${s.after.join(",")}` : "", s.approve ? "approve" : "", s.team ? "team" : "", s.pr ? "pr" : "", s.availability,
-    s.target, s.now ? "now" : "", s.using ? `using ${s.using}` : "", ...s.options, s.todo].filter(Boolean).join(" ");
+    s.target, s.fallback ? `or ${s.fallback}` : "", s.now ? "now" : "", s.using ? `using ${s.using}` : "", ...s.options, s.todo].filter(Boolean).join(" ");
 
   /// The names of the plan's steps.
   const stepIds = (text) => linesOf(text).filter((l) => l.kind === "step")
@@ -354,6 +367,7 @@ const planText = (() => {
         if (valueOf(part) !== value) return { error: ERRORS[`${option}Value`] };
       }
       if (!step.approve && optionOf(part) === "changes") return { error: ERRORS.changesOption };
+      if (!step.fallback && optionOf(part) === "move-after") return { error: ERRORS.moveAfterOption };
       if (optionOf(part) === "delegate") {
         if (!step.approve && !step.pr) return { error: "Only a sign-off or pull request step can use delegate=off." };
         if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to leave this review to a person." };
@@ -705,6 +719,9 @@ const planText = (() => {
         else if (values.some((v) => v !== value)) need("step", i, "target", ERRORS[`${option}Value`]);
       }
       if (!s.approve && valuesOf(s, "changes").length) need("step", i, "target", ERRORS.changesOption);
+      if (!s.fallback && valuesOf(s, "move-after").length) need("step", i, "target", ERRORS.moveAfterOption);
+      if (s.fallback && (s.approve || s.team || s.pr || !/^@[^:]+/.test(s.target ?? "") || s.target.split(":")[0] === "@me"
+        || isWorkiq(s.target))) need("step", i, "target", ERRORS.fallbackTarget);
       // A pull request step without a title takes that of the work it opens; one that makes the
       // Microsoft 365 changes another proposed (@workiq apply=) needs no words either.
       const makesChanges = s.target === WORKIQ && valuesOf(s, "apply").length > 0;
@@ -921,6 +938,11 @@ const planText = (() => {
     const kind = STEP_KINDS.includes(words[i]?.text) ? take("kind").text : null;
     const target = /^[@#]/.test(words[i]?.text ?? "") && take("target");
     if (target && kind === "offline" && words[i]?.text === "now") take("kind");
+    // A pinned step's fallback squad: `or #squad` right after who runs it.
+    if (target && !AVAILABILITY.includes(kind) && words[i]?.text === "or" && /^#./.test(words[i + 1]?.text ?? "")) {
+      take("or");
+      take("fallback");
+    }
     if (target && !AVAILABILITY.includes(kind)) {
       while (words[i]) {
         const { text } = words[i];
@@ -978,10 +1000,10 @@ const planText = (() => {
     const words = stepWords(line);
     for (const w of words) {
       if (w.role === "name") add("step", w.from, w.to, NAME.test(w.text) && !RESERVED.includes(w.text) ? {} : { invalid: true });
-      else if (w.role === "after" || w.role === "using") add("keyword", w.from, w.to);
+      else if (w.role === "after" || w.role === "using" || w.role === "or") add("keyword", w.from, w.to);
       else if (w.role === "refs") each("step-ref", w, w.from);
       else if (w.role === "kind") add("kind", w.from, w.to);
-      else if (w.role === "target") add("target", w.from, w.to);
+      else if (w.role === "target" || w.role === "fallback") add("target", w.from, w.to);
       else if (w.role === "provider") add("value", w.from, w.to);
       else if (w.role === "option" || w.role === "unknown") {
         const eq = w.from + w.key.length + 1;
@@ -1105,7 +1127,7 @@ const planText = (() => {
       // Right after `after `, before anything else: the first step it waits for.
       if (before?.role === "after") return last ? found("step", col, col, { step, key: "after", listed: [] }) : null;
       if (kindAfter(prior)) return kindAt(col, col, prior);
-      const optionsEnd = ["target", "option", "provider"].includes(before?.role) && !(firstText?.to < col);
+      const optionsEnd = ["target", "fallback", "option", "provider"].includes(before?.role) && !(firstText?.to < col);
       return keys && optionsEnd ? found("key", col, col, { step, kind }) : null;
     }
     const prior = words.slice(0, words.indexOf(word));
@@ -1163,9 +1185,11 @@ const planText = (() => {
       case "step": return "the step's name: other steps name it in after and apply=";
       case "step-ref": return before.endsWith("apply=") ? `the step whose work this one starts from: ${word}`
         : `a step this one waits for: ${word}`;
-      case "keyword": return MEANINGS.words[word] ?? null;
+      case "keyword": return word === "or" ? FALLBACK_MEANING : MEANINGS.words[word] ?? null;
       case "kind": return MEANINGS.kinds[word] ?? MEANINGS.words[word] ?? null;
-      case "target": return targetMeaning(word, parseStep(lineAt(text, token.from).line));
+      case "target": return /(?:^|\s)or\s+$/.test(before)
+        ? `where it goes when it waits on its peer for move-after= minutes: squad ${word.slice(1)}`
+        : targetMeaning(word, parseStep(lineAt(text, token.from).line));
       case "option": return token.unknown ? null : MEANINGS.options[token.key] ?? null;
       case "issue": return before.endsWith("issue=") ? "the issue the step works on: it gets the issue's text"
         : /^\s*track:\s*$/.test(before) ? "the issue the run works on: its steps become sub-issues of it"
