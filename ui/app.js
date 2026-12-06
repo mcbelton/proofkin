@@ -572,12 +572,16 @@ function renderMe() {
     me.network === "local" ? "Local network" : me.relay ? "Online" : "Offline";
   pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
 
-  const facts = $("#facts");
-  facts.replaceChildren();
-  const fact = (k, v) => facts.append(el("dt", { text: k }), el("dd", {}, v));
+  // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
+  const list = (id) => {
+    const dl = $(id);
+    dl.replaceChildren();
+    return (k, v) => dl.append(el("dt", { text: k }), el("dd", {}, v));
+  };
+  const fact = list("#facts");
   fact("Profile", me.profile);
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
-  fact("Web UI", webUiAccess(me));
+  list("#facts-access")("Web UI", webUiAccess(me));
   const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
   fact("Start at sign-in", me.service
     ? "The sign-in service runs this agent and restarts it after a failure."
@@ -595,12 +599,14 @@ function renderMe() {
       title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
       onclick: changeAgentPause,
     }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
+  const model = list("#facts-models");
+  const shared = list("#facts-shares");
   if (me.providers.length) {
-    fact("Providers", me.providers.map(providerLabel).join(", "));
-    for (const a of me.accounts) fact(providerLabel(a.provider), a.account);
+    model("Providers", me.providers.map(providerLabel).join(", "));
+    for (const a of me.accounts) model(providerLabel(a.provider), a.account);
     // The model and reasoning effort each provider's tasks run at unless they ask for
     // others, and what peers may ask for.
-    fact("Models", el("div", { class: "facts-models" },
+    model("Models", el("div", { class: "facts-models" },
       el("ul", { class: "share-list" }, ...me.providers.map((p) =>
         el("li", { text: `${providerLabel(p)}: ${modelsSummary(me.models?.[p])}` }))),
       el("button", {
@@ -609,14 +615,15 @@ function renderMe() {
           : "Choose the models and reasoning levels your tasks here run with",
         onclick: (e) => openModelsDialog(null, e.currentTarget),
       }, "Models…")));
-    fact("Serves peers", me.serving ? "Yes" : "No");
-    fact("Your own tasks", el("span", {}, `${ACCESS_SHORT[me.access] ?? me.access} in `,
+    model("Your own tasks", el("span", {}, `${ACCESS_SHORT[me.access] ?? me.access} in `,
       el("span", { class: "mono", text: me.workspace })));
+    shared("Serves peers", me.serving ? "Yes" : "No: start this agent with --serve to run peers' tasks in shared folders.");
     if (me.serving) {
-      fact("Shared folders", el("ul", { class: "share-list" },
+      shared("Shared folders", el("ul", { class: "share-list" },
         ...me.shares.map((s) => el("li", {},
           el("strong", { text: s.name }), ` · at most ${ACCESS_SHORT[s.max_access] ?? s.max_access}`,
           el("div", { class: "mono small", text: s.path }),
+          shareChecksLine(s),
           (s.mcp ?? []).length ? el("div", { class: "small muted" }, "MCP servers: ",
             ...s.mcp.flatMap((m, i) => [i ? ", " : "", el("span", {
               class: "mono",
@@ -646,10 +653,10 @@ function renderMe() {
           s.worktrees && ["workspace-write", "full"].includes(s.max_access) ? el("div", { class: "share-team" }, pullRequestsToggle(s)) : null))));
     }
   } else {
-    fact("Providers", "None (delegates only)");
+    model("Providers", "None (delegates only)");
     // Its settings are its digital workers' (they run on its accounts) unless they set their own.
     const set = Object.entries(me.models ?? {}).map(([p, m]) => `${providerLabel(p)}: ${modelsSummary(m)}`);
-    fact("Digital workers run", el("div", { class: "facts-models" },
+    model("Digital workers run", el("div", { class: "facts-models" },
       set.length ? el("ul", { class: "share-list" }, ...set.map((t) => el("li", { text: t })))
         : el("span", { class: "muted", text: "Each provider's defaults" }),
       el("button", {
@@ -657,7 +664,20 @@ function renderMe() {
         title: "Choose the models and reasoning levels your digital workers use, unless they have their own",
         onclick: (e) => openModelsDialog(null, e.currentTarget),
       }, "Models…")));
+    shared("Serves peers", "No: without a provider of its own, this agent runs no peers' tasks.");
   }
+}
+
+/** A shared folder's checks (each named, its command in its tooltip) and, if it takes pull
+ * request steps, the ones every round on its open pull requests runs too (#1018). */
+function shareChecksLine(s) {
+  const names = Object.keys(s.checks ?? {});
+  const named = (list) => list.flatMap((name, i) => [i ? ", " : "",
+    el("span", { class: "mono", title: s.checks?.[name] ?? "", text: name })]);
+  return el("div", { class: "small muted share-checks" },
+    names.length ? el("div", {}, "Checks: ", ...named(names)) : el("div", { text: "Checks: only the built-in ones" }),
+    s.pull_requests ? el("div", {}, "Pull request rounds also run: ",
+      ...(s.pull_request_checks?.length ? named(s.pull_request_checks) : ["only their step's checks"])) : null);
 }
 
 // The host whose Remove runs now, or null.
@@ -709,7 +729,7 @@ async function removeUiHost(host) {
   } finally {
     removingUiHost = null;
     renderMe();
-    if (focusLost()) ($(".ui-hosts button") ?? $("#pause-agent"))?.focus();
+    if (focusLost()) ($(".ui-hosts button") ?? $("#settings-access-h"))?.focus();
   }
 }
 
@@ -997,7 +1017,7 @@ function renderPeers() {
     list.append(el("li", { class: "empty" },
       state.trusted.length
         ? "Waiting for allowlisted peers to come online…"
-        : el("span", {}, "No peers yet. ", el("strong", { text: "Add a peer" }), " to the allowlist and share your ticket.")));
+        : el("span", {}, "No peers yet. ", el("a", { href: "#settings/peers", text: "Add a peer" }), " to the allowlist and share your ticket.")));
   }
   // This boss's name, once the page's state has it.
   const boss = state.me?.name;
@@ -1794,7 +1814,7 @@ function renderChatAsk() {
   if (opening) renderWorkiqConversation();
   const hint = $("#chat-workiq-hint");
   const how = workiq?.not_used ?? (workiq
-    ? `To ask Microsoft 365, sign in on the Work IQ card or run ${workiq.hint} --cli.`
+    ? `To ask Microsoft 365, sign in under Settings › Work IQ and notices or run ${workiq.hint} --cli.`
     : "Checking Work IQ sign-in…");
   const status = chat.m365.account ? chat.m365.error ?? "" : how;
   if (hint.textContent !== status) hint.textContent = status;
@@ -2001,7 +2021,10 @@ function getStartedNode() {
       step(1, copied, "Share your ticket", "Teammates add it to their allowlist to work with you.",
         el("button", { type: "button", class: "btn small", onclick: copyTicket }, copied ? "Copy again" : "Copy ticket")),
       step(2, false, "Add a teammate's ticket", "Only peers on your allowlist connect and take your tasks.",
-        el("button", { type: "button", class: "btn small primary", onclick: openAddDialog }, "Add peer")),
+        el("button", { type: "button", class: "btn small primary", onclick: (e) => {
+          openAddDialog();
+          grantOpener = e.currentTarget;
+        } }, "Add peer")),
       canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
         el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
@@ -2778,7 +2801,7 @@ function teamStepCount(plan) {
 let taskLimitFolder = null;
 
 function focusShareTasks(name) {
-  [...$("#facts").querySelectorAll("button[aria-label]")]
+  [...$("#facts-shares").querySelectorAll("button[aria-label]")]
     .find((b) => b.getAttribute("aria-label") === `Editing task limit for ${name}`)?.focus();
 }
 
@@ -3376,8 +3399,8 @@ let savingChecks = false;
 function renderChecksSetting() {
   const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
   const label = savingChecks ? "Saving…" : place ? `CI's checks: ${place.short}` : "Loading…";
-  $("#task-checks-control").replaceChildren(menuButton({
-    id: "task-checks", label,
+  $("#plan-checks-control").replaceChildren(menuButton({
+    id: "plan-checks", label,
     ariaLabel: `${label}. Where steps run the checks a folder's pull request CI also runs`,
     title: "Where steps run the checks a folder's pull request CI also runs",
     disabled: savingChecks || !place,
@@ -3392,27 +3415,27 @@ async function loadChecksSetting() {
   try {
     const { mode } = await api("/api/plans/checks");
     if (!savingChecks) checksMode = mode;
-    $("#task-checks-error").textContent = "";
+    $("#plan-checks-error").textContent = "";
   } catch (err) {
-    $("#task-checks-error").textContent = err.message;
+    $("#plan-checks-error").textContent = err.message;
   }
   renderChecksSetting();
 }
 
 async function changeChecksSetting(mode) {
   savingChecks = true;
-  $("#task-checks-error").textContent = "";
+  $("#plan-checks-error").textContent = "";
   renderChecksSetting();
   try {
     ({ mode: checksMode } = await api("/api/plans/checks", {
       method: "PUT", body: JSON.stringify({ mode }),
     }));
   } catch (err) {
-    $("#task-checks-error").textContent = err.message;
+    $("#plan-checks-error").textContent = err.message;
   } finally {
     savingChecks = false;
     renderChecksSetting();
-    $("#task-checks")?.focus();
+    $("#plan-checks")?.focus();
   }
 }
 
@@ -3429,6 +3452,7 @@ function upgradeToggle(name, label) {
   }
 
   return {
+    enabled: () => enabled,
     async load() {
       try {
         const setting = await api(path);
@@ -4299,7 +4323,7 @@ function renderPlaybookVars(name) {
   refreshFolder();
 }
 
-const NO_WORKER = "None of your connected peers runs tasks yet. Add one under Allowlist (Add peer); its agent needs Copilot, Claude or Codex signed in.";
+const NO_WORKER = "None of your connected peers runs tasks yet. Add one under Settings › Peers and allowlist (Add peer); its agent needs Copilot, Claude or Codex signed in.";
 
 /// Flags the fill step's empty required values; shows what to do and focuses the
 /// first. True if every required value is there.

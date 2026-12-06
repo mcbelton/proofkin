@@ -1,0 +1,647 @@
+// Cases for the web UI's Settings page (ui/settings.js, #1037), run by tests/ui.rs. The header,
+// the main page, the Settings page and the dialogs its sections open load as the browser parses
+// ui/index.html, on a small fake page (tests/fake-page.cjs), with the page's own scripts: the
+// parts of ui/app.js these controls use (with app.js's own wiring of them), ui/standin.js,
+// ui/workers.js, ui/connect.js and ui/settings.js. The API is a fake that records each request,
+// so a case sees the method, path and body each control sends, as the agent would get them.
+//
+//   node tests/settings.test.cjs <sections|routes|main>
+//
+// sections: every section shows each of its settings with its name, what it does and its value
+//   now, and a control of each section saves through the API it used before the move.
+// routes:   #settings and #settings/<section> open the page at that section (an unknown one at
+//   the first), the search box finds settings by name and says how many, Escape clears it, and
+//   leaving the page brings focus back to the Settings link.
+// main:     the main page keeps the peers, the conversation and the tasks and no configuration
+//   card, and each of its links to a setting opens a section that exists.
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+
+const PARTS = ["sections", "routes", "main"];
+const [part] = process.argv.slice(2);
+assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
+
+const ui = path.join(__dirname, "..", "ui");
+const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
+const app = read("app.js");
+const index = read("index.html");
+const eol = String.fromCharCode(10);
+
+// What the fake page lacks that these controls use.
+Object.assign(Element.prototype, {
+  reset() {
+    for (const n of this.querySelectorAll("input, select, textarea")) {
+      if (n.localName === "select") {
+        for (const o of n.querySelectorAll("option")) o.selected = o.hasAttribute("selected");
+      } else if (["checkbox", "radio"].includes(n.getAttribute("type"))) {
+        n.checked = n.hasAttribute("checked");
+      } else {
+        n.value = n.getAttribute("value") ?? "";
+      }
+    }
+  },
+  select() {},
+  hidePopover() {},
+});
+Object.defineProperty(Element.prototype, "validity", { get: () => ({ typeMismatch: false }) });
+// As in a browser: once the focused element leaves the page, the body has focus.
+let focused = document.activeElement;
+Object.defineProperty(document, "activeElement", {
+  get: () => (focused?.isConnected ? focused : document.body),
+  set: (node) => {
+    focused = node;
+  },
+  configurable: true,
+});
+
+// ---------- the page ----------
+mount(index, "header", 'class="topbar"');
+mount(index, "div", 'class="layout"');
+mount(index, "section", 'class="settings-page"');
+const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog",
+  "standin-answer-dialog", "confirm-dialog"];
+for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
+
+/// The source of app.js from `start` up to (not with) `end`.
+function slice(start, end) {
+  const first = app.indexOf(start);
+  const last = app.indexOf(end, first + start.length);
+  assert.ok(first >= 0 && last > first, `app.js has ${start} … ${end}`);
+  return app.slice(first, last);
+}
+
+/// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
+/// statement `$("#id…")…;`, whole, however many lines it takes.
+function wiring(prefixes) {
+  const lines = slice("function init() {", "  startSession();").split(eol);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!prefixes.some((p) => line.startsWith(`$("#${p}`))) continue;
+    let depth = 0;
+    let j = i;
+    for (; j < lines.length; j += 1) {
+      for (const ch of lines[j]) {
+        if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+        if (ch === ")" || ch === "}" || ch === "]") depth -= 1;
+      }
+      if (depth === 0) break;
+    }
+    out.push(lines.slice(i, j + 1).join(eol));
+    i = j;
+  }
+  return out;
+}
+
+const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m].map((re) => {
+  const found = re.exec(app);
+  assert.ok(found, `app.js has ${re}`);
+  return found[0];
+});
+for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog|externalLink)[\s\S]*?^}/gm)) helpers.push(source);
+
+// ---------- the API ----------
+const requests = [];
+const answers = new Map();
+/// Answers `METHOD path` with `value` (or what `value(body)` returns).
+const answer = (key, value) => answers.set(key, value);
+async function api(p, options = {}) {
+  const method = options.method ?? "GET";
+  const body = options.body === undefined ? undefined : JSON.parse(options.body);
+  requests.push({ method, path: p, body });
+  const key = `${method} ${p}`;
+  if (!answers.has(key)) throw new Error(`the agent has no answer for ${key} here`);
+  const value = answers.get(key);
+  return JSON.parse(JSON.stringify(typeof value === "function" ? value(body) : value));
+}
+/// The requests that change something (not GETs) made while `work` ran.
+async function writes(work) {
+  const before = requests.length;
+  await work();
+  return requests.slice(before).filter((r) => r.method !== "GET").map(({ method, path: p, body }) => ({ method, path: p, body }));
+}
+
+const me = {
+  name: "boss", short: "abc123", id: "abc123def456", ticket: "ticket0123456789abcdefghij", profile: "boss",
+  network: "internet", relay: "relay.example", service: true, paused: false, standby: false,
+  providers: ["copilot"], accounts: [{ provider: "copilot", account: "ada" }], models: {},
+  access: "workspace-write", workspace: "C:/work", serving: true, can_invite: false,
+  ui_hosts: ["tunnel.example"], ui_hosts_link_only: [], ui_github_app: true,
+  shares: [
+    { name: "data", path: "C:/data", max_access: "read-only", checks: {} },
+    {
+      name: "app", path: "C:/app", max_access: "workspace-write", task_limit: 2, worktrees: true,
+      checks: { fmt: "cargo fmt --check", clippy: "cargo clippy" }, pull_requests: true, pull_request_checks: ["fmt", "clippy"],
+    },
+  ],
+};
+const standinInfo = {
+  enabled: false, active: false, inactive: [{ reason: "it is off" }],
+  away: { setting: "auto", setting_shown: "auto", now: false },
+  polls: { last_ms: 0, gaps: [] },
+  label: { text: "boss's stand-in (AI)", set: null, default_text: "boss's stand-in (AI)" },
+  topics: [], never: { subjects: [] },
+  model: { set: null, uses: null, problem: null },
+  agent: { set: null, shown: "the built-in one" },
+  retention: { days: 30 }, digest: { daily: false },
+  audience: { everyone: true, allow: [], deny: [] }, labels: { labels: [] },
+  escalation: null, limits: { per_asker_per_day: 5, chat_cooldown: "10m" },
+  offer: { knowledge: [], skills: [], mcp: [] },
+};
+const workiqInfo = {
+  own: true, signed_in: true, holder: "boss", profile: "boss", hint: "proofkin auth login workiq --profile boss",
+  line: "ada@contoso.com", changes: false, notices_line: null, usage: { today: 3, per_day: 100, per_run: 10 },
+};
+answer("GET /api/plans/auto-resume", { enabled: false });
+answer("PUT /api/plans/auto-resume", (body) => body);
+answer("GET /api/plans/delegate", { enabled: false });
+answer("GET /api/plans/merge", { mode: "owner" });
+answer("PUT /api/plans/merge", (body) => body);
+answer("GET /api/plans/checks", { mode: "local" });
+answer("PUT /api/plans/checks", (body) => body);
+answer("GET /api/plans/upgrade-peers", { enabled: true });
+answer("GET /api/plans/install-releases", { enabled: false });
+answer("PUT /api/plans/install-releases", (body) => body);
+answer("GET /api/plans/keep-awake", { mode: "plugged-in", status: "idle" });
+answer("PUT /api/plans/keep-awake", (body) => ({ mode: body.mode, status: "idle" }));
+answer("PUT /api/pause", (body) => ({ paused: body.paused, standby: false }));
+answer("POST /api/trust", (body) => ({ name: body.name ?? "carol" }));
+answer("PUT /api/shares/app/tasks", (body) => ({ task_limit: Number(body.tasks) }));
+answer("PUT /api/shares/app/pull-requests", {});
+answer("GET /api/workiq", workiqInfo);
+answer("PUT /api/workiq/budget", (body) => {
+  workiqInfo.usage = { ...workiqInfo.usage, ...body };
+  return body;
+});
+answer("GET /api/standin", () => standinInfo);
+answer("PUT /api/standin", (body) => {
+  if (body.retention) standinInfo.retention = { days: parseInt(body.retention, 10) };
+  if ("enabled" in body) standinInfo.enabled = body.enabled;
+  return standinInfo;
+});
+const workers = { can_own: true, profile: "boss", owner: null, workers: [], signed_in: [{ provider: "copilot", account: "ada" }], folders: [] };
+answer("GET /api/workers", workers);
+answer("GET /api/workers?accounts=true", { ...workers, gh_accounts: [] });
+answer("POST /api/workers", { started: true });
+answer("DELETE /api/ui-hosts/tunnel.example", { ui_hosts: [], ui_hosts_link_only: [] });
+answer("GET /api/connect", { on: false, worker: false, mcp: "http://127.0.0.1:7420/mcp", card: "http://127.0.0.1:7420/a2a", port: 7420, fixed_port: true });
+answer("POST /api/connect", { on: true, worker: false, token: "t0k", mcp: "http://127.0.0.1:7420/mcp", card: "http://127.0.0.1:7420/a2a", port: 7420, fixed_port: true });
+
+// ---------- the scripts ----------
+const toasts = [];
+const modelsOpened = [];
+const listeners = {};
+// The window as settings.js uses it: its address, hashchange, and the values' refresh timer.
+const win = {
+  location: { hash: "" },
+  addEventListener: (type, fn) => (listeners[type] ??= []).push(fn),
+  setInterval: () => 1,
+  clearInterval() {},
+};
+/// The browser follows a link to `hash` (or the address changes to it).
+function go(hash) {
+  win.location.hash = hash;
+  for (const fn of listeners.hashchange ?? []) fn();
+}
+const sandbox = {
+  document, Node, HTMLElement: Element, CSS: { escape: (s) => String(s) }, console, setTimeout, clearTimeout,
+  api, authLost: false,
+  toast: (text, kind) => toasts.push({ text, kind }),
+  stamp: (ms) => new Date(ms).toISOString(),
+  copy: async () => {},
+  nOf: (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`,
+  providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
+  modelsSummary: () => "the defaults",
+  openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
+  state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], peers: [], tasks: [] },
+  renderMeAvatar() {}, renderTasks() {}, renderPeers() {}, renderSquads() {}, loadState: async () => {},
+  syncChatWorkiq() {}, openPreview() {}, teamStepCount: () => 1, deferWhileMenuOpen: () => false,
+  availabilityNotice: () => null, avatar: () => document.createElement("span"), icon: () => document.createElement("svg"), ICONS: {},
+  // The parts of the page whose scripts these cases don't load: their values as they would know them.
+  github: { account: { user: "ada", host: "github.com" }, repos: [{ repo: "ada/app" }] },
+  tracker: { linked: false },
+  factoryState: { loaded: true, agents: [] },
+  tools: { loaded: true, plugins: [], mcp: { shares: [] }, skills: [] },
+};
+vm.createContext(sandbox);
+const run = (source, filename) => vm.runInContext(source, sandbox, { filename });
+run(`"use strict";${eol}${helpers.join(eol)}`, "app.js");
+// The menu buttons (the CI's checks setting); lists the cases don't draw never defer.
+run(read("menu.js"), "menu.js");
+sandbox.deferWhileMenuOpen = () => false;
+run(slice("// ---------- allowlist ----------", "async function removePeer("), "app.js");
+run(slice("let savingPause = false;", "function availabilityNotice("), "app.js");
+run(slice("let taskLimitFolder = null;", "/// Runs a team plan request"), "app.js");
+run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
+run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
+run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-upgrade-peers", "plan-install-releases",
+  "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
+  "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
+const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
+for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
+for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
+for (const file of ["standin.js", "workers.js", "connect.js", "settings.js"]) run(read(file), file);
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadWorkiq, loadStandin, loadWorkers, loadConnect })", "test");
+
+// ---------- helpers ----------
+const clean = (text) => text.replace(/\s+/g, " ").trim();
+/// A value from the page's scripts as a plain one of this test's (they run in another realm).
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const words = (n) => (n.childNodes ? clean(n.childNodes.map(words).join(" ")) : n.textContent);
+const decode = (text) => text.replace(/&amp;/g, "&");
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const shown = (n) => {
+  for (let x = n; x instanceof Element; x = x.parentNode) if (x.hidden) return false;
+  return true;
+};
+const sectionOf = (id) => S.SETTINGS.find((s) => s.id === id).section;
+const nowValue = (id) => words($(`#setting-${id}-value .setting-now-value`));
+/// Answers the confirmation dialog open now: `yes` confirms.
+function confirmWith(yes) {
+  const dialog = $("#confirm-dialog");
+  assert.ok(dialog.open, "a confirmation is asked");
+  if (yes) dialog.returnValue = "ok";
+  dialog.close();
+}
+
+async function loadAll() {
+  S.renderMe();
+  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
+    S.loadKeepAwake(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect()]);
+  S.settingsRefresh();
+}
+
+// ---------- sections ----------
+async function sectionsCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings");
+
+  // Each section, in the order the issue lists them, with its heading and its link.
+  const names = plain(S.SETTINGS_SECTIONS.map((s) => s.name));
+  assert.deepEqual(names, ["This agent", "Peers and allowlist", "Shared folders and checks", "Models and providers",
+    "GitHub and the tracker", "Work IQ and notices", "Stand-in", "Digital workers and the factory", "Remote access",
+    "Tools and MCP servers", "Data and retention"]);
+  const links = document.querySelectorAll("#settings-nav a");
+  assert.deepEqual(links.map((a) => a.textContent), names);
+  for (const section of S.SETTINGS_SECTIONS) {
+    const node = $(`#settings-${section.id}`);
+    assert.ok(node, `the page has the section ${section.id}`);
+    assert.equal(node.getAttribute("aria-labelledby"), `settings-${section.id}-h`);
+    assert.equal(words($(`#settings-${section.id}-h`)), section.name);
+    assert.ok(S.SETTINGS.some((s) => s.section === section.id), `${section.id} holds settings`);
+  }
+
+  // Each setting in its section: its name, what it does and its value now, all read out with it.
+  const boxes = document.querySelectorAll("[data-setting]");
+  assert.deepEqual(boxes.map((b) => b.getAttribute("data-setting")).sort(), plain(S.SETTINGS.map((s) => s.id)).sort(),
+    "one box for each setting, none without one");
+  for (const setting of S.SETTINGS) {
+    const box = $(`[data-setting="${setting.id}"]`);
+    assert.ok($(`#settings-${setting.section}`).contains(box), `${setting.id} is under ${setting.section}`);
+    const heading = document.getElementById(box.getAttribute("aria-labelledby"));
+    assert.ok(heading && box.contains(heading) && heading.localName === "h3", `${setting.id} is named by its h3`);
+    assert.equal(decode(words(heading)), setting.name);
+    const what = box.querySelector(".setting-what");
+    assert.ok(what && words(what).length > 20, `${setting.id} says what it does`);
+    const value = $(`#setting-${setting.id}-value`);
+    assert.ok(box.contains(value), `${setting.id} shows its value`);
+    assert.notEqual(nowValue(setting.id), "Loading…", `${setting.id} shows its value once the page knows it`);
+  }
+  const expected = {
+    identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", "install-releases": "Off",
+    "upgrade-peers": "On", "auto-resume": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
+    "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
+    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off",
+    workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
+    "github-signin": "Set", connect: "Off", "standin-retention": "30 days",
+  };
+  for (const [id, value] of Object.entries(expected)) assert.equal(nowValue(id), value, id);
+  assert.match(nowValue("data-folder"), /^Profile boss · data in C:\/data · your tasks in C:\/work$/);
+  // A value the page doesn't know yet says so.
+  assert.equal(S.settingsValue("merge", {}), "Loading…");
+
+  // This agent: keep awake, installing releases and pausing save as on the Plans card and the
+  // agent card before.
+  const keep = $("#plan-keep-awake");
+  keep.value = "always";
+  await fire(keep, "change");
+  assert.equal($("#plan-keep-awake-save").disabled, false);
+  assert.deepEqual(await writes(() => fire($("#plan-keep-awake-form"), "submit")),
+    [{ method: "PUT", path: "/api/plans/keep-awake", body: { mode: "always" } }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("keep-awake"), "Even on battery");
+  assert.deepEqual(await writes(() => fire($("#plan-install-releases"), "click")),
+    [{ method: "PUT", path: "/api/plans/install-releases", body: { enabled: true } }]);
+  assert.equal($("#plan-install-releases").textContent, "Stop installing new releases when idle");
+  assert.deepEqual(await writes(() => fire($("#pause-agent"), "click")),
+    [{ method: "PUT", path: "/api/pause", body: { paused: true } }]);
+  S.settingsRefresh();
+  assert.match(nowValue("identity"), / · paused$/);
+
+  // Peers and allowlist: Add peer opens the same dialog, which adds through /api/trust, and
+  // focus goes back to Add peer.
+  $("#add-peer-btn").focus();
+  await fire($("#add-peer-btn"), "click");
+  assert.ok($("#add-dialog").open);
+  $("#add-ticket").value = "endpoint-of-carol";
+  $("#add-name").value = "carol";
+  const added = await writes(() => fire($("#add-form"), "submit"));
+  assert.equal(added.length, 1);
+  assert.equal(added[0].method, "POST");
+  assert.equal(added[0].path, "/api/trust");
+  assert.equal(added[0].body.ticket, "endpoint-of-carol");
+  assert.equal(added[0].body.name, "carol");
+  assert.ok(!$("#add-dialog").open);
+  assert.equal(document.activeElement, $("#add-peer-btn"));
+
+  // Shared folders and checks: each folder's checks and its pull request checks show; its task
+  // limit and pull request steps save as on the agent card before.
+  const folders = words($("#facts-shares"));
+  assert.match(folders, /app · at most Edit files/);
+  assert.match(folders, /Checks: fmt , clippy/);
+  assert.match(folders, /Pull request rounds also run: fmt , clippy/);
+  const limit = $("#facts-shares").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Editing task limit for app");
+  await fire(limit, "click");
+  assert.ok($("#share-tasks-dialog").open);
+  $("#share-tasks").value = "3";
+  assert.deepEqual(await writes(() => fire($("#share-tasks-form"), "submit")),
+    [{ method: "PUT", path: "/api/shares/app/tasks", body: { tasks: "3" } }]);
+  assert.ok(!$("#share-tasks-dialog").open);
+  assert.match(words($("#facts-shares")), /Editing tasks at once: 3/);
+  const takesPrs = $("#facts-shares .pr-toggles input");
+  takesPrs.checked = false;
+  assert.deepEqual(await writes(() => fire(takesPrs, "change")),
+    [{ method: "PUT", path: "/api/shares/app/pull-requests", body: { on: false } }]);
+  // Where CI's checks run: its menu saves through /api/plans/checks as next to Tasks before,
+  // and focus goes back to its button.
+  const checks = $("#plan-checks");
+  assert.ok($("#settings-folders").contains(checks));
+  assert.equal(checks.textContent, "CI's checks: on the worker");
+  const toCi = $("#plan-checks-menu").querySelectorAll("button").find((b) => words(b).startsWith("Left to the pull request's CI"));
+  assert.deepEqual(await writes(() => fire(toCi, "click")),
+    [{ method: "PUT", path: "/api/plans/checks", body: { mode: "ci" } }]);
+  assert.equal($("#plan-checks").textContent, "CI's checks: left to CI");
+  assert.equal(document.activeElement, $("#plan-checks"));
+  S.settingsRefresh();
+  assert.equal(nowValue("ci-checks"), "Left to the pull request's CI");
+
+  // Models and providers: Models… opens the same dialog (ui/models.js) for this agent.
+  const models = $("#facts-models").querySelector("button");
+  await fire(models, "click");
+  assert.equal(modelsOpened.length, 1);
+  assert.equal(modelsOpened[0].worker, null);
+  assert.equal(modelsOpened[0].opener, models);
+
+  // GitHub and the tracker: automatic merges save as on the Plans card before.
+  assert.deepEqual(await writes(() => fire($("#plan-merge"), "click")),
+    [{ method: "PUT", path: "/api/plans/merge", body: { mode: "auto" } }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("merge"), "On");
+
+  // Work IQ and notices: Budget… opens the same dialog, which saves through /api/workiq/budget,
+  // and focus goes back to Budget….
+  const budget = $('#workiq button[data-action="budget"]');
+  budget.focus();
+  await fire(budget, "click");
+  assert.ok($("#workiq-budget-dialog").open);
+  $("#workiq-per-day").value = "50";
+  $("#workiq-per-run").value = "5";
+  assert.deepEqual(await writes(() => fire($("#workiq-budget-form"), "submit")),
+    [{ method: "PUT", path: "/api/workiq/budget", body: { per_day: 50, per_run: 5 } }]);
+  assert.ok(!$("#workiq-budget-dialog").open);
+  assert.equal(document.activeElement.getAttribute("data-action"), "budget");
+  assert.match(words($("#workiq")), /Today: 3 of 50 Work IQ calls \(at most 5 per run\)/);
+
+  // Stand-in: Turn on saves through /api/standin.
+  assert.deepEqual(await writes(() => fire($("#standin-toggle"), "click")),
+    [{ method: "PUT", path: "/api/standin", body: { enabled: true } }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("standin"), "On");
+
+  // Digital workers and the factory: New worker opens the same dialog, which creates the worker
+  // through /api/workers, and focus goes back to New worker.
+  const newWorker = $("#add-worker-btn");
+  assert.ok(!newWorker.hidden);
+  newWorker.focus();
+  await fire(newWorker, "click");
+  assert.ok($("#worker-dialog").open);
+  $("#worker-name").value = "helper";
+  const made = await writes(() => fire($("#worker-form"), "submit"));
+  assert.equal(made.length, 1);
+  assert.equal(made[0].path, "/api/workers");
+  assert.equal(made[0].body.name, "helper");
+  assert.deepEqual(made[0].body.providers, ["copilot"]);
+  assert.ok(!$("#worker-dialog").open);
+  assert.equal(document.activeElement, newWorker);
+
+  // Remote access: a host's Remove asks first, then removes it through /api/ui-hosts.
+  const remove = $("#facts-access").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Remove host tunnel.example");
+  remove.focus();
+  const removing = writes(() => fire(remove, "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await removing, [{ method: "DELETE", path: "/api/ui-hosts/tunnel.example", body: undefined }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("ui-hosts"), "Only this computer");
+  assert.equal(document.activeElement, $("#settings-access-h"), "focus stays in the section once the host is gone");
+
+  // Tools and MCP servers: Connect other agents turns on through /api/connect.
+  assert.deepEqual(await writes(() => fire($("#connect-toggle"), "click")),
+    [{ method: "POST", path: "/api/connect", body: undefined }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("connect"), "On");
+
+  // Data and retention: Change… opens the stand-in's settings at the log's retention, which saves
+  // through /api/standin, and focus goes back to Change….
+  const retention = $("#settings-retention-open");
+  retention.focus();
+  await fire(retention, "click");
+  assert.ok($("#standin-dialog").open);
+  assert.equal(document.activeElement, $("#standin-retention"));
+  assert.equal($("#standin-retention").value, "30d");
+  $("#standin-retention").value = "7d";
+  assert.deepEqual(await writes(() => fire($("#standin-general-form"), "submit")),
+    [{ method: "PUT", path: "/api/standin", body: { retention: "7d" } }]);
+  $("#standin-dialog").close();
+  assert.equal(document.activeElement, retention);
+  S.settingsRefresh();
+  assert.equal(nowValue("standin-retention"), "7 days");
+
+  assert.deepEqual(toasts.filter((t) => t.kind === "error"), [], "no request failed");
+}
+
+// ---------- routes ----------
+async function routesCases() {
+  const page = $("#settings");
+  const main = $(".layout");
+  const opener = $("#settings-open");
+  S.initSettings(win);
+  await loadAll();
+  assert.ok(page.hidden && !main.hidden, "the main page shows first");
+  assert.equal(opener.hasAttribute("aria-current"), false);
+
+  // The gear opens the page at its first section; its link says it is the page shown.
+  assert.equal(opener.getAttribute("href"), "#settings");
+  opener.focus();
+  go(opener.getAttribute("href"));
+  assert.ok(!page.hidden && main.hidden);
+  assert.equal(opener.getAttribute("aria-current"), "page");
+  assert.equal(document.activeElement, $("#settings-agent-h"), "focus moves to the section's heading");
+
+  // A deep link opens its section, and only it; its link in the list is the current one.
+  for (const section of S.SETTINGS_SECTIONS) {
+    go(`#settings/${section.id}`);
+    assert.ok(!page.hidden);
+    for (const other of S.SETTINGS_SECTIONS) {
+      assert.equal($(`#settings-${other.id}`).hidden, other.id !== section.id, `#settings/${section.id} shows ${other.id}?`);
+    }
+    assert.equal(document.activeElement, $(`#settings-${section.id}-h`));
+    const current = document.querySelectorAll('#settings-nav a[aria-current="page"]');
+    assert.deepEqual(current.map((a) => a.getAttribute("href")), [`#settings/${section.id}`]);
+  }
+  assert.deepEqual(plain(S.settingsRoute("#settings/github")), { open: true, section: "github" });
+  assert.deepEqual(plain(S.settingsRoute("#settings/nothing-here")), { open: true, section: "agent" }, "an unknown section opens the first");
+  assert.deepEqual(plain(S.settingsRoute("#t=abc")), { open: false, section: null }, "a sign-in link isn't a setting");
+  go("#settings/nothing-here");
+  assert.ok(!$("#settings-agent").hidden);
+
+  // Search finds a setting by its name or what it does, in every section, and says how many.
+  go("#settings/github");
+  const search = $("#settings-search");
+  const status = $("#settings-search-status");
+  assert.equal(status.getAttribute("role"), "status");
+  const find = async (query) => {
+    search.value = query;
+    await fire(search, "input");
+  };
+  await find("budget");
+  assert.deepEqual(plain(S.settingsFind("budget")), ["workiq"]);
+  assert.ok(!$("#settings-workiq").hidden && !$('[data-setting="workiq"]').hidden);
+  for (const section of S.SETTINGS_SECTIONS.filter((s) => s.id !== "workiq")) assert.ok($(`#settings-${section.id}`).hidden, section.id);
+  assert.equal(status.textContent, "1 setting matches “budget”");
+  assert.equal(document.querySelectorAll('#settings-nav a[aria-current="page"]').length, 0, "no section is current while searching");
+
+  await find("Keep awake");
+  assert.deepEqual(plain(S.settingsFind("Keep awake")), ["keep-awake"]);
+  await find("stand-in retention");
+  assert.deepEqual(plain(S.settingsFind("stand-in retention")), ["standin-retention"]);
+  assert.ok(!$("#settings-data").hidden && !$('[data-setting="standin-retention"]').hidden);
+  assert.ok($('[data-setting="data-folder"]').hidden, "a setting it doesn't find hides");
+  await find("pull request checks");
+  assert.ok(S.settingsFind("pull request checks").includes("pull-request-checks"));
+  assert.ok(!$('[data-setting="pull-request-checks"]').hidden);
+  await find("CI's checks");
+  assert.deepEqual(plain(S.settingsFind("CI's checks")), ["ci-checks"]);
+  assert.ok(!$("#settings-folders").hidden && !$('[data-setting="ci-checks"]').hidden);
+  await find("github");
+  const github = S.settingsFind("github");
+  for (const id of ["github", "tracker", "github-signin"]) assert.ok(github.includes(id), id);
+  assert.equal(status.textContent, `${github.length} settings match “github”`);
+  for (const id of github) assert.ok(shown($(`[data-setting="${id}"]`)), id);
+  await find("zzz-nothing");
+  assert.equal(status.textContent, "No setting matches “zzz-nothing”. Try another word, or clear the search.");
+  for (const section of S.SETTINGS_SECTIONS) assert.ok($(`#settings-${section.id}`).hidden);
+
+  // Escape clears the search, and the section shows again.
+  search.focus();
+  const esc = await fire(search, "keydown", { key: "Escape" });
+  assert.ok(esc.defaultPrevented, "Escape is handled");
+  assert.equal(search.value, "");
+  assert.equal(status.textContent, "");
+  assert.ok(!$("#settings-github").hidden && $("#settings-agent").hidden);
+  for (const box of $("#settings-github").querySelectorAll("[data-setting]")) assert.ok(!box.hidden);
+
+  // A section's link while searching clears the search, even for the section shown.
+  await find("budget");
+  const githubLink = document.querySelectorAll("#settings-nav a").find((a) => a.getAttribute("data-section") === "github");
+  await fire(githubLink, "click");
+  assert.equal(search.value, "");
+  assert.ok(!$("#settings-github").hidden);
+  assert.equal(document.activeElement, $("#settings-github-h"));
+
+  // Each setting's value shows as the page learns it.
+  const before = $("#setting-merge-value .setting-now-value").textContent;
+  assert.equal(before, "Off");
+  answer("GET /api/plans/merge", { mode: "auto" });
+  await S.loadMergeSetting();
+  S.settingsRefresh();
+  assert.equal($("#setting-merge-value .setting-now-value").textContent, "On");
+
+  // Leaving the page (Back to the conversation, or the browser's Back) shows the main page and
+  // brings focus back to the Settings link.
+  assert.equal($("#settings-close").getAttribute("href"), "#");
+  $("#settings-search").focus();
+  go("#");
+  assert.ok(page.hidden && !main.hidden);
+  assert.equal(opener.hasAttribute("aria-current"), false);
+  assert.equal(document.activeElement, opener);
+}
+
+// ---------- main ----------
+async function mainCases() {
+  S.initSettings(win);
+  const main = $(".layout");
+  // The peers, the conversation and the tasks stay; no configuration card does.
+  assert.ok($("#peers-pane") && $("#main") && $("#tasks-pane") && $("#composer") && $("#feed"));
+  const cards = main.querySelectorAll("section.card");
+  assert.deepEqual(cards.map((c) => c.getAttribute("aria-labelledby")), ["peers-h"], "the peers card is the main page's only card");
+  assert.equal(main.querySelectorAll("[data-setting]").length, 0);
+  const moved = ["facts", "ticket", "copy-ticket", "trust-list", "add-peer-btn", "squad-list", "github", "link-repo-btn",
+    "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
+    "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
+    "plan-merge", "plan-upgrade-peers", "plan-install-releases", "plan-checks-control"];
+  for (const id of moved) {
+    const node = document.getElementById(id);
+    assert.ok(node, `#${id} is on the page`);
+    assert.ok(!main.contains(node) && $("#settings").contains(node), `#${id} is in Settings, not on the main page`);
+  }
+  assert.equal(index.split('id="facts"').length, 2, "each moved control is on the page once");
+
+  // Each of the main page's links to a setting opens a section that exists, the one it names.
+  const named = (href) => /^#settings(?:\/([\w-]+))?$/.exec(href);
+  const links = main.querySelectorAll("a[href]").filter((a) => a.getAttribute("href").startsWith("#settings"));
+  const targets = links.map((a) => {
+    const href = a.getAttribute("href");
+    const m = named(href);
+    assert.ok(m && m[1], `${href} names a section`);
+    assert.ok(S.SETTINGS_SECTIONS.some((s) => s.id === m[1]), `${href} names a section that exists`);
+    assert.ok(words(a).length > 3, `${href} says where it goes`);
+    return m[1];
+  });
+  for (const section of ["peers", "tools", "agent", "github"]) assert.ok(targets.includes(section), `the main page links to #settings/${section}`);
+  for (const a of links) {
+    go(a.getAttribute("href"));
+    const section = named(a.getAttribute("href"))[1];
+    assert.ok(!$("#settings").hidden && !$(`#settings-${section}`).hidden, `${a.getAttribute("href")} opens its section`);
+    assert.equal(document.activeElement, $(`#settings-${section}-h`));
+    go("#");
+  }
+  // Develop's "Set up GitHub", for a session that needs a linked repository.
+  const setup = $("#develop-setup a");
+  assert.equal(setup.getAttribute("href"), "#settings/github");
+  assert.equal(words(setup), "Set up GitHub");
+  // The links the page's scripts draw (the empty peers list's Add a peer, and others) too.
+  for (const file of fs.readdirSync(ui).filter((f) => f.endsWith(".js"))) {
+    for (const [, section] of read(file).matchAll(/"#settings\/([\w-]+)"/g)) {
+      assert.ok(S.SETTINGS_SECTIONS.some((s) => s.id === section), `${file} links to #settings/${section}, a section that exists`);
+    }
+  }
+  assert.match(app, /el\("a", \{ href: "#settings\/peers", text: "Add a peer" \}\)/, "an empty peers list links to Add a peer");
+  // The header's Settings link opens the page.
+  assert.equal($("#settings-open").getAttribute("href"), "#settings");
+  assert.ok(!$("header").contains($("#settings")) && $("header").contains($("#settings-open")));
+}
+
+const cases = { sections: sectionsCases, routes: routesCases, main: mainCases };
+cases[part]().then(
+  () => console.log(`ok: the Settings page's ${part} cases pass`),
+  (err) => {
+    console.error(err);
+    process.exit(1);
+  },
+);
