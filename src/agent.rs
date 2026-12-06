@@ -1262,6 +1262,12 @@ pub(crate) fn queue_full_in(output: &str) -> Option<(u32, u32)> {
     Some((queued.trim().parse().ok()?, limit.parse().ok()?))
 }
 
+/// Whether a refusal's `output` says its peer is installing a Proofkin upgrade, as every
+/// version that refuses tasks then says (#1264).
+pub(crate) fn installing_upgrade(output: &str) -> bool {
+    output.trim() == peer_upgrade::UPGRADING
+}
+
 /// An approval request waiting for this agent's user.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ApprovalInfo {
@@ -2668,6 +2674,12 @@ impl Agent {
     /// Keeps work off this machine, or lets it run here, until its profile says otherwise.
     pub fn set_work_off(&self, off: bool) {
         self.inner.work_off.store(off, Ordering::Relaxed);
+    }
+
+    /// How long a plan step waits for its peer to come back: after a lost connection, or
+    /// while it installs an upgrade (#1264).
+    pub fn step_task_grace(&self) -> Duration {
+        self.inner.step_task_grace
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
@@ -11718,6 +11730,7 @@ async fn run_connection(
                     let task = *task;
                     let key = (peer_id, task_id);
                     let Ok(work) = inner.upgrades.work.clone().try_read_owned() else {
+                        // A machine stop: a plan step waits for this agent to come back (#1264).
                         let _ = tx.send(Message::TaskResult {
                             task_id,
                             ok: false,
@@ -11725,7 +11738,7 @@ async fn run_connection(
                             evidence: None,
                             patch: None,
                             refused: true,
-                            stopped: None,
+                            stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
                             usage: None,
                         });
@@ -11904,8 +11917,9 @@ async fn run_connection(
                             patch,
                             verified,
                             refused,
+                            // A refusal can be a machine stop too (an upgrade, #1264).
                             stopped: stopped
-                                .filter(|_| !ok && !refused)
+                                .filter(|_| !ok)
                                 .map(|why| clean_stop_reason(&why))
                                 .filter(|why| !why.is_empty()),
                             // A peer's word, shown as such: a short, single-line name.
