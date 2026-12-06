@@ -4793,6 +4793,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 | Changes in Microsoft 365 your digital worker's task makes, each once you sign it off | `proofkin workiq changes on [--wait 5m]`, and `proofkin mcp add <folder> workiq --workiq --changes` | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
 | Being told by mail or in Teams when a sign-off waits for you | `proofkin workiq notices mail`, or `proofkin workiq notices teams --chat <id>` (`--list` shows your chats) | [Sign-off notices in Teams or mail](#sign-off-notices-in-teams-or-mail) |
 | What it cost and the limits | `proofkin workiq usage`, `proofkin workiq budget --per-day N --per-run N` | [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets) |
+| A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [5. Test it against your tenant](#5-test-it-against-your-tenant) |
 
 A first plan to try (`/plan first.plan` in the agent, or the web UI's plan editor), with one
 of your own digital workers as `helper`:
@@ -4848,6 +4849,27 @@ is shown), runs a plan with a `workiq=` step for its own digital worker (real Co
 GitHub CLI sign-in) and an `@workiq` step, then verifies the evidence and that every call only
 read. Your Microsoft 365 content stays out of its log. `python scripts/evidence.py --live`
 runs it too while `PROOFKIN_LIVE_WORKIQ` is set.
+
+It only reads unless you opt in to its write phase, which never runs in CI. Set
+`PROOFKIN_LIVE_WORKIQ_WRITES=1`, `PROOFKIN_LIVE_WORKIQ_ACCOUNT` (your account) and
+`PROOFKIN_LIVE_WORKIQ_WRITES_CHAT` (a Teams chat's id, from
+`proofkin workiq notices teams --list`; pick one with only you in it). Then it writes only to
+your own surfaces:
+
+- a mail to your account's own address;
+- a message in the Teams chat you named;
+- your Teams status message, set and then cleared. It sets one only while you have none of
+  your own, and that one expires after 15 minutes.
+
+Each write is read back and then cleaned up: the mail and the message are deleted, and the
+status message is cleared. The check reports anything it couldn't clean up. Every call is in
+the profile's audit file and counts toward the same budget it does in production. The mail
+and the message count toward the profile's budget. The status message counts toward the
+stand-in's own budget. `python scripts/live_workiq.py --writes-only` skips the GitHub
+sign-in, Copilot and the plan, and runs only the write phase. You can run the same check on
+its own with `proofkin workiq check-writes --account you@contoso.com --mail --chat <id>
+--status --profile alice`; it exits with 1 unless every write was written, read back and
+cleaned up. See [docs/work-iq.md](docs/work-iq.md#testing).
 
 ### Work IQ troubleshooting
 
@@ -6408,7 +6430,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))
 - [scripts/p2p.ps1](scripts/p2p.ps1): doctor / build / test / demo / live-test helper
 - [scripts/live_test.py](scripts/live_test.py): live internet test: 4 agents found by key, allowlist, 2 accounts, real Copilot
-- [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit
+- [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit; with `PROOFKIN_LIVE_WORKIQ_WRITES=1`, also a mail to your own address, a message in a Teams chat you name and your Teams status message, each read back and cleaned up (`--writes-only` for just those)
 - [tests/](tests/): multi-agent (iroh on localhost), allowlist, delegation-rights, bridge and credential-isolation tests; [tests/fixtures/echo_mcp.py](tests/fixtures/echo_mcp.py) is a tiny MCP server and [tests/fixtures/plugin/](tests/fixtures/plugin) a Claude Code style plugin (a skill, an MCP server, a hook that must never run), [tests/fixtures/speckit/](tests/fixtures/speckit) and [tests/fixtures/openspec/](tests/fixtures/openspec) a Spec Kit feature and an OpenSpec change for the tests; [tests/connect.rs](tests/connect.rs) drives the MCP and A2A endpoints like other agents do
 - [vendor/iroh/](vendor/iroh/): iroh 1.4.1 without its `cdylib` crate type (Windows GNU link fix)
 

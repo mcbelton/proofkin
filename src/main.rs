@@ -707,6 +707,44 @@ A digital worker that uses your Work IQ uses your setting: its notices come to y
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Check, live, that Proofkin's writes through Work IQ work on your own surfaces: send a
+    /// mail to your account's own address, post a message in a Teams chat you name, and set
+    /// and then clear your Teams status message. Each write is read back, then cleaned up
+    /// where Work IQ can; the report says what it couldn't clean up.
+    #[command(after_help = "\
+examples:
+  proofkin workiq check-writes --account you@contoso.com --mail --status --profile alice
+  proofkin workiq check-writes --account you@contoso.com --chat 19:abc123@thread.v2 --json
+scripts/live_workiq.py runs it only with PROOFKIN_LIVE_WORKIQ_WRITES=1 (docs/work-iq.md).
+--account must be the profile's own Work IQ account. The mail goes only to its own address
+and is deleted once read back; the Teams message goes only to the chat you name (choose one
+with only you in it: anyone in it sees the message) once Microsoft Graph says you are a
+member of it, and is deleted once read back; the status message is set only while you have
+none of your own, expires by itself after 15 minutes, and is cleared once read back.
+Every call is in workiq-audit.jsonl: the mail and the message count toward the profile's
+budgets (purpose notice), the status message toward the stand-in's own (purpose stand-in),
+the read-backs and clean-ups as your command. Exits with 1 unless every write was
+written, read back and cleaned up.")]
+    CheckWrites {
+        /// The profile's Work IQ account, as a check that it is the one you mean.
+        #[arg(long, value_name = "EMAIL")]
+        account: String,
+        /// Send a mail to the account's own address.
+        #[arg(long)]
+        mail: bool,
+        /// Post a message in this Teams chat, by its id (`proofkin workiq notices teams
+        /// --list` shows yours).
+        #[arg(long, value_name = "ID")]
+        chat: Option<String>,
+        /// Set and then clear your Teams status message.
+        #[arg(long)]
+        status: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// On or off.
@@ -3744,6 +3782,50 @@ async fn run_workiq(command: WorkiqCommand) -> Result<()> {
                     "profile '{}': sign-off notices are off: a sign-off that waits for you shows only in Proofkin",
                     profile.name
                 ),
+            }
+        }
+        WorkiqCommand::CheckWrites {
+            account,
+            mail,
+            chat,
+            status,
+            json,
+            profile,
+        } => {
+            use proofkin::workiq::write_check::WriteCheck;
+            let profile = Profile::open(&profile.name)?;
+            let (holder, signed_in) = profile.workiq_account()?;
+            if holder.name != profile.name {
+                bail!(
+                    "'{}' uses '{}''s Work IQ account; check its writes with --profile {}",
+                    profile.name,
+                    holder.name,
+                    holder.name
+                );
+            }
+            if !signed_in.upn.eq_ignore_ascii_case(account.trim()) {
+                bail!(
+                    "profile '{}' is signed in to Work IQ as {}, not {}; the check writes only with the account you name",
+                    profile.name,
+                    signed_in.upn,
+                    account.trim()
+                );
+            }
+            let check = WriteCheck {
+                mail,
+                chat,
+                status,
+                ..WriteCheck::default()
+            };
+            let client = proofkin::workiq::context::client_for_profile(&profile)?;
+            let report = check.run(Arc::new(client), &signed_in.upn).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.describe());
+            }
+            if !report.passed() {
+                std::process::exit(1);
             }
         }
     }
