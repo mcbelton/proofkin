@@ -7737,7 +7737,8 @@ mod tests {
     }
 
     /// A page's live stream goes on past what a page too slow to keep up missed, and ends once
-    /// its channel closes rather than trying it again (#855).
+    /// its channel closes rather than trying it again (#855), with the `reopen` that tells the
+    /// page to open it again and reload what it shows (#1080).
     #[tokio::test]
     async fn the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes() {
         let (tx, rx) = broadcast::channel(2);
@@ -7747,7 +7748,7 @@ mod tests {
         drop(tx);
         assert_eq!(
             sent_until_it_ends(live_events(rx)).await,
-            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\n"
+            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\nevent: reopen\ndata: {\"type\":\"reopen\"}\n\n"
         );
     }
 
