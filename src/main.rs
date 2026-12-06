@@ -9729,6 +9729,38 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 );
             }
+            // Another person's peer gets a linked repository's folder only if the GitHub
+            // account it proved may read the repository (#1207).
+            let repo_notes = if delegate {
+                let mut trust = profile.trust()?;
+                // A peer this marks as another person's is checked like one.
+                let other = if other_person || no_other_person {
+                    other_person
+                } else {
+                    trust.other_person_of(&ticket.addr.id, &name)
+                };
+                trust.set_other_person(ticket.addr.id, other);
+                let before = trust
+                    .get(&ticket.addr.id)
+                    .filter(|p| p.can_delegate)
+                    .map(|p| p.shares.clone())
+                    .unwrap_or_default();
+                let repos = proofkin::github::RepoStore::load(&profile.repos_path())?;
+                proofkin::repo_access::RepoAccess::for_profile(&profile)
+                    .check_grant(
+                        &trust,
+                        &ticket.addr.id,
+                        &name,
+                        &before,
+                        &share,
+                        &shared,
+                        &repos.repos,
+                    )
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                Vec::new()
+            };
             let ((m365_note, github_note, agents_note, chosen), _) =
                 profile.update_trust(|trust| {
                     let other = if other_person || no_other_person {
@@ -9820,6 +9852,9 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 profile.name,
                 ticket.addr.id.fmt_short()
             );
+            for note in repo_notes {
+                println!("  {note}");
+            }
         }
         PeersCommand::Ignore { id, profile } => {
             let id = id
@@ -10566,6 +10601,11 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         // Known for granting folders to peers; they're offered only while serving.
         config.shares = shares.clone();
         config.repos_path = Some(profile.repos_path());
+        // Other people's peers get its linked repositories' folders only as far as their
+        // GitHub accounts may read and write the repositories (#1207).
+        config.repo_access = Some(Arc::new(proofkin::repo_access::RepoAccess::for_profile(
+            &profile,
+        )));
         if args.serve {
             let data = profile.data_folder();
             std::fs::create_dir_all(&data)
@@ -11030,6 +11070,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PeerKey { warn, text } => {
                     println!("{}{text}", if warn { "! " } else { "" })
                 }
+                Event::ShareSuspended { text } => println!("! {text}"),
             }
         }
     });

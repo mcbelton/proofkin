@@ -4745,7 +4745,10 @@ proofkin repo create wishlist --starter python --worker builder --yes --profile 
 `--as` names the folder (default: the repository's name), `--access` the access peers get
 (default `workspace-write`), and `--yes` confirms without asking. The web UI's
 `POST /api/new-repo` takes the same fields: without `"confirm": true` it answers what it
-would make (`plan`) and makes nothing.
+would make (`plan`) and makes nothing. With `grant` (allowlisted peers' names), it also shares
+the folder with them, but another person's peer only if the GitHub account it proved can read
+the new repository (see
+[Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)).
 
 #### Learn this repository
 
@@ -8272,6 +8275,59 @@ A worker decides exactly what each peer can see:
 | Most a task can do | read-only | what you set with `share add --access` |
 | Who can use it | peers granted `data` (the default for `peers allow`) | peers you list in `--share` |
 
+#### Linked repositories follow GitHub's permissions
+
+A linked repository's folder (`proofkin repo link`) holds a clone made with your GitHub
+account, so another person's peer gets it only as far as the GitHub account that peer proved
+(#1204) may read and write the repository. Your agent asks GitHub with your account
+(`GET /repos/<owner>/<repo>/collaborators/<login>/permission`, which counts access through a
+team or the organization's base permission too):
+
+- **Sharing checks GitHub.** `proofkin peers allow --share`, the web UI (**Add peer**,
+  **Change…**, and linking a repository for peers) and its API (`POST /api/trust`,
+  `PUT /api/trust/<id>`, and `grant` in `POST /api/repos`) refuse to share such a folder with
+  a peer whose account can't read the repository, or that proved no account, and say why:
+  `bob's GitHub account bob-gh can't read acme/app, so it can't have folder app`. The
+  allowlist stays as it was. A repository made for peers (`grant` in `POST /api/new-repo`) is
+  still made and linked, but its folder goes only to the peers whose account can read it, and
+  the answer names the others with why. Your own peers aren't checked: your digital workers,
+  the agent a digital worker works for, the boss a machine invite (`proofkin join`) set this
+  profile up for, and peers that proved your own GitHub account. A peer you mark as
+  [another person's](#another-persons-peers) (`--other-person`) is checked whoever it is.
+- **Read but not write.** A peer whose account can read but not write gets the folder at most
+  read-only, whatever its grant, and no pull request steps there. `peers allow` and the
+  activity feed say so when you share it.
+- **Checked again before work.** Before a task or pull request step from another person's
+  peer runs in such a folder, your agent asks GitHub again if the last check is more than an
+  hour old. A peer that lost access gets `bob's GitHub account can no longer read acme/app`,
+  and the task doesn't run. The folder is suspended for that peer, with a feed item that says
+  why, and the peer no longer sees it.
+- **Existing shares.** After the upgrade that brought these checks, your agent checks once,
+  when it starts, the folders already shared with other people's peers. It suspends those
+  that fail, with a feed item each:
+  `Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app`. A check
+  GitHub doesn't answer waits for the peer's next task. A worker that joined its boss before
+  this upgrade doesn't know the boss as yours, so the boss's folders are checked like another
+  person's peer's.
+
+The checks are kept in the profile's `repo-access.json`. To give a suspended folder back once
+the peer's account can read the repository, share it with the peer again: that checks again.
+A peer that [rotates its key](#rotating-and-revoking-keys) keeps the account it proved: its old
+key is checked as the new one while it still works.
+
+Tests against a fake GitHub prove it (claims in
+`evidence/claims/1207-linked-repo-github-access.json`): sharing in
+`ui::the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it`,
+`new_repo::a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it` and
+`lib::repo_access::the_owners_own_peers_are_not_checked` (LINKED-REPO-SHARE-GITHUB-1207);
+the check before work in
+`agents::a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_it_runs`
+(LINKED-REPO-RECHECK-1207); read-only access in
+`agents::a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps`
+(LINKED-REPO-READ-ONLY-1207); and the check after the upgrade in
+`agents::an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item`
+(LINKED-REPO-UPGRADE-CHECK-1207).
+
 ### What tasks may do
 
 | Level | Allows | Grant with |
@@ -8957,6 +9013,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
+- [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)

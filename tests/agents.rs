@@ -21,8 +21,10 @@ use proofkin::peer_usage::{Caps, UsageBook};
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Origin, Phase, Progress};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
+use proofkin::repo_access::{Checks, Own, Permissions, RECHECK_AFTER, RepoAccess, RepoPermission};
 use proofkin::runs::{RunRecord, Verdict};
 use proofkin::shares::{DATA_SHARE, ShareInfo, ShareStore, parse_checks, parse_task_limit};
+use proofkin::trust::ProvenGithub;
 use proofkin::{
     Access, Agent, AgentConfig, EndpointId, Event, Executor, LlmTask, Network, Profile, Provider,
     Ran, SecretKey, TaskContext, TrustStore, TrustedPeer, Usage,
@@ -4426,6 +4428,316 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
         "{}",
         kept.output
     );
+}
+
+/// A fake GitHub: what each account may do in repository `acme/app` on github.com (nothing
+/// unless set), and how many times it was asked.
+#[derive(Default)]
+struct FakeGithub {
+    permissions: Mutex<std::collections::BTreeMap<String, RepoPermission>>,
+    asked: AtomicUsize,
+}
+
+impl FakeGithub {
+    fn set(&self, login: &str, permission: RepoPermission) {
+        self.permissions
+            .lock()
+            .unwrap()
+            .insert(login.to_owned(), permission);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Permissions for FakeGithub {
+    async fn permission(
+        &self,
+        host: &str,
+        slug: &str,
+        login: &str,
+    ) -> anyhow::Result<RepoPermission> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let permission = self.permissions.lock().unwrap().get(login).copied();
+        Ok(permission
+            .filter(|_| host == "github.com" && slug == "acme/app")
+            .unwrap_or(RepoPermission::None))
+    }
+}
+
+/// Alice's agent shares folder `app`, her clone of `acme/app`, with full access with Bob's
+/// peer `bob`, which proved GitHub account `bob-gh`. It asks a fake GitHub what that account
+/// may do in the repository, and keeps the checks in `repo-access.json`.
+struct GithubShare {
+    dir: tempfile::TempDir,
+    github: Arc<FakeGithub>,
+    access: Arc<RepoAccess>,
+}
+
+impl GithubShare {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        let github = Arc::new(FakeGithub::default());
+        let access = Arc::new(RepoAccess::new(
+            dir.path().join("repo-access.json"),
+            github.clone(),
+            Own::default(),
+        ));
+        Self {
+            dir,
+            github,
+            access,
+        }
+    }
+
+    fn app(&self) -> PathBuf {
+        self.dir.path().join("app")
+    }
+
+    fn repos_path(&self) -> PathBuf {
+        self.dir.path().join("repos.json")
+    }
+
+    fn checks(&self) -> Checks {
+        Checks::load(&self.dir.path().join("repo-access.json")).unwrap()
+    }
+
+    /// Alice's and Bob's agents, not started yet.
+    fn nodes(&self) -> (Node, Node) {
+        let mut alice = Node::new("alice").serving(vec![Provider::Copilot]);
+        let mut bob = Node::new("bob");
+        mutual(&mut alice, &mut bob);
+        let path = alice
+            .shares
+            .add("app", &self.app(), Access::Full)
+            .unwrap()
+            .path
+            .clone();
+        let app = proofkin::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path,
+            branch: "main".into(),
+        };
+        proofkin::github::RepoStore { repos: vec![app] }
+            .save(&self.repos_path())
+            .unwrap();
+        alice.grant("bob", Access::Full, &["app"]);
+        let bob_gh = ProvenGithub {
+            login: "bob-gh".into(),
+            host: "github.com".into(),
+        };
+        alice.trust.set_proven_github(&bob.id(), Some(bob_gh));
+        (alice, bob)
+    }
+
+    /// Shares folder `app` with bob as `proofkin peers allow --share` does before it saves
+    /// the grant: notes on what bob gets read-only, or why it can't have the folder.
+    async fn share(&self, alice: &Node, bob: &Node) -> Result<Vec<String>, String> {
+        let repos = proofkin::github::RepoStore::load(&self.repos_path()).unwrap();
+        self.access
+            .check_grant(
+                &alice.trust,
+                &bob.id(),
+                "bob",
+                &[],
+                &["app".to_owned()],
+                &alice.shares,
+                &repos.repos,
+            )
+            .await
+    }
+
+    /// Makes the recorded checks `by` older.
+    fn age_checks(&self, by: Duration) {
+        let mut checks = self.checks();
+        for check in &mut checks.checks {
+            check.checked_ms -= u64::try_from(by.as_millis()).unwrap();
+        }
+        checks
+            .save(&self.dir.path().join("repo-access.json"))
+            .unwrap();
+    }
+
+    /// Starts both agents, Bob's connected to Alice's, once Alice's has checked the folders
+    /// shared before the upgrade.
+    async fn start(&self, alice: Node, bob: Node) -> (Started, Started) {
+        let alice = alice
+            .start_with(|config| {
+                config.repos_path = Some(self.repos_path());
+                config.repo_access = Some(self.access.clone());
+            })
+            .await;
+        timeout(wait(), async {
+            while !self.checks().upgraded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the folders shared before the upgrade were checked");
+        let bob = bob.start().await;
+        bob.0.connect(alice.0.addr()).await.unwrap();
+        wait_for_peers(&bob.0, 1).await;
+        (alice, bob)
+    }
+}
+
+/// The text of the next feed item that says a folder was suspended for a peer.
+async fn share_suspended(events: &mut UnboundedReceiver<Event>) -> String {
+    match next_matching(events, |e| matches!(e, Event::ShareSuspended { .. })).await {
+        Event::ShareSuspended { text } => text,
+        _ => unreachable!(),
+    }
+}
+
+/// A task that creates `file` in folder `app`.
+fn create_in_app(file: &str) -> LlmTask {
+    LlmTask::new(Provider::Copilot, format!("create {file}")).in_share("app")
+}
+
+#[tokio::test]
+async fn a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_it_runs() {
+    let setup = GithubShare::new();
+    setup.github.set("bob-gh", RepoPermission::Write);
+    let (alice, bob) = setup.nodes();
+    assert_eq!(setup.share(&alice, &bob).await, Ok(Vec::new()));
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+
+    // Its account lost access, but the last check is less than an hour old: GitHub isn't
+    // asked again, and the task runs.
+    setup.github.set("bob-gh", RepoPermission::None);
+    bob.delegate(alice.id(), create_in_app("before.txt"))
+        .await
+        .unwrap();
+    assert!(setup.app().join("before.txt").is_file());
+    assert_eq!(setup.github.asked(), 1);
+
+    // Once it is an hour old, the next task checks again and is refused before it runs.
+    setup.age_checks(RECHECK_AFTER + Duration::from_secs(60));
+    let refused = bob
+        .delegate(alice.id(), create_in_app("after.txt"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("bob's GitHub account can no longer read acme/app"),
+        "{refused:#}"
+    );
+    assert!(
+        !setup.app().join("after.txt").exists(),
+        "the task didn't run"
+    );
+    assert_eq!(setup.github.asked(), 2);
+
+    // The folder is suspended for bob: the feed says why, and bob no longer sees it.
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for bob: bob's GitHub account can no longer read acme/app"
+    );
+    timeout(wait(), async {
+        while bob.peers()[0].shares.iter().any(|s| s.name == "app") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bob's folder list lost app");
+    let again = bob
+        .delegate(alice.id(), create_in_app("later.txt"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{again:#}").contains("bob's GitHub account can no longer read acme/app"),
+        "{again:#}"
+    );
+    assert!(!setup.app().join("later.txt").exists());
+}
+
+#[tokio::test]
+async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps() {
+    let setup = GithubShare::new();
+    setup.github.set("bob-gh", RepoPermission::Read);
+    let (alice, bob) = setup.nodes();
+    assert_eq!(
+        setup.share(&alice, &bob).await.unwrap(),
+        [
+            "bob's GitHub account bob-gh can only read acme/app, so it gets folder app \
+             read-only, without pull request steps"
+        ]
+    );
+    let ((alice, _ae), (bob, _be)) = setup.start(alice, bob).await;
+    let seen: Vec<(String, Access, bool)> = bob.peers()[0]
+        .shares
+        .iter()
+        .map(|s| (s.name.clone(), s.access, s.pull_requests))
+        .collect();
+    assert_eq!(
+        seen,
+        [("app".to_owned(), Access::ReadOnly, false)],
+        "granted full access, bob sees the folder read-only"
+    );
+
+    let in_app = |prompt: &str| LlmTask::new(Provider::Copilot, prompt).in_share("app");
+    let access = bob.delegate(alice.id(), in_app("access")).await.unwrap();
+    assert_eq!(access, "read-only");
+
+    let mut ship = in_app("open the pull request");
+    ship.pull_request = Some(Box::new(PullRequestAsk {
+        branch: "p2p/bob/feature".into(),
+        commit: "0".repeat(40),
+        title: "A feature".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: false,
+        comments_off: false,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: Default::default(),
+        requester_github: None,
+    }));
+    let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains(
+            "bob's GitHub account can only read acme/app, so it gets no pull request steps there"
+        ),
+        "{refused:#}"
+    );
+    assert_eq!(
+        setup.github.asked(),
+        1,
+        "the check is less than an hour old"
+    );
+}
+
+#[tokio::test]
+async fn an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item() {
+    // Folder app was shared with bob before the upgrade, so it was never checked; Bob's
+    // account can't read acme/app.
+    let setup = GithubShare::new();
+    let (alice, bob) = setup.nodes();
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app"
+    );
+    assert!(bob.peers()[0].shares.iter().all(|s| s.name != "app"));
+    let late = create_in_app("late.txt");
+    let refused = bob.delegate(alice.id(), late).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("bob's GitHub account bob-gh can't read acme/app"),
+        "{refused:#}"
+    );
+    assert!(
+        !setup.app().join("late.txt").exists(),
+        "the task didn't run"
+    );
+    assert_eq!(setup.github.asked(), 1, "checked once");
 }
 
 #[derive(Clone, Copy)]

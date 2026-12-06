@@ -16,7 +16,9 @@ use iroh::{Endpoint, endpoint::presets};
 use proofkin::audit::{AuditEntry, AuditLog};
 use proofkin::invite::{self, Invite};
 use proofkin::models::Offered;
+use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::shares::ShareStore;
+use proofkin::trust::ProvenGithub;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -19705,6 +19707,159 @@ async fn microsoft_365_grants_with_unknown_or_without_labels_are_refused() {
     assert_eq!(state["trusted"][0]["m365"], grant);
     let after = std::fs::read_to_string(profile.trust_path()).unwrap();
     assert_eq!(after, before);
+    agent.shutdown().await;
+}
+
+/// A fake GitHub that says every account may do the same in every repository.
+struct FixedGithub(Mutex<RepoPermission>);
+
+#[async_trait]
+impl Permissions for FixedGithub {
+    async fn permission(&self, _: &str, _: &str, _: &str) -> anyhow::Result<RepoPermission> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+/// Allowlisting a peer with a linked repository's folder through the web UI's API, or
+/// changing a peer's folders to include one, needs the GitHub account the peer proved to
+/// read the repository, as a fake GitHub says: otherwise it is refused with why and the
+/// allowlist stays as it was. The owner's own peers aren't checked, and a peer whose
+/// account can only read gets the folder read-only, as the activity says.
+#[tokio::test]
+async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    std::fs::create_dir(home.path().join("app")).unwrap();
+    let path = shares
+        .add("app", &home.path().join("app"), Access::Full)
+        .unwrap()
+        .path
+        .clone();
+    let repo = proofkin::github::Repo {
+        name: "app".into(),
+        slug: "acme/app".into(),
+        host: "github.com".into(),
+        path,
+        branch: "main".into(),
+    };
+    proofkin::github::RepoStore { repos: vec![repo] }
+        .save(&profile.repos_path())
+        .unwrap();
+    let [bob, carol, laptop] = [(); 3].map(|_| SecretKey::generate().public().to_string());
+    profile
+        .update_trust(|trust| {
+            let bob_gh = ProvenGithub {
+                login: "bob-gh".into(),
+                host: "github.com".into(),
+            };
+            trust.set_proven_github(&bob.parse::<proofkin::EndpointId>()?, Some(bob_gh));
+            // A machine of the owner's own, as `proofkin join` records it.
+            trust.own.insert(laptop.parse::<proofkin::EndpointId>()?);
+            Ok(())
+        })
+        .unwrap();
+    let github = Arc::new(FixedGithub(Mutex::new(RepoPermission::None)));
+    let mut config = AgentConfig::new("alice", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    config.repos_path = Some(profile.repos_path());
+    config.repo_access = Some(Arc::new(RepoAccess::new(
+        profile.repo_access_path(),
+        github.clone(),
+        Own::default(),
+    )));
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        workspace: home.path().to_path_buf(),
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        providers: vec![Provider::Copilot],
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let call = |method: &'static str, path: String, body: Value| {
+        let token = token.to_owned();
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let grant = |names: &[&str]| json!({ "delegate": true, "access": "full", "shares": names });
+    let allow = |id: &str, name: &str, folders: &[&str]| {
+        let mut body = grant(folders);
+        body["ticket"] = json!(id);
+        body["name"] = json!(name);
+        call("POST", "/api/trust".to_owned(), body)
+    };
+
+    // Bob's account can't read acme/app; Carol proved no account.
+    let refused = allow(&bob, "bob", &["app"]).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "bob's GitHub account bob-gh can't read acme/app, so it can't have folder app"
+    );
+    let no_account = "carol has proven no GitHub account to read acme/app with, so it can't \
+                      have folder app";
+    let refused = allow(&carol, "carol", &["data", "app"]).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"], no_account);
+    assert!(profile.trust().unwrap().peers.is_empty());
+
+    // A folder that holds no linked repository isn't checked; changing Carol's folders to
+    // add one is refused the same way.
+    let added = allow(&carol, "carol", &["data"]).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let change = call(
+        "PUT",
+        format!("/api/trust/{carol}"),
+        grant(&["data", "app"]),
+    )
+    .await;
+    assert_eq!(change.status, 400, "{}", change.body);
+    assert_eq!(change.json()["error"], no_account);
+    let trust = profile.trust().unwrap();
+    assert_eq!(trust.get_by_name("carol").unwrap().shares, ["data"]);
+
+    // The owner's own machine isn't checked.
+    let own = allow(&laptop, "laptop", &["app"]).await;
+    assert_eq!(own.status, 200, "{}", own.body);
+
+    // An account that can only read gets the folder read-only, as the activity says.
+    *github.0.lock().unwrap() = RepoPermission::Read;
+    let added = allow(&bob, "bob", &["app"]).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let state = call("GET", "/api/state".to_owned(), Value::Null)
+        .await
+        .json();
+    let said = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .find(|text| text.starts_with("Allowlisted bob ("))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        said.ends_with(
+            "; bob's GitHub account bob-gh can only read acme/app, so it gets folder app \
+             read-only, without pull request steps)"
+        ),
+        "{said}"
+    );
     agent.shutdown().await;
 }
 

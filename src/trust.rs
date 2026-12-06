@@ -293,6 +293,35 @@ pub struct TrustStore {
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retiring: BTreeMap<String, Retiring>,
+    /// The GitHub account each peer proved it signs in with, by its endpoint ID (#1204).
+    /// Sharing a linked repository's folder with another person's peer needs one (see
+    /// [`crate::repo_access`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub github_proven: BTreeMap<String, ProvenGithub>,
+    /// Peers that are this profile's owner's own, like the boss a machine invite set this
+    /// profile up for: they get linked repositories' folders without a GitHub check, unless
+    /// marked as another person's (see [`Self::others`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub own: BTreeSet<EndpointId>,
+}
+
+/// A GitHub account a peer proved it signs in with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenGithub {
+    pub login: String,
+    #[serde(default = "default_github_host")]
+    pub host: String,
+}
+
+fn default_github_host() -> String {
+    crate::profile::DEFAULT_GITHUB_HOST.to_owned()
+}
+
+impl ProvenGithub {
+    /// Whether this is the same account as `other` (GitHub logins and hosts ignore case).
+    pub fn same(&self, other: &ProvenGithub) -> bool {
+        self.login.eq_ignore_ascii_case(&other.login) && self.host.eq_ignore_ascii_case(&other.host)
+    }
 }
 
 impl TrustStore {
@@ -421,6 +450,8 @@ impl TrustStore {
             let scope = self.control_scopes.remove(&old_key);
             let recovery = self.recovery.remove(&old_key);
             let other_person = self.others.remove(&old);
+            let proven = self.github_proven.remove(&old_key);
+            let own = self.own.remove(&old);
             if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
                 // The new key's own entry stays as its owner set it.
                 moved.push(entry.name.clone());
@@ -438,6 +469,14 @@ impl TrustStore {
                     None => self.recovery.remove(&new_key),
                 };
                 self.set_other_person(new, other_person);
+                // The old key signed for the new one: the account it proved, and whether it
+                // is the owner's own, go with it (see `crate::repo_access`).
+                self.set_proven_github(&new, proven);
+                if own {
+                    self.own.insert(new);
+                } else {
+                    self.own.remove(&new);
+                }
             }
             for retiring in self.retiring.values_mut() {
                 if retiring.successor == old {
@@ -506,6 +545,19 @@ impl TrustStore {
         } else {
             self.control_scopes.insert(id.to_string(), scope);
         }
+    }
+
+    /// The GitHub account `id` proved it signs in with, if any (#1204).
+    pub fn proven_github(&self, id: &EndpointId) -> Option<&ProvenGithub> {
+        self.github_proven.get(&id.to_string())
+    }
+
+    /// Records the GitHub account `id` proved it signs in with; `None` forgets it.
+    pub fn set_proven_github(&mut self, id: &EndpointId, account: Option<ProvenGithub>) {
+        match account {
+            Some(account) => self.github_proven.insert(id.to_string(), account),
+            None => self.github_proven.remove(&id.to_string()),
+        };
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<&TrustedPeer> {
@@ -591,6 +643,8 @@ impl TrustStore {
         self.retiring.remove(&key);
         self.retiring.retain(|_, r| &r.successor != id);
         self.others.remove(id);
+        self.github_proven.remove(&key);
+        self.own.remove(id);
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.
@@ -907,6 +961,13 @@ mod tests {
         };
         store.set_control_scope(&boss.id, scope);
         store.set_other_person(boss.id, true);
+        store.set_proven_github(
+            &boss.id,
+            Some(ProvenGithub {
+                login: "octocat".into(),
+                host: "github.com".into(),
+            }),
+        );
         assert!(store.remember_recovery(&boss.id, SecretKey::generate().public()));
         let statement =
             crate::keys::KeySuccessor::sign(old, new.public(), now, crate::keys::DEFAULT_GRACE)
@@ -939,6 +1000,12 @@ mod tests {
         assert_eq!(store.control_scope(&new.public()), scope);
         assert_eq!(store.recovery[&new.public().to_string()], recovery);
         assert!(store.is_other_person(&new.public()));
+        // So does the GitHub account it proved (#1207).
+        assert_eq!(
+            store.proven_github(&new.public()).map(|a| a.login.as_str()),
+            Some("octocat")
+        );
+        assert_eq!(store.proven_github(&old.public()), None);
         assert_eq!(store.peers.len(), 2, "one entry for the boss, and carol's");
         assert!(store.peers.iter().all(|p| p.id != old.public()));
         // Applying it again changes nothing; a later rotation follows on from it.
