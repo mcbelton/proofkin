@@ -4888,6 +4888,303 @@ async fn pauses_survive_a_restart() {
     boss.agent.shutdown().await;
 }
 
+impl PauseBoss {
+    /// Sends `body` to `path` with `method`.
+    async fn send(&self, method: &str, path: &str, body: Value) -> Response {
+        let body = body.to_string();
+        request(
+            self.port,
+            method,
+            path,
+            &self.host,
+            Some(&self.token),
+            Some(&body),
+        )
+        .await
+    }
+
+    /// The plan check of `text`: its problems.
+    async fn check(&self, text: &str) -> Vec<Value> {
+        let checked = self
+            .send("POST", "/api/plans/check", json!({ "text": text }))
+            .await;
+        assert_eq!(checked.status, 200, "{}", checked.body);
+        checked.json()["problems"].as_array().unwrap().clone()
+    }
+}
+
+/// The problems of `problems` with code `code`.
+fn problems_coded<'a>(problems: &'a [Value], code: &str) -> Vec<&'a Value> {
+    problems.iter().filter(|p| p["code"] == code).collect()
+}
+
+/// The `paused` of step `step`'s card in `steps`, if the card is there.
+fn paused_of<'a>(steps: &'a [Value], step: &str) -> Option<&'a Value> {
+    steps
+        .iter()
+        .rfind(|t| t["step"] == step)
+        .map(|t| &t["paused"])
+}
+
+/// A plan's `wait: plan N` line (#1094): the plan check refuses an unknown plan, and warns of
+/// a running plan that touches the same files with **Run after it**, which adds the line. A
+/// waiting plan's card says what it waits for and none of its steps start until that plan is
+/// done; **Run after it** on a running plan's card holds it the same way, and refuses a wait
+/// for itself, for an unknown plan, one it already has or one that would never end.
+#[tokio::test]
+async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
+    let rig = PauseRig::new(&["edit ui/app.js", "tidy ui/app.js"]).await;
+    let boss = rig.boss().await;
+    let first = boss.plan("edit @worker edit ui/app.js").await;
+    rig.until_started("edit ui/app.js", 1).await;
+
+    // The check warns of the overlap; with the wait it adds, it doesn't.
+    let problems = boss.check("fix @worker fix ui/app.js").await;
+    let overlaps = problems_coded(&problems, "plan_overlap");
+    assert_eq!(overlaps.len(), 1, "{problems:#?}");
+    assert_eq!(overlaps[0]["error"], false);
+    let message = overlaps[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("This plan touches ui/app.js, like plan {first} (")),
+        "{message}"
+    );
+    assert_eq!(overlaps[0]["fixes"][0]["label"], "Run after it");
+    assert_eq!(
+        overlaps[0]["fixes"][0]["edits"],
+        json!([{ "do": "add_header", "header": "wait", "value": format!("plan {first}") }])
+    );
+    let waiting_text = format!("wait: plan {first}\nfix @worker fix ui/app.js");
+    let problems = boss.check(&waiting_text).await;
+    assert!(
+        problems_coded(&problems, "plan_overlap").is_empty(),
+        "{problems:#?}"
+    );
+    assert!(
+        problems_coded(&problems, "plan_wait").is_empty(),
+        "{problems:#?}"
+    );
+    let problems = boss
+        .check("wait: plan 999999\nfix @worker fix ui/app.js")
+        .await;
+    let unknown = problems_coded(&problems, "plan_wait");
+    assert_eq!(unknown.len(), 1, "{problems:#?}");
+    assert_eq!(unknown[0]["error"], true);
+    assert!(
+        unknown[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("there is no plan 999999"),
+        "{problems:#?}"
+    );
+    let refused = boss
+        .send(
+            "POST",
+            "/api/plans",
+            json!({ "text": "wait: plan 999999\nfix @worker fix ui/app.js" }),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("there is no plan 999999"),
+        "{}",
+        refused.body
+    );
+
+    // A plan that waits: its card says so.
+    let waiting = boss.plan(&waiting_text).await;
+    boss.until("the waiting plan's card says what it waits for", |steps| {
+        paused_of(steps, "fix").is_some_and(|p| {
+            p["waits"][0]["wait"] == format!("plan {first}")
+                && p["waits"][0]["text"].as_str().is_some_and(|text| {
+                    text.starts_with(&format!("Waiting for plan {first} ("))
+                        && text.ends_with("to finish and merge its pull requests")
+                })
+                && p["waits"][0].get("blocked").is_none()
+        })
+    })
+    .await;
+
+    // A plan that doesn't: its card lists the overlaps, and Run after it holds it.
+    let third = boss
+        .plan("tidy @worker tidy ui/app.js\nsweep after tidy @worker sweep")
+        .await;
+    rig.until_started("tidy ui/app.js", 1).await;
+    let steps = boss
+        .until(
+            "the card lists the running plans touching its files",
+            |steps| {
+                paused_of(steps, "sweep")
+                    .is_some_and(|p| p["overlaps"].as_array().is_some_and(|o| o.len() == 2))
+            },
+        )
+        .await;
+    let overlaps = paused_of(&steps, "sweep").unwrap()["overlaps"].clone();
+    assert_eq!(overlaps[0]["plan"], first, "{overlaps:#}");
+    assert_eq!(overlaps[0]["files"], json!(["ui/app.js"]));
+    assert_eq!(overlaps[0]["wait"], format!("plan {first}"));
+    assert_eq!(overlaps[1]["plan"], waiting, "{overlaps:#}");
+    let waits = format!("/api/plans/{third}/waits");
+    let added = boss
+        .send("POST", &waits, json!({ "wait": format!("plan {first}") }))
+        .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert!(
+        added.json()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("Plan {third} waits for plan {first}")),
+        "{}",
+        added.body
+    );
+    let steps = boss
+        .until("Run after it holds the plan", |steps| {
+            paused_of(steps, "sweep")
+                .is_some_and(|p| p["waits"][0]["wait"] == format!("plan {first}"))
+        })
+        .await;
+    let overlaps = &paused_of(&steps, "sweep").unwrap()["overlaps"];
+    assert_eq!(overlaps.as_array().map(Vec::len), Some(1), "{overlaps:#}");
+    assert_eq!(
+        overlaps[0]["plan"], waiting,
+        "the overlap waited for stays: {overlaps:#}"
+    );
+    for (path, wait, status, error) in [
+        (
+            &waits,
+            format!("plan {first}"),
+            409,
+            "already waits for plan",
+        ),
+        (
+            &waits,
+            format!("plan {third}"),
+            400,
+            "can't wait for itself",
+        ),
+        (
+            &waits,
+            "plan 999999".to_owned(),
+            400,
+            "there is no plan 999999",
+        ),
+        (&waits, "soon".to_owned(), 400, "wait:"),
+        (
+            &format!("/api/plans/{first}/waits"),
+            format!("plan {third}"),
+            400,
+            "would never end",
+        ),
+        (
+            &"/api/plans/999999/waits".to_owned(),
+            format!("plan {first}"),
+            404,
+            "isn't running here",
+        ),
+    ] {
+        let refused = boss.send("POST", path, json!({ "wait": wait })).await;
+        assert_eq!(refused.status, status, "{wait}: {}", refused.body);
+        assert!(
+            refused.json()["error"].as_str().unwrap().contains(error),
+            "{}",
+            refused.body
+        );
+    }
+
+    // Steps already running finish; none that waits starts until the plan waited for is done.
+    rig.open("tidy ui/app.js", 1);
+    boss.until("the running step finished", |steps| {
+        status_of(steps, "tidy") == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        rig.started("fix ui/app.js"),
+        0,
+        "a waiting plan started a step"
+    );
+    assert_eq!(
+        rig.started("sweep"),
+        0,
+        "a plan run after another started a step"
+    );
+
+    rig.open("edit ui/app.js", 1);
+    let steps = boss
+        .until(
+            "both plans started once the plan they wait for was done",
+            |steps| steps.len() == 4 && steps.iter().all(|t| t["status"] == "done"),
+        )
+        .await;
+    assert!(steps.iter().all(|t| t["paused"].is_null()), "{steps:#?}");
+    assert_eq!(rig.started("fix ui/app.js"), 1);
+    assert_eq!(rig.started("sweep"), 1);
+    boss.agent.shutdown().await;
+}
+
+/// A plan that waits for a plan that was cancelled waits for its owner (#1094): its card
+/// says why and nothing starts, until **Start without waiting** starts it.
+#[tokio::test]
+async fn a_cancelled_dependency_leaves_the_plan_waiting_for_its_owner_until_it_starts_anyway() {
+    let rig = PauseRig::new(&["hang"]).await;
+    let boss = rig.boss().await;
+    let first = boss.plan("hang @worker hang").await;
+    rig.until_started("hang", 1).await;
+    let waiting = boss
+        .plan(&format!("wait: plan {first}\nlater @worker later"))
+        .await;
+    let steps = boss
+        .until("the plan waits", |steps| {
+            paused_of(steps, "later").is_some_and(|p| {
+                p["waits"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with("to finish and merge its pull requests"))
+            })
+        })
+        .await;
+    let hang = step_of(&steps, "hang")["id"].as_u64().unwrap();
+    let cancel = boss.call("DELETE", &format!("/api/tasks/{hang}")).await;
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+
+    let steps = boss
+        .until("the plan waits for its owner", |steps| {
+            paused_of(steps, "later").is_some_and(|p| p["waits"][0]["blocked"] == true)
+        })
+        .await;
+    let text = paused_of(&steps, "later").unwrap()["waits"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        text.starts_with(&format!("Waiting for you: plan {first} ("))
+            && text.ends_with("was cancelled"),
+        "{text}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.started("later"),
+        0,
+        "a plan whose dependency was cancelled started"
+    );
+
+    let waits = format!("/api/plans/{waiting}/waits");
+    let started = boss.call("DELETE", &waits).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    assert_eq!(
+        started.json()["message"],
+        format!("Plan {waiting} starts without waiting.")
+    );
+    let steps = boss
+        .until("the plan started without waiting", |steps| {
+            status_of(steps, "later") == "done"
+        })
+        .await;
+    assert!(step_of(&steps, "later")["paused"].is_null(), "{steps:#?}");
+    assert_eq!(rig.started("later"), 1);
+    let again = boss.call("DELETE", &waits).await;
+    assert_eq!(again.status, 404, "{}", again.body);
+    boss.agent.shutdown().await;
+}
+
 /// Runs git `args` in repository `dir`.
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -5331,6 +5628,26 @@ fn the_plan_card_shows_the_place_in_the_merge_queue() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the merge queue card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1094: a waiting plan's card says what it waits for (and, when it failed, that the
+/// plan waits for its owner and why) with Start without waiting; the running plans and open
+/// pull requests that change the same files are listed with Run after it, which adds the
+/// wait, "Adding…" while it does; the plan check's Run after it fix adds the `wait:` line
+/// once (tests/plan_waits.test.cjs, run in node).
+#[test]
+fn the_plan_card_shows_its_waits_and_overlaps_with_run_after_it() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_waits.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan wait card tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

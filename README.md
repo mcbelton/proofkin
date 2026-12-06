@@ -1481,6 +1481,60 @@ proofkin plan resume 12 --profile boss               # or --step review
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
   with who paused it (`by`) and when (`at_ms`).
 
+<a id="plans-that-wait-and-plans-that-touch-the-same-files"></a>
+
+**A plan can wait for an issue or another plan.** Plans that must run in order don't
+need a script that polls GitHub: give the later one `wait:` lines (several if it waits
+for several things):
+
+```text
+wait: #1037
+wait: plan 187
+fix @alice:app verify=test Build the settings form on the new page
+```
+
+- `wait: #N` (or `wait: owner/repo#N`) holds the whole plan until that issue is closed as
+  completed, or that pull request is merged. The issue must be in the plans' tracker
+  repository (`tracker:`, or the profile's tracker link); the boss asks GitHub again
+  every minute.
+- `wait: plan N` holds it until plan N (its task number) has finished with every step
+  done and its pull requests merged. If plan N is resumed, the plan waits for the run
+  that resumes it.
+- A waiting plan starts no step; its card says what it waits for, for example
+  *Waiting for #1037 (Settings page) to merge* or *Waiting for plan 187 (Parser) to
+  finish and merge its pull requests*, and the feed says when it starts.
+- If what it waits for fails, is cancelled, or is closed as not planned (or a pull
+  request is closed without being merged), the plan waits for its owner and says why,
+  for example *Waiting for you: #1037 (Settings page) was closed as not planned*.
+  **Start without waiting** on its card starts it anyway (`DELETE
+  /api/plans/{id}/waits`); otherwise cancel it.
+- The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
+  running and didn't run here, and an issue outside the plans' tracker repository.
+- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`), so a
+  plan still waits after the agent restarts. A run that resumes a stopped one doesn't
+  wait again.
+
+**Plans that touch the same files are shown before they conflict.** When a plan is
+checked or started, the boss lists the files its steps name (paths such as
+`ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
+plans running here and the open pull requests of the same repository (when the profile
+is signed in to its GitHub host). The plan check and the plan's card list each one, for
+example *This plan touches ui/app.js, like plan 175 (open pull request #1082)*, with
+**Run after it**:
+
+- In the plan check, **Run after it** adds the `wait:` line (`wait: plan 175`, or
+  `wait: #1082` for a pull request of the plans' tracker repository).
+- On a running plan's card, it holds the plan the same way: steps already running
+  finish, and no other starts until that plan is done (`POST /api/plans/{id}/waits`
+  with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
+  or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
+  it has already).
+- It is a warning only: plans that overlap may run side by side.
+
+Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
+`blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
+or `pull` it shares them with, its `message` and the `wait` that **Run after it** adds).
+
 <a id="run-resume"></a>
 
 **A run that stopped can be resumed.** A run that ended with a step failed, cancelled or
@@ -2667,8 +2721,10 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
+| `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
 
-Use each of these lines at most once. `model:` and `effort:` don't apply to sign-offs,
+Use each of these lines at most once, except `wait:`, which a plan may have several of.
+`model:` and `effort:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice or one a step's peer doesn't allow. Comments (`//`) stay out of the run, so say
 what a plan is for with `about:`:
