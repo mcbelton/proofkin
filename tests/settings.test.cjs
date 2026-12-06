@@ -119,7 +119,8 @@ const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m].m
   assert.ok(found, `app.js has ${re}`);
   return found[0];
 });
-for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog|externalLink|focusLost)[\s\S]*?^}/gm)) helpers.push(source);
+// The Allowlist dialog's saves go through confirmAsYou (#1210).
+for (const [source] of app.matchAll(/^(?:async )?function (guardDialog|confirmDialog|externalLink|focusLost|confirmAsYou)[\s\S]*?^}/gm)) helpers.push(source);
 
 // ---------- the API ----------
 const requests = [];

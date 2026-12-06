@@ -36,7 +36,9 @@ function slice(start, end) {
   assert.ok(first >= 0 && last > first, `app.js has ${start} … ${end}`);
   return app.slice(first, last);
 }
-const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^function focusLost\(\)[\s\S]*?\r?\n\}\r?\n/m]
+// The Allowlist dialog's saves go through confirmAsYou (#1210).
+const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^function focusLost\(\)[\s\S]*?\r?\n\}\r?\n/m,
+  /^async function confirmAsYou\(send\)[\s\S]*?\r?\n\}\r?\n/m]
   .map((re) => {
     const found = re.exec(app);
     assert.ok(found, `app.js has ${re}`);

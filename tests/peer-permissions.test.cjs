@@ -13,6 +13,9 @@ const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const start = app.indexOf("// ---------- allowlist ----------");
 const end = app.indexOf("async function removePeer", start);
 assert(start >= 0 && end > start, "read the web UI's allowlist dialog");
+// Its saves go through confirmAsYou (#1210), which is defined beside api().
+const confirmAsYou = app.match(/^async function confirmAsYou\(send\)[\s\S]*?\r?\n\}\r?\n/m)?.[0];
+assert(confirmAsYou, "read the web UI's confirmAsYou");
 
 const fields = Object.fromEntries([...dialog.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
   value: "", checked: false,
@@ -33,7 +36,7 @@ fields["add-dialog"].showModal = () => { fields["add-dialog"].open = true; };
 fields["add-dialog"].close = () => { fields["add-dialog"].open = false; };
 const requests = [];
 const { openAddDialog, openGrantDialog, submitAdd } = vm.runInNewContext(
-  `${app.slice(start, end)};({ openAddDialog, openGrantDialog, submitAdd })`, {
+  `${confirmAsYou}${app.slice(start, end)};({ openAddDialog, openGrantDialog, submitAdd })`, {
     $: (sel) => {
       assert(fields[sel.slice(1)], `${sel} exists in the dialog`);
       return fields[sel.slice(1)];
