@@ -359,8 +359,12 @@ Pushing a version tag yourself starts the same build, without the checks or the 
 git tag v0.1.1; git push origin v0.1.1
 ```
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs fmt, clippy and the tests on every push,
-on Linux and on Windows, and builds and smoke-tests the container image.
+On pushes to `main` and on pull requests, [.github/workflows/ci.yml](.github/workflows/ci.yml)
+runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image.
+[.github/workflows/windows.yml](.github/workflows/windows.yml) runs the same checks on Windows
+on pushes to `main`, nightly at 03:00 UTC, on manual dispatch, and on pull requests labeled
+`windows`. Failures on `main` or in the nightly run open or update the issue
+**Windows CI is failing on main**.
 
 ## Accounts and profiles
 
@@ -6488,9 +6492,9 @@ runs only that check, and `--test-output FILE` matches the claims against a save
 `cargo test` output instead of running the tests. When
 `cargo test` fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
-log), and `report.json` (`failed_tests`) and `report.md` list them too. CI
-runs it on every push, publishes the report in the run summary and keeps it as the
-`evidence-report` artifact.
+log), and `report.json` (`failed_tests`) and `report.md` list them too. The Linux and Windows CI
+workflows publish the report in the run summary and keep it as the `evidence-report` or
+`evidence-report-windows` artifact, respectively.
 
 Workflow for a change:
 

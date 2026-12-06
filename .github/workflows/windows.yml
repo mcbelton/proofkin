@@ -1,0 +1,99 @@
+name: windows
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-windows:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'windows')
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
+      - name: Evidence (gates, tests, claims)
+        timeout-minutes: 50
+        run: python scripts/evidence.py
+      - name: Show test failures
+        if: failure() || cancelled()
+        run: tail -n 120 target/evidence/logs/test.log || true
+      - name: Upload evidence report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidence-report-windows
+          # Not target/evidence/cargo-target: the test executables evidence.py builds there.
+          path: |
+            target/evidence/report.*
+            target/evidence/logs/
+      - name: Evidence summary
+        if: always()
+        run: test -f target/evidence/report.md && cat target/evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+
+  report-failure:
+    needs: test-windows
+    if: failure() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    concurrency: windows-failure-issue
+    steps:
+      - name: Download Windows evidence if available
+        uses: actions/download-artifact@v8
+        with:
+          pattern: evidence-report-windows
+          merge-multiple: true
+          path: windows-evidence
+      - name: Open or update the Windows CI issue
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='Windows CI is failing on main'
+          body="$RUNNER_TEMP/windows-ci-failure.md"
+          report=windows-evidence/report.json
+          {
+            printf '[Windows CI run](%s/%s/actions/runs/%s)\n\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            if [[ -f "$report" ]]; then
+              jq -r '
+                if (.failed_tests | length) > 0 then
+                  "Failing tests:", "", (.failed_tests[] | "- `\(.id)`")
+                else
+                  "The evidence report lists no failing tests. See the run for details."
+                end
+              ' "$report" || echo 'Could not read the evidence report. See the run for details.'
+            else
+              echo 'No evidence report was available. See the run for details.'
+            fi
+          } > "$body"
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
+          fi

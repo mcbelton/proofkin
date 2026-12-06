@@ -325,8 +325,12 @@ git checkout -- src\lib.rs
 
 Run nothing else on the machine meanwhile, and note its processors and memory with the
 numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
-after it show how much came from the cache. Compare with CI's time for the same commit (the
-`Evidence` step of the pull request's `ci` run).
+after it show how much came from the cache. Compare with the `Evidence (gates, tests, claims)`
+step of the pull request's `ci` run for Linux. For a Windows CI comparison, add the `windows`
+label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
+manually from Actions. It also runs on pushes to `main` and nightly at 03:00 UTC. The
+**Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
+and lists their failing tests when an evidence report is available.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
