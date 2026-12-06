@@ -37,6 +37,33 @@ fn data_folder(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join("p2p-test-data").join(name)
 }
 
+/// The review of the documents the fake model writes (review-docs).
+const FAKE_REVIEW: &str = "# Wishlist: review of the documents\n\n\
+    Reviewed: spec/SPEC.md, design/architecture.md, design/workflows.md\n\n\
+    ## Findings\n\n\
+    ### F1: The decisions name no ADR for the rate limit\n\
+    - Severity: wrong\n\
+    - Where: design/architecture.md › Decisions\n\
+    - Change: document\n\
+    - Suggestion: Add the rate limit's decision.\n\n\
+    ### F2: The paging workflow doesn't say its page size\n\
+    - Severity: unclear\n\
+    - Where: design/workflows.md › See my items\n\
+    - Change: document\n\
+    - Suggestion: Say that a page holds 50 items.\n\n\
+    ### F3: Nothing answers the open question on due dates\n\
+    - Severity: missing\n\
+    - Where: spec/SPEC.md › Open questions\n\
+    - Change: product\n\
+    - Suggestion: Decide on due dates, and add them to the API if they stay.\n\n\
+    ## Diagrams\n\n\
+    - design/architecture.md: a component of its diagram has no code (F1).\n\
+    - design/workflows.md: the sequence diagram matches the code.\n\
+    - spec/SPEC.md: it has no diagrams.\n";
+
+/// What the fake model adds to a document it improves from the review (improve-docs).
+const IMPROVED: &str = "(improved from the review)";
+
 /// Echoes the prompt; "hang" never completes (and counts in `dropped` when its run
 /// is dropped, i.e. stopped), "fail" errors, "access" returns the access the agent
 /// granted the task and "where" the folder it runs in.
@@ -230,6 +257,40 @@ impl FakeExecutor {
                 std::fs::read_to_string(ctx.workspace.join("feature.txt")).unwrap_or_default();
             std::fs::write(ctx.workspace.join("changes.txt"), asked)?;
             return Ok(format!("changed it; its earlier work said {earlier:?}"));
+        }
+        // Reviewing the documents (the review-docs playbook), it writes its review; applying
+        // the review's findings (improve-docs), it changes the last line of each document a
+        // finding it was given is about.
+        if task
+            .prompt
+            .contains("Review these documents with the code and the spec:")
+        {
+            let review = ctx.workspace.join(proofkin::docs_review::REVIEW);
+            std::fs::create_dir_all(review.parent().unwrap())?;
+            std::fs::write(review, FAKE_REVIEW)?;
+            return Ok(format!(
+                "wrote {} with 3 findings",
+                proofkin::docs_review::REVIEW
+            ));
+        }
+        if let Some((_, findings)) = task
+            .prompt
+            .split_once("Apply these findings of the review of the documents: ")
+        {
+            let mut changed = Vec::new();
+            for doc in [
+                "design/architecture.md",
+                "design/workflows.md",
+                "spec/SPEC.md",
+            ] {
+                if findings.contains(&format!(", {doc} › ")) {
+                    let path = ctx.workspace.join(doc);
+                    let text = std::fs::read_to_string(&path)?;
+                    std::fs::write(&path, format!("{} {IMPROVED}\n", text.trim_end()))?;
+                    changed.push(doc);
+                }
+            }
+            return Ok(format!("applied the findings to {}", changed.join(", ")));
         }
         // "create <file>" as a plan step's own task (after the earlier steps' results).
         let own = task
@@ -13182,4 +13243,298 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
     let error = refused(&states, "HR, Confidential");
     assert!(error.contains("--m365 Confidential,HR"), "{error}");
     let _ = helper;
+}
+
+/// A worker sharing a design package (the spec, the design documents and the starter's
+/// review of them) with boss, who may change it; both started and connected.
+async fn docs_review_nodes(
+    dir: &Path,
+) -> (
+    (Agent, UnboundedReceiver<Event>),
+    (Agent, UnboundedReceiver<Event>),
+) {
+    proofkin::spec::init(dir, "Wishlist", false).unwrap();
+    proofkin::design::init(dir, "Wishlist", false).unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with("docs", dir, Access::Full, Default::default(), false)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["docs"]);
+    let worker = worker.start().await;
+    let boss = boss.start().await;
+    boss.0.connect(worker.0.addr()).await.unwrap();
+    wait_for_peers(&boss.0, 1).await;
+    (worker, boss)
+}
+
+/// Playbook `name` filled in with `vars` (on worker's folder docs, approved by me).
+fn docs_playbook(name: &str, vars: &[(&str, &str)]) -> String {
+    let vars = [("peer", "worker"), ("folder", "docs"), ("approver", "me")]
+        .iter()
+        .chain(vars)
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    proofkin::playbooks::render(name, &vars).unwrap()
+}
+
+/// Plan `text` as a run sends it: each step's skills in front of its task.
+fn prepared(text: &str) -> Plan {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(dir.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(dir.path().join("skills"));
+    Plan::parse(text).unwrap().prepare(&kb, &skills).unwrap()
+}
+
+/// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step
+/// reads them with the code and the spec under the design-doc and code-review skills, and
+/// passes only once review/ai-review.md has the findings' form (review:findings). The review
+/// lists each finding's severity, where it is and its suggestion. The findings the owner
+/// picks make an improve-docs plan that names them (and not the others): an approval first,
+/// then the change under the checks of their documents, then a pull request.
+#[tokio::test]
+async fn a_fake_models_review_lists_its_findings_and_the_picked_ones_make_an_improve_plan() {
+    use proofkin::docs_review::{CHECK, IMPROVE_PLAYBOOK, REVIEW, REVIEW_PLAYBOOK, Severity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ((_worker, _we), (boss, _be)) = docs_review_nodes(dir.path()).await;
+    // The model writes the review: without it the check fails.
+    let review = dir.path().join(REVIEW);
+    std::fs::remove_file(&review).unwrap();
+    assert!(!proofkin::spec::run(CHECK, dir.path()).passed());
+
+    let plan = prepared(&docs_playbook(REVIEW_PLAYBOOK, &[("docs", "all")]));
+    let step = &plan.steps[0];
+    assert_eq!(step.checks, [CHECK]);
+    assert!(
+        step.prompt.contains("### Skill: design-doc")
+            && step.prompt.contains("### Skill: code-review")
+            && step
+                .prompt
+                .contains("Review these documents with the code and the spec: all"),
+        "{}",
+        step.prompt
+    );
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the review finished");
+    match &states["review"] {
+        StepState::Done {
+            output, verified, ..
+        } => {
+            assert!(*verified, "{output}");
+            assert!(output.contains("wrote review/ai-review.md"), "{output}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let report = proofkin::spec::run(CHECK, dir.path());
+    assert!(report.passed(), "{}", report.text());
+    assert!(
+        report
+            .text()
+            .contains("3 documents reviewed, 3 findings (1 wrong, 1 missing, 1 unclear)"),
+        "{}",
+        report.text()
+    );
+
+    // The review lists its findings.
+    let found = proofkin::docs_review::parse(&std::fs::read_to_string(&review).unwrap());
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    let listed: Vec<_> = found
+        .findings
+        .iter()
+        .map(|f| {
+            (
+                f.id.as_str(),
+                f.severity.map(Severity::name),
+                f.document.as_str(),
+                f.place.as_str(),
+                f.product,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "F1",
+                Some("wrong"),
+                "design/architecture.md",
+                "Decisions",
+                false
+            ),
+            (
+                "F2",
+                Some("unclear"),
+                "design/workflows.md",
+                "See my items",
+                false
+            ),
+            (
+                "F3",
+                Some("missing"),
+                "spec/SPEC.md",
+                "Open questions",
+                true
+            ),
+        ]
+    );
+    assert_eq!(
+        found.findings[2].suggestion,
+        "Decide on due dates, and add them to the API if they stay."
+    );
+
+    // The owner picks F1 and F3: the improve plan names them, and not F2.
+    let vars = proofkin::docs_review::improve_vars(&found.findings, &["F1", "F3"]).unwrap();
+    assert_eq!(vars["checks"], "design:arch,spec:spec");
+    let text = docs_playbook(
+        IMPROVE_PLAYBOOK,
+        &[
+            ("findings", vars["findings"].as_str()),
+            ("checks", vars["checks"].as_str()),
+        ],
+    );
+    let plan = prepared(&text);
+    let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["ok", "improve", "ship"]);
+    for step in &plan.steps[..2] {
+        assert!(
+            step.prompt.contains(&found.findings[0].named())
+                && step.prompt.contains(&found.findings[2].named()),
+            "{}",
+            step.prompt
+        );
+        assert!(!step.prompt.contains("F2 ("), "{}", step.prompt);
+    }
+    assert_eq!(plan.steps[1].after, ["ok"]);
+    assert_eq!(plan.steps[1].checks, ["design:arch", "spec:spec"]);
+    assert!(plan.steps[1].prompt.contains("### Skill: design-doc"));
+    assert!(
+        text.contains("\nship after improve pr @worker:docs "),
+        "{text}"
+    );
+    // None picked, or one the review doesn't have, makes no plan.
+    assert_eq!(
+        proofkin::docs_review::improve_vars(&found.findings, &[]).unwrap_err(),
+        "pick at least one finding to apply"
+    );
+    assert_eq!(
+        proofkin::docs_review::improve_vars(&found.findings, &["F9"]).unwrap_err(),
+        "the review has no finding F9"
+    );
+}
+
+/// Improving the documents from their review changes nothing without the owner's approval:
+/// rejected, the step that would change them (and the pull request after it) never runs
+/// and the folder stays as it was. Approved, the picked findings are applied to their
+/// documents only, the checks of those documents pass, and the run proves both claims.
+#[tokio::test]
+async fn improving_the_documents_from_their_review_changes_nothing_without_the_approval() {
+    use proofkin::docs_review::{IMPROVE_PLAYBOOK, REVIEW};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ((_worker, _we), (boss, _be)) = docs_review_nodes(dir.path()).await;
+    // The starter's review: F1 on the architecture, F2 on the workflows, F3 on the spec.
+    let found =
+        proofkin::docs_review::parse(&std::fs::read_to_string(dir.path().join(REVIEW)).unwrap());
+    let vars = proofkin::docs_review::improve_vars(&found.findings, &["F1", "F3"]).unwrap();
+    let text = docs_playbook(
+        IMPROVE_PLAYBOOK,
+        &[
+            ("findings", vars["findings"].as_str()),
+            ("checks", vars["checks"].as_str()),
+        ],
+    );
+    // The pull request needs GitHub: what comes before it is what this proves.
+    let text: String = text
+        .lines()
+        .filter(|l| !l.starts_with("ship "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let plan = prepared(&text);
+    let docs = [
+        "design/architecture.md",
+        "design/workflows.md",
+        "spec/SPEC.md",
+        REVIEW,
+    ];
+    let read_all = || docs.map(|d| std::fs::read_to_string(dir.path().join(d)).unwrap());
+    let before = read_all();
+    // You answer each approval as `approve` says; what it showed is kept.
+    let sign = |approve: bool| {
+        let shown = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (boss, seen) = (boss.clone(), shown.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                for a in boss.approvals() {
+                    seen.lock().unwrap().push(a.text.clone());
+                    let _ = boss.answer_approval(a.id, approve, "as shown").await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        (task, shown)
+    };
+    let squads = SquadStore::default();
+    let run = || timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}));
+
+    // Rejected: nothing changes.
+    let (signer, shown) = sign(false);
+    let states = run().await.expect("the plan finished");
+    signer.abort();
+    assert!(
+        !matches!(states["ok"], StepState::Done { .. }),
+        "{:?}",
+        states["ok"]
+    );
+    assert!(
+        matches!(states["improve"], StepState::Skipped { .. }),
+        "{:?}",
+        states["improve"]
+    );
+    assert_eq!(read_all(), before, "nothing changed without the approval");
+    let shown = shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(
+        shown[0].contains(&found.findings[0].named())
+            && shown[0].contains(&found.findings[2].named())
+            && !shown[0].contains("F2 ("),
+        "the approval shows the picked findings: {}",
+        shown[0]
+    );
+    let record = RunRecord::new("boss", "b", &text, &plan, &states, 0);
+    assert!(!record.passed());
+
+    // Approved: the picked findings change their documents, and their checks pass.
+    let (signer, _) = sign(true);
+    let states = run().await.expect("the plan finished");
+    signer.abort();
+    match &states["improve"] {
+        StepState::Done {
+            output, verified, ..
+        } => {
+            assert!(*verified, "{output}");
+            assert!(
+                output.contains("applied the findings to design/architecture.md, spec/SPEC.md"),
+                "{output}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let after = read_all();
+    assert!(after[0].trim_end().ends_with(IMPROVED), "{}", after[0]);
+    assert_eq!(after[1], before[1], "F2 wasn't picked");
+    assert!(after[2].trim_end().ends_with(IMPROVED), "{}", after[2]);
+    assert_eq!(after[3], before[3], "the review stays as it was");
+    for check in ["design:arch", "spec:spec"] {
+        let report = proofkin::spec::run(check, dir.path());
+        assert!(report.passed(), "{check}: {}", report.text());
+    }
+    let record = RunRecord::new("boss", "b", &text, &plan, &states, 0);
+    assert!(record.passed(), "{}", record.render_markdown());
 }

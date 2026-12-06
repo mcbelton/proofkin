@@ -3635,6 +3635,15 @@ pub(crate) fn check_issue_destination(plan: &Plan, default_repo: Option<&str>) -
     plan.check_issues(default_repo)
 }
 
+/// The plans' tracker repository of `plan`: the one it names (`tracker:` or `track:`), else
+/// the linked tracker's that would track it. Its `wait: #N` lines name issues there.
+pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>> {
+    if let Some(repo) = plan.tracking_repo() {
+        return Ok(Some(repo.to_owned()));
+    }
+    Ok(Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo))
+}
+
 /// Checks issue references without needing to connect to GitHub.
 pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
     let default = if plan.track != Some(Track::Off)

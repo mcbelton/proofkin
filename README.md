@@ -1493,6 +1493,60 @@ proofkin plan resume 12 --profile boss               # or --step review
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
   with who paused it (`by`) and when (`at_ms`).
 
+<a id="plans-that-wait-and-plans-that-touch-the-same-files"></a>
+
+**A plan can wait for an issue or another plan.** Plans that must run in order don't
+need a script that polls GitHub: give the later one `wait:` lines (several if it waits
+for several things):
+
+```text
+wait: #1037
+wait: plan 187
+fix @alice:app verify=test Build the settings form on the new page
+```
+
+- `wait: #N` (or `wait: owner/repo#N`) holds the whole plan until that issue is closed as
+  completed, or that pull request is merged. The issue must be in the plans' tracker
+  repository (`tracker:`, or the profile's tracker link); the boss asks GitHub again
+  every minute.
+- `wait: plan N` holds it until plan N (its task number) has finished with every step
+  done and its pull requests merged. If plan N is resumed, the plan waits for the run
+  that resumes it.
+- A waiting plan starts no step; its card says what it waits for, for example
+  *Waiting for #1037 (Settings page) to merge* or *Waiting for plan 187 (Parser) to
+  finish and merge its pull requests*, and the feed says when it starts.
+- If what it waits for fails, is cancelled, or is closed as not planned (or a pull
+  request is closed without being merged), the plan waits for its owner and says why,
+  for example *Waiting for you: #1037 (Settings page) was closed as not planned*.
+  **Start without waiting** on its card starts it anyway (`DELETE
+  /api/plans/{id}/waits`); otherwise cancel it.
+- The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
+  running and didn't run here, and an issue outside the plans' tracker repository.
+- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`), so a
+  plan still waits after the agent restarts. A run that resumes a stopped one doesn't
+  wait again.
+
+**Plans that touch the same files are shown before they conflict.** When a plan is
+checked or started, the boss lists the files its steps name (paths such as
+`ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
+plans running here and the open pull requests of the same repository (when the profile
+is signed in to its GitHub host). The plan check and the plan's card list each one, for
+example *This plan touches ui/app.js, like plan 175 (open pull request #1082)*, with
+**Run after it**:
+
+- In the plan check, **Run after it** adds the `wait:` line (`wait: plan 175`, or
+  `wait: #1082` for a pull request of the plans' tracker repository).
+- On a running plan's card, it holds the plan the same way: steps already running
+  finish, and no other starts until that plan is done (`POST /api/plans/{id}/waits`
+  with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
+  or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
+  it has already).
+- It is a warning only: plans that overlap may run side by side.
+
+Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
+`blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
+or `pull` it shares them with, its `message` and the `wait` that **Run after it** adds).
+
 <a id="plan-move"></a>
 
 **A step that hasn't started can move to another peer or squad.** A step waits on its
@@ -2419,7 +2473,12 @@ ship after ok pr @alice:shop
   model provider, they say which conflicts need resolving by hand, and the comment lists
   what failed in each attempt (`Attempt 1`, then `Fix attempt 1` and `Fix attempt 2`),
   including the failing tests named in the check output. The wait names the files changed
-  outside the conflicts and the failing checks, so a person knows where to start. The step
+  outside the conflicts and the failing checks, so a person knows where to start. After
+  the note, the comment and the card say why the round gave up and whether another round
+  can help: when the model failed or the machine stopped it, they offer
+  `proofkin pr retry <PR> --profile <boss>` or **Try another round**; when the resolution
+  changed files outside the conflicts (which a conflict round may not change), they name
+  those files and say to resolve the conflicts by hand. The step
   waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix or review threads
@@ -2721,8 +2780,10 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
+| `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
 
-Use each of these lines at most once. `model:` and `effort:` don't apply to sign-offs,
+Use each of these lines at most once, except `wait:`, which a plan may have several of.
+`model:` and `effort:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice or one a step's peer doesn't allow. Comments (`//`) stay out of the run, so say
 what a plan is for with `about:`:
@@ -3062,6 +3123,8 @@ where, and the plan is filled in and checked.
 | `implement-spec` | The accepted spec (and design) built as specified, with a test proving each acceptance criterion (`test`, `lint`, `spec:api`, `spec:trace`), verified by a reviewer squad, then signed off |
 | `implement-speckit` | A Spec Kit feature, OpenSpec change or spec document on SharePoint or OneDrive built as specified: a claim per user story, requirement and success criterion, a test per claim (`test`), verified by a reviewer squad, then signed off ([Spec Kit and OpenSpec](#spec-kit-and-openspec)) |
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
+| `review-docs` | A model's review of documents (one, several or `all`), read with the code and the spec: `review/ai-review.md`, with findings (wrong, missing, inconsistent, unclear) that say where they are and suggest a change, and the diagrams checked against the code (`review:findings`). See [Review documents with a model](#review-documents-with-a-model) |
+| `improve-docs` | The findings of a review you picked, applied after your approval to the documents, or to the code where a finding says the product should change, under the design checks, then a pull request. See [Review documents with a model](#review-documents-with-a-model) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 | `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
@@ -4292,7 +4355,9 @@ shows Mermaid's error with its source under it.
   opens it on its own.
 
 `POST /api/documents` answers the sandbox's address and the documents' paths. The documents'
-text never reaches the page itself: in the sandbox it is inert JSON data that
+text never reaches the page itself, except the findings of `review/ai-review.md` (see
+[Review documents with a model](#review-documents-with-a-model)), which the page shows as
+text to pick from: in the sandbox it is inert JSON data that
 [ui/docs-reader.js](ui/docs-reader.js) draws with [ui/markdown.js](ui/markdown.js), so
 markup stays text and links show their address as text. Mermaid, vendored in
 [vendor/mermaid/](vendor/mermaid/) (pinned, with its MIT license and how to update it in
@@ -4333,6 +4398,64 @@ It says how to write one when it meets any of these:
 
 A use case diagram doesn't count as the workflows' activity diagram. The design starter's
 `workflows.md` has one.
+
+#### Review documents with a model
+
+**Review with a model**, under the Documents view, starts the `review-docs` playbook on all
+the documents or the one you choose. Next you choose the peer and its folder (shared with
+edit access). The peer's model reads the documents with the code and `spec/SPEC.md`, using
+the `design-doc` and `code-review` skills. It writes `review/ai-review.md`:
+
+```markdown
+# Review of the documents
+
+Reviewed: spec/SPEC.md, design/architecture.md, design/workflows.md
+
+## Findings
+
+### F1: The component diagram has a Cache the code doesn't have
+- Severity: inconsistent
+- Where: design/architecture.md › Components
+- Change: document
+- Suggestion: Remove the Cache, or name the module that caches.
+
+## Diagrams
+
+- design/architecture.md: every component exists in src/, except the Cache (F1).
+```
+
+- **Severity**: `wrong`, `missing`, `inconsistent` (with the code or another document) or
+  `unclear`.
+- **Where**: the document's path, then `›` and its section.
+- **Change**: `document`, or `product` where the code should change instead.
+- **Diagrams**: a line per reviewed document with Mermaid diagrams, saying whether each
+  component and flow exists in the code. A missing or extra one is a finding too.
+
+The built-in check `review:findings` (`proofkin spec check review:findings`) proves the form:
+each finding has all four lines and a known severity, and is about a document the review
+read (unless the document is missing). It also needs every reviewed document with diagrams
+to appear under **Diagrams**. Its note counts the findings by severity. It is in the `all`
+group once `review/ai-review.md` exists. `proofkin design init` writes an example.
+
+**Findings beside their documents.** When the folder has a review, the Documents view shows
+each document's findings beside it: severity, place, suggestion and **Go to the section**.
+The tree counts them, and `review/ai-review.md` lists them all with **Open** buttons.
+
+**Improve.** Under the view, the findings are checkboxes (**Pick all** picks every one).
+**Improve…** fills in the `improve-docs` playbook in Plan mode with the picked findings and the
+checks of the documents they name (`design:*`, or `spec:*` for the spec), so you can check
+the plan before you start it:
+
+1. `ok`: your approval of the findings it names. Nothing changes before it; if you reject,
+   no later step runs.
+2. `improve`: the peer applies them, to the documents, or to the code (with a test) where a
+   finding says the product should change, under those checks.
+3. `ship`: a pull request.
+
+Run it on a folder shared with `--worktrees`, so the change lands on a branch.
+
+The controls work from the keyboard. A finding's text is set with `textContent`. Improve with
+nothing picked says so under the list and moves focus to the first finding.
 
 #### Rehearse the reviews first
 
@@ -7302,6 +7425,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
+- [src/docs_review.rs](src/docs_review.rs), [playbooks/review-docs.plan](playbooks/review-docs.plan) and [playbooks/improve-docs.plan](playbooks/improve-docs.plan): [reviewing documents with a model](#review-documents-with-a-model), the `review:findings` check and improving from picked findings
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)
 - [src/docs.rs](src/docs.rs), [ui/docs.js](ui/docs.js), [ui/docs-reader.js](ui/docs-reader.js) and [ui/docs-reader.css](ui/docs-reader.css): [the Documents view](#the-documents-view): a run's, a shared folder's or a linked repository's Markdown documents and Mermaid diagrams, drawn in the sandbox

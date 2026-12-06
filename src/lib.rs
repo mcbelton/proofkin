@@ -18,6 +18,7 @@ pub mod checks_mcp;
 pub mod design;
 pub mod develop;
 pub mod docs;
+pub mod docs_review;
 pub mod docx;
 pub mod e2e;
 pub mod evidence;

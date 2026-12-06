@@ -2787,7 +2787,74 @@ function planNode(planId, steps, plans = null) {
   },
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
+    ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+}
+
+/** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting,
+ * and the running plans and open pull requests that change the same files, each with Run
+ * after it when the plan can wait for it. */
+function planWaitParts(planId, steps) {
+  const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
+  const waits = paused.waits ?? [];
+  const overlaps = paused.overlaps ?? [];
+  const parts = waits.map((w, i) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
+    `${w.text}.`,
+    i === waits.length - 1 ? waitButton(planId, null, {
+      label: "Start without waiting", busy: "Starting…",
+      title: "Start the plan's steps now, without waiting for what it waits for",
+    }) : null));
+  if (overlaps.length) {
+    parts.push(el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
+      ...overlaps.map((o) => el("li", { class: "task-meta" },
+        el("span", { class: "badge warn", text: "Overlap" }),
+        `${o.message}.`,
+        o.wait ? waitButton(planId, o.wait, {
+          label: "Run after it", busy: "Adding…",
+          title: `No step that hasn't started starts until ${o.wait} is done`,
+        }) : null))));
+  }
+  return parts;
+}
+
+/** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting): their
+ * button stays disabled and says so while the cards are drawn again. */
+const waitRequests = new Map();
+
+/** The button that has plan `planId` wait for `wait` (a `wait:` line's value), or, without
+ * one, start without waiting. */
+function waitButton(planId, wait, { label, busy, title }) {
+  const key = `${planId}:${wait ?? ""}`;
+  const going = waitRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-wait-for": key, title,
+    "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
+    disabled: going ? true : undefined,
+    onclick: () => setWait(planId, wait, busy),
+  }, going ?? label);
+}
+
+/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. */
+async function setWait(planId, wait, busy) {
+  const key = `${planId}:${wait ?? ""}`;
+  if (waitRequests.has(key)) return;
+  const refocus = () => document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+  waitRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const result = await api(`/api/plans/${planId}/waits`, wait
+      ? { method: "POST", body: JSON.stringify({ wait }) }
+      : { method: "DELETE" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    waitRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 /** Who paused a plan or a step and when, with what that means. */
@@ -4666,6 +4733,16 @@ const PLAYBOOK_VAR_HELP = {
     list: "The knowledge topic holding the list proofkin release notes printed (save it with proofkin kb add)",
     approver: "Who accepts the release notes and the version",
   },
+  "review-docs": {
+    folder: "The peer's folder with the documents, the code and the spec",
+    docs: "What to review: all, or the documents' paths (for example design/architecture.md)",
+  },
+  "improve-docs": {
+    folder: "The peer's folder (shared with worktrees) with the documents: the pull request comes from it",
+    findings: "The findings to apply, as the Documents view filled them in",
+    checks: "The checks that must pass after the change (design:arch, spec:spec…)",
+    approver: "Who approves applying the findings: nothing changes before",
+  },
 };
 
 /// The playbook picker's step: "pick" (the list and what each does) or "fill" (who and where).
@@ -4762,6 +4839,31 @@ function openPlaybookPicker() {
   $("#playbook-dialog").returnValue = "";
   $("#playbook-dialog").showModal();
   $("#playbook-choices input:checked")?.focus();
+}
+
+/// Opens playbook `name`'s fill step with `preset` values (a select keeps its own when it
+/// has no such option), in plan mode; `before` runs first (it closes the opener's dialog).
+/// Answers what stopped it, or null.
+function openPlaybookFill(name, preset = {}, { before } = {}) {
+  if (!playbooks.some((x) => x.name === name)) {
+    return playbooks.length ? `There is no playbook ${name} here.` : "The playbooks are still loading; try again in a moment.";
+  }
+  before?.();
+  if (state.mode !== "plan") document.querySelector('[data-mode="plan"]')?.click();
+  playbookPicker.name = name;
+  renderPlaybookVars(name);
+  for (const [key, value] of Object.entries(preset)) {
+    const field = $(`#pb-var-${key}`);
+    if (!field || value == null) continue;
+    if (field instanceof HTMLSelectElement && ![...field.querySelectorAll("option")].some((o) => o.value === value)) continue;
+    field.value = value;
+    field.dispatchEvent(new Event("change"));
+  }
+  setPlaybookStep("fill");
+  $("#playbook-dialog").returnValue = "";
+  $("#playbook-dialog").showModal();
+  $("#playbook-vars").querySelector("select, input")?.focus();
+  return null;
 }
 
 /// The values playbook `name` needs: peers, their folders and checks, approvers, squads.
