@@ -2291,6 +2291,7 @@ async fn start_inner(
             get(github_flow).delete(cancel_github_flow),
         )
         .route("/api/repos", post(link_repo))
+        .route("/api/new-repo", post(new_repo))
         .route("/api/repos/{name}", delete(unlink_repo))
         .route("/api/repos/{name}/sync", post(sync_repo))
         .route("/api/repos/{name}/pr", post(open_pr))
@@ -8381,32 +8382,7 @@ async fn link_repo(
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
     s.agent.set_shares(shares);
-    if !body.grant.is_empty() {
-        s.edit_trust(
-            |trust| {
-                let mut granted = Vec::new();
-                for peer in &mut trust.peers {
-                    if body.grant.contains(&peer.name) && !peer.shares.contains(&repo.name) {
-                        peer.shares.push(repo.name.clone());
-                        granted.push(peer.id);
-                    }
-                }
-                Ok(granted)
-            },
-            |agent, granted| {
-                let live = agent.trusted();
-                for id in granted {
-                    if let Some(mut peer) = live.get(id).cloned()
-                        && !peer.shares.contains(&repo.name)
-                    {
-                        peer.shares.push(repo.name.clone());
-                        agent.allow(peer);
-                    }
-                }
-            },
-        )
-        .map_err(trust_edit_error)?;
-    }
+    grant_folder(&s, &repo.name, &body.grant)?;
     s.system(
         "info",
         format!(
@@ -8416,6 +8392,117 @@ async fn link_repo(
     );
     s.broadcast_peers();
     Ok(Json(json!({ "name": repo.name, "branch": repo.branch })))
+}
+
+/// Grants folder `folder` to the allowlisted peers named in `grant`.
+fn grant_folder(s: &Shared, folder: &str, grant: &[String]) -> Result<(), ApiError> {
+    if grant.is_empty() {
+        return Ok(());
+    }
+    s.edit_trust(
+        |trust| {
+            let mut granted = Vec::new();
+            for peer in &mut trust.peers {
+                if grant.contains(&peer.name) && !peer.shares.iter().any(|f| f == folder) {
+                    peer.shares.push(folder.to_owned());
+                    granted.push(peer.id);
+                }
+            }
+            Ok(granted)
+        },
+        |agent, granted| {
+            let live = agent.trusted();
+            for id in granted {
+                if let Some(mut peer) = live.get(id).cloned()
+                    && !peer.shares.iter().any(|f| f == folder)
+                {
+                    peer.shares.push(folder.to_owned());
+                    agent.allow(peer);
+                }
+            }
+        },
+    )
+    .map(drop)
+    .map_err(trust_edit_error)
+}
+
+#[derive(Deserialize)]
+struct NewRepoBody {
+    #[serde(flatten)]
+    repo: crate::repo_new::NewRepo,
+    /// The access peers get to the folder on this agent.
+    #[serde(default)]
+    access: Access,
+    /// A digital worker of this profile to link it on, instead of this agent.
+    #[serde(default)]
+    peer: Option<String>,
+    /// Allowlisted peers to grant the folder on this agent to.
+    #[serde(default)]
+    grant: Vec<String>,
+    /// The owner confirmed the name, the visibility and the owner: without it, only what
+    /// would be made is said, and nothing is.
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `POST /api/new-repo` (#1155): a new GitHub repository from a starter, linked as a folder
+/// with the starter's checks, on this agent or a digital worker of its profile. Without
+/// `confirm`, it says what it would make and makes nothing.
+async fn new_repo(
+    State(s): State<AppState>,
+    Json(body): Json<NewRepoBody>,
+) -> Result<Json<Value>, ApiError> {
+    let me = s.info.profile.reload().map_err(internal)?;
+    let refused = |e: anyhow::Error| bad_request(format!("{e:#}"));
+    let peer = body
+        .peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    if !body.confirm {
+        let target = match &peer {
+            Some(name) => crate::workers::worker_of(&me, name).map_err(|_| {
+                bad_request(format!(
+                    "'{name}' isn't a digital worker of yours: link the repository on its agent"
+                ))
+            })?,
+            None => me.clone(),
+        };
+        let planned = crate::repo_new::plan(&target, &body.repo)
+            .await
+            .map_err(refused)?;
+        let message = format!("{} Nothing is created until you confirm.", planned.summary);
+        return Ok(Json(json!({ "plan": planned, "message": message })));
+    }
+    let (made, on, note) = match &peer {
+        Some(name) => {
+            let (worker, made) =
+                crate::repo_new::create_for_worker(&me, s.agent.id(), name, &body.repo)
+                    .await
+                    .map_err(refused)?;
+            let note = if worker.is_running() {
+                format!(" Restart {name} so it lets you use the folder.")
+            } else {
+                format!(" Start {name} to work in it.")
+            };
+            (made, name.clone(), note)
+        }
+        None => {
+            let made = crate::repo_new::create(&me, &body.repo, body.access, None)
+                .await
+                .map_err(refused)?;
+            s.agent.set_shares(me.shares().map_err(internal)?);
+            grant_folder(&s, &made.folder, &body.grant)?;
+            s.broadcast_peers();
+            (made, "this agent".to_owned(), String::new())
+        }
+    };
+    let message = format!("{}{note}", crate::repo_new::made_text(&made, &on));
+    s.system("info", message.clone());
+    Ok(Json(
+        json!({ "made": made, "peer": peer, "message": message }),
+    ))
 }
 
 async fn unlink_repo(

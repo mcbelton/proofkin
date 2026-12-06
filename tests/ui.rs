@@ -13106,6 +13106,10 @@ async fn the_page_follows_the_ux_guidelines() {
         "idea-stages",
         "idea-graph",
         "idea-pause",
+        "new-repo-btn",
+        "repo-new-dialog",
+        "repo-new-done",
+        "repo-new-link",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
     }
@@ -13117,6 +13121,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "docs-review-error",
         "idea-new-error",
         "idea-error",
+        "repo-new-error",
     ] {
         assert!(page.contains(&format!(r#"class="form-error" id="{id}" role="alert""#)));
     }

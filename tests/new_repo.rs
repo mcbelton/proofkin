@@ -1,0 +1,524 @@
+//! New repository (#1155) against a fake GitHub: a fake `gh` (tests/fixtures/new_repo_gh.cjs)
+//! answers GitHub's REST calls and makes each repository a bare Git repository under its
+//! folder, where this test's Git configuration sends https://github.com/. Each test runs in
+//! its own process, so the fake and its state are its own.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use proofkin::github::RepoStore;
+use proofkin::idea::{Idea, Ideas, NewFlow};
+use proofkin::profile::GithubAuth;
+use proofkin::repo_new::{self, CI_WORKFLOW, NewRepo, STARTERS, Starter};
+use proofkin::ui::{self, UiInfo};
+use proofkin::workers::{self, WorkerSpec};
+use proofkin::{Access, Agent, AgentConfig, EndpointAddr, Network, Profile, SecretKey};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn with_fake_github(test: &str, run: impl AsyncFnOnce(&Path)) {
+    const DIR: &str = "PROOFKIN_TEST_NEW_REPO_DIR";
+    if let Some(dir) = std::env::var_os(DIR) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(Path::new(&dir)));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let script = dir.join("fake-gh.cjs");
+    fs::write(&script, include_str!("fixtures/new_repo_gh.cjs")).unwrap();
+    let fake = dir.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
+    let launcher = if cfg!(windows) {
+        format!("@echo off\r\nnode \"{}\" %*\r\n", script.display())
+    } else {
+        format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display())
+    };
+    fs::write(&fake, launcher).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let git_config = dir.join("test.gitconfig");
+    let remotes = format!("{}/", dir.join("remotes").display());
+    let status = Command::new("git")
+        .args(["config", "--file"])
+        .arg(&git_config)
+        .args([&format!("url.{remotes}.insteadOf"), "https://github.com/"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(DIR, dir)
+        .env("PROOFKIN_GH", &fake)
+        .env("PROOFKIN_HOME", dir.join("home"))
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// Profile `owner`, signed in to the fake GitHub as `octo`.
+fn owner(dir: &Path) -> Profile {
+    let mut owner = Profile::open_in(&dir.join("profiles"), "owner").unwrap();
+    owner.config.github = Some(GithubAuth::Gh {
+        user: "octo".into(),
+        host: "github.com".into(),
+    });
+    owner.save().unwrap();
+    owner
+}
+
+/// `owner`'s digital worker `name`, on its allowlist.
+fn worker(owner: &Profile, name: &str) -> Profile {
+    let created = workers::create(
+        owner,
+        EndpointAddr::new(owner.identity().unwrap().public()),
+        &owner.trust().unwrap(),
+        &WorkerSpec {
+            name: name.to_owned(),
+            ..WorkerSpec::default()
+        },
+    )
+    .unwrap();
+    owner
+        .update_trust(|trust| {
+            trust.allow(created.entry);
+            Ok(())
+        })
+        .unwrap();
+    created.worker
+}
+
+fn new_repo(name: &str, starter: Starter) -> NewRepo {
+    NewRepo {
+        name: name.to_owned(),
+        private: true,
+        starter,
+        ..NewRepo::default()
+    }
+}
+
+fn calls(dir: &Path) -> String {
+    fs::read_to_string(dir.join("calls.log")).unwrap_or_default()
+}
+
+fn requests(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join("made.json")).unwrap()).unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn remote(dir: &Path, slug: &str) -> PathBuf {
+    dir.join("remotes").join(format!("{slug}.git"))
+}
+
+/// From each starter, `repo create` makes a private repository with the profile's account,
+/// pushes the starter as its first commit on main (its files, its README naming its checks
+/// and, for a stack, a CI workflow running them), and links it as a folder whose checks
+/// are the starter's.
+#[test]
+fn every_starter_makes_a_repository_seeded_and_linked_with_its_checks() {
+    with_fake_github(
+        "every_starter_makes_a_repository_seeded_and_linked_with_its_checks",
+        async |dir| {
+            let owner = owner(dir);
+            for starter in STARTERS {
+                let name = format!("app-{}", starter.id());
+                let wanted = new_repo(&name, starter);
+                let planned = repo_new::plan(&owner, &wanted).await.unwrap();
+                assert_eq!(planned.slug, format!("octo/{name}"));
+                assert!(planned.summary.contains("private"), "{}", planned.summary);
+                assert!(
+                    !remote(dir, &planned.slug).exists(),
+                    "the plan made nothing"
+                );
+                let made = repo_new::create(&owner, &wanted, Access::WorkspaceWrite, None)
+                    .await
+                    .unwrap();
+                assert_eq!(made.slug, format!("octo/{name}"));
+                assert_eq!(made.url, format!("https://github.com/octo/{name}"));
+                assert_eq!(made.folder, name);
+                assert_eq!(made.branch, "main");
+                assert_eq!(made.checks, starter.checks(), "{starter:?}");
+
+                // The first commit is on GitHub's main, by the account.
+                let bare = remote(dir, &made.slug);
+                let log = git(&bare, &["log", "--format=%an %s", "main"]);
+                assert_eq!(log.lines().count(), 1, "{log}");
+                assert!(log.starts_with("octo Start "), "{log}");
+
+                // The clone the folder shares has the starter's files.
+                for (path, text) in starter.files("github.com", "octo", &name) {
+                    let got = fs::read_to_string(made.path.join(&path)).unwrap();
+                    assert_eq!(got.replace("\r\n", "\n"), text, "{starter:?} {path}");
+                }
+                let readme = fs::read_to_string(made.path.join("README.md")).unwrap();
+                assert!(readme.starts_with(&format!("# {name}\n")), "{readme}");
+                let ci = made.path.join(CI_WORKFLOW);
+                if starter == Starter::Empty {
+                    assert!(made.checks.is_empty());
+                    assert!(!ci.exists(), "the empty starter has no CI");
+                    assert!(!made.path.join("LICENSE").exists());
+                } else {
+                    let ci = fs::read_to_string(ci).unwrap();
+                    for (check, command) in starter.checks_for(false) {
+                        assert!(
+                            ci.contains(&format!("run: {command}")),
+                            "{starter:?} {check}"
+                        );
+                        assert!(readme.contains(&format!("`{check}`")), "{readme}");
+                    }
+                }
+
+                // Linked: the folder is shared with the starter's checks, in worktrees.
+                let shares = owner.shares().unwrap();
+                let share = shares.get(&name).unwrap();
+                assert_eq!(share.checks, starter.checks(), "{starter:?}");
+                assert!(share.worktrees);
+                assert_eq!(share.max_access, Access::WorkspaceWrite);
+                let repos = RepoStore::load(&owner.repos_path()).unwrap();
+                assert!(
+                    repos
+                        .repos
+                        .iter()
+                        .any(|r| r.name == name && r.slug == made.slug)
+                );
+            }
+            let requests = requests(dir);
+            let requests = requests.as_array().unwrap();
+            assert_eq!(requests.len(), STARTERS.len());
+            for request in requests {
+                assert_eq!(request["endpoint"], "user/repos");
+                assert_eq!(request["private"], true);
+                assert_eq!(request["auto_init"], false);
+            }
+        },
+    );
+}
+
+/// A public repository owned by an organization is made there, with the license the
+/// owner picked (its year and holder filled in) and the spec and design starters.
+#[test]
+fn an_organization_public_repository_gets_the_license_and_the_spec_starter() {
+    with_fake_github(
+        "an_organization_public_repository_gets_the_license_and_the_spec_starter",
+        async |dir| {
+            let owner = owner(dir);
+            let wanted = NewRepo {
+                name: "shop".into(),
+                owner: Some("acme".into()),
+                private: false,
+                starter: Starter::Static,
+                license: Some("MIT".into()),
+                spec: true,
+                folder: Some("acme-shop".into()),
+            };
+            let planned = repo_new::plan(&owner, &wanted).await.unwrap();
+            assert!(
+                planned.summary.starts_with(
+                    "Create the public repository acme/shop on github.com, owned by acme"
+                ),
+                "{}",
+                planned.summary
+            );
+            assert!(planned.files.iter().any(|f| f == "LICENSE"));
+            assert!(planned.files.iter().any(|f| f == "spec/SPEC.md"));
+            let made = repo_new::create(&owner, &wanted, Access::WorkspaceWrite, None)
+                .await
+                .unwrap();
+            assert_eq!(made.slug, "acme/shop");
+            assert_eq!(made.folder, "acme-shop");
+            assert!(!made.private);
+            let request = &requests(dir)[0];
+            assert_eq!(request["endpoint"], "orgs/acme/repos");
+            assert_eq!(request["private"], false);
+            let license = fs::read_to_string(made.path.join("LICENSE")).unwrap();
+            assert!(license.starts_with("MIT License"), "{license}");
+            assert!(
+                license.contains("acme") && !license.contains("[year]"),
+                "{license}"
+            );
+            for path in [
+                "spec/SPEC.md",
+                "spec/openapi.json",
+                "prototype/index.html",
+                "evidence/claims.json",
+                "ready/requirements.md",
+                "index.html",
+                CI_WORKFLOW,
+            ] {
+                assert!(made.path.join(path).is_file(), "{path}");
+            }
+            let readme = fs::read_to_string(made.path.join("README.md")).unwrap();
+            assert!(readme.contains("## Spec and design"), "{readme}");
+
+            // A license GitHub doesn't have is refused before anything is made.
+            let unknown = NewRepo {
+                name: "other".into(),
+                license: Some("wtfpl".into()),
+                ..NewRepo::default()
+            };
+            let error = repo_new::plan(&owner, &unknown).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("no license 'wtfpl'"),
+                "{error:#}"
+            );
+            assert!(!remote(dir, "octo/other").exists());
+        },
+    );
+}
+
+/// A name already taken on GitHub is refused when the owner asks, before anything is
+/// made or linked: GitHub isn't asked to create it, and no folder appears.
+#[test]
+fn an_existing_name_is_refused_before_anything_is_made() {
+    with_fake_github(
+        "an_existing_name_is_refused_before_anything_is_made",
+        async |dir| {
+            let owner = owner(dir);
+            fs::create_dir_all(remote(dir, "octo/taken")).unwrap();
+            let wanted = new_repo("taken", Starter::Node);
+            let error = repo_new::plan(&owner, &wanted).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "octo/taken already exists on github.com: pick another name"
+            );
+            let error = repo_new::create(&owner, &wanted, Access::WorkspaceWrite, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("already exists"), "{error:#}");
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+            assert!(owner.shares().unwrap().get("taken").is_none());
+            assert!(
+                RepoStore::load(&owner.repos_path())
+                    .unwrap()
+                    .repos
+                    .is_empty()
+            );
+
+            // And so is a name GitHub wouldn't take, without asking GitHub.
+            let before = calls(dir);
+            let error = repo_new::plan(&owner, &new_repo("my app", Starter::Empty))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("isn't a repository name"),
+                "{error}"
+            );
+            assert_eq!(calls(dir), before);
+        },
+    );
+}
+
+/// #1047's New from an idea can choose a repository made this way: made for the owner's
+/// digital worker, its folder takes the flow's pull request steps, runs the flow's test
+/// and lint checks, and lets the owner do everything there, so the flow's first plan names
+/// it. A second one by the same folder name is refused.
+#[test]
+fn the_idea_flow_can_choose_a_repository_made_for_a_digital_worker() {
+    with_fake_github(
+        "the_idea_flow_can_choose_a_repository_made_for_a_digital_worker",
+        async |dir| {
+            let owner = owner(dir);
+            let owner_id = owner.identity().unwrap().public();
+            worker(&owner, "builder");
+            let wanted = NewRepo {
+                folder: Some("wishlist".into()),
+                ..new_repo("wishlist", Starter::Python)
+            };
+            let (worker, made) = repo_new::create_for_worker(&owner, owner_id, "builder", &wanted)
+                .await
+                .unwrap();
+            assert_eq!(worker.name, "builder");
+            assert_eq!(made.slug, "octo/wishlist");
+            assert!(workers::folders(&worker).contains(&"wishlist".to_owned()));
+
+            let ideas = Ideas::new(owner.dir.join("ideas"));
+            let flow = ideas
+                .create(NewFlow {
+                    idea: Idea {
+                        problem: "People forget what they want to buy".into(),
+                        ..Idea::default()
+                    },
+                    peer: "builder".into(),
+                    folder: made.folder.clone(),
+                    ..NewFlow::default()
+                })
+                .unwrap();
+            let shares = worker.shares().unwrap();
+            let share = shares.get(&flow.folder).unwrap();
+            assert!(share.checks.contains_key(&flow.test), "{:?}", share.checks);
+            assert!(share.checks.contains_key(&flow.lint), "{:?}", share.checks);
+            assert!(share.pull_requests && share.worktrees);
+            let trust = worker.trust().unwrap();
+            let me = trust.peers.iter().find(|p| p.id == owner_id).unwrap();
+            assert!(me.shares.contains(&flow.folder), "{:?}", me.shares);
+            assert_eq!(me.access, Access::Full);
+            let plan = flow.plan_text(0, true).unwrap();
+            assert!(plan.contains("@builder:wishlist"), "{plan}");
+
+            let error = repo_new::create_for_worker(&owner, owner_id, "builder", &wanted)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("already shares a folder 'wishlist'"),
+                "{error}"
+            );
+            let error = repo_new::create_for_worker(&owner, owner_id, "owner", &wanted)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("isn't one"), "{error}");
+            assert_eq!(requests(dir).as_array().unwrap().len(), 1);
+        },
+    );
+}
+
+/// The owner's web UI page, on an agent of profile `owner`: its port and session token.
+async fn page(owner: Profile) -> (Agent, u16, String, ui::UiServer) {
+    let mut config = AgentConfig::new("owner", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let workspace = owner.dir.clone();
+    let info = UiInfo {
+        profile: owner,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace,
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let (port, token) = (port.parse().unwrap(), token.to_owned());
+    (agent, port, token, server)
+}
+
+/// `POST path` with `body` on the page: its status and answer.
+async fn post(port: u16, token: &str, path: &str, body: Value) -> (u16, Value) {
+    let body = body.to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: \
+         Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("HTTP response");
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// In the web UI, New repository first says what it would make (name, visibility, owner,
+/// starter, checks and files) and makes nothing; only the owner's confirmation makes and
+/// links it, as a folder this agent shares. New from an idea refuses a new repository the
+/// owner didn't confirm, before asking GitHub to make anything.
+#[test]
+fn nothing_is_made_through_the_web_ui_before_the_owner_confirms() {
+    with_fake_github(
+        "nothing_is_made_through_the_web_ui_before_the_owner_confirms",
+        async |dir| {
+            let owner = owner(dir);
+            worker(&owner, "builder");
+            let (agent, port, token, _server) = page(owner.clone()).await;
+            let wanted = json!({
+                "name": "notes",
+                "private": false,
+                "starter": "go",
+                "access": "workspace-write",
+            });
+            let (status, answer) = post(port, &token, "/api/new-repo", wanted.clone()).await;
+            assert_eq!(status, 200, "{answer}");
+            let plan = &answer["plan"];
+            assert_eq!(plan["slug"], "octo/notes");
+            assert_eq!(plan["visibility"], "public");
+            assert_eq!(plan["owner"], "octo");
+            assert_eq!(plan["starter"], "go");
+            assert_eq!(plan["checks"]["test"], "go test ./...");
+            assert!(
+                plan["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f == CI_WORKFLOW)
+            );
+            let message = answer["message"].as_str().unwrap();
+            assert!(
+                message.ends_with("Nothing is created until you confirm."),
+                "{message}"
+            );
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+            assert!(!remote(dir, "octo/notes").exists());
+            assert!(agent.shares().get("notes").is_none());
+
+            // New from an idea: an unconfirmed new repository is refused, nothing made.
+            let idea = json!({
+                "problem": "Notes get lost",
+                "peer": "builder",
+                "new_repo": "notes",
+                "starter": "go",
+            });
+            let (status, answer) = post(port, &token, "/api/ideas", idea).await;
+            assert_eq!(status, 400, "{answer}");
+            let error = answer["error"].as_str().unwrap();
+            assert!(
+                error.starts_with("confirm the new repository's name, visibility and owner"),
+                "{error}"
+            );
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+
+            let mut confirmed = wanted;
+            confirmed["confirm"] = json!(true);
+            let (status, answer) = post(port, &token, "/api/new-repo", confirmed).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer["made"]["slug"], "octo/notes");
+            assert!(remote(dir, "octo/notes").exists());
+            let checks = agent.shares().get("notes").map(|s| s.checks.clone());
+            assert_eq!(checks, Some(Starter::Go.checks()));
+            assert_eq!(requests(dir)[0]["private"], false);
+            agent.shutdown().await;
+        },
+    );
+}

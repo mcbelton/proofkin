@@ -2461,7 +2461,9 @@ function getStartedNode() {
           grantOpener = e.currentTarget;
         } }, "Add peer")),
       canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
-        el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null),
+        el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null,
+      step(canOwn ? 4 : 3, false, "Starting an app? Make its repository", "A new GitHub repository from a starter, with its checks and CI, linked here or on your worker.",
+        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository"))),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
       " and pick the checks its runtime runs: the work is proven only if they pass, with a signed record."),
     el("button", {
@@ -7760,6 +7762,7 @@ async function loadGithub() {
   box.replaceChildren();
   const signedIn = github.account && (github.account.user || github.account.owner);
   $("#link-repo-btn").hidden = !signedIn;
+  $("#new-repo-btn").hidden = !signedIn;
   if (!signedIn) {
     box.append(el("p", { class: "muted small", text: "Sign in to clone your repositories, let agents work on them on their own branches, and open pull requests." }),
       el("button", { type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
@@ -8151,6 +8154,148 @@ async function unlinkRepo(r) {
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+// ---------- New repository (#1155) ----------
+const REPO_NEW_STARTERS = {
+  empty: "No checks and no CI yet: add them once you pick a stack.",
+  node: "Checks test (npm test) and lint (tsc), which its CI workflow runs on every push to main and every pull request.",
+  python: "Checks test (unittest) and lint (compileall), with nothing to install, run by its CI workflow on every push and pull request.",
+  go: "Checks test (go test) and lint (go vet), which its CI workflow runs on every push to main and every pull request.",
+  dotnet: "Checks test (dotnet test) and lint (a build with warnings as errors), run by its CI workflow on every push and pull request.",
+  static: "Checks test (node --test) and lint (node --check), which its CI workflow runs on every push to main and every pull request.",
+};
+const repoNew = { opener: null, busy: false, made: null };
+
+function repoNewStarterHint() {
+  $("#repo-new-starter-hint").textContent = REPO_NEW_STARTERS[$("#repo-new-starter").value] ?? "";
+}
+
+function repoNewPeerChanged() {
+  $("#repo-new-access-field").hidden = Boolean($("#repo-new-peer").value);
+}
+
+/** Opens New repository, the form first. `opener` gets focus back once it closes. */
+function openRepoNewDialog(e) {
+  repoNew.opener = e?.currentTarget ?? null;
+  repoNew.made = null;
+  $("#repo-new-form").reset();
+  $("#repo-new-form").hidden = false;
+  $("#repo-new-done").hidden = true;
+  $("#repo-new-error").textContent = github && !(github.account?.user || github.account?.owner)
+    ? "Sign in to GitHub first (Settings › GitHub): the repository is made with your account."
+    : "";
+  const workers = typeof workerState === "undefined" ? [] : workerState.list ?? [];
+  $("#repo-new-peer").replaceChildren(el("option", { value: "" }, "This agent"),
+    ...workers.map((w) => el("option", { value: w.name }, `${w.name} (your digital worker)`)));
+  repoNewStarterHint();
+  repoNewPeerChanged();
+  $("#repo-new-dialog").showModal();
+  $("#repo-new-name").focus();
+}
+
+function repoNewBody() {
+  const visibility = document.querySelector('input[name="repo-new-visibility"]:checked')?.value ?? "private";
+  return {
+    name: $("#repo-new-name").value.trim(),
+    owner: $("#repo-new-owner").value.trim() || null,
+    private: visibility !== "public",
+    starter: $("#repo-new-starter").value,
+    license: $("#repo-new-license").value || null,
+    spec: $("#repo-new-spec").checked,
+    folder: $("#repo-new-folder").value.trim() || null,
+    peer: $("#repo-new-peer").value || null,
+    access: $("#repo-new-access").value,
+  };
+}
+
+/** Says what would be made and asks; only then makes it. Nothing is made before. */
+async function submitRepoNew(e) {
+  e.preventDefault();
+  if (repoNew.busy) return;
+  const error = $("#repo-new-error");
+  error.textContent = "";
+  const body = repoNewBody();
+  if (!body.name) {
+    error.textContent = "Name the repository.";
+    $("#repo-new-name").focus();
+    return;
+  }
+  const button = $("#repo-new-submit");
+  repoNew.busy = true;
+  button.disabled = true;
+  button.textContent = "Checking…";
+  try {
+    const { plan } = await api("/api/new-repo", { method: "POST", body: JSON.stringify({ ...body, confirm: false }) });
+    const ok = await confirmDialog({
+      title: `Create ${plan.visibility} ${plan.slug}?`,
+      body: `${plan.summary} Its first commit: ${plan.files.join(", ")}.`,
+      confirm: "Create repository",
+      focusFallback: () => $("#repo-new-submit"),
+    });
+    if (!ok) {
+      error.textContent = "Nothing was created.";
+      return;
+    }
+    button.textContent = "Creating…";
+    const answer = await api("/api/new-repo", { method: "POST", body: JSON.stringify({ ...body, confirm: true }) });
+    repoNewDone(answer);
+    loadGithub().catch(() => {});
+  } catch (err) {
+    // What was typed stays; the server says what is wrong.
+    error.textContent = err.message;
+  } finally {
+    repoNew.busy = false;
+    button.disabled = false;
+    button.textContent = "Review and create…";
+  }
+}
+
+/** The dialog's second view: what was made, a link to it, and what to do next. */
+function repoNewDone(answer) {
+  repoNew.made = { ...answer.made, peer: answer.peer ?? null };
+  $("#repo-new-form").hidden = true;
+  $("#repo-new-done").hidden = false;
+  $("#repo-new-made").textContent = answer.message;
+  const link = $("#repo-new-link");
+  link.href = answer.made.url;
+  link.textContent = `${answer.made.slug} on GitHub`;
+  link.setAttribute("aria-label", `${answer.made.slug} (opens GitHub in a new tab)`);
+  $("#repo-new-develop").hidden = Boolean(answer.peer);
+  $("#repo-new-done-h").focus();
+}
+
+/** Develop, with the new folder chosen as the lead's. */
+function repoNewDevelop() {
+  const made = repoNew.made;
+  repoNew.opener = null;
+  $("#repo-new-dialog").close();
+  if (location.hash.startsWith("#settings")) location.hash = "";
+  document.querySelector('[data-mode="develop"]')?.click();
+  const folder = $("#develop-folder");
+  if (made && [...folder.options].some((o) => o.value === made.folder)) folder.value = made.folder;
+  $("#develop-input").focus();
+}
+
+/** New from an idea, in the new repository's folder when its peer is connected. */
+function repoNewIdea() {
+  const made = repoNew.made;
+  repoNew.opener = null;
+  $("#repo-new-dialog").close();
+  if (location.hash.startsWith("#settings")) location.hash = "";
+  if (typeof openIdeaNew !== "function") return;
+  openIdeaNew();
+  if (!made?.peer) return;
+  const peer = $("#idea-peer");
+  if (![...peer.options].some((o) => o.value === made.peer)) {
+    $("#idea-new-error").textContent = `${made.peer} isn't connected yet: start or restart it, then pick it and its folder ${made.folder}.`;
+    return;
+  }
+  peer.value = made.peer;
+  ideaFillFolders();
+  const folder = $("#idea-folder");
+  if ([...folder.options].some((o) => o.value === made.folder)) folder.value = made.folder;
+  ideaFillFolders();
 }
 
 let prTarget = null;
@@ -10169,6 +10314,19 @@ function init() {
   $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
   $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
   $("#link-repo-btn").addEventListener("click", openRepoDialog);
+  $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
+  $("#repo-new-form").addEventListener("submit", submitRepoNew);
+  $("#repo-new-cancel").addEventListener("click", () => $("#repo-new-dialog").close());
+  $("#repo-new-close").addEventListener("click", () => $("#repo-new-dialog").close());
+  $("#repo-new-develop").addEventListener("click", repoNewDevelop);
+  $("#repo-new-idea").addEventListener("click", repoNewIdea);
+  $("#repo-new-starter").addEventListener("change", repoNewStarterHint);
+  $("#repo-new-peer").addEventListener("change", repoNewPeerChanged);
+  $("#repo-new-dialog").addEventListener("close", () => {
+    const back = repoNew.opener;
+    repoNew.opener = null;
+    if (back?.isConnected && !back.hidden) back.focus();
+  });
   $("#repo-form").addEventListener("submit", submitRepo);
   $("#repo-cancel").addEventListener("click", () => $("#repo-dialog").close());
   $("#github-form").addEventListener("submit", submitGithubLogin);
@@ -10326,7 +10484,7 @@ function init() {
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",

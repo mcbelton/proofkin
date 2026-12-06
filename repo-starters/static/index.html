@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{name}}</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>{{name}}</h1>
+    <form id="greet">
+      <label for="who">Your name</label>
+      <input id="who" name="who" autocomplete="name">
+      <button type="submit">Say hello</button>
+    </form>
+    <p id="greeting" role="status"></p>
+  </main>
+</body>
+</html>

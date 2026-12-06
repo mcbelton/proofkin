@@ -1008,7 +1008,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .ideas-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
 .ideas-panel > p { margin: 0 0 8px; }
 .ideas-panel .task-list:empty { display: none; }
-.idea-where { display: flex; flex-direction: column; gap: 4px; }
+.idea-where, .repo-new-choices { display: flex; flex-direction: column; gap: 4px; }
 .idea-more summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .idea-more[open] { display: flex; flex-direction: column; gap: 10px; }
 .idea-fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0 0; font-size: 13px; }
