@@ -1265,7 +1265,7 @@ with `/ticket`.
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
-| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
+| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share checks <name> --detect [--try] [--yes]`, `share checks <name> --try`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), the checks their pull requests' CI also runs, the checks their files propose, and trying checks once on the default branch ([Proposed checks](#proposed-checks-and-try-checks)) |
 | `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
 | `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
@@ -3855,6 +3855,12 @@ proofkin share add app D:\src\app --access full --worktrees `
 proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,app
 ```
 
+Not sure which commands build and test the folder? Proofkin proposes checks from its files
+(package.json, pyproject.toml, go.mod, a .NET solution, Maven or Gradle, Cargo.toml, a
+Makefile, and the steps of its CI workflows), and you pick which to keep, after trying them
+once on the default branch: `proofkin share checks app --detect --try --profile alice`, or
+**Checks…** in the web UI. See [Proposed checks and Try checks](#proposed-checks-and-try-checks).
+
 Checks in worktrees can reuse their build caches. See **Worktrees** below for where the
 caches live and which settings to use.
 
@@ -4188,6 +4194,74 @@ request them. Their environment has no inherited credential variables (`GH_TOKEN
 priority (Below Normal on Windows, niceness 10 or lower priority on Unix), so builds and
 tests leave CPU time for the agent's connections. Each check may run for up to 30 minutes,
 and on a timeout or cancellation everything it started is killed.
+
+#### Proposed checks and Try checks
+
+When you share a folder or link a repository, Proofkin reads its files and proposes checks,
+each saying where it came from:
+
+| Files | Proposed checks |
+| --- | --- |
+| package.json | Its `test`, `lint`, `build` and `typecheck` scripts, run with the package manager its lockfile names (pnpm-lock.yaml, yarn.lock, bun.lock or package-lock.json; else its `packageManager`; else npm), after installing what the lockfile pins: `pnpm install --frozen-lockfile && pnpm test`. npm's placeholder test (*no test specified*) is left out. |
+| pyproject.toml, pytest.ini, tox.ini, requirements*.txt | pytest, ruff and mypy as pyproject.toml names them (`python3 -m pytest`, `python3 -m ruff check .`, `python3 -m mypy .`, with `python` on Windows; `uv run pytest` or `poetry run pytest` and so on when uv.lock or poetry.lock locks the project); else pytest for a pytest.ini, else `tox` for a tox.ini, else pytest when a requirements file lists it. |
+| go.mod | `go vet ./...` (`lint`) and `go test ./...` (`test`). |
+| .sln, .slnx, .csproj, .fsproj, .vbproj | `dotnet build` and `dotnet test` of the only solution or project at the top; else of the only solution within three levels; else of the only app project, and of each test project. |
+| pom.xml, build.gradle(.kts) | `mvn -B test` or `gradle test`, with the project's wrapper (mvnw, gradlew) when it has one. |
+| Cargo.toml | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` (`--locked` when it has a Cargo.lock). |
+| Makefile | Its `test` and `lint` targets: `make test`. |
+| .github/workflows/*.yml | Each step's `run:` commands, as the closest match to what CI runs, named `ci-<step name>` (`ci-unit-tests`), after the job's earlier steps that install its dependencies. Not a step in another shell than bash or sh, one that uses the workflow's `${{ }}` expressions or GitHub's variables, or one that publishes, deploys or pushes; lines that set up the machine (`sudo`, `apt-get`, `rustup`, `curl`, …) are left out. |
+
+A proposal that runs a command the folder's checks already run isn't shown, and a name the
+folder already uses gets a prefix or a number (`node-test`, `test-2`). **You decide:**
+nothing runs and nothing is added before you keep it.
+
+```powershell
+proofkin share checks app --detect --profile alice        # list them and ask about each one
+proofkin share checks app --detect --try --profile alice  # ... and try the kept ones first
+proofkin repo link acme/shop --access full --detect-checks --try --profile alice
+proofkin share checks app --try --profile alice           # try the folder's own checks
+```
+
+- `share add` and `repo link` say when the folder's files propose checks
+  (*its files propose the checks lint, test: see them and pick which to keep with proofkin
+  share checks app --detect --try --profile alice*).
+- `--detect` (`--detect-checks` for `repo link`) prints each proposed check with its
+  command and where it came from (*from .github/workflows/ci.yml, job "test", step "Unit
+  tests"*), then asks about each one: `y` keeps it, `e` keeps it with a command you type,
+  anything else drops it. Without a terminal to ask on, it only prints them; `--yes` keeps
+  them all.
+- `--try` then runs the kept checks once on the default branch, in a clean checkout of the
+  folder's commit (without its uncommitted changes), and prints each one's result and how
+  long it took (*passed ci-version: exit 0 in 0.1s*, or *FAILED* with the end of its
+  output). A check that fails there would fail every plan step that runs it, so it isn't
+  added unless you answer that you keep it anyway (never with `--yes`). The command says
+  which it left out.
+- `share checks <name> --try` without `--detect` tries the folder's own checks that way and
+  changes nothing; it exits 1 if one fails.
+
+In the web UI, each shared folder under **Settings › Shared folders and checks** has
+**Checks…**, and after **Link repo** the dialog opens by itself when the repository's files
+propose checks (the offer to [learn the repository](#learn-this-repository) follows once it
+closes). It lists the folder's checks and the proposed ones, each with where it came
+from: untick a check to drop it, or edit its name or command.
+
+- **Try checks** runs the ticked checks once on the default branch, on the agent chosen
+  in **Try on**: this agent, in a clean checkout of the folder's commit, or a connected
+  peer that runs checks on demand (see [Running checks on demand](#running-checks-on-demand))
+  and shares a folder of that name with you with full access. A peer runs its own commands
+  for the checks it has there under those names; the others show *Not tried*. Each row
+  shows **Passed** or **Failed** with its exit code and how long it took, and a failure's
+  output. A failed check is unticked: it is left out unless you tick it again.
+- A peer's try is kept as a signed evidence run, as on-demand runs are, so its times seed
+  the check history squads use to pick who finishes soonest (see
+  [Squads and plans](#squads-and-plans)). A try on this agent keeps no run.
+- **Save checks** makes the ticked checks the folder's checks: one of its own you unticked
+  is removed (and from its pull request checks). Nothing is saved before.
+
+The API: `GET /api/shares/{name}/checks/proposed` (the folder's checks, the proposals
+and where they can be tried), `POST /api/shares/{name}/checks/try` with `{"checks":
+{"test": "go test ./..."}, "worker": null}` (`null` or `"here"`: this agent; else a peer's
+name or id), and `PUT /api/shares/{name}/checks` with `{"checks": {...}}`.
 
 ### The lifecycle: from a fresh project to operations
 
@@ -4672,6 +4746,7 @@ older boss ignores it. The boss uses it three ways:
 gh auth login                                           # once, if you haven't (or github login --new, below)
 proofkin github login --gh-user alice --profile alice  # github status / logout
 proofkin repo link acme/shop --access full --check test="npm test" --check lint="npm run lint" --profile alice
+proofkin repo link acme/shop --access full --detect-checks --try --profile alice  # or: checks from its files
 proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,shop
 proofkin repo sync shop --profile alice                # fetch + fast-forward
 proofkin repo branches shop --profile alice            # p2p/... branches agents' tasks committed
@@ -4700,8 +4775,10 @@ is checked and committed on its current base. Progress and the result say why.
 `repo pr` pushes the task branch (only `p2p/...` branches) and opens a pull request into
 the repository's default branch with the profile's account. In the web UI the **GitHub**
 card does the same: **Sign in to GitHub** (pick a GitHub CLI account), **Link repo**
-(with checks, and which peers to share it with), **Sync**, and **Open PR** on each task
-branch. Digital workers use their owner's GitHub account. A plan can also open pull
+(with checks, and which peers to share it with; then the **Checks** dialog opens with the
+checks the repository's files propose, to keep and try:
+[Proposed checks and Try checks](#proposed-checks-and-try-checks)), **Sync**, and
+**Open PR** on each task branch. Digital workers use their owner's GitHub account. A plan can also open pull
 requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
@@ -8985,6 +9062,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
+- [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files

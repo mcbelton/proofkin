@@ -1,7 +1,9 @@
 //! Running a peer folder's checks on demand from the page (#1038), the end-to-end test
 //! results an `e2e` check kept with a run, and the performance a `perf` check measured, with
-//! its analysis's fixes filed as issues on request (#1039).
+//! its analysis's fixes filed as issues on request (#1039). And a shared folder's checks as
+//! its files propose them, tried once before they are saved (#1152).
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 
@@ -16,13 +18,18 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use super::tools::{err400, no_share};
 use super::{
-    ApiError, AppState, Settled, TaskControl, bad_request, finish_task, settle, standalone_task,
+    ApiError, AppState, Settled, TaskControl, bad_request, finish_task, internal, settle,
+    standalone_task,
 };
 use crate::check_run::{append_output, clean_checks, task_for};
 use crate::e2e::{E2eFile, E2eReport};
+use crate::evidence::{CHECK_TIMEOUT, CheckResult};
+use crate::llm::Access;
 use crate::protocol::Progress;
 use crate::runs::RunRecord;
+use crate::shares::valid_checks;
 
 #[derive(Deserialize)]
 pub(super) struct RunChecks {
@@ -147,6 +154,202 @@ pub(super) async fn run_checks(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+/// What Try checks calls this agent: the checks run here, on this machine.
+const HERE: &str = "here";
+
+/// A shared folder's checks, the checks its files propose that none of them runs yet (see
+/// [`crate::check_detect`]), each saying where it came from, and where Try checks can run
+/// them (#1152). Nothing runs and nothing is saved.
+pub(super) async fn proposed_checks(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let share = s
+        .agent
+        .shares()
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| no_share(&name))?;
+    let path = share.path.clone();
+    let proposals = tokio::task::spawn_blocking(move || crate::check_detect::detect(&path))
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "name": name,
+        "checks": share.checks,
+        "proposals": crate::check_detect::new_to(&share.checks, proposals),
+        "workers": try_workers(&s, &name),
+    })))
+}
+
+/// Where Try checks can run folder `share`'s checks: here, and each connected peer that
+/// runs checks on demand in a folder of that name it shares with full access, with the
+/// checks it has there (it runs its own commands for them).
+fn try_workers(s: &AppState, share: &str) -> Vec<Value> {
+    let check_runs = s.agent.check_run_peers();
+    let mut workers = vec![json!({ "id": HERE, "name": s.agent.name(), "here": true })];
+    for peer in s.agent.peers() {
+        let Some(folder) = peer.shares.iter().find(|f| f.name == share) else {
+            continue;
+        };
+        if check_runs.contains(&peer.id) && folder.access >= Access::Full {
+            workers.push(json!({
+                "id": peer.id.to_string(),
+                "name": peer.name,
+                "here": false,
+                "checks": folder.checks,
+            }));
+        }
+    }
+    workers
+}
+
+#[derive(Deserialize)]
+pub(super) struct TryChecks {
+    /// The checks to try, by name, with their commands as the owner kept or edited them.
+    checks: BTreeMap<String, String>,
+    /// Where: a connected peer, by id or name; left out or `here`, this agent.
+    #[serde(default)]
+    worker: Option<String>,
+}
+
+/// Each check's result for Try checks, with what it came to (`exit 1 in 2.1s`).
+fn tried_json(results: &[CheckResult]) -> Vec<Value> {
+    results
+        .iter()
+        .map(|r| {
+            let mut result = json!(r);
+            result["outcome"] = json!(r.outcome());
+            result
+        })
+        .collect()
+}
+
+/// Try checks (#1152): runs checks once each on the folder's default branch, and answers
+/// with each one's result and how long it took; it saves no checks. Here, it runs the
+/// commands as sent, in a clean checkout of the commit the folder is on. On a connected
+/// peer, the peer runs its own commands for the checks of those names it has in its folder
+/// of this name (the others are `skipped`), and its signed run is kept, as on-demand runs
+/// are, so its times seed the check history.
+pub(super) async fn try_checks(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<TryChecks>,
+) -> Result<Json<Value>, ApiError> {
+    let share = s
+        .agent
+        .shares()
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| no_share(&name))?;
+    let checks = valid_checks(body.checks).map_err(err400)?;
+    let worker = body
+        .worker
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty() && *w != HERE);
+    let Some(worker) = worker else {
+        let root = s.info.profile.worktrees_dir().join(&name);
+        let tried = crate::check_detect::try_checks(&share.path, &root, &checks, CHECK_TIMEOUT)
+            .await
+            .map_err(err400)?;
+        return Ok(Json(json!({
+            "worker": s.agent.name(),
+            "here": true,
+            "on": tried.on,
+            "results": tried_json(&tried.results),
+            "skipped": [],
+        })));
+    };
+    let peer = s
+        .agent
+        .peers()
+        .into_iter()
+        .find(|p| p.id.to_string() == worker || p.name == worker)
+        .ok_or_else(|| bad_request(format!("{worker} is not connected")))?;
+    let has: Vec<String> = peer
+        .shares
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.checks.clone())
+        .unwrap_or_default();
+    let (names, skipped): (Vec<String>, Vec<String>) =
+        checks.into_keys().partition(|c| has.contains(c));
+    if names.is_empty() {
+        return Err(bad_request(format!(
+            "{} has none of these checks in its folder '{name}': it runs only the checks its \
+             owner set there (it has: {}); try them here",
+            peer.name,
+            if has.is_empty() {
+                "none".to_owned()
+            } else {
+                has.join(", ")
+            }
+        )));
+    }
+    let check_runs = s.agent.check_run_peers().contains(&peer.id);
+    let task = task_for(&peer, check_runs, &name, &names, None).map_err(err400)?;
+    let _work = s.agent.try_work_in_progress().map_err(bad_request)?;
+    let delegation = s
+        .agent
+        .send_task(peer.id, task.clone(), None)
+        .map_err(err400)?;
+    let started = crate::runs::unix_now();
+    let delivered = delegation.finish(|_| {}).await;
+    let results = delivered
+        .as_ref()
+        .ok()
+        .and_then(|d| d.evidence.as_ref())
+        .map(|e| e.checks.clone())
+        .unwrap_or_default();
+    let settled = settle(&s, &peer.name, &task, delivered, started);
+    if results.is_empty() {
+        let why = match settled.result {
+            Ok(output) => output,
+            Err(e) => format!("{e:#}"),
+        };
+        return Err(bad_request(format!("{} ran no checks: {why}", peer.name)));
+    }
+    Ok(Json(json!({
+        "worker": peer.name,
+        "here": false,
+        "on": format!("its folder '{name}', on its default branch"),
+        "results": tried_json(&results),
+        "skipped": skipped,
+        "run": settled.run,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SaveChecks {
+    checks: BTreeMap<String, String>,
+}
+
+/// Saves a shared folder's checks as its owner kept, edited or dropped them (#1152).
+pub(super) async fn save_checks(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<SaveChecks>,
+) -> Result<Json<Value>, ApiError> {
+    if s.agent.shares().get(&name).is_none() {
+        return Err(no_share(&name));
+    }
+    let (checks, shares) = s
+        .info
+        .profile
+        .update_shares(|shares| {
+            shares.set_checks(&name, body.checks)?;
+            Ok(shares
+                .get(&name)
+                .map(|f| f.checks.clone())
+                .unwrap_or_default())
+        })
+        .map_err(err400)?;
+    s.agent.set_shares(shares);
+    s.broadcast_me();
+    Ok(Json(json!({ "name": name, "checks": checks })))
 }
 
 fn no_run(id: &str) -> ApiError {

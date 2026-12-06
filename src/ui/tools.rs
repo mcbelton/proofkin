@@ -78,7 +78,7 @@ impl Staging {
     }
 }
 
-fn err400(e: anyhow::Error) -> ApiError {
+pub(super) fn err400(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
 }
 
@@ -685,7 +685,7 @@ pub(super) struct TeamBody {
     approve: bool,
 }
 
-fn no_share(name: &str) -> ApiError {
+pub(super) fn no_share(name: &str) -> ApiError {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": format!("this agent shares no folder named '{name}'") })),

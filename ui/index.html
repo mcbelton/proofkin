@@ -1810,6 +1810,28 @@
     </form>
   </dialog>
 
+  <dialog id="checks-detect-dialog" aria-labelledby="checks-detect-h">
+    <form method="dialog" id="checks-detect-form" novalidate>
+      <h2 id="checks-detect-h">Checks</h2>
+      <p class="muted small">Proofkin proposes checks from this folder's files (its build files and the <span class="mono">run:</span> steps of its CI workflows), each with where it came from. Keep, edit or drop each one: nothing runs until you try or save them.</p>
+      <p class="muted small" id="checks-detect-status" role="status"></p>
+      <ul class="checks-detect-rows" id="checks-detect-rows"></ul>
+      <label class="field">
+        <span>Try on</span>
+        <select id="checks-detect-worker" aria-describedby="checks-detect-worker-hint"></select>
+        <span class="muted small" id="checks-detect-worker-hint">Try checks runs each kept check once on the default branch and shows how it did and how long it took. Here, it runs the commands above in a clean checkout of the folder. A worker runs its own checks of those names, and its times count in its check history.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="checks-detect-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="checks-detect-try">Try checks</button>
+          <button type="button" class="btn" id="checks-detect-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="checks-detect-save">Save checks</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="models-dialog" aria-labelledby="models-h">
     <form method="dialog" id="models-form" novalidate>
       <h2 id="models-h">Models</h2>
@@ -2353,7 +2375,7 @@
           <option value="full">Full: also run commands and checks (trusted peers)</option>
         </select>
       </label>
-      <label class="field"><span>Checks <span class="muted">(one per line: name=command)</span></span><textarea id="repo-checks" rows="3" class="mono" spellcheck="false" placeholder="test=npm test&#10;lint=npm run lint"></textarea></label>
+      <label class="field"><span>Checks <span class="muted">(one per line: name=command)</span></span><textarea id="repo-checks" rows="3" class="mono" spellcheck="false" placeholder="test=npm test&#10;lint=npm run lint" aria-describedby="repo-checks-hint"></textarea><span class="muted small" id="repo-checks-hint">Optional: once it is cloned, Proofkin proposes checks from its files for you to keep, edit or drop.</span></label>
       <fieldset class="field"><legend>Share with</legend><div id="repo-grant" class="share-checks"></div></fieldset>
       <p class="form-error" id="repo-error" role="alert"></p>
       <div class="dialog-actions">

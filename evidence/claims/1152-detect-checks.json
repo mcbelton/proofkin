@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "DETECT-CHECKS-1152",
+      "area": "checks",
+      "claim": "When a repository is linked or a folder shared, Proofkin proposes checks from the files it finds, each saying where it came from: a Node package.json's test, lint, build and typecheck scripts, run with the package manager its lockfile names (npm, pnpm, yarn or bun) after installing with it, without npm's placeholder test; Python's pytest, ruff and mypy from pyproject.toml (through uv or poetry when locked), else tox.ini or a requirements file with pytest; go vet and go test for a Go module; dotnet build and dotnet test for a .NET solution or project; Maven or Gradle tests (through their wrappers when there); cargo fmt, clippy and test for Rust; a Makefile's test and lint targets; and the run: steps of its CI workflows (.github/workflows/*.yml), as CI runs them: in their working directory, after the dependency installs before them, without machine setup, steps that ship something, other shells or the workflow's expressions. A proposal that runs what one of the folder's checks already runs is left out, and one whose name is taken is renamed (issue #1152).",
+      "tests": [
+        "lib::check_detect::a_node_repository_with_pnpm_gets_its_scripts_run_with_pnpm",
+        "lib::check_detect::each_lockfile_names_its_package_manager_and_npms_placeholder_test_is_left_out",
+        "lib::check_detect::a_python_repository_with_pyproject_gets_pytest_ruff_and_mypy",
+        "lib::check_detect::tox_or_a_requirements_file_with_pytest_proposes_the_tests",
+        "lib::check_detect::a_go_module_gets_go_vet_and_go_test",
+        "lib::check_detect::a_dotnet_solution_gets_dotnet_build_and_dotnet_test",
+        "lib::check_detect::java_and_rust_build_files_get_their_usual_checks",
+        "lib::check_detect::a_makefiles_test_and_lint_targets_become_checks",
+        "lib::check_detect::ci_workflow_run_steps_become_checks_as_ci_runs_them",
+        "lib::check_detect::proposals_leave_out_what_the_folders_checks_already_run"
+      ]
+    },
+    {
+      "id": "CHOOSE-CHECKS-1152",
+      "area": "checks",
+      "claim": "The owner decides which proposed checks a folder gets: the web UI's Checks… dialog (a shared folder's button, and after Link repo) and proofkin share checks <folder> --detect (or repo link --detect-checks) show each with where it came from, to keep, edit or drop, and nothing is added before the owner accepts (without a terminal to ask on, and without --yes, the command only prints them). Save checks saves just the checks the owner kept, as edited, and the page shows them; an invalid check name or an unknown folder is refused. proofkin share add and repo link say which checks a folder's files propose and how to pick them (issue #1152).",
+      "tests": [
+        "ui::the_checks_dialog_proposes_tries_and_saves_only_the_checks_the_owner_keeps",
+        "ui::share_checks_detect_try_reports_a_check_failing_on_the_default_branch_and_leaves_it_out"
+      ]
+    },
+    {
+      "id": "TRY-CHECKS-1152",
+      "area": "checks",
+      "claim": "Try checks runs the accepted checks once, before any plan relies on them, and shows each one's result and how long it took, saving none: on this machine, in a clean checkout of the commit the folder is on (a linked repository's default branch), without its uncommitted changes; or on a chosen connected worker, which runs its own commands for the checks of those names its folder has (the others are skipped) and signs the result, kept as a run whose times seed the check history (#1109). A check that fails on the default branch is reported and isn't added silently: the dialog unticks it and proofkin share checks --detect --try leaves it out unless the owner keeps it anyway; proofkin share checks <folder> --try tries the folder's checks and changes nothing (issue #1152).",
+      "tests": [
+        "lib::check_detect::try_checks_runs_each_check_once_on_a_clean_checkout_of_the_folders_commit",
+        "lib::check_detect::a_check_that_failed_its_try_is_left_out_unless_the_owner_keeps_it",
+        "ui::the_checks_dialog_proposes_tries_and_saves_only_the_checks_the_owner_keeps",
+        "ui::try_checks_on_a_worker_reports_a_failing_check_and_seeds_the_check_history",
+        "ui::share_checks_detect_try_reports_a_check_failing_on_the_default_branch_and_leaves_it_out"
+      ]
+    }
+  ]
+}
