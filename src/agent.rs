@@ -45,6 +45,7 @@ mod check_run;
 mod lead;
 mod pause;
 mod peer_control;
+mod peer_reviews;
 mod peer_upgrade;
 mod workspace;
 pub use lead::LeadCall;
@@ -672,6 +673,9 @@ pub struct AgentConfig {
     /// Measures the Rust toolchain of shared folders whose checks run Cargo, told to peers
     /// in their share info (see [`crate::setup::share_toolchain`]). None: it tells none.
     pub rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
+    /// Reviews pull requests for peers its owner opts in for (see
+    /// [`crate::pulls::peer_review`]). None: it reviews for no one.
+    pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
 }
 
 impl AgentConfig {
@@ -716,6 +720,7 @@ impl AgentConfig {
             publisher: None,
             standin: None,
             rust_tools: None,
+            reviewer: None,
         }
     }
 }
@@ -750,6 +755,12 @@ pub enum Event {
         source: PauseSource,
     },
     PeerControl {
+        warn: bool,
+        text: String,
+    },
+    /// This agent reviews, or reviewed, a pull request for a peer with its own GitHub account
+    /// (#1127), in words for its feed; the audit log has the review too.
+    PeerReview {
         warn: bool,
         text: String,
     },
@@ -1247,6 +1258,8 @@ struct PeerHandle {
     lead_turns: bool,
     /// It runs its folders' checks on demand.
     check_runs: bool,
+    /// The repositories whose pull requests it reviews for this agent (#1127).
+    reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
     close: Arc<Notify>,
@@ -1993,6 +2006,10 @@ struct Inner {
     catalogs: Mutex<BTreeMap<EndpointId, Published>>,
     /// Bundles asked of peers and not received yet, by request id.
     bundles: Mutex<HashMap<u64, BundleWait>>,
+    /// Reviews pull requests for peers its owner opts in for (#1127).
+    reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
+    /// Pull request reviews asked of peers and not answered yet, by request id.
+    review_waits: Mutex<HashMap<u64, peer_reviews::ReviewWait>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
 }
@@ -2162,6 +2179,8 @@ impl Agent {
             catalog_sent: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(BTreeMap::new()),
             bundles: Mutex::new(HashMap::new()),
+            reviewer: config.reviewer,
+            review_waits: Mutex::new(HashMap::new()),
             lead: lead::LeadTurns::default(),
         });
         if inner.machine.is_some() {
@@ -2688,8 +2707,10 @@ impl Agent {
         self.inner.trust.lock().unwrap().allow(peer);
         // A connected peer learns its new folder grants right away.
         let shares = self.inner.shares_for(&id);
+        let reviews = self.inner.reviews_for(&id);
         if let Some(handle) = self.inner.peers.lock().unwrap().get(&id) {
             let _ = handle.tx.send(Message::Shares { shares });
+            let _ = handle.tx.send(Message::Reviews { reviews });
         }
         // And what it is published now.
         self.inner.refresh_catalog();
@@ -4233,13 +4254,16 @@ impl Inner {
         shares
     }
 
-    /// Tells each connected peer the folders it may now use.
+    /// Tells each connected peer the folders it may now use, and the repositories whose pull
+    /// requests this agent reviews for it.
     fn send_shares(&self) {
         let ids: Vec<EndpointId> = self.peers.lock().unwrap().keys().copied().collect();
         for id in ids {
             let shares = self.shares_for(&id);
+            let reviews = self.reviews_for(&id);
             if let Some(handle) = self.peers.lock().unwrap().get(&id) {
                 let _ = handle.tx.send(Message::Shares { shares });
+                let _ = handle.tx.send(Message::Reviews { reviews });
             }
         }
     }
@@ -10344,6 +10368,7 @@ async fn run_connection(
         can_control: advertised_control,
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
+        reviews: inner.reviews_for(&peer_id),
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -10377,6 +10402,7 @@ async fn run_connection(
         can_control,
         lead_turns,
         check_runs,
+        reviews,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -10425,6 +10451,7 @@ async fn run_connection(
         chat_workiq,
         lead_turns,
         check_runs,
+        reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
         close: close.clone(),
@@ -10925,6 +10952,35 @@ async fn run_connection(
                             (Some(bundle), _) => Ok(*bundle),
                             (None, why) => Err(why.unwrap_or_else(|| "no bundle came".into())),
                         });
+                    }
+                }
+                Message::Reviews { reviews } => {
+                    let reviews = peer_reviews::clean_reviews(reviews);
+                    if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
+                        && handle.conn_id == conn_id
+                        && handle.reviews != reviews
+                    {
+                        handle.reviews = reviews;
+                        let _ = inner.events.send(Event::PeerShares { id: peer_id });
+                    }
+                }
+                Message::ReviewRequest { request_id, ask } => {
+                    let (inner, tx) = (inner.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let answer = inner.review_for(peer_id, *ask).await;
+                        let _ = tx.send(Message::ReviewAnswer {
+                            request_id,
+                            answer: Box::new(answer),
+                        });
+                    });
+                }
+                Message::ReviewAnswer { request_id, answer } => {
+                    let mut waits = inner.review_waits.lock().unwrap();
+                    // Only the peer it was asked of answers it.
+                    if waits.get(&request_id).is_some_and(|w| w.peer == peer_id)
+                        && let Some(wait) = waits.remove(&request_id)
+                    {
+                        let _ = wait.reply.send(*answer);
                     }
                 }
                 Message::Hello { .. } => bail!("unexpected second hello"),
@@ -11704,6 +11760,7 @@ mod tests {
                 chat_workiq: false,
                 lead_turns: false,
                 check_runs: false,
+                reviews: Vec::new(),
                 context_conn: None,
                 tx,
                 close: Arc::new(Notify::new()),

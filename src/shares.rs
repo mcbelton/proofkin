@@ -239,6 +239,10 @@ pub fn effective_access(peer_grant: Access, share_max: Access) -> Access {
 pub struct ShareStore {
     #[serde(default)]
     pub shares: Vec<Share>,
+    /// The repositories whose pull requests this agent reviews for peers (#1127): off
+    /// unless its owner opts in, per requester and repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<crate::pulls::peer_review::ReviewOffer>,
 }
 
 impl ShareStore {
@@ -261,6 +265,7 @@ impl ShareStore {
                 pull_request_checks: Vec::new(),
                 ci_checks: Vec::new(),
             }],
+            reviews: Vec::new(),
         }
     }
 
@@ -277,6 +282,7 @@ impl ShareStore {
         store
             .shares
             .extend(saved.shares.into_iter().filter(|s| s.name != DATA_SHARE));
+        store.reviews = saved.reviews;
         // A built-in server saved before its preset needed more rules gets them.
         for server in store.shares.iter_mut().flat_map(|s| s.mcp.values_mut()) {
             if let Some(preset) = server.preset.clone() {
@@ -295,6 +301,7 @@ impl ShareStore {
                 .filter(|s| s.name != DATA_SHARE)
                 .cloned()
                 .collect(),
+            reviews: self.reviews.clone(),
         };
         crate::store::write_atomic(path, &serde_json::to_vec_pretty(&owned)?)
     }

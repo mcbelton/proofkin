@@ -447,6 +447,67 @@ pub enum AuditRecord {
     StandIn(StandInRecord),
     MergeHold(MergeHoldRecord),
     Limits(LimitsRecord),
+    PeerReview(Box<PeerReviewRecord>),
+}
+
+/// A pull request this agent reviewed, or was asked to review, for a peer with its own
+/// GitHub account (see [`crate::pulls::peer_review`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerReviewRecord {
+    pub ts_ms: u64,
+    /// How it ended.
+    pub peer_review: crate::pulls::peer_review::ReviewOutcome,
+    /// The peer that asked for it.
+    pub requester: String,
+    /// The pull request's URL.
+    pub pull: String,
+    /// The review posted, if one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_url: Option<String>,
+    /// What reviewed it: `skill:code-review`, `agent:<role>` or `copilot-review`.
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub findings: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl PeerReviewRecord {
+    /// In words: "Reviewed https://…/pull/7 for boss (skill:code-review, gpt-5): changes
+    /// requested, 2 comments".
+    pub fn describe(&self) -> String {
+        use crate::pulls::peer_review::ReviewOutcome;
+        let engine = match &self.model {
+            Some(model) => format!("{}, {model}", self.engine),
+            None => self.engine.clone(),
+        };
+        let mut text = format!(
+            "Reviewed {} for {} ({engine}): {}",
+            self.pull,
+            self.requester,
+            self.peer_review.describe()
+        );
+        if matches!(
+            self.peer_review,
+            ReviewOutcome::Commented | ReviewOutcome::ChangesRequested
+        ) {
+            text.push_str(&format!(
+                ", {} comment{}",
+                self.findings,
+                if self.findings == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(error) = &self.error {
+            text.push_str(&format!(": {error}"));
+        }
+        text
+    }
 }
 
 impl AuditLog {
@@ -521,6 +582,15 @@ impl AuditLog {
     /// Notes a merge hold or release (see [`MergeHoldRecord`]).
     pub fn record_merge_hold(&self, record: &MergeHoldRecord) {
         self.append(record);
+    }
+
+    /// Notes a pull request review this agent made, or was asked for, for a peer (see
+    /// [`PeerReviewRecord`]).
+    pub fn record_peer_review(&self, mut record: PeerReviewRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
     }
 
     fn append(&self, entry: &impl Serialize) {

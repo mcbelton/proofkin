@@ -2918,6 +2918,48 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Review a repository's pull requests for peers that ask (their plans' pull request
+    /// steps), with your GitHub account, or stop. Off until you turn it on.
+    #[command(after_help = "\
+REPO is a shared folder linked to the repository (repo link): its reviews look at the
+pull request's head in a worktree of the folder and may run the folder's checks there.
+Or it is owner/repo: its reviews read the diff through your GitHub account.
+Only the peers --for names are told you review it, with your GitHub login (never a token).
+A review is posted from your account: a comment per finding on its line, as a review that
+comments or requests changes, never one that approves.
+--engine says what reviews:
+  skill:code-review   this agent's model with the code-review skill (the default)
+  skill:<name>        this agent's model with another of its skills
+  agent:<role>        this agent's model working as one of its agent roles
+  copilot-review      GitHub's Copilot code review, requested with your account
+--model names the model (default: the profile's). off stops reviewing for the peers named.
+examples:
+  proofkin share reviews app on --for boss --profile alice
+  proofkin share reviews acme/app on --for boss,carol --engine agent:security --model claude-opus-5.5 --profile alice
+  proofkin share reviews app off --for carol --profile alice")]
+    Reviews {
+        /// A shared folder linked to the repository, or owner/repo.
+        repo: String,
+        /// on or off.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        /// The peers it reviews for, comma-separated.
+        #[arg(
+            long = "for",
+            value_name = "PEERS",
+            value_delimiter = ',',
+            required = true
+        )]
+        requesters: Vec<String>,
+        /// What reviews: skill:code-review, skill:<name>, agent:<role> or copilot-review.
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
+        /// The model that reviews (default: the profile's).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Stop sharing a folder.
     Remove {
         name: String,
@@ -4049,6 +4091,10 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                 continue;
             }
             AuditRecord::Limits(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::PeerReview(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }
@@ -8095,6 +8141,58 @@ fn run_share(command: ShareCommand) -> Result<()> {
                 );
             }
         }
+        ShareCommand::Reviews {
+            repo,
+            state,
+            requesters,
+            engine,
+            model,
+            profile,
+        } => {
+            use proofkin::pulls::peer_review::{PeerReviewer as _, ProfileReviewer, ReviewEngine};
+            let profile = Profile::open(&profile.name)?;
+            let on = state == "on";
+            let engine = engine.as_deref().map(ReviewEngine::parse).transpose()?;
+            let data = profile.data_folder();
+            let (offer, _) =
+                proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
+                    shares.set_reviews(&repo, on, &requesters, engine, model)?;
+                    Ok(shares
+                        .reviews
+                        .iter()
+                        .find(|o| o.repo.eq_ignore_ascii_case(repo.trim()))
+                        .cloned())
+                })?;
+            match offer {
+                Some(offer) => println!(
+                    "profile '{}': reviews {}'s pull requests for {} ({}{})",
+                    profile.name,
+                    offer.repo,
+                    offer.requesters.join(", "),
+                    offer.engine.label(),
+                    offer
+                        .model
+                        .as_deref()
+                        .map(|m| format!(", {m}"))
+                        .unwrap_or_default()
+                ),
+                None => println!(
+                    "profile '{}': doesn't review {}'s pull requests for anyone",
+                    profile.name,
+                    repo.trim()
+                ),
+            }
+            if on
+                && ProfileReviewer::new(profile.clone(), None)
+                    .account()
+                    .is_none()
+            {
+                println!(
+                    "it reviews once this profile is signed in to GitHub: proofkin github login --gh-user <login> --profile {}",
+                    profile.name
+                );
+            }
+        }
         ShareCommand::Remove { name, profile } => {
             let profile = Profile::open(&profile.name)?;
             profile.update_shares(|shares| {
@@ -9345,6 +9443,13 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.pulls = Some(Arc::new(proofkin::pulls::ProfilePulls::new(
                 profile.clone(),
             )));
+            // It reviews the pull requests its owner opted in to, with its own account (#1127).
+            config.reviewer = Some(Arc::new(
+                proofkin::pulls::peer_review::ProfileReviewer::new(
+                    profile.clone(),
+                    executor.clone().map(|e| e as Arc<dyn Executor>),
+                ),
+            ));
             // This program serves a task's checks to its model (proofkin task-checks).
             config.task_checks = std::env::current_exe().ok();
             // And Work IQ to its owner's tasks that ask for a folder's `workiq` server.
@@ -9661,6 +9766,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerControl { warn: _, text } => println!("{text}"),
+                Event::PeerReview { warn: _, text } => println!("{text}"),
                 Event::MachineNotice { .. } => {}
                 Event::PeerBusy { .. }
                 | Event::PeerModels { .. }

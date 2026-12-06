@@ -17,6 +17,9 @@
 // limits:   This agent › Limits (#1107) shows the owner's limits and ranges, the boss's changes
 //   in effect ("Set by release-boss: tasks at once: 3 (within your range 1 to 4)") with Reset
 //   to my values, saves only what changed, and shows a wrong value inline in the agent's words.
+// reviews:  This agent › Pull request reviews (#1127) lists what it reviews for whom and the
+//   account it posts with, opts in per repository and peers with an engine (off by default),
+//   says what's missing inline, shows Saving…, and Stop asks before it turns one off.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -24,7 +27,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -105,7 +108,7 @@ const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m].m
   assert.ok(found, `app.js has ${re}`);
   return found[0];
 });
-for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog|externalLink)[\s\S]*?^}/gm)) helpers.push(source);
+for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog|externalLink|focusLost)[\s\S]*?^}/gm)) helpers.push(source);
 
 // ---------- the API ----------
 const requests = [];
@@ -215,6 +218,13 @@ const limitsInfo = {
   boss: { name: "release-boss", limits: { tasks: 3 }, described: ["tasks at once: 3 (within your range 1 to 4)"] },
 };
 answer("GET /api/limits", () => limitsInfo);
+// The reviews this agent does for peers (#1127): one repository, for one peer.
+const reviewsInfo = {
+  offers: [{ repo: "ada/site", folder: false, requesters: ["alice"], engine: "skill:code-review", engine_label: "code-review", model: null }],
+  folders: ["app"], peers: ["alice", "carol"], login: "ada-bot", skills: ["code-review", "security-review"],
+  agents: ["security"], serving: true,
+};
+answer("GET /api/reviews", () => reviewsInfo);
 
 // ---------- the scripts ----------
 const toasts = [];
@@ -273,7 +283,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -299,7 +309,7 @@ function confirmWith(yes) {
 async function loadAll() {
   S.renderMe();
   await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
-    S.loadKeepAwake(), S.loadAgentLimits(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
+    S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
   S.settingsRefresh();
 }
 
@@ -343,7 +353,8 @@ async function sectionsCases() {
   const expected = {
     identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
     "install-releases": "Off",
-    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
+    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
+    allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
@@ -791,7 +802,129 @@ async function limitsCases() {
   assert.equal(document.activeElement, save, "focus moves on from the hidden button");
 }
 
-const cases = { sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases };
+// ---------- reviews ----------
+async function reviewsCases() {
+  S.initSettings(win);
+  S.initPeerReviews();
+  await S.loadPeerReviews();
+  S.settingsRefresh();
+  go("#settings/agent");
+  const card = $('[data-setting="pull-request-reviews"]');
+  assert.ok($("#settings-agent").contains(card), "This agent › Pull request reviews");
+  const field = (id) => $(`#peer-reviews-${id}`);
+  const save = field("save");
+  const peer = (name) => field("peers").querySelectorAll("input").find((i) => i.value === name);
+
+  // What it reviews now, for whom and how, and the account it posts with; never approvals.
+  assert.equal(words(field("account")), "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
+  assert.deepEqual(field("list").querySelectorAll("li").map(words), ["ada/site for alice · code-review Stop"]);
+  assert.equal(nowValue("pull-request-reviews"), "ada/site for alice");
+  // The form: linked folders to pick, the allowlisted peers unchecked (off by default), the
+  // code-review skill with a model by default.
+  assert.deepEqual(field("folders").querySelectorAll("option").map((o) => o.getAttribute("value")), ["app"]);
+  assert.deepEqual(field("peers").querySelectorAll("input").map((i) => [i.value, i.checked]), [["alice", false], ["carol", false]]);
+  assert.equal(field("engine").value, "code-review");
+  assert.ok(field("name-field").hidden, "the built-in skill needs no name");
+  assert.ok(!field("model-field").hidden);
+  for (const id of ["repo", "engine", "model"]) {
+    const label = field(id).parentNode;
+    assert.equal(label.localName, "label", `${id} has its label`);
+    assert.equal(label.childNodes.find((n) => n.localName).localName, "span", `${id}'s label is above it`);
+  }
+  assert.equal(field("error").getAttribute("role"), "alert");
+  const actions = save.parentNode.querySelectorAll("button");
+  assert.deepEqual(actions.map((b) => b.id), ["peer-reviews-cancel", "peer-reviews-save"], "Cancel, then the primary button on the right");
+
+  // Missing parts are named inline, nothing is sent, and what was typed stays.
+  field("repo").value = "app";
+  assert.deepEqual(await writes(() => fire(field("form"), "submit")), []);
+  assert.equal(words(field("error")), "Choose at least one peer to review for.");
+  assert.equal(field("repo").value, "app");
+  peer("carol").checked = true;
+  field("engine").value = "agent";
+  await fire(field("engine"), "change");
+  assert.ok(!field("name-field").hidden);
+  assert.equal(words(field("name-label")), "Agent role");
+  assert.deepEqual(field("names").querySelectorAll("option").map((o) => o.getAttribute("value")), ["security"]);
+  assert.deepEqual(await writes(() => fire(field("form"), "submit")), []);
+  assert.equal(words(field("error")), "Name the agent role that reviews.");
+
+  // Opting in sends the folder, the peers and the engine; while it saves, its button is
+  // disabled and says so.
+  field("name").value = "security";
+  field("model").value = "claude-opus-5.5";
+  let during;
+  answer("POST /api/reviews", (body) => {
+    during = { disabled: save.disabled, text: save.textContent };
+    reviewsInfo.offers.push({ repo: body.repo, folder: true, requesters: body.requesters, engine: body.engine,
+      engine_label: "security agent", model: body.model });
+    return reviewsInfo;
+  });
+  assert.deepEqual(await writes(() => fire(field("form"), "submit")), [{
+    method: "POST", path: "/api/reviews",
+    body: { repo: "app", on: true, requesters: ["carol"], engine: "agent:security", model: "claude-opus-5.5" },
+  }]);
+  assert.deepEqual(during, { disabled: true, text: "Saving…" });
+  assert.equal(save.textContent, "Review pull requests");
+  assert.equal(words(field("error")), "");
+  assert.deepEqual(field("list").querySelectorAll("li").map(words), [
+    "ada/site for alice · code-review Stop",
+    "app for carol · security agent (claude-opus-5.5) · runs the folder's checks Stop",
+  ]);
+  assert.equal(field("repo").value, "", "the form clears once it is saved");
+  assert.equal(peer("carol").checked, false);
+  S.settingsRefresh();
+  assert.equal(nowValue("pull-request-reviews"), "ada/site for alice · app for carol");
+
+  // Copilot code review needs no model; the agent's refusal shows inline, in its words,
+  // keeping what was typed.
+  field("repo").value = "ada/other";
+  peer("alice").checked = true;
+  field("engine").value = "copilot-review";
+  await fire(field("engine"), "change");
+  assert.ok(field("model-field").hidden);
+  assert.ok(field("name-field").hidden);
+  answer("POST /api/reviews", () => {
+    throw new Error("\"ada/other\" isn't a GitHub owner/repo");
+  });
+  assert.deepEqual((await writes(() => fire(field("form"), "submit"))).map((r) => r.body),
+    [{ repo: "ada/other", on: true, requesters: ["alice"], engine: "copilot-review" }]);
+  assert.equal(words(field("error")), "\"ada/other\" isn't a GitHub owner/repo");
+  assert.equal(field("repo").value, "ada/other");
+  assert.equal(peer("alice").checked, true);
+  await fire(field("cancel"), "click");
+  assert.equal(field("repo").value, "");
+  assert.equal(words(field("error")), "");
+
+  // Stop asks first, then turns it off for the peers it reviewed for.
+  const stop = field("list").querySelectorAll("button")[0];
+  assert.equal(stop.getAttribute("aria-label"), "Stop reviewing ada/site's pull requests");
+  answer("POST /api/reviews", (body) => {
+    reviewsInfo.offers = reviewsInfo.offers.filter((o) => o.repo !== body.repo);
+    return reviewsInfo;
+  });
+  stop.focus();
+  let sent = writes(() => fire(stop, "click"));
+  await tick();
+  confirmWith(false);
+  assert.deepEqual(await sent, [], "Cancel keeps it");
+  sent = writes(async () => {
+    const clicked = fire(field("list").querySelectorAll("button")[0], "click");
+    await tick();
+    confirmWith(true);
+    await clicked;
+  });
+  assert.deepEqual(await sent, [{ method: "POST", path: "/api/reviews", body: { repo: "ada/site", on: false, requesters: ["alice"] } }]);
+  assert.deepEqual(field("list").querySelectorAll("li").map(words),
+    ["app for carol · security agent (claude-opus-5.5) · runs the folder's checks Stop"]);
+
+  // Signed out of GitHub: it says peers' reviews can't be posted.
+  reviewsInfo.login = null;
+  await S.loadPeerReviews();
+  assert.equal(words(field("account")), "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.");
+}
+
+const cases = { sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
   (err) => {

@@ -73,7 +73,7 @@ pub(super) async fn update(
     let retry = || CopilotReview::TryNextPush {
         head: head.to_owned(),
     };
-    let (review, notice) = match request(&profile.github()?, repo, number).await {
+    let (review, notice) = match request(&profile.github()?, &repo.slug, number).await {
         Ok(200..=299) => (pending(Some(start)), None),
         Ok(409) => (pending(None), None),
         Ok(code @ (403 | 422)) => (
@@ -111,7 +111,9 @@ pub(super) async fn update(
     Ok((review, notice))
 }
 
-async fn request(creds: &GithubCredentials, repo: &Repo, number: u64) -> Result<u16> {
+/// Asks GitHub's Copilot code review for pull request `number` of `slug` with `creds`'s
+/// account; returns GitHub's HTTP status (2xx: asked; 409: already asked).
+pub(crate) async fn request(creds: &GithubCredentials, slug: &str, number: u64) -> Result<u16> {
     let mut cmd = Command::new(crate::github::gh_program());
     cmd.args([
         "api",
@@ -120,7 +122,7 @@ async fn request(creds: &GithubCredentials, repo: &Repo, number: u64) -> Result<
         "POST",
         "--hostname",
         &creds.host,
-        &format!("repos/{}/pulls/{number}/copilot-code-review", repo.slug),
+        &format!("repos/{slug}/pulls/{number}/copilot-code-review"),
     ])
     .stdin(Stdio::null())
     .kill_on_drop(true);

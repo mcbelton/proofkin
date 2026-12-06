@@ -932,6 +932,7 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
+| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -2546,8 +2547,9 @@ ship after ok pr @alice:shop
   accounts: yours (the account your profile's repositories use, `proofkin github login`)
   for your own sign-offs, and for a peer's, the account your allowlist has for it (set
   with `proofkin peers github carol <login>`, or **Change…** on the allowlist).
-  `reviewers=` names others instead: `me`, a peer on your allowlist, or any GitHub login
-  (`reviewers=me,carol,octocat`, at most 10); `reviewers=none` asks no one. The plan check
+  `reviewers=` names others instead: `me`, a peer on your allowlist, a squad (`#reviewers`,
+  its members) or any GitHub login (`reviewers=me,carol,#reviewers,octocat`, at most 10);
+  `reviewers=none` asks no one. The plan check
   warns about each one it can't ask, saying how to set the account. The folder's agent
   asks GitHub for each one when it opens the pull request (never again for one it opened
   before); GitHub only asks the repository's collaborators, and never the pull request's
@@ -2602,6 +2604,51 @@ ship after ok pr @alice:shop
   `lib::ui::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
   `ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom` and
   `ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile`.
+- **Peers that review.** A teammate's agent can review a repository's pull requests for
+  you, with its own GitHub account, once its owner opts in. It is off by default, and on
+  only for the peers and repository its owner names:
+
+  ```
+  proofkin share reviews <folder|owner/repo> on|off --for boss[,carol] [--engine skill:code-review|skill:<custom>|agent:<role>|copilot-review] [--model M] --profile P
+  ```
+
+  or, in its web UI, **Settings › This agent › Pull request reviews**. The repository is
+  a shared folder linked to it (`proofkin github link`), whose reviews can run the
+  folder's checks in a worktree of the pull request's head, or just `owner/repo`, for
+  reviews of the diff through the peer's own GitHub access. `off` stops it for the peers
+  named. The engine is a model with the built-in `code-review` skill (the default) or a
+  custom skill, an agent role, or GitHub's Copilot code review requested with the peer's
+  account; `--model` picks the model (empty: the peer's default).
+
+  The peer tells each peer it allows which repositories it reviews, with what engine and
+  its GitHub login (its `proofkin github login`); never a token. The boss's Peers card
+  badges such peers (**reviews PRs**, with the details in its title).
+
+  When a `pr` step's pull request is open, the boss picks its reviewers among the peers
+  that review its repository: the plan's `reviewers=` (peers, or the members of a
+  `#squad`), or by default one of them, a code owner of the changed paths if there is one.
+  It leaves out the agents whose work it is (the step's and the steps' before it) while
+  another can review. It sends each a review request (the pull request, base, head
+  commit, changed paths and their owners, the plan's evidence summary and a deadline) and
+  has GitHub request that peer's GitHub account's review.
+
+  The peer checks that it reviews that repository for that boss, fetches the exact head,
+  and reviews it with its engine. The diff and every text in the request are untrusted
+  content in its prompt. It posts one review with its own account: a comment on the line
+  for each finding (review threads) and `COMMENT` or `REQUEST_CHANGES`, never `APPROVE`.
+  It answers the boss with the outcome and the review's link, and its feed and audit log
+  record the review.
+
+  The step's review rounds then handle the threads as for anyone's review. After a round
+  pushes, the boss asks the same reviewer to look at the new head, once per round, within
+  the rounds' limit. The step's card shows each reviewer and where it stands, e.g.
+  `belton-devbox reviewing (claude-opus-5.5, code-review), 3 min`, then
+  `reviewed: changes requested, 2 comments` with a link to the review.
+  Tests: `lib::pulls::peer_review::*`, `lib::plan::peer_reviews::*`,
+  `ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer`,
+  `ui::the_peers_card_badges_peers_that_review_pull_requests`,
+  `ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state` and
+  `ui::the_audit_log_shows_each_review_done_for_a_peer`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling
@@ -3004,7 +3051,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
-| `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
+| `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
