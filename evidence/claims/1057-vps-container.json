@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "VPS-1057",
+      "area": "install",
+      "claim": "Proofkin runs on a VPS from its container image (issue #1057, docs/vps.md). A multi-stage Dockerfile builds the locked release into a distroless image without a shell that runs as user 65532, with a health check (proofkin ui health --port 7420, which exits 1 when no web UI answers) and SIGINT to stop; CI builds it and runs scripts/image-smoke.sh on it (non-root, no shell, the identity from the mounted file and stable, a file readable by others refused, healthy, /api/state refusing requests without a token through a proxy at an allowed host and straight to the container, neither key nor link in the log), and a release smoke-tests it and pushes ghcr.io/<repository>:<version> for amd64 and arm64. Without a key store the identity key comes from the file PROOFKIN_IDENTITY_FILE names (64 hex digits): it is never stored in the profile, a missing file is an error rather than a new identity, a digital worker keeps its own, and on Unix a file its group or others may read is refused; no error shows the key. deploy/compose.yaml runs the agent with --ui-listen 0.0.0.0 on an internal network only Caddy shares, publishing only 443 (Caddy's automatic TLS, keeping Host and setting the X-Forwarded-* headers #993 checks) and the UDP peer port, its profile on a volume and the key as a read-only secret. A web UI listening beyond loopback counts only requests from a loopback address as this computer's, so others need an allowed host and its sign-in. In the image --upgrade says to pull the next tag instead.",
+      "tests": [
+        "secret_files::a_mounted_identity_file_is_the_agents_identity_and_nothing_is_stored",
+        "secret_files::an_identity_file_that_is_not_a_key_is_refused_without_showing_its_text",
+        {"test": "secret_files::an_identity_file_readable_by_others_is_refused_without_showing_the_key", "os": "unix"},
+        "lib::ui::a_web_ui_listening_beyond_loopback_takes_only_loopback_peers_as_this_computer",
+        {"test": "ui::a_web_ui_listening_beyond_loopback_passes_its_health_check_and_refuses_the_api_without_a_token", "os": "unix"},
+        "upgrade::cli_upgrade_in_the_container_image_says_to_pull_the_next_tag",
+        "container::the_image_builds_the_locked_release_and_runs_it_as_a_non_root_user_without_a_shell",
+        "container::the_compose_file_publishes_only_tls_and_the_peer_port_and_mounts_the_identity_read_only",
+        "container::ci_smoke_tests_the_image_and_a_release_pushes_it_tagged_with_its_version",
+        "container::ui_health_fails_when_no_web_ui_answers_on_the_port"
+      ]
+    }
+  ]
+}

@@ -3403,6 +3403,89 @@ async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
     (agent, port.parse().unwrap(), token.to_owned())
 }
 
+// Unix only: on Windows, listening on every address can ask the user about the firewall.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_web_ui_listening_beyond_loopback_passes_its_health_check_and_refuses_the_api_without_a_token()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.add_ui_host("proofkin.test", true).unwrap();
+    let profile = profile.reload().unwrap();
+    let mut config = AgentConfig::new("boss", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: vec![Provider::Copilot],
+        accounts: Vec::new(),
+        workers: None,
+    };
+    // As the container image starts it: --ui-listen 0.0.0.0, behind its reverse proxy.
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "0.0.0.0:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let local = format!("127.0.0.1:{port}");
+
+    ui::check_health(port).await.unwrap();
+    let anonymous = request(port, "GET", "/api/state", &local, None, None).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let proxied = [
+        ("X-Forwarded-For", "203.0.113.7"),
+        ("X-Forwarded-Proto", "https"),
+        ("X-Forwarded-Host", "proofkin.test"),
+    ];
+    let anonymous = request_with(
+        port,
+        "GET",
+        "/api/state",
+        "proofkin.test",
+        None,
+        None,
+        &proxied,
+    )
+    .await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    // A proxied request is never this computer's, even at 127.0.0.1.
+    let spoofed = request_with(
+        port,
+        "GET",
+        "/api/state",
+        &local,
+        Some(token),
+        None,
+        &proxied,
+    )
+    .await;
+    assert_eq!(spoofed.status, 403, "{}", spoofed.body);
+    let signed = request(port, "GET", "/api/state", &local, Some(token), None).await;
+    assert_eq!(signed.status, 200, "{}", signed.body);
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let error = ui::check_health(closed_port).await.unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("doesn't answer at 127.0.0.1:{closed_port}")),
+        "{error}"
+    );
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store() {
     use std::collections::BTreeSet;

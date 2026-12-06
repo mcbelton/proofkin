@@ -100,6 +100,49 @@ fn write_private_file(path: &Path, value: &str) -> Result<()> {
     }
 }
 
+/// The setting (`PROOFKIN_IDENTITY_FILE`) naming the file an agent's identity key comes from
+/// when there is no key store, such as in a container (see [`Profile::identity_file`]).
+pub const IDENTITY_FILE: &str = "IDENTITY_FILE";
+
+/// Reads an identity key, 64 hex digits (such as `openssl rand -hex 32` prints), from `path`:
+/// a file or secret mounted read-only for an agent without a key store. On Unix only its
+/// owner may have access to it (mode 600 or 400): a file its group or other users may read
+/// or change is refused. No error shows the key or the file's text.
+pub fn read_identity_file(path: &Path) -> Result<iroh::SecretKey> {
+    let shown = path.display();
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("reading the identity file {shown} (PROOFKIN_IDENTITY_FILE)"))?;
+    if !metadata.is_file() {
+        bail!("the identity file {shown} (PROOFKIN_IDENTITY_FILE) is not a file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "the identity file {shown} (PROOFKIN_IDENTITY_FILE) is readable by others \
+                 (mode {mode:03o}): give it to the user the agent runs as, readable by that \
+                 user alone (chmod 600 {shown})"
+            );
+        }
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading the identity file {shown} (PROOFKIN_IDENTITY_FILE)"))?;
+    let text = std::str::from_utf8(&bytes).unwrap_or("").trim();
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode(text.as_bytes())
+        .ok()
+        .and_then(|key| <[u8; 32]>::try_from(key).ok())
+        .map(|key| iroh::SecretKey::from_bytes(&key))
+        .ok_or_else(|| {
+            anyhow!(
+                "the identity file {shown} (PROOFKIN_IDENTITY_FILE) doesn't hold an identity \
+                 key: 64 hex digits, such as openssl rand -hex 32 prints"
+            )
+        })
+}
+
 /// Setting `PROOFKIN_<name>` from the environment, or `P2PAGENTS_<name>` (its name
 /// before the rename) when that's unset. Empty values count as unset.
 pub fn env_setting(name: &str) -> Option<String> {
@@ -1088,8 +1131,13 @@ impl Profile {
     }
 
     /// This profile's agent identity (ed25519 key), created on first use and
-    /// kept in the secret store. Its public half is the endpoint id.
+    /// kept in the secret store. Its public half is the endpoint id. With
+    /// `PROOFKIN_IDENTITY_FILE` set it comes from that file instead (see
+    /// [`Profile::identity_file`]), and nothing is created or stored.
     pub fn identity(&self) -> Result<iroh::SecretKey> {
+        if let Some(path) = self.identity_file() {
+            return read_identity_file(&path);
+        }
         match self.secret_get("identity")? {
             Some(hex) => hex.parse().map_err(|e| {
                 anyhow!(
@@ -1104,6 +1152,17 @@ impl Profile {
                 Ok(key)
             }
         }
+    }
+
+    /// The file this profile's identity comes from instead of the secret store: the one
+    /// `PROOFKIN_IDENTITY_FILE` names, for an agent without a key store, such as in a
+    /// container (a file or secret mounted read-only). A digital worker keeps its own
+    /// identity in the store: the file is its owner's.
+    pub fn identity_file(&self) -> Option<PathBuf> {
+        if self.config.owner.is_some() {
+            return None;
+        }
+        env_setting_os(IDENTITY_FILE).map(PathBuf::from)
     }
 
     pub fn delete_identity(&self) -> Result<()> {

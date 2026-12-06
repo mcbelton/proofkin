@@ -1,3 +1,5 @@
 /target
 /bridge/node_modules
 __pycache__/
+deploy/.env
+deploy/proofkin_identity

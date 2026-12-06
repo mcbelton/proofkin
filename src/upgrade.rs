@@ -199,6 +199,17 @@ pub struct ReleaseUpdater {
     command: RestartCommand,
 }
 
+/// Why this Proofkin doesn't replace itself, when it runs from the container image (its
+/// `PROOFKIN_IMAGE` setting names the image): a new release comes as the image's next tag.
+pub fn image_refusal() -> Option<String> {
+    let image = crate::profile::env_setting("IMAGE")?;
+    Some(format!(
+        "this proofkin runs from the container image {image}, so --upgrade doesn't replace it: \
+         pull the image's next tag instead (set PROOFKIN_VERSION, then docker compose pull && \
+         docker compose up -d; see docs/vps.md)"
+    ))
+}
+
 impl ReleaseUpdater {
     pub fn current(profile: String, api_base: Url) -> Result<Option<Self>> {
         let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
@@ -240,6 +251,9 @@ impl PeerUpdater for ReleaseUpdater {
     }
 
     async fn install(&self, version: Version) -> Result<Installed> {
+        if let Some(refusal) = image_refusal() {
+            bail!("{refusal}");
+        }
         let (note, lock) = self.upgrade().install(version, try_binary).await?;
         let command = self.command.clone();
         let service = crate::service::running_under_service();
