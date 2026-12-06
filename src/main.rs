@@ -174,6 +174,11 @@ enum Command {
     /// Draft plans and change what the boss does when they run.
     #[command(subcommand, visible_alias = "plans")]
     Plan(PlanCommand),
+    /// From an idea: a guided flow from your idea to a spec and a runnable prototype, an
+    /// architecture and design, and readiness with the implementation, each stage run as
+    /// plans and approved by you before the next. Its plans run in the profile's web UI.
+    #[command(subcommand, visible_alias = "ideas")]
+    Idea(IdeaCommand),
     /// The design package (architecture, ADRs, diagrams, data dictionary, data flows,
     /// threat model, test and operations plans) and the review pack (decks per
     /// audience, customer feedback document).
@@ -2211,6 +2216,82 @@ Open <out>/index.html in a browser. For PowerPoint, the decks are Marp Markdown:
 }
 
 #[derive(Subcommand)]
+enum IdeaCommand {
+    /// Start a flow from an idea: its spec and prototype start now, in the folder you pick.
+    New {
+        /// The problem the idea solves.
+        #[arg(long)]
+        problem: String,
+        /// Who uses it.
+        #[arg(long, default_value = "")]
+        users: String,
+        /// What it must respect: platforms, deadlines, policies.
+        #[arg(long, default_value = "")]
+        constraints: String,
+        /// The peer whose folder holds the work.
+        #[arg(long)]
+        peer: String,
+        /// A folder the peer shares with you; its work lands there through pull requests
+        /// when the folder takes them.
+        #[arg(
+            long,
+            conflicts_with = "new_repo",
+            required_unless_present = "new_repo"
+        )]
+        folder: Option<String>,
+        /// Or a new private GitHub repository by this name, made with your account and
+        /// linked as a folder of your digital worker --peer.
+        #[arg(long, value_name = "NAME")]
+        new_repo: Option<String>,
+        /// The squad that reviews the implementation (default: qa).
+        #[arg(long)]
+        reviewers: Option<String>,
+        /// The folder's test check the implementation runs (default: test).
+        #[arg(long)]
+        test: Option<String>,
+        /// The folder's lint check the implementation runs (default: lint).
+        #[arg(long)]
+        lint: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// The flows, newest first, with where each is.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Where a flow is.
+    Show {
+        /// The flow (idea-N).
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Pause a flow: nothing of it starts and you aren't asked until you resume it; its
+    /// running plan pauses too.
+    Pause {
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Resume a paused flow where it left off.
+    Resume {
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Do a flow's rejected or failed stage again, with what to change.
+    Redo {
+        id: String,
+        /// What to change (default: the note of its rejection).
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
 enum PlanCommand {
     /// Turn plan retrospectives on or off for this profile.
     Retro {
@@ -3601,6 +3682,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Factory(command)) => proofkin::factory::cli::run(command).await,
         Some(Command::Spec(command)) => run_spec(command).await,
         Some(Command::Plan(command)) => run_plan_command(command).await,
+        Some(Command::Idea(command)) => run_idea_command(command).await,
         Some(Command::Design(command)) => run_design(command),
         Some(Command::Github(command)) => run_github(command).await,
         Some(Command::Models(command)) => run_models(command).await,
@@ -6262,6 +6344,88 @@ fn run_connect(profile: &str, new: bool, off: bool) -> Result<()> {
         "Turn it off: proofkin connect --off --profile {}",
         profile.name
     );
+    Ok(())
+}
+
+/// `proofkin idea ...` (#1047): asks the profile's running web UI, which runs the flows.
+async fn run_idea_command(command: IdeaCommand) -> Result<()> {
+    use reqwest::Method;
+    let path_of = |id: &str, action: &str| -> Result<String> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            bail!("a flow is named idea-N, as `proofkin idea list` shows");
+        }
+        Ok(format!("/api/ideas/{id}{action}"))
+    };
+    let (profile, method, path, body) = match command {
+        IdeaCommand::New {
+            problem,
+            users,
+            constraints,
+            peer,
+            folder,
+            new_repo,
+            reviewers,
+            test,
+            lint,
+            profile,
+        } => (
+            profile,
+            Method::POST,
+            "/api/ideas".to_owned(),
+            serde_json::json!({
+                "problem": problem,
+                "users": users,
+                "constraints": constraints,
+                "peer": peer,
+                "folder": folder,
+                "new_repo": new_repo,
+                "reviewers": reviewers,
+                "test": test,
+                "lint": lint,
+            }),
+        ),
+        IdeaCommand::List { profile } => (
+            profile,
+            Method::GET,
+            "/api/ideas".to_owned(),
+            serde_json::json!({}),
+        ),
+        IdeaCommand::Show { id, profile } => (
+            profile,
+            Method::GET,
+            path_of(&id, "")?,
+            serde_json::json!({}),
+        ),
+        IdeaCommand::Pause { id, profile } => (
+            profile,
+            Method::POST,
+            path_of(&id, "/pause")?,
+            serde_json::json!({}),
+        ),
+        IdeaCommand::Resume { id, profile } => (
+            profile,
+            Method::POST,
+            path_of(&id, "/resume")?,
+            serde_json::json!({}),
+        ),
+        IdeaCommand::Redo { id, note, profile } => (
+            profile,
+            Method::POST,
+            path_of(&id, "/redo")?,
+            serde_json::json!({ "note": note }),
+        ),
+    };
+    let profile = Profile::open(&profile.name)?;
+    let Some(message) = proofkin::ui::idea_in_running_ui(&profile, method, &path, &body).await?
+    else {
+        bail!(
+            "the web UI of '{}' isn't running: flows from an idea run there (start the agent \
+             with `--ui --profile {}`)",
+            profile.name,
+            profile.name
+        );
+    };
+    println!("{message}");
     Ok(())
 }
 

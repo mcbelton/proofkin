@@ -4195,6 +4195,71 @@ monitors against their SLOs (with what each checks, how often), open incidents, 
 incident log and task statistics; **Add monitor** and each monitor's trash button add and
 remove monitors. **Knowledge** lists the topics and TSGs.
 
+### From an idea
+
+**New from an idea** (the **From an idea** panel above Tasks, or `proofkin idea new`) takes
+an idea from its problem to an implementation in three stages. Each stage runs built-in
+playbooks as plans, and waits for your approval before the next one starts:
+
+1. **Spec and prototype** ([spec.plan](playbooks/spec.plan)): user stories, acceptance
+   criteria, the REST API and a runnable UX prototype.
+2. **Architecture and design** ([design.plan](playbooks/design.plan)): the design package
+   with its diagrams, and the review pack.
+3. **Readiness and the implementation plan**: [readiness.plan](playbooks/readiness.plan),
+   then [implement-spec.plan](playbooks/implement-spec.plan) once readiness passes.
+
+You write the idea (the problem it solves, its users and its constraints; its first sentence
+names the flow), then pick the peer that does the work and where the work goes:
+
+- **A folder the peer shares.** The flow's plans run there.
+- **A new repository.** A private GitHub repository is made with your account and linked as
+  a folder of one of your digital workers, taking pull request steps, with full access for
+  you. Restart the worker (or start it); the spec starts once it shares the folder.
+
+Under **Reviewers and checks** you can name the squad that reviews the implementation
+(default `qa`) and the folder's checks it runs (defaults `test` and `lint`). The plans are
+asked to build the idea, and you are the approver of their approval steps.
+
+**In Git.** When the folder takes pull request steps, each stage's plans end with a pull
+request step that lands the stage's work in the folder, so its history is in Git. If the
+folder doesn't take them, the work stays on the plans' branches and the approval request
+says so.
+
+**Approvals.** When a stage's plans pass, you're asked to approve the stage (in the flow's
+page, and in Approvals like any request):
+
+- **Approve** starts the next stage, or finishes the flow after the last one.
+- **Ask for changes** does the stage again at once, with your note sent with the idea.
+- **Reject** stops the stage until you redo it. A stage whose plan fails or is cancelled
+  stops too. **Do it again** (with a note on what to change; empty keeps your last note)
+  starts it over.
+
+**The flow's page** (**Open** on a flow) shows the idea and each stage with its status,
+attempts and plans. Each plan has **Graph**, and once it has ended, **Documents** (the
+[Documents view](#the-documents-view) with its diagrams), **Evidence run**, and for the spec
+**Open prototype** (the [prototype preview](#spec-driven-development)). **Flow graph** draws
+the stages' plans and approvals as a graph. **Pause** stops the flow: no plan of it starts
+and you aren't asked until you **Resume** it, and its running plan pauses and resumes with
+it. The page follows the [UX guidelines](docs/ux-guidelines.md): every control works with
+the keyboard, focus stays on the control you used as the page redraws and returns to the
+button that opened a dialog, errors show inline in the server's words, buttons say what runs
+("Starting…"), and the colors meet WCAG AA in both themes.
+
+**Durable.** A flow is a file in the profile's `ideas` folder, saved at each change. After a
+restart it carries on where it was: a running plan resumes with the other plans and isn't
+started again, and an open approval is asked again as the same request.
+
+```powershell
+proofkin idea new --problem "Shoppers can't find their past orders." --users "Web shoppers" `
+  --peer alice --folder app --profile boss          # or --new-repo orders for a digital worker
+proofkin idea list --profile boss
+proofkin idea show idea-1 --profile boss
+proofkin idea pause idea-1 --profile boss           # and: proofkin idea resume idea-1
+proofkin idea redo idea-1 --note "Add a search by order number" --profile boss
+```
+
+The commands talk to the profile's running web UI (`proofkin ui`), which runs the flows.
+
 ### Spec-driven development
 
 Write down and agree on what to build before anyone builds it: a **spec**, a **REST API

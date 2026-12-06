@@ -25,6 +25,7 @@
   <script src="/plan-family.js?v={{version}}" defer></script>
   <script src="/develop.js?v={{version}}" defer></script>
   <script src="/docs.js?v={{version}}" defer></script>
+  <script src="/idea.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -422,6 +423,17 @@
         </div>
         <p class="muted small">Plans a lead session kept to run once an issue closes as completed or a pull request merges. If the issue closes as not planned or the pull request closes unmerged, the plan doesn't start and the lead hears so.</p>
         <ol class="task-list" id="develop-after-list"></ol>
+      </section>
+      <section id="ideas-panel" class="ideas-panel" aria-labelledby="ideas-h">
+        <div class="card-head panel-head">
+          <h2 id="ideas-h">From an idea</h2>
+          <span class="head-actions">
+            <button type="button" class="btn small" id="idea-new-btn">New from an idea…</button>
+            <span class="count" id="ideas-count"></span>
+          </span>
+        </div>
+        <p class="muted small">A guided flow from your idea to a spec and a runnable prototype, an architecture and design, then readiness and the implementation. Each stage runs as plans and waits for your approval before the next.</p>
+        <ol class="task-list" id="ideas-list"></ol>
       </section>
       <section aria-labelledby="tasks-h">
         <div class="card-head panel-head">
@@ -2099,6 +2111,96 @@
         <button type="submit" class="btn primary" id="pr-submit">Push and open</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="idea-new-dialog" aria-labelledby="idea-new-h">
+    <form method="dialog" id="idea-new-form" novalidate>
+      <h2 id="idea-new-h">New from an idea</h2>
+      <p class="muted small">Your idea goes through three stages, each run as plans in the folder you pick: the spec and a runnable prototype, the architecture and design, then readiness and the implementation. You approve each stage before the next starts.</p>
+      <label class="field">
+        <span>The problem it solves</span>
+        <textarea id="idea-problem" rows="4" maxlength="4000" aria-describedby="idea-problem-hint"></textarea>
+        <span class="muted small" id="idea-problem-hint">What goes wrong today, and for whom. Its first sentence names the flow.</span>
+      </label>
+      <label class="field">
+        <span>Its users <span class="muted">(optional)</span></span>
+        <textarea id="idea-users" rows="2" maxlength="4000" aria-describedby="idea-users-hint"></textarea>
+        <span class="muted small" id="idea-users-hint">Who uses it, and what they need.</span>
+      </label>
+      <label class="field">
+        <span>Constraints <span class="muted">(optional)</span></span>
+        <textarea id="idea-constraints" rows="2" maxlength="4000" aria-describedby="idea-constraints-hint"></textarea>
+        <span class="muted small" id="idea-constraints-hint">What it must respect: platforms, deadlines, policies.</span>
+      </label>
+      <label class="field">
+        <span>Peer</span>
+        <select id="idea-peer" aria-describedby="idea-peer-hint"></select>
+        <span class="muted small" id="idea-peer-hint">The connected agent that does the work.</span>
+      </label>
+      <fieldset class="field idea-where">
+        <legend>Where the work goes</legend>
+        <label class="check"><input type="radio" name="idea-where" value="folder" checked> A folder the peer shares</label>
+        <label class="check"><input type="radio" name="idea-where" value="new"> A new repository</label>
+      </fieldset>
+      <label class="field" id="idea-folder-field">
+        <span>Folder</span>
+        <select id="idea-folder" aria-describedby="idea-folder-hint idea-folder-note"></select>
+        <span class="muted small" id="idea-folder-hint">Each stage's work lands here through a pull request when the folder takes pull request steps.</span>
+        <span class="warn-text small" id="idea-folder-note"></span>
+      </label>
+      <label class="field" id="idea-repo-field" hidden>
+        <span>Repository name</span>
+        <input id="idea-repo" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-hint">
+        <span class="muted small" id="idea-repo-hint">A private GitHub repository made with your account and linked as a folder of the peer, one of your digital workers, taking pull requests. Letters, digits, '-', '_' and '.'</span>
+      </label>
+      <details class="idea-more">
+        <summary>Reviewers and checks</summary>
+        <label class="field">
+          <span>Reviewers <span class="muted">(optional)</span></span>
+          <input id="idea-reviewers" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="qa" aria-describedby="idea-reviewers-hint">
+          <span class="muted small" id="idea-reviewers-hint">The squad that reviews the implementation. Empty: qa.</span>
+        </label>
+        <label class="field">
+          <span>Test check <span class="muted">(optional)</span></span>
+          <input id="idea-test" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="test" aria-describedby="idea-checks-hint">
+        </label>
+        <label class="field">
+          <span>Lint check <span class="muted">(optional)</span></span>
+          <input id="idea-lint" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="lint" aria-describedby="idea-checks-hint">
+          <span class="muted small" id="idea-checks-hint">The folder's checks the implementation runs. Empty: test and lint.</span>
+        </label>
+      </details>
+      <p class="form-error" id="idea-new-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="idea-new-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="idea-new-submit">Start</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="idea-dialog" class="wide" aria-labelledby="idea-h" aria-describedby="idea-summary">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="idea-h" tabindex="-1">From an idea</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="idea-graph">Flow graph</button>
+          <button type="button" class="btn small" id="idea-pause">Pause</button>
+          <button type="button" class="btn small" id="idea-close">Close</button>
+        </span>
+      </div>
+      <p class="small" id="idea-summary" role="status"></p>
+      <p class="muted small" id="idea-pause-hint"></p>
+      <p class="form-error" id="idea-error" role="alert"></p>
+      <details class="idea-text">
+        <summary>The idea</summary>
+        <dl class="idea-fields">
+          <dt>Problem</dt><dd id="idea-problem-text"></dd>
+          <dt>Users</dt><dd id="idea-users-text"></dd>
+          <dt>Constraints</dt><dd id="idea-constraints-text"></dd>
+        </dl>
+      </details>
+      <ol class="idea-stages" id="idea-stages" aria-label="Stages"></ol>
+    </div>
   </dialog>
 
   <dialog id="docs-dialog" class="wide tall" aria-labelledby="docs-h" aria-describedby="docs-desc">

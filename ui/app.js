@@ -8219,6 +8219,7 @@ async function loadState() {
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
     typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
+    typeof loadIdeas === "function" ? loadIdeas() : null,
     typeof loadTunnel === "function" ? loadTunnel() : null]);
 }
 
@@ -8395,11 +8396,13 @@ function applyEvent(msg) {
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
+  else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
     state.approvals = msg.approvals;
     renderApprovals();
     if (typeof onFactoryApprovals === "function") onFactoryApprovals();
+    if (typeof onIdeasEvent === "function") onIdeasEvent();
     const asked = msg.approvals.filter((a) => !before.has(a.id));
     // The factory asks you to sign off your own releases; a teammate asks for the rest.
     if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
@@ -8735,9 +8738,10 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
   initDevelop();
   docsView.init();
+  if (typeof initIdeas === "function") initIdeas();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();

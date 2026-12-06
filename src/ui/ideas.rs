@@ -1,0 +1,361 @@
+//! From an idea (#1047) in the web UI: the flows' routes, and the [`Host`] their drivers
+//! run plans and ask the owner through. A flow's plans are ordinary plans of this agent, so
+//! they show on the Tasks page, pause and resume, and resume after a restart; its approvals
+//! are the owner's approval requests.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::Json;
+use axum::extract::{Path, State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    ApiError, AppState, PlanProgress, Shared, bad_request, internal, pause_plan, start_plan,
+};
+use crate::agent::{ApprovalAsk, Delivered};
+use crate::idea::{Flow, Host, Idea, NewFlow, RunEnd};
+use crate::runs::RunRecord;
+
+/// The web UI's agent, as a flow sees it.
+struct IdeaHost(AppState);
+
+#[async_trait::async_trait]
+impl Host for IdeaHost {
+    fn takes_pull_requests(&self, peer: &str, folder: &str) -> bool {
+        self.0
+            .agent
+            .peers()
+            .iter()
+            .find(|p| p.name == peer)
+            .is_some_and(|p| crate::plan::pull_request_refusal(p, folder).is_none())
+    }
+
+    async fn start(&self, text: String) -> Result<(u64, String), String> {
+        self.0.agent.settle_peers().await;
+        let started = start_plan(&self.0, text, None)?;
+        Ok((started.plan, started.run))
+    }
+
+    fn ended(&self, run: &str) -> Option<RunEnd> {
+        let record = RunRecord::load(&self.0.info.profile.runs_dir(), run).ok()?;
+        Some(RunEnd {
+            passed: record.passed(),
+            cancelled: record.cancelled(),
+            verdict: record.verdict_line(),
+        })
+    }
+
+    fn running(&self, plan: u64) -> bool {
+        // An ended plan keeps its progress file until its run is saved.
+        self.0.plans.lock().unwrap().contains_key(&plan)
+            || PlanProgress::path(&self.0.info.profile.runs_in_progress_dir(), plan).is_file()
+    }
+
+    fn new_id(&self) -> u64 {
+        self.0.agent.new_task_id()
+    }
+
+    async fn ask(&self, id: u64, ask: ApprovalAsk, again: bool) -> Result<Delivered> {
+        if again {
+            self.0.agent.rejoin_approval(None, id, &ask).await
+        } else {
+            self.0.agent.request_approval_as(None, id, &ask).await
+        }
+    }
+
+    async fn wait(&self) {
+        tokio::select! {
+            () = self.0.changed.notified() => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+
+    fn changed(&self, id: &str) {
+        self.0.send(json!({ "type": "ideas", "id": id }));
+    }
+}
+
+/// Moves flow `id` along until it is done, unless something here already does.
+fn drive(s: &AppState, id: &str) {
+    if !s.ideas.begin_driving(id) {
+        return;
+    }
+    let (s, id) = (s.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let host = IdeaHost(s.clone());
+        tokio::select! {
+            () = crate::idea::drive(&s.ideas, &id, &host) => {}
+            () = s.agent.wait_stopped() => {}
+        }
+        s.ideas.end_driving(&id);
+    });
+}
+
+/// Carries on with every flow not done yet: run once the plans stopped by a restart resume.
+pub(super) fn resume(s: &AppState) {
+    for flow in s.ideas.list() {
+        if !flow.done() {
+            drive(s, &flow.id);
+        }
+    }
+}
+
+/// Flow `flow` as the page shows it, with the open approval request of its stage.
+fn view(s: &Shared, flow: &Flow) -> Value {
+    let approvals = s.agent.approvals();
+    flow.view(|title| approvals.iter().find(|a| a.title == title).map(|a| a.id))
+}
+
+fn refused(e: anyhow::Error) -> ApiError {
+    bad_request(format!("{e:#}"))
+}
+
+/// `GET /api/ideas`: every flow, newest first, and them in words for the CLI.
+pub(super) async fn list(State(s): State<AppState>) -> Json<Value> {
+    let flows = s.ideas.list();
+    let message = if flows.is_empty() {
+        "No flows from an idea yet: start one with `proofkin idea new` or New from an idea."
+            .to_owned()
+    } else {
+        flows
+            .iter()
+            .map(|f| format!("{}  {}\n  {}", f.id, f.title, f.status_text()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let ideas: Vec<Value> = flows.iter().map(|f| view(&s, f)).collect();
+    Json(json!({ "ideas": ideas, "message": message }))
+}
+
+/// `GET /api/ideas/{id}`.
+pub(super) async fn get(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let flow = s
+        .ideas
+        .get(&id)
+        .map_err(refused)?
+        .ok_or_else(|| bad_request(format!("there is no idea {id}")))?;
+    Ok(Json(
+        json!({ "idea": view(&s, &flow), "message": flow.status_text() }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewBody {
+    problem: String,
+    #[serde(default)]
+    users: String,
+    #[serde(default)]
+    constraints: String,
+    peer: String,
+    /// A folder the peer shares.
+    #[serde(default)]
+    folder: Option<String>,
+    /// Or a new private GitHub repository by that name, for a digital worker's folder.
+    #[serde(default)]
+    new_repo: Option<String>,
+    #[serde(default)]
+    reviewers: Option<String>,
+    #[serde(default)]
+    test: Option<String>,
+    #[serde(default)]
+    lint: Option<String>,
+}
+
+/// `POST /api/ideas`: a new flow. Its first plan starts now (a plan that can't start
+/// leaves no flow behind), or, with a new repository, once the worker shares it.
+pub(super) async fn create(
+    State(s): State<AppState>,
+    Json(body): Json<NewBody>,
+) -> Result<Json<Value>, ApiError> {
+    let given = |v: Option<String>| v.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let (folder, new_repo) = match (given(body.folder), given(body.new_repo)) {
+        (Some(_), Some(_)) => {
+            return Err(bad_request(
+                "pick a folder or name a new repository, not both",
+            ));
+        }
+        (None, None) => return Err(bad_request("pick a folder, or name a new repository")),
+        (Some(folder), None) => (folder, false),
+        (None, Some(repo)) => (repo, true),
+    };
+    let new = NewFlow {
+        idea: Idea {
+            problem: body.problem,
+            users: body.users,
+            constraints: body.constraints,
+        },
+        peer: body.peer,
+        folder,
+        reviewers: body.reviewers,
+        test: body.test,
+        lint: body.lint,
+    };
+    // Checked before anything is made.
+    let checked = Flow::new("idea-0".to_owned(), new.clone()).map_err(refused)?;
+    let mut said = String::new();
+    if new_repo {
+        said = new_repository(&s, &checked.peer, &checked.folder)
+            .await
+            .map_err(refused)?;
+    }
+    let flow = s.ideas.create(new).map_err(refused)?;
+    if !new_repo
+        && let Err(error) = crate::idea::start_stage(&s.ideas, &flow.id, &IdeaHost(s.clone())).await
+    {
+        let _ = s.ideas.remove(&flow.id);
+        s.send(json!({ "type": "ideas" }));
+        return Err(bad_request(error));
+    }
+    drive(&s, &flow.id);
+    let flow = s.ideas.get(&flow.id).map_err(refused)?.unwrap_or(flow);
+    s.system(
+        "info",
+        format!(
+            "Started {} from an idea: {}. Its spec and prototype come first; you approve \
+             each stage before the next.",
+            flow.id, flow.title
+        ),
+    );
+    s.send(json!({ "type": "ideas", "id": flow.id }));
+    let message = format!(
+        "Started {}: {}. {}{said}",
+        flow.id,
+        flow.title,
+        flow.status_text()
+    );
+    Ok(Json(
+        json!({ "id": flow.id, "idea": view(&s, &flow), "message": message }),
+    ))
+}
+
+/// Makes a new private GitHub repository `name` with the owner's account and links it as
+/// folder `name` of their digital worker `peer`, taking pull request steps, with full
+/// access for the owner: what to tell them.
+async fn new_repository(s: &Shared, peer: &str, name: &str) -> Result<String> {
+    let me = s.info.profile.reload()?;
+    let worker = crate::workers::worker_of(&me, peer).map_err(|_| {
+        anyhow!(
+            "a new repository is made for a digital worker of yours, and '{peer}' isn't one: \
+             link the repository on its agent and pick its folder"
+        )
+    })?;
+    if crate::workers::folders(&worker).iter().any(|f| f == name) {
+        bail!("{peer} already shares a folder '{name}': pick it, or name another repository");
+    }
+    let api = crate::tracker::GhApi::new(me.github()?);
+    let made = api
+        .rest(
+            "POST",
+            "user/repos",
+            Some(&json!({ "name": name, "private": true, "auto_init": true })),
+        )
+        .await
+        .context("creating the repository on GitHub")?;
+    let slug = made["full_name"]
+        .as_str()
+        .context("GitHub didn't say the new repository's name")?;
+    crate::github::link(
+        &worker,
+        slug,
+        Some(name),
+        crate::Access::Full,
+        BTreeMap::new(),
+    )
+    .await
+    .with_context(|| format!("linking {slug} on {peer}"))?;
+    worker.update_shares(|shares| shares.set_pull_requests(name, true, false))?;
+    let owner = s.agent.id();
+    worker.update_trust(|trust| {
+        if let Some(entry) = trust.peers.iter_mut().find(|p| p.id == owner) {
+            if !entry.shares.iter().any(|f| f == name) {
+                entry.shares.push(name.to_owned());
+            }
+            entry.access = crate::Access::Full;
+        }
+        Ok(())
+    })?;
+    s.system(
+        "info",
+        format!("Made the private repository {slug}, linked as folder {name} on {peer}"),
+    );
+    Ok(if worker.is_running() {
+        format!(
+            " Made {slug} as folder {name} on {peer}: restart {peer} so it lets you use the \
+             folder; the spec starts once it does."
+        )
+    } else {
+        format!(
+            " Made {slug} as folder {name} on {peer}: start {peer}; the spec starts once it \
+             runs."
+        )
+    })
+}
+
+/// `POST /api/ideas/{id}/pause`: no stage or plan of it starts, and the owner isn't asked,
+/// until it is resumed; its running plan pauses too.
+pub(super) async fn pause(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let plan = s.ideas.pause(&id, "you").map_err(refused)?;
+    let mut message =
+        format!("Paused {id}: nothing of it starts and you aren't asked until you resume it.");
+    if let Some(plan) = plan
+        && let Ok(paused) = pause_plan(&s, plan, None, false, "you")
+    {
+        message = format!("{message} {paused}");
+    }
+    changed(&s, &id, message)
+}
+
+/// `POST /api/ideas/{id}/resume`: it goes on where it left off, its running plan too.
+pub(super) async fn resume_route(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let plan = s.ideas.resume(&id).map_err(refused)?;
+    let mut message = format!("Resumed {id}.");
+    if let Some(plan) = plan
+        && let Ok(resumed) = pause_plan(&s, plan, None, true, "you")
+    {
+        message = format!("{message} {resumed}");
+    }
+    drive(&s, &id);
+    changed(&s, &id, message)
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedoBody {
+    #[serde(default)]
+    note: String,
+}
+
+/// `POST /api/ideas/{id}/redo`: does its rejected or failed stage again, with the owner's
+/// note on what to change.
+pub(super) async fn redo(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RedoBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.ideas.redo(&id, &body.note).map_err(refused)?;
+    drive(&s, &id);
+    changed(&s, &id, format!("Doing {id}'s stage again."))
+}
+
+fn changed(s: &Shared, id: &str, message: String) -> Result<Json<Value>, ApiError> {
+    s.send(json!({ "type": "ideas", "id": id }));
+    let flow = s
+        .ideas
+        .get(id)
+        .map_err(internal)?
+        .ok_or_else(|| bad_request(format!("there is no idea {id}")))?;
+    Ok(Json(json!({ "idea": view(s, &flow), "message": message })))
+}
