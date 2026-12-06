@@ -920,7 +920,9 @@ Agents connect with [iroh](https://iroh.computer):
 
 - **Identity:** each profile has an ed25519 key, created on first use and kept in its
   secret store. Its public half, the **endpoint id**, is the agent's address. QUIC/TLS
-  proves every connection really comes from that key.
+  proves every connection really comes from that key. `proofkin peers rotate-key` replaces
+  it, and a recovery key kept offline revokes it
+  ([Rotating and revoking keys](#rotating-and-revoking-keys)).
 - **Reachability:** agents behind home or office NAT connect directly using UDP hole
   punching; if that fails, traffic goes through public iroh relays over HTTPS (still
   end-to-end encrypted; the relay can't read it). Agents are found by endpoint id through
@@ -930,10 +932,13 @@ Agents connect with [iroh](https://iroh.computer):
 - **Allowlist (mutual):** an agent only opens ordinary peer connections to or from keys on
   its profile's allowlist (`<profile>\peers.json`). Unknown keys are refused
   (`! refused connection from <id>`). Both sides must allowlist each other.
-  The separate [invite exchange](#add-a-worker-on-another-machine) can add a new key.
+  The separate [invite exchange](#add-a-worker-on-another-machine) can add a new key, and
+  the [key exchange](#rotating-and-revoking-keys) can move an entry to the key its old key
+  names, or drop it.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
-  you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20) per hour,
-  within the [caps](#peer-usage) you set it per day and per month.
+  you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20, or 5 for
+  [another person's peer](#another-persons-peers)) per hour, within the
+  [caps](#peer-usage) you set it per day and per month.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
   allowlisted peer at startup and every 30 seconds, so the mesh reforms after restarts.
 
@@ -1024,8 +1029,13 @@ the peer's card says how long it has waited (**upgrading to v0.53.0 when idle ·
 
 A busy peer may never be idle. Once its request has waited an hour, the boss **drains**
 it: no new squad, `#any` or fallback steps go to it, so its accepted work ends and it
-can upgrade. Steps named for it (`@worker`) and the work it already has go on. The card
-says **draining to upgrade to v0.53.0 · 2 steps left** (this boss's steps it still has),
+can upgrade. Steps named for it (`@worker`) and the work it already has go on. So does
+work that follows its own and only it can run: the pull request step for a branch it
+holds, and the step following its open pull request again (its CI-fix, conflict and review
+rounds). That step's card says **worker is draining to upgrade to v0.53.0, but takes this
+step: only it holds its branch**. A pull request another member can take over goes there
+instead. The peer's card says **draining to upgrade to v0.53.0 · 2 steps left** (this
+boss's steps it still has),
 the feed says so once, and a squad whose only members drain waits, saying why. The drain
 ends when the peer upgrades or its request ends. Change the time with
 `proofkin plans upgrade-drain <minutes> --profile boss`, or turn draining off with
@@ -1166,9 +1176,10 @@ with `/ticket`.
 | Peers command | Description |
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
-| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
+| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
-| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default |
+| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
+| `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -1182,6 +1193,10 @@ with `/ticket`.
 | `proofkin peers usage --profile P` | Show what each peer's tasks used of P's model accounts today, this month and in the last 7 days (tasks, tokens, premium requests, cost and time), with its caps ([usage and caps](#peer-usage)) |
 | `proofkin peers caps <name-or-id> [--tasks-per-day N] [--tasks-per-month N] [--tokens-per-day N] [--tokens-per-month N] [--requests-per-day N] [--requests-per-month N] [--off] --profile P` | Show a peer's caps, set them (they replace its caps; 0 refuses all its tasks) or remove them with `--off`. A running agent applies them to the peer's next task; past a cap, its new tasks are refused and you are told |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
+| `proofkin peers revoke <name-or-id> --profile P` | Drop a peer at once and tell it: its key is ignored from then on, its connections close, and its owner's feed says P dropped it |
+| `proofkin peers rotate-key [--grace 24h] --profile P` | Replace P's identity key: each allowlisted peer moves its trust, with its grants, to the new key, and the old key works there until the grace period ends ([Rotating and revoking keys](#rotating-and-revoking-keys)) |
+| `proofkin peers recovery-key --out FILE --profile P` | Make P's recovery key, once, when you set P up; keep the file offline |
+| `proofkin peers revoke-key --recovery-key FILE [--profile P] <ticket-or-id>...` | Revoke the key that recovery key recovers on each named peer, from any machine with the file; `--profile` reaches them through P's own relays and lookup |
 | `proofkin invite [NAME] --profile P [--share FOLDER[=OWNER/REPO]] [--check NAME=COMMAND] [--model MODEL] [--effort LEVEL] [--expires TIME]` | Make a single-use invite and print its `proofkin join` command |
 | `proofkin invite --list --profile P` | Show invite names, status, and expiry, not their codes |
 | `proofkin invite --revoke NAME --profile P` | Take back an invite without removing a peer that already joined |
@@ -1226,8 +1241,9 @@ proofkin network clear --profile alice   # back to n0's public relays and lookup
 - They apply in internet mode. `--network local` stays direct-only.
 - A digital worker without its own uses its owner's. Restart the agent to apply a change.
 - `proofkin join` uses the joining profile's settings, so run `proofkin network set` for it
-  first. `proofkin doctor --profile P` prints the `network services` line and checks that
-  the profile's relay is reachable.
+  first. So do `proofkin peers rotate-key` and `peers revoke`; `peers revoke-key` uses those
+  of the profile its `--profile` names. `proofkin doctor --profile P` prints the
+  `network services` line and checks that the profile's relay is reachable.
 
 The test `lib::network::an_agent_with_self_hosted_relays_and_lookup_uses_them_and_never_n0s`
 gives an agent a fake relay, a fake lookup service and a DNS resolver that records every
@@ -1346,6 +1362,102 @@ The boss's activity feed reports the join or refusal. Run `proofkin invite --lis
 to see status, or `proofkin invite --revoke laptop --profile boss` to cancel an unused invite.
 Revoking a used invite doesn't change either allowlist. To stop the boss from delegating
 work, remove the boss from the worker's allowlist.
+
+### Another person's peers
+
+Mark a peer that is another person's machine, not one of yours, with `--other-person`
+(`proofkin peers allow <ticket> --profile P --delegate --other-person`), or tick **This is
+another person's machine** when you add or change it in the web UI's Allowlist. A new entry
+for another person's peer starts with least privilege. Your own peers keep the defaults
+they always had:
+
+| | Your own peer | Another person's peer |
+| --- | --- | --- |
+| Access of its tasks (`--access`) | `read-only` | `workspace-write`: may edit files, not run shell commands |
+| Tasks an hour (`--tasks-per-hour`) | 20 | 5 |
+| Upgrades (`peers upgrades`) | off | off |
+| Availability and limits (`peers control`) | off | off |
+
+Change any of them as for other peers. `full` access lets a peer's tasks run shell commands
+on your machine (in [the shell sandbox](#the-shell-sandbox-full), with no network), so for
+another person's peer it needs an explicit choice: `--access full --allow-shell`, or ticking
+**Let another person's tasks run shell commands on this machine** in the dialog. Without it,
+`peers allow` and the web UI refuse and change nothing. Allowing the peer again keeps its
+mark; `--no-other-person`, or unticking the box, makes it one of yours. `peers list` and the
+Allowlist show **another person's** on such a peer.
+
+`lib::trust::a_new_entry_for_another_persons_peer_gets_least_privilege_defaults` checks both
+columns' defaults, and
+`ui::another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice` that
+the web UI refuses full access for another person's peer without the choice (claim
+SEC-PEERS-1).
+
+### Unusual delegation
+
+A running agent watches what each peer delegates to it, and warns you when that is well above
+the peer's usual, before the peer's `--tasks-per-hour` stops it. The feed says **Unusual
+delegation: ...** and the web UI's **Health** panel lists the warning for a day when:
+
+- the peer's tasks in the last hour pass the most it delegated in any earlier hour of the
+  last week and reach twice that (at least 10), or the last task its hourly limit allows if
+  that comes first; at most once an hour per peer. A peer with a limit of 3 an hour and no
+  earlier tasks is warned about with its 3rd task, before its 4th is refused.
+- a task uses more access than every earlier task of the peer (at least 3) used, such as
+  `full` after `read-only` tasks.
+
+An agent learns each peer's usual in memory: after a restart it learns it again.
+`lib::unusual::unusual_delegation_is_warned_about_before_the_limit` and
+`agents::unusual_delegation_warns_the_owner_before_the_hourly_limit` check that the warning
+comes before the hourly limit refuses the peer (claim SEC-UNUSUAL-1).
+
+### Rotating and revoking keys
+
+A profile's key reaches every peer that allowlists it, within each grant. Three commands
+limit what a stolen or misused key can do:
+
+- **Rotate:** `proofkin peers rotate-key --profile boss [--grace 24h]` makes a new identity
+  key, and the old key signs a successor statement that names it. Proofkin sends the
+  statement to each allowlisted peer at once, and the agent shows it to each peer it dials
+  until that peer has answered once since the agent started, so peers that were offline get
+  it later. A peer that trusts the old key moves its entry to the new key, with its name,
+  grants, shared folders, Microsoft 365 grant, GitHub account, control grant, recovery key
+  and whether it is another person's peer, and its feed says so. The old key keeps working
+  there as the new one until the grace period ends (default 24 hours, from `0s` to `30d`);
+  then the peer closes the old key's connections and refuses it from then on. A statement the
+  old key didn't sign moves nothing, and nor does one for a key the peer never allowlisted; a
+  peer that already allowlisted the new key keeps that entry. Restart the agent to connect
+  with the new key (`peers id` shows it). A profile whose key comes from
+  `PROOFKIN_IDENTITY_FILE` changes it in that file instead.
+- **Revoke with a recovery key:** when you set up a profile, run
+  `proofkin peers recovery-key --out boss-recovery.key --profile boss` and move the file,
+  readable only by you, to offline storage. A profile makes one recovery key. Once its agent
+  (re)starts, its hello tells each peer the recovery key's public half; a peer keeps the
+  first one it hears for that key, and moves it with the key on a rotation. If you lose the
+  machine, run `proofkin peers revoke-key --recovery-key boss-recovery.key <ticket-or-id>...`
+  from any machine that has the file (add `--profile P` to reach the peers through P's own
+  relays and lookup, as below). Each named peer that receives the revocation drops
+  every key that recovery key recovers, with the old keys that still worked as them, ignores
+  them from then on, and says so in its feed. A revocation the recovery key didn't sign is
+  refused. Run the command again for peers it couldn't reach.
+- **Drop one peer:** `proofkin peers revoke <name> --profile P` takes a peer off P's allowlist
+  at once, ignores its key and closes its connections, then tells it, so its owner's feed
+  says P dropped it. `peers allow` takes it back.
+
+Successor statements and revocations travel on their own protocol, which any key may use, at
+most 10 requests a minute per key: only their signatures decide what they change. `rotate-key`
+and `revoke` reach peers through the profile's own relays and lookup when it has them
+([Enterprise networks](#enterprise-networks-and-github-policies)), and `revoke-key` through
+those of the profile `--profile` names; without them, through n0's public ones.
+
+`lib::trust::rotation_moves_trust_and_grants_to_the_new_key`,
+`lib::trust::the_old_key_is_refused_after_the_grace_period` and
+`lib::trust::a_successor_statement_not_signed_by_the_old_key_is_refused` check the allowlist;
+`agents::a_successor_statement_moves_a_peers_trust_and_grants_to_the_new_key` and
+`agents::the_old_keys_connection_closes_when_its_grace_period_ends` check a running peer
+(claim SEC-KEYS-1).
+`agents::a_revocation_signed_with_the_recovery_key_drops_the_key_on_the_peers_that_receive_it`
+and `agents::revoking_a_peer_drops_it_at_once_and_tells_it` check both revocations (claim
+SEC-KEYS-2).
 
 ## Verify the setup
 
@@ -2229,7 +2341,8 @@ with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss 
 each older peer that allows it once per announced version. The peer waits until it's idle
 to install exactly the boss's version and restart. A newer boss release replaces the one it
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
-fallback steps until it upgrades (see `proofkin plans upgrade-drain`).
+fallback steps until it upgrades, though it still takes the pull request and its rounds for
+a branch it holds (see `proofkin plans upgrade-drain`).
 
 #### Keeping the machine awake
 
@@ -3051,7 +3164,8 @@ ship after ok pr @alice:shop
   top of reviewing (above): it approves only where it reviews, per peer and repository.
 
   ```
-  proofkin share reviews <folder|owner/repo> on --for boss[,carol] --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] --profile P
+  proofkin share reviews <folder|owner/repo> on --for boss[,carol] --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS] --profile P
+  proofkin share approve-auto [allowed|forbidden] --profile P
   ```
 
   or, in its web UI, **Approve** in **Settings › This agent › Pull request reviews**, with
@@ -3079,11 +3193,24 @@ ship after ok pr @alice:shop
     The model's review can only find problems; it never waives a condition. `ask` checks
     the same and shows the owner what held and what didn't.
 
-  An approval is an `APPROVE` review with the peer's own account, saying it was automatic
-  (or its owner's) and on what: the checks, its review, the model and skill, and the
-  evidence run. A decline says which condition failed. Both go to the peer's audit log and
-  feed. The boss's Peers card badges peers that approve (**approves PRs** automatically,
-  **approves if asked** when their owner decides).
+  An approval is an `APPROVE` review with the peer's own account. One its owner agreed to
+  says so, and on what: the checks, its review, the model and skill, and the evidence run.
+  An automatic one is marked, so that readers and audits can tell it from a person's. Its
+  body starts `Automated approval by Proofkin for <login>: its conditions held.` (the
+  peer's GitHub login), says that no person decided it, and names each of the seven
+  conditions as code found it on that head. Then it links the evidence: the head commit and
+  its checks, its own review, each signed step's commit and the evidence run. A decline
+  says which condition failed. All of them go to the peer's audit log and feed. The boss's
+  Peers card badges peers that approve (**approves PRs** automatically, **approves if
+  asked** when their owner decides).
+  - **Comment-only**: with `--comment-only` (only with `--approve auto`; in the web UI,
+    **Post a comment, not an approval**), the peer posts its automatic decisions as a
+    `COMMENT` review, never `APPROVE`, with the same marked body and a line that says so.
+    A comment counts toward no required review, so a person still approves. The boss asks
+    such a peer last (with `approvers=auto`, once per head, when no peer that approves is
+    left to ask), and doesn't make people wait for it. The step's card says `commented,
+    not an approval`, the audit log `Commented on … automatically`, and the Peers card
+    doesn't badge it as approving.
 
   For each approval its pull request still needs (code-owned paths first, then the count
   and the last push), the boss asks, once the head's checks are green:
@@ -3102,15 +3229,58 @@ ship after ok pr @alice:shop
   `people` (people only) or `none` (no one is asked to approve).
 
   Some organizations forbid automated approvals, or require a person's: check yours
-  before you turn `auto` on, and use `ask` or keep it off where they do.
+  before you turn `auto` on, and use `ask` or `--comment-only`, or keep it off, where they
+  do.
+  - **Forbidding `auto`**: `proofkin share approve-auto forbidden` forbids this profile's
+    automatic approvals. `allowed`, the default, lets you choose `auto` again, and without
+    a value it shows whether they are allowed and what forbids them. An enterprise forbids
+    them for every profile on a machine with the environment variable
+    `PROOFKIN_APPROVE_AUTO=forbidden`, or a managed settings file holding
+    `{"approve_auto": "forbidden"}`: the one `PROOFKIN_MANAGED_SETTINGS` names,
+    `%ProgramData%\Proofkin\managed-settings.json` on Windows,
+    `/Library/Application Support/Proofkin/managed-settings.json` on macOS or
+    `/etc/proofkin/managed-settings.json` elsewhere. A digital worker follows its owner's
+    profile too. Any of them that forbids it wins, and one that can't be read forbids it.
+    While it is forbidden, `auto` is refused in the CLI, in the web UI (**Approve
+    automatically** can't be chosen, and the form says what forbids it) and in its API
+    (`POST /api/reviews` answers `automatic approvals are forbidden by …: choose ask or
+    off`). Every `auto` setting becomes `ask`, keeping its limits, with a feed item for
+    each change. A running agent does that at once, since it watches the profiles and the
+    managed settings files; otherwise `share approve-auto` does it and prints each change.
+    Requests then wait in the owner's **Approvals**, which say that automatic approvals
+    are forbidden and by what.
+  - **Another person's agent**: a peer whose GitHub login you set (`proofkin peers github`)
+    is that person's agent, unless the login is your own. With no login set, it is also
+    treated as another person's agent rather than as your own, and `auto` stays refused
+    until `proofkin peers github <peer> <login>` identifies that person. Approving its pull
+    requests automatically posts approvals of that person's changes with your account,
+    which can meet a two-person review rule though no person read the change. So turning
+    `auto` on for it needs a confirmation that names that person: `--confirm-person <login>`
+    in the CLI, **Approve automatically for @login's agent?** in the web UI, and
+    `"confirm_person": ["<login>"]` in its API. Without it the change is refused, naming
+    the person and how to confirm.
+
   Tests: `lib::pulls::peer_approve::*`, `lib::plan::peer_approvals::*`,
   `lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them`,
+  `lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead`,
   `lib::plan::approvers_say_who_a_pull_request_step_asks_to_approve`,
   `ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer`,
   `ui::the_pull_request_card_says_who_approves_what_and_the_state`,
   `ui::the_peers_card_badges_peers_that_approve_automatically_or_by_asking`,
-  `ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline` and
-  `ui::the_audit_log_shows_each_approval_and_decline_for_a_peer`.
+  `ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline`,
+  `ui::the_audit_log_shows_each_approval_and_decline_for_a_peer`,
+  `ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent`,
+  `ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent` and
+  `ui::the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people`.
+  The marked body and its evidence links:
+  `lib::pulls::peer_approve::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body`;
+  comment-only:
+  `lib::pulls::peer_approve::comment_only_posts_a_comment_never_an_approval` and
+  `lib::pulls::peer_approve::comment_only_peers_are_asked_last`; the policy:
+  `lib::pulls::peer_approve::forbidding_auto_turns_it_into_ask_keeping_the_limits` and
+  `lib::pulls::peer_approve::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids`;
+  the confirmation:
+  `lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling
@@ -7660,6 +7830,22 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
+- One profile's key reaches every peer that allowlists it, within each grant, so its reach
+  is limited ([Rotating and revoking keys](#rotating-and-revoking-keys)):
+  - A new entry for [another person's peer](#another-persons-peers) gets least privilege:
+    `workspace-write` access, 5 tasks an hour, no upgrades and no control. Full access for it,
+    which runs shell commands, needs the explicit `--allow-shell` choice.
+  - `proofkin peers rotate-key` moves each peer's trust, with its grants, to a new key with a
+    successor statement the old key signs; the old key works only until the grace period
+    ends, when the peer closes its connections, and a statement the old key didn't sign is
+    refused.
+  - A recovery key, made at setup and kept offline, revokes the profile's key on the peers
+    that receive its signed revocation, for example after losing the machine.
+    `proofkin peers revoke` drops one peer at once and tells it.
+  - Successor statements and revocations use their own protocol, which any key may use, at
+    most 10 requests a minute per key; only their signatures decide what they change.
+  - A peer warns its owner when a requester delegates [unusually](#unusual-delegation), well
+    above its usual tasks an hour or access, before the hourly limit stops it.
 - A machine invite is a single-use bearer secret: anyone who has the command can use it
   before it expires or is revoked. Share it privately. The boss signs the setup, prints
   the code once, and saves only the secret's hash and invite status. Verify the boss's endpoint
@@ -7675,7 +7861,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   [Shared folders](#shared-folders)), by default your profile's `.proofkin-data` folder, read-only.
   Your `--workspace` and every other folder stay private. A peer cannot choose a path or
   raise its access: each task gets the **lower** of the peer's grant
-  (`peers allow ... --delegate --access <level>`, default `read-only`) and the folder's
+  (`peers allow ... --delegate --access <level>`, default `read-only`, or `workspace-write`
+  for another person's peer) and the folder's
   maximum (`share add ... --access <level>`). Your own tasks get `--access` in `--workspace`.
 - Microsoft 365 content is off for every peer until you grant it:
   `peers allow ... --m365 General,Public,unlabeled` lets a peer receive Work IQ context
@@ -7792,6 +7979,19 @@ A worker decides exactly what each peer can see:
   the branch using the GitHub account the profile uses for repositories. Neither this
   setting nor `draft=on` gives peers more folder access, bypasses opening approval,
   or lets the agent merge a pull request.
+- `proofkin share reviews … --approve auto` lets a peer's agent approve its pull requests
+  with your GitHub account when code finds that every condition held, so an approval can
+  come though no person read the change. Such a review is marked: it starts `Automated
+  approval by Proofkin for <login>: its conditions held.`, names the conditions and links
+  the evidence, so that readers and audits can tell it from a person's. `--comment-only`
+  posts those decisions as a `COMMENT` review instead, which meets no required-review
+  rule. Turning `auto` on for another person's agent (a peer whose GitHub login isn't
+  yours) needs a confirmation that names that person, in the CLI, the web UI and its API.
+  `proofkin share approve-auto forbidden`, `PROOFKIN_APPROVE_AUTO=forbidden` or a managed
+  settings file holding `{"approve_auto": "forbidden"}` forbids `auto`: the CLI, the web
+  UI and its API refuse it, and existing `auto` settings become `ask`, with a feed item.
+  A setting that can't be read forbids it too
+  ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)).
 
 | | `data` (built in) | A folder you add |
 | --- | --- | --- |

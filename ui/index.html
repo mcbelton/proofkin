@@ -725,13 +725,21 @@
               </label>
               <label class="field">
                 <span>Approve</span>
-                <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint">
+                <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint peer-reviews-approve-forbidden">
                   <option value="off" selected>Don't approve</option>
                   <option value="ask">Ask me to approve each pull request</option>
                   <option value="auto">Approve automatically when every condition holds</option>
                 </select>
-                <span class="muted small" id="peer-reviews-approve-hint">Approving posts an approving review with this agent's GitHub account. Automatically, only when the peer may ask, the required checks passed, no review thread is open, its own review found nothing blocking, no never-approve path is touched, the change and the hourly count are within the limits, and the work's Proofkin evidence verifies. Some organizations forbid automated approvals.</span>
+                <span class="muted small" id="peer-reviews-approve-hint">Approving posts an approving review with this agent's GitHub account. Automatically, only when the peer may ask, the required checks passed, no review thread is open, its own review found nothing blocking, no never-approve path is touched, the change and the hourly count are within the limits, and the work's Proofkin evidence verifies. Its review then starts "Automated approval by Proofkin", names the conditions and links the evidence. Some organizations forbid automated approvals.</span>
+                <span class="muted small" id="peer-reviews-approve-forbidden" hidden></span>
               </label>
+              <div class="field" id="peer-reviews-comment-only-field" hidden>
+                <label class="check">
+                  <input type="checkbox" id="peer-reviews-comment-only" aria-describedby="peer-reviews-comment-only-hint">
+                  <span>Post a comment, not an approval</span>
+                </label>
+                <span class="muted small" id="peer-reviews-comment-only-hint">When every condition holds, it posts its review as a comment, which counts toward no required review: a person still approves.</span>
+              </div>
               <div id="peer-reviews-approve-limits" class="peer-reviews-approve-limits" hidden>
                 <label class="field">
                   <span>Never approve paths</span>
@@ -1033,6 +1041,13 @@
         <span>Name <span class="muted">(optional with a ticket)</span></span>
         <input id="add-name" type="text" maxlength="64" spellcheck="false">
       </label>
+      <div class="field">
+        <label class="check">
+          <input id="add-other" type="checkbox" aria-describedby="other-hint">
+          <span>This is another person's machine</span>
+        </label>
+        <span class="muted small" id="other-hint">Another person's peer starts with least privilege: its tasks may edit files but not run shell commands, at most 5 an hour, and it may not upgrade this agent or set its availability.</span>
+      </div>
       <label class="field">
         <span>GitHub account <span class="muted">(optional)</span></span>
         <input id="add-github" type="text" maxlength="39" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="octocat…" aria-describedby="github-hint">
@@ -1055,6 +1070,13 @@
         </select>
         <span class="muted small" id="access-hint"></span>
       </label>
+      <div class="field" id="shell-field" hidden>
+        <label class="check">
+          <input id="add-allow-shell" type="checkbox" aria-describedby="shell-hint">
+          <span>Let another person's tasks run shell commands on this machine</span>
+        </label>
+        <span class="muted small" id="shell-hint">Full access for another person's peer needs this choice. Their commands run in an offline sandbox; choose it only for people you trust with this machine.</span>
+      </div>
       <fieldset class="field" id="shares-field" hidden>
         <legend>Folders their tasks may use</legend>
         <div id="add-shares" class="share-checks"></div>

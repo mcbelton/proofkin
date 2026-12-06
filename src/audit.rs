@@ -506,11 +506,16 @@ pub struct PeerApprovalRecord {
     /// Why it declined or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Every condition held and it posted a comment, not an approval, as its owner set
+    /// (comment-only, #1209): `url` is the comment's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commented: bool,
 }
 
 impl PeerApprovalRecord {
-    /// In words: "Approved https://…/pull/7 for boss automatically, as ada-bot" or
-    /// "Declined approving https://…/pull/7 for boss: required checks (condition 2): …".
+    /// In words: "Approved https://…/pull/7 for boss automatically, as ada-bot",
+    /// "Declined approving https://…/pull/7 for boss: required checks (condition 2): …" or
+    /// "Commented on https://…/pull/7 for boss automatically, as ada-bot: …".
     pub fn describe(&self) -> String {
         use crate::pulls::peer_approve::{ApproveMode, ApproveOutcome};
         let how = match self.mode {
@@ -520,6 +525,9 @@ impl PeerApprovalRecord {
         let mut text = match self.peer_approval {
             ApproveOutcome::Approved => {
                 format!("Approved {} for {} {how}", self.pull, self.requester)
+            }
+            ApproveOutcome::Declined if self.commented => {
+                format!("Commented on {} for {} {how}", self.pull, self.requester)
             }
             ApproveOutcome::Declined => {
                 format!("Declined approving {} for {}", self.pull, self.requester)

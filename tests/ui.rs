@@ -2837,6 +2837,284 @@ fn the_cli_saves_lists_and_clears_ignored_peers() {
     assert!(!peers(&["list"]).contains("ignored"));
 }
 
+/// Issue #1209: `share reviews --approve auto` for another person's agent (including a peer
+/// whose GitHub login is unset) needs `--confirm-person` with that login; with no login set,
+/// auto stays refused until it can name the person; `--comment-only` goes only with auto;
+/// `share approve-auto forbidden` turns every `auto` into `ask`, printing each change, and
+/// refuses auto after; the enterprise's `PROOFKIN_APPROVE_AUTO` or managed settings file
+/// refuses it though the profile allows it, and a managed settings file that can't be read
+/// refuses it too.
+#[test]
+fn the_cli_forbids_auto_approvals_and_confirms_another_persons_agent() {
+    use proofkin::pulls::peer_approve::ApproveMode;
+    use std::ffi::OsStr;
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let id = SecretKey::generate().public().to_string();
+    // A command line, its words split at spaces, with the environment `env`.
+    let run = |line: &str, env: &[(&str, &OsStr)]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(line.split(' '))
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", home.path())
+            .env_remove("PROOFKIN_APPROVE_AUTO")
+            .env_remove("P2PAGENTS_APPROVE_AUTO")
+            .env_remove("PROOFKIN_MANAGED_SETTINGS")
+            .env_remove("P2PAGENTS_MANAGED_SETTINGS")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let ok = |line: &str| {
+        let (success, stdout, stderr) = run(line, &[]);
+        assert!(success, "{line}: {stderr}");
+        stdout
+    };
+    let refused = |line: &str, env: &[(&str, &OsStr)]| {
+        let (success, _, stderr) = run(line, env);
+        assert!(!success, "{line} isn't refused");
+        stderr
+    };
+    let policy = |name: &str| {
+        profile.shares().unwrap().reviews[0]
+            .approve_for(name)
+            .cloned()
+            .unwrap()
+    };
+    ok(&format!("peers allow {id} --name bob"));
+    let auto = "share reviews acme/app on --for bob --approve auto";
+    let confirmed = format!("{auto} --confirm-person bob-gh");
+
+    // No GitHub login still means another person: auto is refused even if the peer's local
+    // name is supplied as a confirmation, because it doesn't name that person.
+    for line in [auto.to_owned(), format!("{auto} --confirm-person bob")] {
+        let error = refused(&line, &[]);
+        assert!(error.contains("has no GitHub login"), "{error}");
+        assert!(
+            error.contains("proofkin peers github bob <LOGIN>"),
+            "{error}"
+        );
+    }
+    assert!(profile.shares().unwrap().reviews.is_empty());
+    ok("peers github bob bob-gh");
+
+    // bob is @bob-gh's agent: auto needs that person's login, and nothing is saved before.
+    for line in [auto.to_owned(), format!("{auto} --confirm-person eve")] {
+        let error = refused(&line, &[]);
+        assert!(error.contains("bob is @bob-gh's agent"), "{error}");
+        assert!(error.contains("--confirm-person bob-gh"), "{error}");
+    }
+    assert!(profile.shares().unwrap().reviews.is_empty());
+    let saved = ok(&confirmed);
+    let said = "for bob, it approves automatically";
+    assert!(saved.contains(said), "{saved}");
+    assert_eq!(policy("bob").mode, ApproveMode::Auto);
+
+    // Comment-only goes only with auto; with it, its decisions are comments.
+    let ask = "share reviews acme/app on --for bob --approve ask";
+    let error = refused(&format!("{ask} --comment-only"), &[]);
+    let said = "--comment-only goes with --approve auto";
+    assert!(error.contains(said), "{error}");
+    let saved = ok(&format!("{auto} --comment-only"));
+    assert!(
+        saved.contains("for bob, it comments automatically, never approving (comment-only)"),
+        "{saved}"
+    );
+    assert!(policy("bob").comment_only);
+
+    // Forbidden: auto becomes ask, each change printed, and auto is refused after.
+    let forbidden = ok("share approve-auto forbidden");
+    assert!(
+        forbidden.contains("automatic approvals are forbidden by this profile's setting"),
+        "{forbidden}"
+    );
+    assert!(
+        forbidden.contains(
+            "approving bob's pull requests in acme/app asks you now, instead of approving \
+             automatically"
+        ),
+        "{forbidden}"
+    );
+    let now = policy("bob");
+    assert_eq!(now.mode, ApproveMode::Ask);
+    assert!(!now.comment_only);
+    let error = refused(&confirmed, &[]);
+    assert!(
+        error.contains("automatic approvals are forbidden by this profile's setting"),
+        "{error}"
+    );
+    assert_eq!(policy("bob").mode, ApproveMode::Ask);
+
+    // Allowed by the profile, the enterprise still forbids it: by its environment variable,
+    // by its managed settings file, and by a managed settings file that can't be read.
+    let allowed = ok("share approve-auto allowed");
+    let said = "automatic approvals are allowed";
+    assert!(allowed.contains(said), "{allowed}");
+    let error = refused(
+        &confirmed,
+        &[("PROOFKIN_APPROVE_AUTO", OsStr::new("forbidden"))],
+    );
+    assert!(
+        error.contains("automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO"),
+        "{error}"
+    );
+    let managed = home.path().join("managed-settings.json");
+    let managed_env = [("PROOFKIN_MANAGED_SETTINGS", managed.as_os_str())];
+    std::fs::write(&managed, r#"{"approve_auto": "forbidden"}"#).unwrap();
+    let error = refused(&confirmed, &managed_env);
+    assert!(
+        error.contains(&format!(
+            "automatic approvals are forbidden by the managed settings file {}",
+            managed.display()
+        )),
+        "{error}"
+    );
+    let (success, shown, stderr) = run("share approve-auto", &managed_env);
+    assert!(success, "{stderr}");
+    assert!(
+        shown.contains("automatic approvals are forbidden by the managed settings file"),
+        "{shown}"
+    );
+    std::fs::write(&managed, "approve_auto = forbidden").unwrap();
+    let error = refused(&confirmed, &managed_env);
+    assert!(error.contains("which can't be read"), "{error}");
+    assert_eq!(policy("bob").mode, ApproveMode::Ask);
+
+    // Without them, auto can be turned on again, confirming that person once more.
+    ok(&confirmed);
+    assert_eq!(policy("bob").mode, ApproveMode::Auto);
+}
+
+/// Issue #1209: while this profile forbids automatic approvals, `POST /api/reviews` refuses
+/// `auto`, saying by what, and `GET /api/reviews` says so (ask is still allowed); comment-only
+/// goes only with auto; turning auto on for another person's agent needs that person's GitHub
+/// login in `confirm_person`; and forbidding them turns every `auto` into `ask`, with a
+/// warning in the feed.
+#[tokio::test]
+async fn the_api_refuses_forbidden_auto_and_confirms_another_persons_agent() {
+    use proofkin::pulls::peer_approve::{ApproveMode, AutoApprove};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.save().unwrap();
+    let mut bob = signoff_peer_with("bob", SecretKey::generate().public(), Access::ReadOnly);
+    bob.github = Some("bob-gh".into());
+    profile
+        .update_trust(|trust| {
+            trust.allow(bob);
+            Ok(())
+        })
+        .unwrap();
+    let (page, _server) = signoff_page(profile.clone(), None).await;
+    let reviews = |body: Value| page.call("POST", "/api/reviews", Some(body));
+    let auto = json!({
+        "repo": "acme/app",
+        "on": true,
+        "requesters": ["bob"],
+        "approve": "auto",
+        "confirm_person": ["bob-gh"],
+    });
+
+    // Forbidden by this profile: auto is refused, saying by what; ask isn't.
+    profile.set_approve_auto(AutoApprove::Forbidden).unwrap();
+    let info = page.call("GET", "/api/reviews", None).await.json();
+    assert_eq!(info["auto_forbidden_by"], "this profile's setting");
+    assert_eq!(info["people"], json!({ "bob": "bob-gh" }));
+    let refused = reviews(auto.clone()).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "automatic approvals are forbidden by this profile's setting: choose ask or off"
+    );
+    assert!(page.agent.shares().reviews.is_empty());
+    let ask = json!({ "repo": "acme/app", "on": true, "requesters": ["bob"], "approve": "ask" });
+    let asked = reviews(ask.clone()).await;
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    let mut comment_only = ask;
+    comment_only["comment_only"] = json!(true);
+    let refused = reviews(comment_only).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused
+            .body
+            .contains("comment-only is for automatic approvals"),
+        "{}",
+        refused.body
+    );
+
+    // Allowed: bob is @bob-gh's agent, so auto needs that person's login.
+    profile.set_approve_auto(AutoApprove::Allowed).unwrap();
+    let info = page.call("GET", "/api/reviews", None).await.json();
+    assert_eq!(info["auto_forbidden_by"], Value::Null);
+    let mut unconfirmed = auto.clone();
+    unconfirmed["confirm_person"] = json!(["eve"]);
+    let refused = reviews(unconfirmed).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.starts_with("bob is @bob-gh's agent"), "{error}");
+    assert!(
+        error.ends_with(r#"Confirm that with confirm_person ["bob-gh"]"#),
+        "{error}"
+    );
+    let mut confirmed = auto;
+    confirmed["comment_only"] = json!(true);
+    let saved = reviews(confirmed).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    let approve = &saved["offers"][0]["approve"]["bob"];
+    assert_eq!(approve["mode"], "auto");
+    assert_eq!(approve["comment_only"], true);
+
+    // Forbidden again: every auto becomes ask, with a warning in the feed.
+    profile.set_approve_auto(AutoApprove::Forbidden).unwrap();
+    let changed = page
+        .agent
+        .forbid_auto_approvals(&profile.reload().unwrap())
+        .unwrap();
+    let change = "approving bob's pull requests in acme/app asks you now, instead of approving \
+                  automatically";
+    assert_eq!(changed, [change]);
+    let policy = page.agent.shares().reviews[0]
+        .approve_for("bob")
+        .cloned()
+        .unwrap();
+    assert_eq!(policy.mode, ApproveMode::Ask);
+    assert!(!policy.comment_only);
+    assert_eq!(
+        profile.shares().unwrap().reviews[0].approve_for("bob"),
+        Some(&policy)
+    );
+    let warning = format!("Automatic approvals are forbidden by this profile's setting: {change}");
+    let item = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            let item = state["feed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["text"] == warning.as_str())
+                .cloned();
+            if let Some(item) = item {
+                return item;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the feed says automatic approvals became asking");
+    assert_eq!(item["level"], "warn");
+    let again = page
+        .agent
+        .forbid_auto_approvals(&profile.reload().unwrap())
+        .unwrap();
+    assert!(again.is_empty());
+    page.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn cli_ignore_removes_refusals_from_state_and_updates_open_pages() {
     let home = tempfile::tempdir().unwrap();
@@ -3116,6 +3394,83 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     );
     assert_eq!(github(&peer), None);
 
+    agent.shutdown().await;
+}
+
+/// A new allowlist entry for another person's peer gets least privilege by default (#1211):
+/// edit-files access, 5 tasks an hour and no upgrades or control, where the owner's own peer
+/// keeps today's defaults. Full access for another person's peer needs the explicit choice
+/// that allows shell commands: without it, adding or changing the peer is refused with a
+/// 400 and changes nothing.
+#[tokio::test]
+async fn another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let carol = SecretKey::generate().public();
+    let laptop = SecretKey::generate().public();
+    let add = |id: iroh::EndpointId, name: &str| json!({ "ticket": id.to_string(), "name": name, "delegate": true, "shares": [] });
+    let mut other = add(carol, "carol");
+    other["other_person"] = json!(true);
+    for body in [other, add(laptop, "laptop")] {
+        let added = call("POST", "/api/trust", body).await;
+        assert_eq!(added.status, 200, "{}", added.body);
+    }
+    let grant = |id: &iroh::EndpointId| {
+        let peer = agent.trusted().get(id).cloned().unwrap();
+        (
+            peer.access,
+            peer.tasks_per_hour,
+            peer.can_upgrade,
+            peer.can_control,
+        )
+    };
+    assert_eq!(grant(&carol), (Access::WorkspaceWrite, 5, false, false));
+    assert_eq!(grant(&laptop), (Access::ReadOnly, 20, false, false));
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let saved = profile.trust().unwrap();
+    assert!(saved.is_other_person(&carol) && !saved.is_other_person(&laptop));
+    let state = call("GET", "/api/state", Value::Null).await.json();
+    let marked: Vec<&str> = state["trusted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["other_person"] == true)
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(marked, ["carol"]);
+
+    // Full access for carol needs the choice that allows shell commands, adding or changing.
+    let before = std::fs::read_to_string(profile.trust_path()).unwrap();
+    let mut full = add(carol, "carol");
+    full["access"] = json!("full");
+    let change = format!("/api/trust/{carol}");
+    let full_change = json!({ "delegate": true, "shares": [], "access": "full" });
+    for (method, path, body) in [
+        ("POST", "/api/trust", full),
+        ("PUT", change.as_str(), full_change.clone()),
+    ] {
+        let refused = call(method, path, body).await;
+        assert_eq!(refused.status, 400, "{method}: {}", refused.body);
+        assert_eq!(refused.json()["error"], proofkin::trust::SHELL_CONSENT);
+    }
+    assert_eq!(
+        std::fs::read_to_string(profile.trust_path()).unwrap(),
+        before
+    );
+    assert_eq!(grant(&carol), (Access::WorkspaceWrite, 5, false, false));
+    let mut chosen = full_change.clone();
+    chosen["allow_shell"] = json!(true);
+    let changed = call("PUT", &change, chosen).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(grant(&carol), (Access::Full, 5, false, false));
+    // The owner's own peer needs no such choice.
+    let mine = call("PUT", &format!("/api/trust/{laptop}"), full_change).await;
+    assert_eq!(mine.status, 200, "{}", mine.body);
+    assert_eq!(grant(&laptop).0, Access::Full);
     agent.shutdown().await;
 }
 
@@ -15317,6 +15672,16 @@ fn the_audit_log_shows_each_review_done_for_a_peer() {
 #[test]
 fn the_pull_request_reviews_setting_sets_approving_per_repository_and_peer() {
     settings_cases("approve");
+}
+
+/// Issue #1209: in This agent › Pull request reviews, while automatic approvals are forbidden
+/// the auto choice is disabled and the form says by what (the agent's refusal shows inline);
+/// "Post a comment, not an approval" shows only with auto and is sent as `comment_only`; turning
+/// auto on for another person's agent asks first, naming that person's GitHub login (Cancel sends
+/// nothing), and sends the confirmation; the list says it comments, never approving.
+#[test]
+fn the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people() {
+    settings_cases("approve-policy");
 }
 
 /// Issue #1198: GitHub and the tracker › Merging is one card with three switches
