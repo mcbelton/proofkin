@@ -23717,3 +23717,318 @@ async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
     boss.shutdown().await;
     owner.shutdown().await;
 }
+
+/// Issue #1152: a shared folder's Checks… dialog proposes the checks its files suggest, each
+/// saying where it came from, less what its checks already run. Try checks runs the checks
+/// as the owner kept or edited them once, here, in a clean checkout of the folder's commit,
+/// and answers each one's result and time, saving nothing: a failing one shows as failed.
+/// Save checks saves just the checks the owner kept, and the page shows them.
+#[tokio::test]
+async fn the_checks_dialog_proposes_tries_and_saves_only_the_checks_the_owner_keeps() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(repo.path().join("go.mod"), "module example.com/shop\n").unwrap();
+    let (agent, port, token) = ui_of(home.path(), "detector").await;
+    let profile = Profile::open_in(home.path(), "detector").unwrap();
+    let only_vet: std::collections::BTreeMap<String, String> =
+        [("vet".to_owned(), "go vet ./...".to_owned())].into();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add_with("shop", repo.path(), Access::Full, only_vet.clone(), false)?;
+            Ok(())
+        })
+        .unwrap();
+    agent.set_shares(shares);
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+    let saved = || {
+        profile
+            .shares()
+            .unwrap()
+            .get("shop")
+            .unwrap()
+            .checks
+            .clone()
+    };
+
+    let proposed = page
+        .call("GET", "/api/shares/shop/checks/proposed", None)
+        .await;
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let proposed = proposed.json();
+    assert_eq!(proposed["checks"], json!({ "vet": "go vet ./..." }));
+    // `vet` runs go vet already: only go test is proposed.
+    assert_eq!(
+        proposed["proposals"],
+        json!([{ "name": "test", "command": "go test ./...", "source": "go.mod (go test)" }])
+    );
+    assert_eq!(proposed["workers"][0]["here"], true, "{proposed}");
+
+    let ask = json!({ "checks": { "build": "git --version", "test": "exit 3" } });
+    let tried = page
+        .call("POST", "/api/shares/shop/checks/try", Some(ask))
+        .await;
+    assert_eq!(tried.status, 200, "{}", tried.body);
+    let tried = tried.json();
+    assert_eq!(tried["here"], true, "{tried}");
+    let on = tried["on"].as_str().unwrap();
+    assert!(
+        on.contains(" at ") && on.ends_with(", in a clean checkout"),
+        "{on}"
+    );
+    let result = |name: &str| {
+        let results = tried["results"].as_array().unwrap();
+        let found = results.iter().find(|r| r["name"] == name).unwrap();
+        (
+            found["passed"].as_bool().unwrap(),
+            found["outcome"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (passed, outcome) = result("build");
+    assert!(passed && outcome.starts_with("exit 0 in "), "{tried}");
+    let (passed, outcome) = result("test");
+    assert!(!passed && outcome.starts_with("exit 3 in "), "{tried}");
+    assert_eq!(saved(), only_vet, "trying checks adds none");
+    let none = page
+        .call(
+            "POST",
+            "/api/shares/shop/checks/try",
+            Some(json!({ "checks": {} })),
+        )
+        .await;
+    assert_eq!(none.status, 400, "{}", none.body);
+    assert_eq!(none.json()["error"], "pick at least one check to try");
+
+    // The owner keeps vet and build, and drops test, which failed.
+    let both = json!({ "build": "git --version", "vet": "go vet ./..." });
+    let keep = page
+        .call(
+            "PUT",
+            "/api/shares/shop/checks",
+            Some(json!({ "checks": both })),
+        )
+        .await;
+    assert_eq!(keep.status, 200, "{}", keep.body);
+    assert_eq!(keep.json(), json!({ "name": "shop", "checks": both }));
+    assert_eq!(serde_json::to_value(saved()).unwrap(), both);
+    let state = page.call("GET", "/api/state", None).await.json();
+    let shown = state["me"]["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "shop")
+        .map(|s| s["checks"].clone());
+    assert_eq!(shown, Some(both.clone()), "{state}");
+
+    let bad = page
+        .call(
+            "PUT",
+            "/api/shares/shop/checks",
+            Some(json!({ "checks": { "no good": "true" } })),
+        )
+        .await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    assert!(
+        bad.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid check name")
+    );
+    assert_eq!(serde_json::to_value(saved()).unwrap(), both);
+    let unknown = page
+        .call(
+            "PUT",
+            "/api/shares/nope/checks",
+            Some(json!({ "checks": {} })),
+        )
+        .await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    page.agent.shutdown().await;
+}
+
+/// Issue #1152: Try checks on a connected worker runs, once, the checks of those names its
+/// folder of that name has, with the worker's own commands, and reports each one's result
+/// and time: a check failing there shows as failed, and the names it hasn't are skipped. Its
+/// signed run is kept, so the time of the check that passed seeds the check history (#1109);
+/// none is added to the folder's checks.
+#[tokio::test]
+async fn try_checks_on_a_worker_reports_a_failing_check_and_seeds_the_check_history() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let checks = [
+        ("lint".to_owned(), "echo linted".to_owned()),
+        ("test".to_owned(), "exit 3".to_owned()),
+    ]
+    .into();
+    let (page, _worker, _events) = check_run_page(home.path(), folder.path(), checks).await;
+    let mine = git_repo();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add("app", mine.path(), Access::Full)?;
+            Ok(())
+        })
+        .unwrap();
+    page.agent.set_shares(shares);
+
+    let proposed = page
+        .call("GET", "/api/shares/app/checks/proposed", None)
+        .await;
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let workers = proposed.json()["workers"].clone();
+    assert_eq!(workers[0]["here"], true, "{workers}");
+    assert_eq!(workers[1]["name"], "worker", "{workers}");
+    assert_eq!(workers[1]["here"], false, "{workers}");
+    assert_eq!(workers[1]["checks"], json!(["lint", "test"]), "{workers}");
+
+    let ask = json!({
+        "worker": "worker",
+        "checks": { "lint": "npm run lint", "test": "npm test", "typecheck": "tsc --noEmit" },
+    });
+    let tried = page
+        .call("POST", "/api/shares/app/checks/try", Some(ask))
+        .await;
+    assert_eq!(tried.status, 200, "{}", tried.body);
+    let tried = tried.json();
+    assert_eq!(tried["here"], false, "{tried}");
+    assert_eq!(tried["skipped"], json!(["typecheck"]), "{tried}");
+    let results = tried["results"].as_array().unwrap();
+    let lint = results.iter().find(|r| r["name"] == "lint").unwrap();
+    assert_eq!(lint["command"], "echo linted", "the worker's own: {tried}");
+    assert_eq!(lint["passed"], true, "{tried}");
+    assert!(lint["outcome"].as_str().unwrap().starts_with("exit 0 in "));
+    let test = results.iter().find(|r| r["name"] == "test").unwrap();
+    assert_eq!(test["passed"], false, "{tried}");
+    assert!(test["outcome"].as_str().unwrap().starts_with("exit 3 in "));
+
+    let run = tried["run"].as_str().unwrap();
+    let details = page.call("GET", &format!("/api/runs/{run}"), None).await;
+    assert_eq!(details.status, 200, "{}", details.body);
+    let details = details.json();
+    assert_eq!(details["signatures"][0]["ok"], true, "{details}");
+    let history = proofkin::check_history::CheckHistory::load(
+        &profile.runs_dir(),
+        proofkin::runs::unix_now(),
+    );
+    assert!(history.check_typical("worker", "app", "lint").is_some());
+    assert_eq!(history.check_typical("worker", "app", "test"), None);
+    assert!(
+        profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .checks
+            .is_empty()
+    );
+    page.agent.shutdown().await;
+}
+
+/// Issue #1152: `proofkin share add` says which checks a folder's files propose (here the
+/// run: steps of its CI workflow), and `share checks --detect` prints each with where it
+/// came from; with no terminal to ask on it adds none. With --try, the kept checks run once
+/// on the folder's default branch first: the one failing there is reported and left out, not
+/// added silently, and the one that passed is added. `share checks --try` tries the folder's
+/// checks again and changes nothing.
+#[test]
+fn share_checks_detect_try_reports_a_check_failing_on_the_default_branch_and_leaves_it_out() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let workflows = repo.path().join(".github").join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("ci.yml"),
+        "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      \
+         - uses: actions/checkout@v4\n      - name: Version\n        run: git --version\n      \
+         - name: Unit tests\n        run: git ls-files --error-unmatch tests/missing.txt\n",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "ci",
+        ],
+    );
+    let proofkin = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args)
+            .args(["--profile", "alice"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (out.status.success(), said(&out.stdout) + &said(&out.stderr))
+    };
+    let checks = || {
+        Profile::open_in(&home.path().join("profiles"), "alice")
+            .unwrap()
+            .shares()
+            .unwrap()
+            .get("shop")
+            .map(|s| s.checks.clone())
+            .unwrap_or_default()
+    };
+
+    let path = repo.path().to_str().unwrap();
+    let (ok, said) = proofkin(&["share", "add", "shop", path, "--access", "full"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(
+            "its files propose the checks ci-version, ci-unit-tests: see them and pick which to \
+             keep with proofkin share checks shop --detect --try --profile alice"
+        ),
+        "{said}"
+    );
+    assert!(
+        checks().is_empty(),
+        "none is added before the owner keeps it"
+    );
+
+    let (ok, said) = proofkin(&["share", "checks", "shop", "--detect"]);
+    assert!(ok, "{said}");
+    for text in [
+        "  ci-version: git --version\n      from .github/workflows/ci.yml, job \"test\", step \
+         \"Version\"",
+        "  ci-unit-tests: git ls-files --error-unmatch tests/missing.txt\n      from \
+         .github/workflows/ci.yml, job \"test\", step \"Unit tests\"",
+        "No checks were added: there is no terminal to ask on; add --yes to keep them all",
+    ] {
+        assert!(said.contains(text), "missing {text:?} in {said}");
+    }
+    assert!(checks().is_empty());
+
+    let (ok, said) = proofkin(&["share", "checks", "shop", "--detect", "--try", "--yes"]);
+    assert!(ok, "{said}");
+    for text in [
+        ", in a clean checkout:\n",
+        "  passed ci-version: exit 0 in ",
+        "  FAILED ci-unit-tests: exit 1 in ",
+        "left out, as it failed on the default branch: ci-unit-tests",
+        "'shop' adds the checks ci-version; its checks: ci-version",
+    ] {
+        assert!(said.contains(text), "missing {text:?} in {said}");
+    }
+    let only_version: std::collections::BTreeMap<String, String> =
+        [("ci-version".to_owned(), "git --version".to_owned())].into();
+    assert_eq!(checks(), only_version);
+
+    let (ok, said) = proofkin(&["share", "checks", "shop", "--try"]);
+    assert!(
+        ok && said.contains("  passed ci-version: exit 0 in "),
+        "{said}"
+    );
+    assert_eq!(checks(), only_version);
+}

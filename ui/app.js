@@ -651,6 +651,13 @@ function renderMe() {
           }, "Documents"),
           s.name === "data" ? null : el("div", { class: "share-team" },
             el("button", {
+              type: "button", class: "btn small", "aria-label": `Checks of ${s.name}`,
+              title: "See the checks this folder's files propose, keep, edit or drop them, and try them once",
+              onclick: (e) => openChecksDetect(s.name, e.currentTarget),
+            }, "Checks…"),
+            el("span", { class: "muted small", text: "Propose checks from its files and try them once" })),
+          s.name === "data" ? null : el("div", { class: "share-team" },
+            el("button", {
               type: "button", class: "btn small", "aria-label": `Editing task limit for ${s.name}`,
               onclick: () => openShareTasks(s),
             }, "Task limit…"),
@@ -3949,6 +3956,204 @@ async function submitShareTasks(e) {
   } finally {
     save.disabled = false;
     save.textContent = "Save task limit";
+  }
+}
+
+/** The Checks dialog of a shared folder (#1152): its checks and those its files propose, each
+ * to keep, edit or drop. Try checks runs the kept ones once on the default branch, here or on a
+ * worker, and a check that fails there is unticked: it is left out unless its owner ticks it
+ * again. `open` counts its openings, so an answer for an earlier one is dropped. */
+const checksDetect = { folder: null, opener: null, rows: [], open: 0 };
+
+/** A row of the Checks dialog: whether the check is kept, its name and command (both
+ * editable), where it came from, and how its last try went. */
+function checksDetectRow(check, source) {
+  const keep = el("input", { type: "checkbox", "aria-label": `Keep check ${check.name}` });
+  keep.checked = true;
+  const name = el("input", {
+    type: "text", class: "mono", value: check.name, maxlength: "64", spellcheck: "false",
+    "aria-label": `Name of check ${check.name}`,
+  });
+  const command = el("input", {
+    type: "text", class: "mono", value: check.command, spellcheck: "false",
+    "aria-label": `Command of check ${check.name}`,
+  });
+  const result = el("div", { class: "checks-detect-result small", hidden: true });
+  const li = el("li", { class: "checks-detect-row" },
+    el("div", { class: "checks-detect-line" }, keep, name, command),
+    el("div", { class: "muted small", text: source }),
+    result);
+  return { keep, name, command, result, li };
+}
+
+/** Disables Try checks and Save checks while the dialog loads or one of them runs. */
+function checksDetectBusy(busy) {
+  $("#checks-detect-try").disabled = busy;
+  $("#checks-detect-save").disabled = busy;
+}
+
+/** Opens the Checks dialog of shared folder `folder`; with `onlyIfProposed` (after Link repo),
+ * only if its files propose checks it doesn't have. Answers whether the dialog is shown. */
+async function openChecksDetect(folder, opener, onlyIfProposed = false) {
+  const dialog = $("#checks-detect-dialog");
+  const open = ++checksDetect.open;
+  checksDetect.folder = folder;
+  checksDetect.opener = opener ?? null;
+  checksDetect.rows = [];
+  $("#checks-detect-h").textContent = `Checks of ${folder}`;
+  $("#checks-detect-rows").replaceChildren();
+  $("#checks-detect-worker").replaceChildren();
+  $("#checks-detect-error").textContent = "";
+  $("#checks-detect-status").textContent = "Reading the folder's files…";
+  $("#checks-detect-try").textContent = "Try checks";
+  $("#checks-detect-save").textContent = "Save checks";
+  checksDetectBusy(true);
+  if (!onlyIfProposed && !dialog.open) dialog.showModal();
+  try {
+    const res = await api(`/api/shares/${encodeURIComponent(folder)}/checks/proposed`);
+    if (open !== checksDetect.open) return dialog.open;
+    if (onlyIfProposed && !res.proposals.length) return false;
+    const count = res.proposals.length;
+    checksDetect.rows = [
+      ...Object.entries(res.checks ?? {}).map(([name, command]) =>
+        checksDetectRow({ name, command }, "A check of this folder")),
+      ...res.proposals.map((p) => checksDetectRow(p, `From ${p.source}`)),
+    ];
+    $("#checks-detect-rows").replaceChildren(...checksDetect.rows.map((r) => r.li));
+    $("#checks-detect-worker").replaceChildren(...res.workers.map((w) => el("option", {
+      value: w.id,
+      text: w.here ? `This agent (${w.name})`
+        : `${w.name}: runs its own ${w.checks?.length ? w.checks.join(", ") : "checks, and has none here"}`,
+    })));
+    $("#checks-detect-status").textContent = count
+      ? `Its files propose ${count === 1 ? "1 check" : `${count} checks`} it doesn't have yet.`
+      : "Its files propose no checks it doesn't have.";
+    if (!dialog.open) dialog.showModal();
+    checksDetect.rows[0]?.keep.focus();
+    return true;
+  } catch (err) {
+    if (open !== checksDetect.open) return dialog.open;
+    if (!dialog.open) dialog.showModal();
+    $("#checks-detect-status").textContent = "";
+    $("#checks-detect-error").textContent = err.message;
+    return true;
+  } finally {
+    if (open === checksDetect.open) checksDetectBusy(false);
+  }
+}
+
+/** The kept checks of the Checks dialog, by name, as edited; or why they can't be sent. */
+function checksDetectPicked() {
+  const checks = {};
+  const names = new Set();
+  for (const row of checksDetect.rows.filter((r) => r.keep.checked)) {
+    const name = row.name.value.trim();
+    if (names.has(name)) return { error: `Two kept checks are named ${name}: rename one.` };
+    names.add(name);
+    checks[name] = row.command.value.trim();
+  }
+  return { checks };
+}
+
+/** Focus back on what opened the Checks dialog of `folder`: its opener, else (the list was
+ * drawn again) the folder's Checks… button. */
+function focusChecksDetect(folder) {
+  const opener = checksDetect.opener;
+  const back = opener?.isConnected ? opener
+    : [...document.querySelectorAll("#facts-shares button[aria-label]")]
+      .find((b) => b.getAttribute("aria-label") === `Checks of ${folder}`);
+  back?.focus();
+}
+
+/** Each tried check's result on its row: Passed, or Failed with how it ended and the end of
+ * its output, unticked so that it is left out unless its owner ticks it again. */
+function showChecksDetectResults(res) {
+  const results = new Map(res.results.map((r) => [r.name, r]));
+  for (const row of checksDetect.rows) {
+    const name = row.name.value.trim();
+    const r = results.get(name);
+    const skipped = res.skipped.includes(name);
+    row.result.hidden = !r && !skipped;
+    if (skipped) {
+      row.result.replaceChildren(el("span", { class: "muted", text: `Not tried: ${res.worker} has no check named ${name}.` }));
+      continue;
+    }
+    if (!r) continue;
+    const ran = res.here ? "" : ` (${res.worker} ran ${r.command})`;
+    if (r.passed) {
+      row.result.replaceChildren(el("span", { class: "status done", text: "Passed" }), ` ${r.outcome}${ran}`);
+      continue;
+    }
+    row.keep.checked = false;
+    row.result.replaceChildren(
+      el("span", { class: "status failed", text: "Failed" }),
+      ` on the default branch: ${r.outcome}${ran}. It is left out unless you tick it again.`,
+      r.output ? el("details", {}, el("summary", { text: "Output" }),
+        el("pre", { class: "mono checks-detect-output", text: r.output })) : null);
+  }
+  const failed = res.results.filter((r) => !r.passed).length;
+  const tried = res.results.length === 1 ? "1 check" : `${res.results.length} checks`;
+  $("#checks-detect-status").textContent = `Tried ${tried} ${res.here ? "here" : `on ${res.worker}`}, on ${res.on}: `
+    + (failed ? `${failed} failed.` : "all passed.");
+}
+
+async function tryChecksDetect() {
+  const button = $("#checks-detect-try");
+  if (button.disabled) return;
+  const { checks, error } = checksDetectPicked();
+  $("#checks-detect-error").textContent = error ?? "";
+  if (error) return;
+  const open = checksDetect.open;
+  checksDetectBusy(true);
+  button.textContent = "Trying…";
+  $("#checks-detect-status").textContent = "Trying the kept checks once on the default branch…";
+  try {
+    const res = await api(`/api/shares/${encodeURIComponent(checksDetect.folder)}/checks/try`, {
+      method: "POST",
+      body: JSON.stringify({ checks, worker: $("#checks-detect-worker").value || null }),
+    });
+    if (open === checksDetect.open) showChecksDetectResults(res);
+  } catch (err) {
+    if (open !== checksDetect.open) return;
+    $("#checks-detect-status").textContent = "";
+    $("#checks-detect-error").textContent = err.message;
+  } finally {
+    if (open === checksDetect.open) {
+      checksDetectBusy(false);
+      button.textContent = "Try checks";
+    }
+  }
+}
+
+async function saveChecksDetect(e) {
+  e.preventDefault();
+  const save = $("#checks-detect-save");
+  if (save.disabled) return;
+  const { checks, error } = checksDetectPicked();
+  $("#checks-detect-error").textContent = error ?? "";
+  if (error) return;
+  const open = checksDetect.open;
+  const folder = checksDetect.folder;
+  checksDetectBusy(true);
+  save.textContent = "Saving…";
+  try {
+    const res = await api(`/api/shares/${encodeURIComponent(folder)}/checks`, {
+      method: "PUT",
+      body: JSON.stringify({ checks }),
+    });
+    const share = state.me?.shares?.find((s) => s.name === folder);
+    if (share) share.checks = res.checks;
+    if (open === checksDetect.open) $("#checks-detect-dialog").close();
+    renderMe();
+    focusChecksDetect(folder);
+    toast(`Saved the checks of ${folder}`);
+  } catch (err) {
+    if (open === checksDetect.open) $("#checks-detect-error").textContent = err.message;
+  } finally {
+    if (open === checksDetect.open) {
+      checksDetectBusy(false);
+      save.textContent = "Save checks";
+    }
   }
 }
 
@@ -8451,8 +8656,13 @@ async function submitRepo(e) {
     $("#repo-dialog").close();
     toast(`Linked as folder ${res.name} (${res.branch})`);
     await loadGithub();
-    // Nothing tells its tasks yet how it is laid out, built and checked: offer to learn it.
-    offerRepoSkill(res.name);
+    // The checks its files propose, for its owner to keep, edit or drop; then, as nothing tells
+    // its tasks yet how it is laid out, built and checked, an offer to learn it.
+    const linked = res.name;
+    openChecksDetect(linked, $("#link-repo-btn"), true).then((shown) => {
+      if (!shown) offerRepoSkill(linked);
+      else $("#checks-detect-dialog").addEventListener("close", () => offerRepoSkill(linked), { once: true });
+    });
   } catch (err) {
     $("#repo-error").textContent = err.message;
   } finally {
@@ -10771,6 +10981,14 @@ function init() {
   $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
   $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
   $("#share-tasks-form").addEventListener("submit", submitShareTasks);
+  $("#checks-detect-cancel").addEventListener("click", () => $("#checks-detect-dialog").close());
+  $("#checks-detect-try").addEventListener("click", tryChecksDetect);
+  $("#checks-detect-form").addEventListener("submit", saveChecksDetect);
+  // An answer that comes after it closed changes nothing.
+  $("#checks-detect-dialog").addEventListener("close", () => {
+    checksDetect.open++;
+    focusChecksDetect(checksDetect.folder);
+  });
   $("#team-cancel").addEventListener("click", () => $("#team-dialog").close());
   $("#team-form").addEventListener("submit", submitTeamPlan);
   $("#team-remove").addEventListener("click", removeTeamPlan);
@@ -10860,7 +11078,7 @@ function init() {
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
-    "#share-tasks-dialog",
+    "#share-tasks-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",

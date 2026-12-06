@@ -13,6 +13,7 @@ pub mod capacity;
 mod cargo_deps;
 mod chat_context;
 mod check_cost;
+pub mod check_detect;
 pub mod check_history;
 pub mod check_run;
 mod check_slots;

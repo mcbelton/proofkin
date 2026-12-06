@@ -2456,6 +2456,12 @@ async fn start_inner(
             put(tools::set_team).delete(tools::remove_team),
         )
         .route("/api/shares/{name}/tasks", put(tools::set_task_limit))
+        .route("/api/shares/{name}/checks", put(checks::save_checks))
+        .route(
+            "/api/shares/{name}/checks/proposed",
+            get(checks::proposed_checks),
+        )
+        .route("/api/shares/{name}/checks/try", post(checks::try_checks))
         .route(
             "/api/shares/{name}/pull-requests",
             put(tools::set_pull_requests),

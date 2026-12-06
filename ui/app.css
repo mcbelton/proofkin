@@ -1461,6 +1461,16 @@ dialog h2 { font-size: 16px; }
 .dialog-actions .btn.danger:first-child { margin-right: auto; }
 .share-team { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 .share-team > span { flex: 1 1 12ch; min-width: 0; }
+/* The Checks dialog (#1152): a row per check, kept or not, its name and command editable, where it
+   came from under them, then how its try went. */
+#checks-detect-dialog { width: min(720px, calc(100vw - 32px)); }
+.checks-detect-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.checks-detect-row { display: flex; flex-direction: column; gap: 4px; }
+.checks-detect-line { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 2.4fr); gap: 6px; align-items: center; }
+.checks-detect-line input[type=checkbox] { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
+.checks-detect-row > .muted.small, .checks-detect-result { margin-left: 30px; overflow-wrap: anywhere; }
+.checks-detect-result[hidden] { display: none; }
+.checks-detect-output { max-height: 160px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; white-space: pre-wrap; background: var(--surface-2); border-radius: var(--radius-sm); }
 /* Who writes a team plan: the options read as text, and what goes with the model's sits under it. */
 .team-by .check { font-weight: 400; }
 .team-sub { margin-left: 28px; }
