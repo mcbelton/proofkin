@@ -108,6 +108,13 @@ enum Command {
     /// This machine, as the boss's plans see it.
     #[command(subcommand)]
     Machine(MachineCommand),
+    /// The connected peers' machines: what each has now, the last hour of its processor,
+    /// memory and disk use, the work running there, and what each check typically costs
+    /// there (asks the running agent).
+    Machines {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Run an agent at sign-in and restart it after a failure (this machine only).
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -3798,6 +3805,17 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Online { profile }) => {
             Profile::open(&profile.name)?.set_paused(false)?;
             println!("{} is set to online", profile.name);
+            Ok(())
+        }
+        Some(Command::Machines { profile }) => {
+            use proofkin::check_history::{CheckHistory, now_ms};
+            let profile = Profile::open(&profile.name)?;
+            let mut report = Agent::request_running_machines(&profile).await?;
+            let history = CheckHistory::load(&profile.runs_dir(), proofkin::runs::unix_now());
+            for peer in &mut report.peers {
+                peer.costs = history.costs(&peer.name);
+            }
+            print!("{}", proofkin::telemetry::machines_text(&report, now_ms()));
             Ok(())
         }
         Some(Command::Machine(MachineCommand::Work { setting, profile })) => {

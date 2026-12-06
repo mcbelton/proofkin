@@ -28,6 +28,22 @@ struct Check {
     /// It has no exit code: it ran past the runtime's limit (or couldn't start).
     timed_out: bool,
     millis: u64,
+    /// What its processes used, where the member's platform measured it.
+    cost: Option<crate::evidence::CheckCost>,
+}
+
+/// What a check typically costs a member in a folder (issue #1112): over its last
+/// [`TYPICAL_OF`] passing runs, the median wall time, and the medians of the peak memory and
+/// processor time of those that measured them (none if none did).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TypicalCost {
+    pub folder: String,
+    pub check: String,
+    pub millis: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millis: Option<u64>,
 }
 
 /// The checks a member ran for a step.
@@ -92,6 +108,7 @@ impl Ran {
                     passed: c.passed,
                     timed_out: c.exit_code.is_none(),
                     millis: c.millis,
+                    cost: c.cost,
                 })
                 .collect(),
             ci,
@@ -377,6 +394,42 @@ impl CheckHistory {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
+    /// What each check typically costs `peer`, by folder and check (see [`TypicalCost`]),
+    /// for the checks with a passing run.
+    pub fn costs(&self, peer: &str) -> Vec<TypicalCost> {
+        let mut checks: BTreeMap<(&str, &str), Vec<&Check>> = BTreeMap::new();
+        for ran in self.recent.iter().filter(|ran| ran.peer == peer) {
+            for check in &ran.checks {
+                // A step that ran a check more than once counts its last run.
+                let last = ran
+                    .check(&check.name)
+                    .is_some_and(|last| std::ptr::eq(last, check));
+                let runs = checks
+                    .entry((ran.folder.as_str(), check.name.as_str()))
+                    .or_default();
+                if last && check.passed && runs.len() < TYPICAL_OF {
+                    runs.push(check);
+                }
+            }
+        }
+        checks
+            .into_iter()
+            .filter_map(|((folder, name), runs)| {
+                let measured = |of: fn(&crate::evidence::CheckCost) -> Option<u64>| {
+                    let values: Vec<u64> = runs.iter().filter_map(|c| of(&c.cost?)).collect();
+                    median(&values)
+                };
+                Some(TypicalCost {
+                    folder: folder.to_owned(),
+                    check: name.to_owned(),
+                    millis: median(&runs.iter().map(|c| c.millis).collect::<Vec<_>>())?,
+                    peak_memory: measured(|cost| cost.peak_memory),
+                    cpu_millis: measured(|cost| cost.cpu_millis),
+                })
+            })
+            .collect()
+    }
+
     /// Times `progress`, which `peer` just sent for `step`, as of `now_ms` (Unix ms), with
     /// `before` the step's last progress from it: its text has gone on since `before`'s if it
     /// says the same, else since now; and, for a check it says runs (see [`running_check`]),
@@ -628,6 +681,7 @@ pub(crate) mod testing {
                 fails_without_change: false,
                 millis: secs * 1000,
                 output: String::new(),
+                cost: None,
             })
             .collect();
         let state = if evidence.checks.iter().all(|c| c.passed) {
@@ -704,6 +758,72 @@ mod tests {
             .unwrap()
             .steps
             .remove(0)
+    }
+
+    /// Issue #1112: what a check typically costs a member in a folder is, over its last five
+    /// passing runs, the median time, and the medians of the peak memory and processor time
+    /// of those that measured them. Failed runs, older runs, other members' and other
+    /// folders' don't count, and a check never measured has its time only.
+    #[test]
+    fn typical_costs_are_the_median_of_the_last_five_passing_runs_by_member_and_folder() {
+        const GIB: u64 = 1 << 30;
+        let now = crate::runs::unix_now();
+        let measured = |mut record: crate::runs::StepRecord, gib: Option<u64>, cpu_secs: u64| {
+            if let StepState::Done {
+                evidence: Some(evidence),
+                ..
+            }
+            | StepState::Failed {
+                evidence: Some(evidence),
+                ..
+            } = &mut record.state
+            {
+                let claims = evidence.checks.iter_mut().find(|c| c.name == "claims");
+                claims.unwrap().cost = gib.map(|gib| crate::evidence::CheckCost {
+                    peak_memory: Some(gib * GIB),
+                    cpu_millis: Some(cpu_secs * 1000),
+                });
+            }
+            record
+        };
+        let claims = |at: u64, secs: u64, gib: Option<u64>, cpu_secs: u64| {
+            let checks = [("claims", secs, Some(0)), ("lint", 2, Some(0))];
+            measured(step("w1", "app", at, &checks), gib, cpu_secs)
+        };
+        let failed = step("w1", "app", now - HOUR, &[("claims", 999, Some(1))]);
+        let steps = vec![
+            measured(failed, Some(60), 9000),
+            claims(now - HOUR * 2, 800, Some(12), 2400),
+            claims(now - HOUR * 3, 820, Some(10), 2000),
+            claims(now - HOUR * 4, 790, None, 0),
+            claims(now - HOUR * 5, 810, Some(14), 2600),
+            claims(now - HOUR * 6, 805, Some(11), 2200),
+            claims(now - HOUR * 7, 10, Some(1), 10),
+            step("w1", "docs", now - HOUR, &[("claims", 30, Some(0))]),
+            step("w2", "app", now - HOUR, &[("claims", 60, Some(0))]),
+        ];
+        let history = CheckHistory::of_runs(&[run(steps)], now);
+        let cost = |folder: &str, check: &str, secs: u64| TypicalCost {
+            folder: folder.into(),
+            check: check.into(),
+            millis: secs * 1000,
+            peak_memory: None,
+            cpu_millis: None,
+        };
+        assert_eq!(
+            history.costs("w1"),
+            [
+                TypicalCost {
+                    peak_memory: Some(GIB * 23 / 2),
+                    cpu_millis: Some(2_300_000),
+                    ..cost("app", "claims", 805)
+                },
+                cost("app", "lint", 2),
+                cost("docs", "claims", 30),
+            ]
+        );
+        assert_eq!(history.costs("w2"), [cost("app", "claims", 60)]);
+        assert!(history.costs("w3").is_empty());
     }
 
     /// A member's typical time for a step's checks is the median, over its last five steps

@@ -1492,6 +1492,7 @@ mod tests {
             fails_without_change: false,
             exit_code: Some(1),
             millis: 987,
+            cost: None,
         });
         trace.progress(&build.id, &Observation::Check { check }.progress(1, 2));
         trace.progress(

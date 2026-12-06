@@ -7393,6 +7393,7 @@ mod tests {
             fails_without_change: false,
             millis: 1500,
             output: "ok".into(),
+            cost: None,
         });
         e.git = Some(crate::evidence::GitCommit {
             branch: "p2p/boss/7-1".into(),

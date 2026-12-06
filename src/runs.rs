@@ -1565,6 +1565,7 @@ mod tests {
             fails_without_change: false,
             millis: 1500,
             output: if passed { "ok" } else { "boom" }.into(),
+            cost: None,
         });
         e.sign(output, key)
     }
@@ -1692,6 +1693,7 @@ mod tests {
             fails_without_change,
             millis: 1_230_300,
             output: "boom".into(),
+            cost: None,
         };
         let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
         e.attempts = 1;

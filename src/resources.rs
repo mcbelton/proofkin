@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::protocol::{DiskSpace, MachineResources, ResourceLimits};
+use crate::protocol::{DiskSpace, MachineResources, MachineSample, ResourceLimits};
 
 /// Readings older than this are taken again; younger ones are used as they are.
 const SAMPLE_EVERY: Duration = Duration::from_secs(30);
@@ -71,6 +71,8 @@ struct State {
     memory: Option<(u64, u64)>,
     /// The processor times last read, and when.
     cpu_mark: Option<(Instant, (u64, u64))>,
+    /// The processor times at the last telemetry sample (see [`Gauge::sample_now`]).
+    sample_mark: Option<(u64, u64)>,
     /// Processor use between readings, oldest first, each starting where the one before ended.
     cpu: VecDeque<CpuSpan>,
     volumes: HashMap<PathBuf, (Instant, Option<Volume>)>,
@@ -92,14 +94,49 @@ struct Size {
 
 impl Gauge {
     pub(crate) fn new(probe: impl Probe) -> Arc<Self> {
-        let cpu_mark = probe.cpu_times().map(|times| (Instant::now(), times));
+        let times = probe.cpu_times();
         Arc::new(Self {
             probe: Box::new(probe),
             state: Mutex::new(State {
-                cpu_mark,
+                cpu_mark: times.map(|times| (Instant::now(), times)),
+                sample_mark: times,
                 ..State::default()
             }),
         })
+    }
+
+    /// A sample for the machine's short history (issue #1112), read now rather than kept:
+    /// processor use since the last sample, memory, and free space on the volume of the
+    /// Proofkin `home` and on the other volumes of the agent's `worktrees`. The tasks and
+    /// checks running are the caller's to fill in.
+    pub(crate) fn sample_now(&self, home: &Path, worktrees: Option<&Path>) -> MachineSample {
+        let memory = self.probe.memory();
+        let cpu_percent = self.probe.cpu_times().and_then(|(busy, all)| {
+            let mut state = self.state.lock().unwrap();
+            let (was_busy, was_all) = state.sample_mark.replace((busy, all))?;
+            let spent = all.saturating_sub(was_all);
+            let used = busy.saturating_sub(was_busy) as f64 * 100.0 / spent as f64;
+            (spent > 0).then(|| used.clamp(0.0, 100.0).round() as u32)
+        });
+        let mut paths = vec![home.to_path_buf()];
+        paths.extend(worktrees.map(worktree_roots).unwrap_or_default());
+        let mut seen: Vec<String> = Vec::new();
+        let mut disks = Vec::new();
+        for path in paths {
+            if let Some(volume) = self.probe.volume(&path)
+                && !seen.contains(&volume.id)
+            {
+                disks.push(disk_space(&volume));
+                seen.push(volume.id);
+            }
+        }
+        MachineSample {
+            cpu_percent,
+            memory_total: memory.map(|(total, _)| total),
+            memory_available: memory.map(|(_, available)| available),
+            disks,
+            ..MachineSample::default()
+        }
     }
 
     /// The numbers for the machine report: the volume of the Proofkin `home`, and with the

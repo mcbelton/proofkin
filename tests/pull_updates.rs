@@ -2438,6 +2438,7 @@ async fn run_case(gh: &Path, case: Case) {
             fails_without_change: false,
             millis: 1,
             output: String::new(),
+            cost: None,
         });
     }
     let record = record.sign("Signed work", &worker_key);

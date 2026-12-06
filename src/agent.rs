@@ -1981,6 +1981,8 @@ struct Inner {
     /// Peers' tasks waiting for a slot and holding one.
     slots: Mutex<Slots>,
     machine: Option<Machine>,
+    /// The last hour of each peer's machine, as their agents report it (issue #1112).
+    machine_history: Mutex<crate::telemetry::MachineHistory>,
     /// What each served task last reported, by (peer, task id): sent again when its
     /// requester asks again after a reconnect.
     last_progress: Mutex<HashMap<(EndpointId, u64), Progress>>,
@@ -2162,6 +2164,7 @@ impl Agent {
             delegate_signoffs: Mutex::new(watch::Sender::new(false)),
             slots: Mutex::new(Slots::default()),
             machine,
+            machine_history: Mutex::default(),
             last_progress: Mutex::new(HashMap::new()),
             team: config.team,
             pulls: config.pulls,
@@ -2411,6 +2414,39 @@ impl Agent {
         }
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         peers
+    }
+
+    /// The last hour of each connected peer's machine, by machine ID, oldest first.
+    pub fn machine_history(&self) -> BTreeMap<String, Vec<crate::protocol::MachineSample>> {
+        let now_ms = crate::check_history::now_ms();
+        self.inner.machine_history.lock().unwrap().snapshot(now_ms)
+    }
+
+    /// The connected peers with their machines and the last hour of each, for
+    /// `proofkin machines` (each check's typical costs are left for the caller to fill in
+    /// from the profile's runs).
+    pub fn machines_report(&self) -> crate::telemetry::MachinesReport {
+        let peers = self.peers();
+        let mut history = self.machine_history();
+        let ids: HashSet<&str> = peers
+            .iter()
+            .filter_map(|peer| Some(peer.machine.as_ref()?.id.as_str()))
+            .collect();
+        history.retain(|id, _| ids.contains(id.as_str()));
+        crate::telemetry::MachinesReport {
+            peers: peers
+                .into_iter()
+                .map(|peer| crate::telemetry::MachinePeer {
+                    name: peer.name,
+                    version: peer.version,
+                    machine: peer.machine,
+                    running: peer.load.map_or(0, |load| load.running),
+                    slots: peer.load.map_or(0, |load| load.slots),
+                    costs: Vec::new(),
+                })
+                .collect(),
+            history,
+        }
     }
 
     /// Tasks (and approvals) this agent sent `peer` and is still waiting for.
@@ -8914,6 +8950,26 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         }
     }
 
+    /// Samples the machine when `reporter` says it's time and, when it says to report, sends
+    /// the samples to every connected peer: only an agent that serves reports its machine.
+    fn report_telemetry(&self, reporter: &mut crate::telemetry::Reporter) {
+        let Some(machine) = self.executor.as_ref().and(self.machine.as_ref()) else {
+            return;
+        };
+        let load = self.slots.lock().unwrap().machine.clone();
+        let sample = || machine.sample(load.as_ref());
+        let now = tokio::time::Instant::now();
+        let Some(samples) = reporter.tick(now, &machine.limits(), sample) else {
+            return;
+        };
+        for handle in self.peers.lock().unwrap().values() {
+            let _ = handle.tx.send(Message::Telemetry {
+                machine: machine.id().to_owned(),
+                samples: samples.clone(),
+            });
+        }
+    }
+
     /// Makes this agent's tasks and checks wait by `limits` (`proofkin agent limits`).
     fn apply_limits(&self, limits: ResourceLimits) {
         if let Some(machine) = &self.machine {
@@ -8948,6 +9004,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let mut shutdown = self.shutdown.subscribe();
         let cleaning = Arc::new(AtomicBool::new(false));
         let mut cleaned: Option<tokio::time::Instant> = None;
+        let mut reporter = crate::telemetry::Reporter::default();
         loop {
             tokio::select! {
                 _ = shutdown.wait_for(|stopping| *stopping) => return,
@@ -8972,8 +9029,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 });
             }
             if self.peers.lock().unwrap().is_empty() {
+                reporter.reset();
                 continue;
             }
+            self.report_telemetry(&mut reporter);
             let held = {
                 let slots = self.slots.lock().unwrap();
                 slots.hold_changed(self.machine.as_ref())
@@ -10894,6 +10953,23 @@ async fn run_connection(
                         }
                     }
                 }
+                Message::Telemetry { machine, samples } => {
+                    let current = inner
+                        .peers
+                        .lock()
+                        .unwrap()
+                        .get(&peer_id)
+                        .is_some_and(|handle| handle.conn_id == conn_id);
+                    if current && let Some(machine) = machine_id(&machine) {
+                        let now_ms = crate::check_history::now_ms();
+                        inner
+                            .machine_history
+                            .lock()
+                            .unwrap()
+                            .add(&machine, now_ms, samples);
+                        let _ = inner.events.send(Event::PeerBusy { id: peer_id });
+                    }
+                }
                 Message::Shares { shares } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -11090,6 +11166,7 @@ mod tests {
                 fails_without_change: false,
                 millis: 1,
                 output: String::new(),
+                cost: None,
             })
             .collect();
         let share = ci_share(&["claims", "test"]);

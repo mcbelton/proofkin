@@ -777,6 +777,7 @@ impl Fixture {
             fails_without_change: false,
             millis: 1,
             output: String::new(),
+            cost: None,
         });
         let evidence = evidence.sign("Signed work", &worker_key);
         wt.note(&signed, &serde_json::to_string(&evidence).unwrap())

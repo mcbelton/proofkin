@@ -1609,6 +1609,7 @@ mod tests {
                 fails_without_change: false,
                 millis: 5,
                 output: String::new(),
+                cost: None,
             })
             .collect();
         if !files.is_empty() {

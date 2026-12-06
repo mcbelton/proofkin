@@ -607,6 +607,7 @@ impl Ops {
                 fails_without_change: false,
                 millis: 0,
                 output: format!("folder '{}' or its check '{}' is gone", m.share, m.check),
+                cost: None,
             },
         };
         let sample = Sample {
