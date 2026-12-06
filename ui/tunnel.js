@@ -21,7 +21,7 @@ const TUNNEL_ACTIONS = {
   replace: {
     path: "/api/tunnel/replace", method: "POST", label: "Replace", running: "Replacing…",
     done: (info) => `Tunnel replaced: the web UI now answers at ${info.replaced?.url ?? info.tunnel?.url}`,
-    confirm: ({ tunnel }) => ({
+    confirmation: ({ tunnel }) => ({
       title: "Replace the Dev Tunnel?",
       body: `This deletes the tunnel ${tunnel.id} and the web UI stops answering at ${tunnel.host}. A new private tunnel and its host replace them: open tabs there need the new address.`,
       confirm: "Replace",
@@ -30,7 +30,7 @@ const TUNNEL_ACTIONS = {
   },
   remove: {
     path: "/api/tunnel", method: "DELETE", label: "Remove", running: "Removing…", done: () => "Tunnel removed",
-    confirm: ({ tunnel }) => ({
+    confirmation: ({ tunnel }) => ({
       title: "Remove the Dev Tunnel?",
       body: `This stops and deletes the tunnel ${tunnel.id}, and the web UI stops answering at ${tunnel.host}. Tabs there stop working. You can set up a new one later.`,
       confirm: "Remove",
@@ -220,8 +220,8 @@ function renderTunnel() {
 async function tunnelAction(name) {
   const action = TUNNEL_ACTIONS[name];
   if (tunnelState.busy) return;
-  if (action.confirm && tunnelState.info?.tunnel) {
-    const ok = await confirmDialog(action.confirm(tunnelState.info));
+  if (action.confirmation && tunnelState.info?.tunnel) {
+    const ok = await confirmDialog(action.confirmation(tunnelState.info));
     if (!ok) return;
   }
   tunnelState.busy = name;

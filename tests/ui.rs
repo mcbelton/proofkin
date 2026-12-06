@@ -19933,7 +19933,7 @@ impl TunnelFixture {
     async fn new() -> Self {
         let agent = TrackerFixture::new();
         let home = agent.home.path().to_path_buf();
-        let dir = home.join("devtunnel");
+        let dir = home.join("devtunnel-state");
         std::fs::create_dir_all(&dir).unwrap();
         let script = home.join("fake-devtunnel.cjs");
         std::fs::write(&script, include_str!("fixtures/fake_devtunnel.cjs")).unwrap();
