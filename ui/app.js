@@ -8049,7 +8049,8 @@ async function loadState() {
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
-    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null]);
+    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
+    typeof loadTunnel === "function" ? loadTunnel() : null]);
 }
 
 let events = null;
@@ -8222,6 +8223,7 @@ function applyEvent(msg) {
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
+  else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
     state.approvals = msg.approvals;

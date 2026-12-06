@@ -179,6 +179,12 @@ const SETTINGS = [
     value: ({ me }) => me && (me.ui_github_app === true ? "Set" : me.ui_github_app === false ? "Not set" : "Unknown"),
   },
   {
+    id: "tunnel", section: "access", name: "Remote access (Dev Tunnel)",
+    what: "Sets up, starts, checks and replaces a private Dev Tunnel, so you open this web UI from your other devices.",
+    words: "remote tunnel dev tunnel devtunnel phone laptop replace wedged live stream",
+    value: ({ tunnel }) => tunnel,
+  },
+  {
     id: "tools", section: "tools", name: "Plugins & tools",
     what: "Plugins, the MCP servers your shared folders offer, and the skills and agents for your tasks and your peers'.",
     words: "plugin mcp server skill agent import",
@@ -281,6 +287,7 @@ function settingsSnapshot() {
       skills: tools.skills.length,
     } : null)),
     connect: read(() => connectState.info),
+    tunnel: read(() => tunnelSummary()),
   };
 }
 

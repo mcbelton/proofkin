@@ -908,11 +908,30 @@ machine that stays on, as a sign-in service
    with the GitHub sign-in ([#942](https://github.com/mcbelton/proofkin/issues/942),
    [#944](https://github.com/mcbelton/proofkin/issues/944); see
    [Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)).
-   On the always-on machine, once:
+   On the always-on machine, once, with the agent running with its web UI on a fixed port
+   (such as `--ui --ui-port 7420`):
 
    ```powershell
    proofkin ui github-app <CLIENT-ID> --profile boss   # the GitHub OAuth app's client ID
-   devtunnel user login -g
+   devtunnel user login -g                             # Proofkin never signs in for you
+   proofkin ui tunnel setup --profile boss             # a private tunnel, its host allowed
+   proofkin ui tunnel start --profile boss             # hosts it, checks it, prints its address
+   ```
+
+   Or use **Settings** › **Remote access (Dev Tunnel)** in the web UI on that machine. The
+   agent then runs `devtunnel host` itself, starts it again if it stops, hosts it again
+   whenever the agent starts on the same web UI port, and checks it every 10 minutes: the
+   page loads, the API asks for a sign-in, MCP is refused, and a live stream carries an
+   event. `proofkin ui tunnel check --profile boss` checks it now and prints each part.
+   From the other machine, open the address it printed (`https://<HOST>/`) and sign in with
+   GitHub as the profile's account, or one added with `proofkin ui github-users add`. The
+   **Stand-in** card says whether the stand-in is active, when the agent last polled the
+   Teams chats and whether it ran as the sign-in service, a poll that is overdue, and when
+   it wasn't running.
+
+   To do it by hand instead:
+
+   ```powershell
    devtunnel create boss-standin
    devtunnel port create boss-standin -p 7420 --protocol http --host-header unchanged --origin-header unchanged
    devtunnel host boss-standin
@@ -929,12 +948,8 @@ machine that stays on, as a sign-in service
    proofkin ui hosts add <HOST> --profile boss
    ```
 
-   Keep `devtunnel host boss-standin` running (private: never with `--allow-anonymous`);
-   the service doesn't run the tunnel. From the other machine, open
-   `https://<HOST>/` and sign in with GitHub as the profile's account, or one added with
-   `proofkin ui github-users add`. The **Stand-in** card says whether the stand-in is active,
-   when the agent last polled the Teams chats and whether it ran as the sign-in service, a
-   poll that is overdue, and when it wasn't running.
+   Keep `devtunnel host boss-standin` running (private: never with `--allow-anonymous`):
+   a tunnel made by hand isn't hosted by the agent.
 
    To check from the always-on machine without a browser, get a connect token with
    `devtunnel token boss-standin --scopes connect`. Send `X-Tunnel-Authorization: tunnel <TOKEN>`

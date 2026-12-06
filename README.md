@@ -4418,6 +4418,7 @@ has an `e2e` check.
 | `proofkin ui hosts add\|remove\|list <HOST> [--no-github-sign-in] --profile <NAME>` | none | Exact host names the web UI also answers at, such as a private Dev Tunnel's ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui github-app [<CLIENT_ID>\|--clear] --profile <NAME>` | none | The GitHub OAuth app tabs at those hosts sign in with (device flow, no secret); without an ID it prints the current one |
 | `proofkin ui github-users add\|remove\|list [<LOGIN>] --profile <NAME>` | the profile's own github.com account | GitHub accounts that may sign in there besides the profile's own |
+| `proofkin ui tunnel status\|setup\|start\|stop\|check\|replace\|remove [--yes] --profile <NAME>` | none | Through the running agent, as **Settings** › **Remote access** does: set up a private Dev Tunnel to the web UI and allow its host, host it as a supervised child process, check it end to end, replace one whose port the relay wedged, or remove it (replace and remove need `--yes`) ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
@@ -4427,7 +4428,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -5084,6 +5085,55 @@ First register a GitHub OAuth app for the sign-in, once per profile (or share on
 4. Copy its **Client ID**. Don't generate a client secret: the sign-in needs none, and asks
    for no scopes.
 
+Then let the agent make and run the tunnel: **Settings** › **Remote access (Dev Tunnel)** in
+the web UI on this computer, or `proofkin ui tunnel` on one without a browser:
+
+```powershell
+proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   # the app's Client ID
+proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel can be hosted again after a restart
+winget install Microsoft.devtunnel           # once (brew install --cask devtunnel on macOS; see https://aka.ms/devtunnels/cli)
+devtunnel user login -g                      # sign in to Dev Tunnels yourself: Proofkin never does
+proofkin ui tunnel setup --profile boss      # a private tunnel to the web UI's port, its host allowed
+proofkin ui tunnel start --profile boss      # hosts it and checks it; prints its address
+# open https://<the address it prints>/ on the other device and sign in with GitHub
+```
+
+- **Ready?** The card (and `proofkin ui tunnel status`) says whether the devtunnel CLI is
+  installed and signed in (`devtunnel user show`), with the command that fixes it, and what
+  the profile still needs first: a GitHub app (`proofkin ui github-app`) or an account that
+  may sign in (`proofkin ui github-users add`).
+- **Set up** runs `devtunnel create` (never with `--allow-anonymous`: the tunnel is private)
+  and `devtunnel port create <id> -p <port> --protocol http --host-header unchanged
+  --origin-header unchanged` for the web UI's port, then allows the tunnel's host with the
+  GitHub sign-in and shows its address. It doesn't host it yet.
+- **Start** runs `devtunnel host <id>` as a child process of the agent, starts it again when
+  it stops on its own (after 5 seconds, twice as long after each stop, up to 5 minutes), and
+  hosts it again whenever the agent starts, until **Stop**. Its output goes to
+  `devtunnel-host.log` in the profile's folder. Hosting it again after a restart needs the
+  same web UI port, so start the agent with `--ui-port`.
+- **Check** goes through the tunnel's relay as another device would, with a connect token
+  from `devtunnel token <id> --scopes connect`: the page loads, the API asks for a sign-in,
+  MCP is refused, and a live stream opens and carries an event (with a GitHub session made
+  for the check and ended after it). It runs on Start and every 10 minutes while the tunnel
+  is hosted; the card shows each part of the last result and its time, and the feed says
+  when the result changes. The token stays in the agent's memory for the check: it is never
+  logged, saved or shown.
+- **Replace** is offered when only the live stream fails, as when the relay wedged the
+  tunnel's port (see below): it makes a new private tunnel, allows its host, removes the old
+  host, stops and deletes the old tunnel, and shows the new address. `proofkin ui tunnel
+  replace --yes --profile boss` does the same.
+- **Remove** stops the tunnel, removes its host and deletes it (`proofkin ui tunnel remove
+  --yes --profile boss`). Replace and Remove ask first, naming the tunnel and host they
+  delete; the commands ask for `--yes`.
+
+These actions answer only this computer: the card works at `127.0.0.1` with the agent's
+link, and the API (`/api/tunnel…`) refuses every request through an allowed host, a
+tunnel's included, with `403`. `proofkin ui tunnel` asks the running agent the same way, so
+start the agent first. `PROOFKIN_DEVTUNNEL` in the agent's environment names another
+devtunnel program.
+
+To do it by hand instead, or with a tunnel you already have:
+
 ```powershell
 proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   # the app's Client ID
 proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel's host stays the same
@@ -5156,8 +5206,11 @@ Tunnels relay can stop passing one port's streams on while the agent answers the
 ([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)); restarting
 `devtunnel host`, re-creating the port or changing its timeout didn't help. To check, open
 the browser's developer tools on the tab (**Network**): its `GET /api/state` requests answer,
-but `GET /api/events` stays pending with no response headers. The fix is a new tunnel, or a
-new port on it, then the new host in and the old one out:
+but `GET /api/events` stays pending with no response headers. A tunnel the agent set up
+checks this itself: its check then passes the page, the sign-in and MCP but not the live
+stream, the feed says the relay wedged its port, and the card offers **Replace**
+(`proofkin ui tunnel replace --yes --profile boss`). For a tunnel made by hand, the fix is a
+new tunnel, or a new port on it, then the new host in and the old one out:
 
 ```powershell
 devtunnel create boss-ui-2
@@ -5193,7 +5246,9 @@ Use it safely:
   already signed in stay signed in.
 - **Sign out every tab** with `proofkin open --sign-out --profile boss`, for example after
   using a device you don't own. GitHub sign-ins end too.
-- **Remove the host when you're done**: `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
+- **Remove the host when you're done**: **Remove** on the Remote access card or
+  `proofkin ui tunnel remove --yes --profile boss` for a tunnel the agent set up; otherwise
+  `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
   --profile boss`, or **Remove** next to it under **This agent** › **Web UI**.
   `proofkin ui hosts list --profile boss` shows the hosts allowed.
 
@@ -7107,7 +7162,7 @@ table covers install, sign-in and connection errors.
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
 | Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
-| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
+| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one; for a tunnel set up under **Settings** › **Remote access**, its check says the relay wedged the port and **Replace** (`proofkin ui tunnel replace --yes`) does all of that. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
