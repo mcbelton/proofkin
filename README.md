@@ -1758,6 +1758,42 @@ on GitHub, as the editor says). Each draft goes in the activity and the
 [audit log](#audit-log), with who asked, the provider, model and reasoning effort, the tries
 and the goal's SHA-256 (never its text).
 
+#### The plan graph
+
+A plan's steps can be seen as a graph: in the plan editor's **Graph** view, with **View
+graph** on a plan's card in **Tasks** and on a playbook in **Start from a playbook…**, and
+over the report of an **Evidence run**.
+
+- Each step is a box with its name, what it does (or, in a running plan, its status), its
+  kind (model step, squad step, approval, pull request step, team step, availability step
+  or Microsoft 365 step), who runs it and where, and its model and checks (`verify=`).
+- Each `after` is an arrow from the step it waits for; an `apply=` is a dashed arrow
+  labeled **apply**, from the step whose work it builds on.
+- It reads left to right in columns: the steps in one column can run at once.
+- The editor's graph is drawn from the plan's text, and again as the text changes. The plan
+  check's problems are marked on their steps, red for an error and amber for a warning,
+  and Enter or a click on a step goes to its line in the **Text** view.
+- A running plan's graph is live. Each step shows its status as its card does: waiting,
+  running with what it is doing, paused (its peer is paused), done, failed, skipped,
+  cancelled, or resumed, naming the plan that ran it again. Each links to its issue and pull
+  request, and Enter or a click shows its task. An evidence run's graph shows how each
+  step ended.
+- Drag to pan. **+** and **−** (or Ctrl+wheel, or the + and - keys) zoom, and **Fit to view**
+  (or 0) shows the whole plan. A legend says what the arrows and colors mean, and **Table**
+  lists the same steps, what each runs after and applies, its model, checks, status,
+  problems and links.
+- Tab goes through the steps in plan order. **Right** follows an arrow out of a step,
+  **Left** goes back along one, **Up** and **Down** move in a column, and **Home** and
+  **End** go to the first and last steps. Each step's name for screen readers says its kind,
+  who runs it, its status, model, checks, what it runs after and applies, and its problems.
+  Colors never say anything alone, and the graph follows the light and dark themes and
+  Windows high contrast.
+
+The page draws it as SVG in plain JavaScript (ui/plan-graph.js), with no library. The cards
+it draws from carry each step's `apply=`, checks and model, and `GET /api/runs/ID` gives a
+saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `checks`,
+`after`, `apply`, `status`, `activity` and `issue`.
+
 #### Live status
 
 Every peer working for you says what it is doing, and the UI and CLI show it as it changes:
@@ -4246,7 +4282,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   ([live status](#live-status)), renders results as Markdown, can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
   and each task kept as evidence, to its **Evidence run**. A plan is one card with a bar of
-  its steps, its steps in the order they run, **Cancel plan** and **Evidence run**, and
+  its steps, its steps in the order they run, **View graph** (its steps as a
+  [graph](#the-plan-graph), live), **Cancel plan** and **Evidence run**, and
   **Resume…** once its run stopped (see [Resume…](#web-ui-resume) below); a
   [team step](#team-steps-handing-work-down-a-level) shows its lead's team steps under it,
   live. The latest 200 tasks are kept
@@ -4282,7 +4319,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A plan ID is never given to another plan or task, even after **Clear finished** and a
   restart. Starting a resume names both plans: *Resuming run 1716… (plan 7) in plan 9*.
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
-  Ctrl+Enter runs it), or press **Open editor** for a full-size editor with three views of
+  Ctrl+Enter runs it), or press **Open editor** for a full-size editor with four views of
   the same plan:
   - **Builder** (forms, no syntax to learn): what must be true (claims), then a card per
     step, an agent task, a team task (handed to a peer's [team](#team-steps-handing-work-down-a-level);
@@ -4306,6 +4343,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     writes it into the other two views, checked; with a plan in the editor, say what
     should change. **Draft with a model…**, beside **Start from a playbook…**, opens the
     editor here. See [Drafting a plan with a model](#drafting-a-plan-with-a-model).
+  - **Graph**: the plan's steps drawn from its text and drawn again as it changes, with the
+    plan check's problems marked on their steps (red for an error, amber for a warning).
+    See [The plan graph](#the-plan-graph).
 
   The plan is checked as you go, and problems with a clear fix come with a button that
   makes it (in the builder, on the card they are about).
@@ -6479,7 +6519,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
