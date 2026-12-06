@@ -46,6 +46,7 @@ mod develop;
 mod factory;
 mod github_sign_in;
 pub mod hosts;
+mod ideas;
 mod invites;
 mod models;
 mod proxy;
@@ -95,6 +96,7 @@ const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
+const IDEA_JS: &str = include_str!("../ui/idea.js");
 /// The Documents view's reader and Mermaid, served only to the documents sandbox (see
 /// [`crate::docs`]).
 const DOCS_READER_JS: &str = include_str!("../ui/docs-reader.js");
@@ -681,6 +683,8 @@ struct Shared {
     develop: develop::Leads,
     /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
     tunnel: tunnel::Tunnel,
+    /// The flows from an idea (#1047, see [`ideas`]).
+    ideas: crate::idea::Ideas,
 }
 
 #[derive(Clone)]
@@ -1539,6 +1543,17 @@ pub async fn pause_plan_in_running_ui(
     ))
 }
 
+/// Sends `body` to `path` (an `/api/ideas` route, #1047) of the profile's running web UI with
+/// `method`: what it says, or `None` if no web UI is running.
+pub async fn idea_in_running_ui(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+) -> Result<Option<String>> {
+    ask_running_ui(profile, method, path, body).await
+}
+
 /// Sends `body` to `path` of the profile's running web UI with `method`: the `message` it
 /// answers, its error, or `None` if no web UI is running.
 async fn ask_running_ui(
@@ -1694,6 +1709,7 @@ async fn start_inner(
             .unwrap_or_else(|_| info.profile.clone()),
     );
     let auth = sessions::Auth::new(&info.profile);
+    let ideas = crate::idea::Ideas::new(info.profile.dir.join("ideas"));
     let shared = Arc::new(Shared {
         agent,
         trust_edits: Mutex::new(()),
@@ -1736,6 +1752,7 @@ async fn start_inner(
         proxy_refusals: Mutex::new(HashSet::new()),
         develop: develop::Leads::default(),
         tunnel: tunnel::Tunnel::new(),
+        ideas,
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1765,6 +1782,8 @@ async fn start_inner(
     }
     keep_tasks(&shared);
     start_scheduler(&shared);
+    // After the plans resumed: a flow's running plan is one of them.
+    ideas::resume(&shared);
     settle_tracked_runs(&shared);
     develop::follow::resume(&shared);
     develop::after::watch(&shared);
@@ -2048,6 +2067,11 @@ async fn start_inner(
         .route("/api/limits/reset-boss", post(reset_boss_limits))
         .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan_route))
+        .route("/api/ideas", get(ideas::list).post(ideas::create))
+        .route("/api/ideas/{id}", get(ideas::get))
+        .route("/api/ideas/{id}/pause", post(ideas::pause))
+        .route("/api/ideas/{id}/resume", post(ideas::resume_route))
+        .route("/api/ideas/{id}/redo", post(ideas::redo))
         .route(
             "/api/plans/upgrade-peers",
             get(upgrade_peers_setting).put(change_upgrade_peers_setting),
@@ -2519,6 +2543,10 @@ async fn start_inner(
         .route(
             "/docs.js",
             get(|| async { asset("text/javascript; charset=utf-8", DOCS_JS) }),
+        )
+        .route(
+            "/idea.js",
+            get(|| async { asset("text/javascript; charset=utf-8", IDEA_JS) }),
         )
         // Outside the token check: the documents sandbox loads them, and they hold no
         // secrets (see crate::docs).
