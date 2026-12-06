@@ -143,6 +143,10 @@ pub struct ShareInfo {
     /// Its owner approves each pull request before it is opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_approval: bool,
+    /// For a folder whose checks run Cargo: the Rust toolchain they get there, as its agent
+    /// last measured it (older agents send none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<crate::protocol::ShareToolchain>,
     /// Its checks its pull requests' CI also runs (see [`Share::ci_checks`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_checks: Vec<String>,
@@ -630,6 +634,8 @@ impl ShareStore {
                     pull_request_approval: s.pull_requests
                         && s.worktrees
                         && s.pull_request_approval,
+                    // The agent adds what it measured (see [`crate::setup::Toolchains`]).
+                    toolchain: None,
                     ci_checks: if s.pull_requests && s.worktrees {
                         s.ci_checks.clone()
                     } else {

@@ -1049,6 +1049,7 @@ function renderPeers() {
           about ? el("span", { class: "peer-about", text: about }) : null,
           p.role ? peerDescription(p) : null,
           machineLine(p),
+          peerToolchainWarnings(p),
           p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
             ? "Upgrading when idle" : "Installing upgrade" }) : null,
           p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
@@ -1229,6 +1230,19 @@ function machineGroupRow(group) {
     group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
     group.warnings.length ? el("span", { class: "machine-warnings" },
       group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null);
+}
+
+/** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
+ * checks, as its agent measured it ("app: Rust 1.93.1, needs 1.94: its clippy and test checks
+ * will fail"), and where its owner finds the fix. Null when there is none. */
+function peerToolchainWarnings(p) {
+  const warnings = p.toolchain_warnings ?? [];
+  if (!warnings.length) return null;
+  return el("span", { class: "peer-toolchain" },
+    el("span", { class: "machine-warnings" },
+      warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
+    el("span", { class: "muted small",
+      text: "Steps that check work there go to another member when one can pass. On its machine, proofkin doctor --profile <its profile> names the fix." }));
 }
 
 /** The peer whose machine limits the dialog edits, and the button that opened it. */

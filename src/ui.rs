@@ -806,6 +806,15 @@ impl Shared {
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
+                // Its folders whose Rust toolchain will fail their Cargo checks, and why.
+                let toolchain_warnings: Vec<Value> = p
+                    .shares
+                    .iter()
+                    .filter_map(|s| {
+                        let text = s.toolchain.as_ref()?.warning()?;
+                        Some(json!({ "share": s.name, "text": text }))
+                    })
+                    .collect();
                 json!({
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
@@ -826,6 +835,7 @@ impl Shared {
                     // For a deployed factory agent: the release it runs (name@version).
                     "agent": p.agent,
                     "shares": p.shares,
+                    "toolchain_warnings": toolchain_warnings,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
                     "paused": p.paused,
@@ -1585,7 +1595,9 @@ async fn start_inner(
                 Event::PrivateChat(message) => {
                     pump.private_chat.lock().unwrap().push(message);
                 }
-                Event::PeerBusy { .. } | Event::PeerModels { .. } => pump.broadcast_peers(),
+                Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::PeerShares { .. } => {
+                    pump.broadcast_peers()
+                }
                 Event::PauseChanged { paused } => {
                     pump.broadcast_me();
                     pump.system("info", if paused {

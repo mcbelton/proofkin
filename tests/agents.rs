@@ -2909,6 +2909,107 @@ async fn wait_until(done: impl Fn() -> bool) {
     .expect("in time");
 }
 
+/// A fake rustup whose default toolchain is Rust 1.80.0, with clippy installed.
+struct OldRust;
+
+impl proofkin::setup::RustTools for OldRust {
+    fn run(
+        &self,
+        _dir: &Path,
+        program: &str,
+        args: &[&str],
+    ) -> Result<String, proofkin::setup::ToolError> {
+        match (program, args) {
+            ("rustup", ["show", "active-toolchain"]) => {
+                Ok("1.80.0-x86_64-unknown-linux-gnu (default)\n".into())
+            }
+            ("rustc", ["--version"]) => Ok("rustc 1.80.0 (051478957 2024-07-21)\n".into()),
+            ("rustup", ["component", "list", "--installed"]) => {
+                Ok("clippy-x86_64-unknown-linux-gnu\n".into())
+            }
+            _ => Err(proofkin::setup::ToolError::Missing),
+        }
+    }
+}
+
+/// A worker measures the Rust toolchain of each folder whose checks run Cargo and tells its
+/// peers in the folder's share info: versions and sources, never paths or the toolchain's
+/// name. When the folder's checks change it measures again, and peers learn that too.
+#[tokio::test]
+async fn peers_learn_a_cargo_folders_toolchain_without_its_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"app\"\nrust-version = \"1.85\"\n",
+    )
+    .unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let checks = parse_checks(&[
+        "clippy=cargo clippy -- -D warnings".into(),
+        "test=cargo test".into(),
+        "lint=npx eslint .".into(),
+    ])
+    .unwrap();
+    worker
+        .shares
+        .add_with("app", dir.path(), Access::Full, checks, false)
+        .unwrap();
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker.grant("boss", Access::Full, &["data", "app"]);
+    let (worker, _we) = worker
+        .start_with(|config| config.rust_tools = Some(Arc::new(OldRust)))
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let share = |name: &str| {
+        boss.peers()[0]
+            .shares
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+            .unwrap()
+    };
+    wait_until(|| share("app").toolchain.is_some()).await;
+
+    let toolchain = share("app").toolchain.unwrap();
+    assert_eq!(
+        toolchain,
+        proofkin::protocol::ShareToolchain {
+            rustc: Some("1.80.0".into()),
+            source: proofkin::protocol::ToolchainOrigin::Default,
+            rust_version: Some("1.85".into()),
+            meets: Some(false),
+            missing: Vec::new(),
+            failing: vec!["clippy".into(), "test".into()],
+        }
+    );
+    assert_eq!(
+        toolchain.warning().as_deref(),
+        Some("Rust 1.80.0, needs 1.85: its clippy and test checks will fail")
+    );
+    assert_eq!(share("data").toolchain, None, "its checks don't run Cargo");
+    let wire = serde_json::to_string(&boss.peers()[0].shares).unwrap();
+    let folder = dir.path().file_name().unwrap().to_string_lossy();
+    assert!(
+        !wire.contains(folder.as_ref()) && !wire.contains("x86_64"),
+        "{wire}"
+    );
+
+    // Without Cargo checks there is no toolchain to tell.
+    let mut shares = worker.shares();
+    let checks = parse_checks(&["lint=npx eslint .".into()]).unwrap();
+    shares
+        .shares
+        .iter_mut()
+        .find(|s| s.name == "app")
+        .unwrap()
+        .checks = checks;
+    worker.set_shares(shares);
+    wait_until(|| share("app").toolchain.is_none()).await;
+}
+
 #[tokio::test]
 async fn peers_see_a_digital_workers_owner_and_role() {
     let mut helper = Node::new("helper").serving(vec![Provider::Copilot]);

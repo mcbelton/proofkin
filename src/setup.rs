@@ -1,9 +1,10 @@
 //! Installing the Node bridge on machines without the source code, and `doctor`
 //! checks of everything an agent needs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -11,6 +12,8 @@ use crate::agent::{Agent, AgentConfig};
 use crate::llm::Provider;
 use crate::llm::copilot::find_copilot_cli;
 use crate::profile::{Profile, SecretStore, data_root};
+use crate::protocol::{ShareToolchain, ToolchainOrigin};
+use crate::shares::Share;
 
 /// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`.
 const BRIDGE_FILES: &[(&str, &str)] = &[
@@ -143,8 +146,672 @@ async fn azure_data_explorer_ready() {
     report(ok, "Azure sign-in", note(ok, detail));
 }
 
+/// Why a program [`RustTools::run`] started didn't answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolError {
+    /// It isn't installed (not on PATH).
+    Missing,
+    /// It ran and failed; what it said.
+    Failed(String),
+}
+
+/// Runs the Rust toolchain's programs (`rustup`, `rustc`) in a folder for `doctor`, so tests
+/// can use a fake rustup.
+pub trait RustTools {
+    /// Runs `program args` in `dir`; its standard output.
+    fn run(&self, dir: &Path, program: &str, args: &[&str]) -> Result<String, ToolError>;
+}
+
+/// The machine's rustup and rustc. `RUSTUP_AUTO_INSTALL=0` keeps rustup (1.28.1 and later)
+/// from installing a toolchain a folder names, so `doctor` changes nothing.
+pub struct SystemRust;
+
+impl RustTools for SystemRust {
+    fn run(&self, dir: &Path, program: &str, args: &[&str]) -> Result<String, ToolError> {
+        let out = Command::new(program)
+            .args(args)
+            .current_dir(dir)
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => ToolError::Missing,
+                _ => ToolError::Failed(e.to_string()),
+            })?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(ToolError::Failed(if said.is_empty() {
+            out.status.to_string()
+        } else {
+            said
+        }))
+    }
+}
+
+/// Where rustup took a folder's toolchain from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolchainSource {
+    /// The machine's default (`rustup default`).
+    Default,
+    /// `rustup override set` on this folder or one above it.
+    DirectoryOverride(PathBuf),
+    /// `RUSTUP_TOOLCHAIN` in the environment.
+    Environment,
+    /// A `rust-toolchain.toml` (or `rust-toolchain`) file.
+    ToolchainFile(PathBuf),
+    /// Anything else, as rustup says it.
+    Other(String),
+}
+
+impl ToolchainSource {
+    /// Reads the reason rustup 1.27 and 1.28 give in parentheses.
+    fn parse(reason: &str) -> Self {
+        let path = || quoted(reason).map(PathBuf::from);
+        if reason.contains("RUSTUP_TOOLCHAIN") {
+            Self::Environment
+        } else if reason.contains("directory override")
+            && let Some(path) = path()
+        {
+            Self::DirectoryOverride(path)
+        } else if reason.contains("overridden by")
+            && let Some(path) = path()
+        {
+            Self::ToolchainFile(path)
+        } else if reason.contains("default") {
+            Self::Default
+        } else if reason.is_empty() {
+            Self::Other("rustup didn't say why".to_owned())
+        } else {
+            Self::Other(reason.to_owned())
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Default => "the default toolchain".to_owned(),
+            Self::DirectoryOverride(path) => {
+                format!("a directory override for {}", path.display())
+            }
+            Self::Environment => "RUSTUP_TOOLCHAIN in this shell".to_owned(),
+            Self::ToolchainFile(path) => path.display().to_string(),
+            Self::Other(reason) => reason.clone(),
+        }
+    }
+
+    /// Where it comes from, without the path it names (what peers learn).
+    fn origin(&self) -> ToolchainOrigin {
+        match self {
+            Self::Default => ToolchainOrigin::Default,
+            Self::DirectoryOverride(_) => ToolchainOrigin::DirectoryOverride,
+            Self::Environment => ToolchainOrigin::Environment,
+            Self::ToolchainFile(_) => ToolchainOrigin::ToolchainFile,
+            Self::Other(_) => ToolchainOrigin::Other,
+        }
+    }
+}
+
+/// The text between the first and the last `'`.
+fn quoted(text: &str) -> Option<&str> {
+    let (start, end) = (text.find('\'')?, text.rfind('\'')?);
+    (end > start + 1).then(|| &text[start + 1..end])
+}
+
+/// The toolchain and why rustup chose it, from `rustup show active-toolchain`:
+/// `stable-x86_64-pc-windows-msvc (default)`.
+pub fn parse_active_toolchain(output: &str) -> Option<(String, ToolchainSource)> {
+    let line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (name, reason) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let reason = reason.trim();
+    let reason = reason
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or(reason);
+    Some((name.to_owned(), ToolchainSource::parse(reason.trim())))
+}
+
+/// The `rust-version` in a root `Cargo.toml`: the package's, else the workspace's
+/// (`[workspace.package]`, which `rust-version.workspace = true` takes).
+pub fn rust_version(manifest: &str) -> Option<String> {
+    let (mut table, mut package, mut workspace) = (String::new(), None, None);
+    for line in manifest.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_start_matches('[');
+            let header = header.split(']').next().unwrap_or_default();
+            table = header.chars().filter(|c| !c.is_whitespace()).collect();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key: String = key
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+            .collect();
+        let value = value.split('#').next().unwrap_or_default().trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .map(str::to_owned);
+        match (table.as_str(), key.as_str()) {
+            ("package", "rust-version") | ("", "package.rust-version") => package = value,
+            ("workspace.package", "rust-version")
+            | ("workspace", "package.rust-version")
+            | ("", "workspace.package.rust-version") => workspace = value,
+            _ => {}
+        }
+    }
+    package.or(workspace)
+}
+
+/// `1.85`, `1.85.0` or `1.86.0-nightly` as numbers to compare.
+fn version_parts(version: &str) -> Option<[u64; 3]> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(str::parse::<u64>);
+    let major = parts.next()?.ok()?;
+    let minor = parts.next().unwrap_or(Ok(0)).ok()?;
+    let patch = parts.next().unwrap_or(Ok(0)).ok()?;
+    parts.next().is_none().then_some([major, minor, patch])
+}
+
+/// What a folder's checks run of the Rust toolchain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CargoUse {
+    cargo: bool,
+    clippy: bool,
+    rustfmt: bool,
+}
+
+/// Reads each check's command word by word (`cargo fmt --check && cargo clippy` runs both).
+fn cargo_use(checks: &BTreeMap<String, String>) -> CargoUse {
+    checks
+        .values()
+        .map(String::as_str)
+        .map(command_cargo_use)
+        .fold(CargoUse::default(), |all, one| CargoUse {
+            cargo: all.cargo || one.cargo,
+            clippy: all.clippy || one.clippy,
+            rustfmt: all.rustfmt || one.rustfmt,
+        })
+}
+
+/// What one check's command runs of the Rust toolchain.
+fn command_cargo_use(command: &str) -> CargoUse {
+    let mut uses = CargoUse::default();
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .map(|w| w.trim_matches(['"', '\'']))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, word) in words.iter().enumerate() {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let name = name.to_ascii_lowercase();
+        match name.strip_suffix(".exe").unwrap_or(name.as_str()) {
+            "cargo" => {
+                uses.cargo = true;
+                let subcommand = words[i + 1..]
+                    .iter()
+                    .copied()
+                    .find(|w| !w.starts_with(['-', '+']));
+                match subcommand {
+                    Some("clippy") => uses.clippy = true,
+                    Some("fmt") => uses.rustfmt = true,
+                    _ => {}
+                }
+            }
+            "cargo-clippy" | "clippy-driver" => uses.clippy = true,
+            "rustfmt" => uses.rustfmt = true,
+            _ => {}
+        }
+    }
+    uses
+}
+
+/// What `doctor` found about the Rust toolchain in one folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainCheck {
+    /// The line's name: `rust <share>`, or `rust <share> worktrees` for the profile's
+    /// worktree root.
+    pub what: String,
+    pub dir: PathBuf,
+    pub toolchain: Option<String>,
+    pub source: Option<ToolchainSource>,
+    /// The version `rustc --version` says, e.g. `1.85.0`.
+    pub rustc: Option<String>,
+    /// The repository's `rust-version`, and whether `rustc` meets it (None: nothing to
+    /// compare).
+    pub rust_version: Option<String>,
+    pub meets: Option<bool>,
+    /// The components a check uses that aren't installed.
+    pub missing: Vec<String>,
+    /// What is as it should be.
+    pub notes: Vec<String>,
+    /// What is wrong, each with its fix.
+    pub problems: Vec<String>,
+}
+
+impl ToolchainCheck {
+    pub fn ok(&self) -> bool {
+        self.problems.is_empty()
+    }
+
+    /// The toolchain and where it comes from, then what is right and what is wrong.
+    pub fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(toolchain) = &self.toolchain {
+            let from = self.source.as_ref().map(ToolchainSource::describe);
+            parts.push(format!("{toolchain} from {}", from.unwrap_or_default()));
+        }
+        parts.extend(self.notes.iter().cloned());
+        parts.extend(self.problems.iter().cloned());
+        parts.join("; ")
+    }
+}
+
+/// What the folder's checks need of the toolchain.
+struct Wanted<'a> {
+    uses: CargoUse,
+    rust_version: Option<&'a str>,
+}
+
+/// Checks the Rust toolchain a shared folder's checks get when they run Cargo: in `folder`,
+/// and, for a folder shared with worktrees, in the profile's `worktree_root`, where tasks'
+/// worktrees are made. Empty when no check runs Cargo. It only asks rustup and rustc.
+pub fn check_rust_toolchains(
+    tools: &dyn RustTools,
+    share: &str,
+    folder: &Path,
+    checks: &BTreeMap<String, String>,
+    worktree_root: Option<&Path>,
+) -> Vec<ToolchainCheck> {
+    let uses = cargo_use(checks);
+    if !uses.cargo {
+        return Vec::new();
+    }
+    let needed = std::fs::read_to_string(folder.join("Cargo.toml"))
+        .ok()
+        .and_then(|manifest| rust_version(&manifest));
+    let wanted = Wanted {
+        uses,
+        rust_version: needed.as_deref(),
+    };
+    let mut found = vec![check_toolchain(
+        tools,
+        format!("rust {share}"),
+        folder,
+        &wanted,
+        Place::Folder,
+    )];
+    if let Some(root) = worktree_root {
+        // A worktree is a checkout, so it has the repository's toolchain file too.
+        let toolchain_file = ["rust-toolchain.toml", "rust-toolchain"]
+            .into_iter()
+            .find(|name| folder.join(name).is_file());
+        found.push(check_toolchain(
+            tools,
+            format!("rust {share} worktrees"),
+            root,
+            &wanted,
+            Place::Worktrees { toolchain_file },
+        ));
+    }
+    found
+}
+
+/// Which folder [`check_toolchain`] checks.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The shared folder itself.
+    Folder,
+    /// The profile's worktree root, and the repository's toolchain file if it has one.
+    Worktrees {
+        toolchain_file: Option<&'static str>,
+    },
+}
+
+fn check_toolchain(
+    tools: &dyn RustTools,
+    what: String,
+    dir: &Path,
+    wanted: &Wanted,
+    place: Place,
+) -> ToolchainCheck {
+    let mut check = ToolchainCheck {
+        what,
+        dir: dir.to_path_buf(),
+        toolchain: None,
+        source: None,
+        rustc: None,
+        rust_version: wanted.rust_version.map(str::to_owned),
+        meets: None,
+        missing: Vec::new(),
+        notes: Vec::new(),
+        problems: Vec::new(),
+    };
+    if !dir.is_dir() {
+        match place {
+            Place::Worktrees { .. } => check.notes.push(format!(
+                "{} isn't made yet: run doctor again after a task's worktree is made there",
+                dir.display()
+            )),
+            Place::Folder => check
+                .problems
+                .push(format!("the folder {} doesn't exist", dir.display())),
+        }
+        return check;
+    }
+    match tools.run(dir, "rustup", &["show", "active-toolchain"]) {
+        Ok(out) => match parse_active_toolchain(&out) {
+            Some((name, source)) => {
+                check.toolchain = Some(name);
+                check.source = Some(source);
+            }
+            None => check
+                .problems
+                .push("rustup names no active toolchain; fix: rustup default stable".to_owned()),
+        },
+        Err(ToolError::Missing) => check.problems.push(
+            "rustup isn't installed; fix: install Rust with rustup (https://rustup.rs)".to_owned(),
+        ),
+        Err(ToolError::Failed(said)) => check.problems.push(format!(
+            "rustup show active-toolchain failed: {}; fix: {}",
+            first_line(&said),
+            failure_fix(&said)
+        )),
+    }
+    if check.source == Some(ToolchainSource::Default)
+        && let Place::Worktrees {
+            toolchain_file: Some(file),
+        } = place
+    {
+        check.notes.push(format!(
+            "no override here, so tasks' worktrees use the repository's {file} as the folder does"
+        ));
+        return check;
+    }
+    match tools.run(dir, "rustc", &["--version"]) {
+        Ok(out) => check.rustc = out.split_whitespace().nth(1).map(str::to_owned),
+        // rustup's problem above already says what to fix.
+        Err(_) if !check.problems.is_empty() => {}
+        Err(ToolError::Missing) => check.problems.push(
+            "rustc isn't on PATH; fix: add Cargo's bin folder (~/.cargo/bin) to PATH".to_owned(),
+        ),
+        Err(ToolError::Failed(said)) => check.problems.push(format!(
+            "rustc --version failed: {}; fix: {}",
+            first_line(&said),
+            failure_fix(&said)
+        )),
+    }
+    let rustc = check.rustc.clone();
+    match (wanted.rust_version, rustc.as_deref()) {
+        (None, rustc) => check.notes.push(format!(
+            "{}no rust-version in Cargo.toml to compare with",
+            rustc.map(|v| format!("rustc {v}, ")).unwrap_or_default()
+        )),
+        (Some(need), Some(have)) => match (version_parts(have), version_parts(need)) {
+            (Some(h), Some(n)) if h < n => {
+                check.meets = Some(false);
+                let fix = version_fix(&check, need);
+                check.problems.push(format!(
+                    "rustc {have} is older than rust-version {need}; fix: {fix}"
+                ));
+            }
+            (Some(_), Some(_)) => {
+                check.meets = Some(true);
+                check
+                    .notes
+                    .push(format!("rustc {have} meets rust-version {need}"));
+            }
+            _ => check.notes.push(format!(
+                "rustc {have}; can't compare it with rust-version {need}"
+            )),
+        },
+        (Some(_), None) => {}
+    }
+    let components: Vec<&str> = [
+        (wanted.uses.clippy, "clippy"),
+        (wanted.uses.rustfmt, "rustfmt"),
+    ]
+    .into_iter()
+    .filter_map(|(used, name)| used.then_some(name))
+    .collect();
+    if let Some(toolchain) = check.toolchain.clone()
+        && !components.is_empty()
+    {
+        match tools.run(dir, "rustup", &["component", "list", "--installed"]) {
+            Ok(list) => {
+                let installed = |name: &str| {
+                    list.lines()
+                        .map(str::trim)
+                        .any(|l| l == name || l.starts_with(&format!("{name}-")))
+                };
+                let (have, missing): (Vec<&str>, Vec<&str>) =
+                    components.into_iter().partition(|c| installed(c));
+                if !have.is_empty() {
+                    check
+                        .notes
+                        .push(format!("{} installed", have.join(" and ")));
+                }
+                for component in missing {
+                    check.missing.push(component.to_owned());
+                    check.problems.push(format!(
+                        "{component} isn't installed and a check uses it; \
+                         fix: rustup component add {component} --toolchain {toolchain}"
+                    ));
+                }
+            }
+            Err(_) if !check.problems.is_empty() => {}
+            Err(ToolError::Missing) => {}
+            Err(ToolError::Failed(said)) => check.problems.push(format!(
+                "rustup component list failed: {}; fix: {}",
+                first_line(&said),
+                failure_fix(&said)
+            )),
+        }
+    }
+    check
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(text)
+}
+
+/// The fix for a failed rustup or rustc: install the toolchain it names as missing.
+fn failure_fix(said: &str) -> String {
+    match quoted(first_line(said)) {
+        Some(toolchain) if said.contains("not installed") => {
+            format!("rustup toolchain install {toolchain}")
+        }
+        _ => "run rustup show to see what is wrong".to_owned(),
+    }
+}
+
+/// How to get a toolchain at least `need`, by where the old one comes from.
+fn version_fix(check: &ToolchainCheck, need: &str) -> String {
+    let path = |path: &Path| {
+        let text = path.display().to_string();
+        if text.contains(char::is_whitespace) {
+            format!("\"{text}\"")
+        } else {
+            text
+        }
+    };
+    let toolchain = check.toolchain.as_deref().unwrap_or_default();
+    match &check.source {
+        _ if toolchain.starts_with("stable") => "rustup update stable".to_owned(),
+        Some(ToolchainSource::Default) => format!(
+            "rustup override set stable --path {} (or rustup default stable)",
+            path(&check.dir)
+        ),
+        Some(ToolchainSource::DirectoryOverride(dir)) => {
+            format!("rustup override set stable --path {}", path(dir))
+        }
+        Some(ToolchainSource::Environment) => "set RUSTUP_TOOLCHAIN=stable (or remove it) \
+             where the agent starts, then restart the agent"
+            .to_owned(),
+        Some(ToolchainSource::ToolchainFile(file)) => format!(
+            "the repository's {} pins {toolchain}: raise it to {need} or later",
+            path(file)
+        ),
+        _ => "rustup update stable".to_owned(),
+    }
+}
+
+/// How long an agent keeps what it measured of a folder's toolchain before measuring it again
+/// (see [`Toolchains`]).
+pub const TOOLCHAIN_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// What peers learn about the Rust toolchain of `share`'s Cargo checks: measured as `doctor`
+/// does, where they run (for a folder shared with worktrees, the profile's worktree root
+/// `worktrees_dir`, unless it isn't made yet or uses the repository's toolchain file as the
+/// folder does). Versions and where the toolchain comes from, never paths. None when no check
+/// runs Cargo.
+pub fn share_toolchain(
+    tools: &dyn RustTools,
+    share: &Share,
+    worktrees_dir: &Path,
+) -> Option<ShareToolchain> {
+    let found = check_rust_toolchains(
+        tools,
+        &share.name,
+        &share.path,
+        &share.checks,
+        share.worktrees.then_some(worktrees_dir),
+    );
+    let place = found
+        .iter()
+        .rev()
+        .find(|c| c.rustc.is_some() || !c.ok())
+        .or(found.first())?;
+    let missing = |component: &str| place.missing.iter().any(|m| m == component);
+    let failing = share
+        .checks
+        .iter()
+        .filter(|(_, command)| {
+            let uses = command_cargo_use(command);
+            uses.cargo
+                && (place.rustc.is_none()
+                    || place.meets == Some(false)
+                    || (uses.clippy && missing("clippy"))
+                    || (uses.rustfmt && missing("rustfmt")))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    Some(ShareToolchain {
+        rustc: place.rustc.clone(),
+        source: place
+            .source
+            .as_ref()
+            .map_or(ToolchainOrigin::Unknown, ToolchainSource::origin),
+        rust_version: place.rust_version.clone(),
+        meets: place.meets,
+        missing: place.missing.clone(),
+        failing,
+    })
+}
+
+/// The toolchains an agent measured for its shared folders (see [`share_toolchain`]): each
+/// folder is measured when it is first seen, then at most every [`TOOLCHAIN_EVERY`], or again
+/// as soon as its path, checks or worktrees change.
+#[derive(Default)]
+pub struct Toolchains {
+    measured: BTreeMap<String, Measured>,
+}
+
+struct Measured {
+    of: (PathBuf, BTreeMap<String, String>, bool),
+    at: Instant,
+    toolchain: Option<ShareToolchain>,
+}
+
+fn measured_for(share: &Share) -> (PathBuf, BTreeMap<String, String>, bool) {
+    (share.path.clone(), share.checks.clone(), share.worktrees)
+}
+
+impl Toolchains {
+    /// The folders among `shares` to measure at `now`; it forgets folders no longer shared.
+    pub fn due(&mut self, shares: &[Share], now: Instant) -> Vec<Share> {
+        self.measured
+            .retain(|name, _| shares.iter().any(|s| &s.name == name));
+        shares
+            .iter()
+            .filter(|share| {
+                self.measured.get(&share.name).is_none_or(|m| {
+                    m.of != measured_for(share)
+                        || now.saturating_duration_since(m.at) >= TOOLCHAIN_EVERY
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Keeps what was measured of `share` at `now`; returns whether it differs from what
+    /// peers were told.
+    pub fn record(
+        &mut self,
+        share: &Share,
+        now: Instant,
+        toolchain: Option<ShareToolchain>,
+    ) -> bool {
+        let changed = self.get(&share.name) != toolchain.as_ref();
+        self.measured.insert(
+            share.name.clone(),
+            Measured {
+                of: measured_for(share),
+                at: now,
+                toolchain,
+            },
+        );
+        changed
+    }
+
+    /// What was last measured of the folder shared as `share`.
+    pub fn get(&self, share: &str) -> Option<&ShareToolchain> {
+        self.measured.get(share)?.toolchain.as_ref()
+    }
+}
+
+/// Prints the Rust toolchain checks of `profile`'s shared folders whose checks run Cargo;
+/// returns whether all passed.
+fn rust_toolchains_ready(profile: &Profile, tools: &dyn RustTools) -> Result<bool> {
+    let shares = profile.shares()?;
+    let root = profile.worktrees_dir();
+    let (mut ready, mut checked) = (true, false);
+    for share in &shares.shares {
+        let worktree_root = share.worktrees.then_some(root.as_path());
+        for check in check_rust_toolchains(
+            tools,
+            &share.name,
+            &share.path,
+            &share.checks,
+            worktree_root,
+        ) {
+            checked = true;
+            ready &= report(check.ok(), &check.what, check.detail());
+        }
+    }
+    if !checked {
+        println!(
+            "  rust    {:<14} no shared folder's checks run Cargo",
+            profile.name
+        );
+    }
+    Ok(ready)
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
-pub async fn doctor(bridge: &Path) -> Result<bool> {
+/// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo.
+pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
+    let profile = match profile {
+        Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
+        Some(name) => bail!("no profile '{name}'"),
+        None => None,
+    };
     println!(
         "proofkin {} (data: {})",
         env!("CARGO_PKG_VERSION"),
@@ -243,6 +910,13 @@ pub async fn doctor(bridge: &Path) -> Result<bool> {
             crate::workiq::account::describe(&profile)
         );
     }
+    if let Some(profile) = &profile {
+        println!(
+            "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
+            profile.name
+        );
+        ready &= rust_toolchains_ready(profile, &SystemRust)?;
+    }
     println!(
         "{}",
         if ready {
@@ -252,4 +926,443 @@ pub async fn doctor(bridge: &Path) -> Result<bool> {
         }
     );
     Ok(ready)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.
+    struct FakeRust<F>(F);
+
+    impl<F: Fn(&Path, &str) -> Result<String, ToolError>> RustTools for FakeRust<F> {
+        fn run(&self, dir: &Path, program: &str, args: &[&str]) -> Result<String, ToolError> {
+            (self.0)(dir, &format!("{program} {}", args.join(" ")))
+        }
+    }
+
+    fn fake<F: Fn(&Path, &str) -> Result<String, ToolError>>(answer: F) -> FakeRust<F> {
+        FakeRust(answer)
+    }
+
+    fn checks(commands: &[(&str, &str)]) -> BTreeMap<String, String> {
+        commands
+            .iter()
+            .map(|(name, command)| (name.to_string(), command.to_string()))
+            .collect()
+    }
+
+    /// A repository with this `Cargo.toml`, and a worktree root beside it.
+    fn folders(manifest: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, root) = (home.path().join("repo"), home.path().join("worktrees"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), manifest).unwrap();
+        (home, repo, root)
+    }
+
+    const COMPONENTS: &str = "cargo-x86_64-unknown-linux-gnu
+clippy-x86_64-unknown-linux-gnu
+rust-std-x86_64-unknown-linux-gnu
+rustc-x86_64-unknown-linux-gnu
+rustfmt-x86_64-unknown-linux-gnu
+";
+
+    const ACTIVE: &str = "rustup show active-toolchain";
+    const RUSTC: &str = "rustc --version";
+    const COMPONENT_LIST: &str = "rustup component list --installed";
+
+    const PACKAGE_1_85: &str = "[package]\nname = \"app\"\nrust-version = \"1.85\"\n";
+
+    #[test]
+    fn doctor_says_a_default_toolchain_older_than_rust_version_and_how_to_update_it() {
+        let (_home, repo, root) = folders(PACKAGE_1_85);
+        let pinned = fake(|_, command| match command {
+            ACTIVE => Ok("1.80.0-x86_64-unknown-linux-gnu (default)".into()),
+            RUSTC => Ok("rustc 1.80.0 (051478957 2024-07-21)\n".into()),
+            other => panic!("ran {other}"),
+        });
+        let test = checks(&[("test", "cargo test --locked")]);
+        let found = check_rust_toolchains(&pinned, "app", &repo, &test, Some(&root));
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (&*found[0].what, &*found[1].what),
+            ("rust app", "rust app worktrees")
+        );
+        for (check, dir) in found.iter().zip([&repo, &root]) {
+            assert!(!check.ok());
+            assert_eq!(check.source, Some(ToolchainSource::Default));
+            assert_eq!(check.rustc.as_deref(), Some("1.80.0"));
+            let [problem] = &check.problems[..] else {
+                panic!("{:?}", check.problems)
+            };
+            assert!(
+                problem.starts_with(
+                    "rustc 1.80.0 is older than rust-version 1.85; \
+                     fix: rustup override set stable --path "
+                ) && problem.contains(&dir.display().to_string())
+                    && problem.ends_with(" (or rustup default stable)"),
+                "{problem}"
+            );
+        }
+
+        // A default that follows stable only needs updating.
+        let stale = fake(|_, command| match command {
+            ACTIVE => Ok("stable-x86_64-unknown-linux-gnu (default)".into()),
+            RUSTC => Ok("rustc 1.84.1 (e71f9a9a9 2025-01-27)".into()),
+            other => panic!("ran {other}"),
+        });
+        let found = check_rust_toolchains(&stale, "app", &repo, &test, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].detail(),
+            "stable-x86_64-unknown-linux-gnu from the default toolchain; \
+             rustc 1.84.1 is older than rust-version 1.85; fix: rustup update stable"
+        );
+    }
+
+    #[test]
+    fn doctor_names_a_directory_override_on_the_worktree_root_and_how_to_change_it() {
+        let manifest = "[workspace]\nmembers = [\"cli\"]\n\n[workspace.package]\n\
+                        rust-version = \"1.85.0\" # MSRV\n\n[package]\nname = \"app\"\n\
+                        rust-version.workspace = true\n";
+        let (_home, repo, root) = folders(manifest);
+        let overridden = format!(
+            "1.70.0-x86_64-pc-windows-msvc (directory override for '{}')",
+            root.display()
+        );
+        let rust = fake(|dir, command| match command {
+            ACTIVE if dir == root.as_path() => Ok(overridden.clone()),
+            ACTIVE => Ok("stable-x86_64-pc-windows-msvc (default)".into()),
+            RUSTC if dir == root.as_path() => Ok("rustc 1.70.0 (90c5418 2023)".into()),
+            RUSTC => Ok("rustc 1.91.0 (f8297e351 2025-10-28)".into()),
+            COMPONENT_LIST => Ok(COMPONENTS.into()),
+            other => panic!("ran {other}"),
+        });
+        let fmt = checks(&[("fmt", "cargo fmt --check")]);
+        let found = check_rust_toolchains(&rust, "app", &repo, &fmt, Some(&root));
+
+        assert!(found[0].ok(), "{}", found[0].detail());
+        assert_eq!(
+            found[0].notes,
+            [
+                "rustc 1.91.0 meets rust-version 1.85.0",
+                "rustfmt installed"
+            ]
+        );
+        let worktrees = &found[1];
+        assert_eq!(
+            worktrees.source,
+            Some(ToolchainSource::DirectoryOverride(root.clone()))
+        );
+        assert!(
+            worktrees.detail().starts_with(&format!(
+                "1.70.0-x86_64-pc-windows-msvc from a directory override for {}; ",
+                root.display()
+            )),
+            "{}",
+            worktrees.detail()
+        );
+        let [problem] = &worktrees.problems[..] else {
+            panic!("{:?}", worktrees.problems)
+        };
+        assert!(
+            problem.starts_with(
+                "rustc 1.70.0 is older than rust-version 1.85.0; \
+                 fix: rustup override set stable --path "
+            ) && problem.contains(&root.display().to_string()),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn doctor_says_when_rustup_toolchain_picks_an_old_toolchain_and_where_to_change_it() {
+        let (_home, repo, _root) = folders(PACKAGE_1_85);
+        let rust = fake(|_, command| match command {
+            ACTIVE => Ok(format!(
+                "1.79.0-aarch64-apple-darwin (overridden by environment variable {})",
+                "RUSTUP_TOOLCHAIN"
+            )),
+            RUSTC => Ok("rustc 1.79.0 (129f3b996 2024-06-10)".into()),
+            other => panic!("ran {other}"),
+        });
+        let test = checks(&[("test", "cargo test")]);
+        let found = check_rust_toolchains(&rust, "app", &repo, &test, None);
+        assert_eq!(found[0].source, Some(ToolchainSource::Environment));
+        assert_eq!(
+            found[0].detail(),
+            "1.79.0-aarch64-apple-darwin from RUSTUP_TOOLCHAIN in this shell; \
+             rustc 1.79.0 is older than rust-version 1.85; fix: set RUSTUP_TOOLCHAIN=stable \
+             (or remove it) where the agent starts, then restart the agent"
+        );
+    }
+
+    #[test]
+    fn rustup_reasons_are_read_as_the_default_an_override_the_environment_or_a_file() {
+        let source = |line: &str| parse_active_toolchain(line).unwrap().1;
+        // rustup 1.27 and 1.28 say it differently.
+        for line in [
+            "stable-x86_64-pc-windows-msvc (default)",
+            "stable-x86_64-pc-windows-msvc (it's the default toolchain)\n",
+        ] {
+            assert_eq!(source(line), ToolchainSource::Default);
+        }
+        assert_eq!(
+            source("1.79.0-x86_64 (environment override by RUSTUP_TOOLCHAIN)"),
+            ToolchainSource::Environment
+        );
+        assert_eq!(
+            source("nightly-x86_64 (directory override for '/home/me/.proofkin-worktrees/me')"),
+            ToolchainSource::DirectoryOverride("/home/me/.proofkin-worktrees/me".into())
+        );
+        let file = "1.85.0-x86_64 (overridden by '/src/app/rust-toolchain.toml')";
+        assert_eq!(
+            parse_active_toolchain(file),
+            Some((
+                "1.85.0-x86_64".to_owned(),
+                ToolchainSource::ToolchainFile("/src/app/rust-toolchain.toml".into())
+            ))
+        );
+        assert_eq!(parse_active_toolchain("\n"), None);
+    }
+
+    #[test]
+    fn doctor_names_a_missing_clippy_and_the_command_that_adds_it() {
+        let (_home, repo, _root) = folders(PACKAGE_1_85);
+        let rust = fake(|_, command| match command {
+            ACTIVE => Ok("stable-x86_64-unknown-linux-gnu (default)".into()),
+            RUSTC => Ok("rustc 1.91.0 (f8297e351 2025-10-28)".into()),
+            COMPONENT_LIST => Ok(COMPONENTS
+                .lines()
+                .filter(|c| !c.starts_with("clippy"))
+                .collect::<Vec<_>>()
+                .join("\n")),
+            other => panic!("ran {other}"),
+        });
+        let lint = checks(&[
+            (
+                "clippy",
+                "cargo clippy --all-targets --locked -- -D warnings",
+            ),
+            ("fmt", "cargo fmt --check"),
+        ]);
+        let found = check_rust_toolchains(&rust, "app", &repo, &lint, None);
+        assert_eq!(
+            found[0].problems,
+            ["clippy isn't installed and a check uses it; \
+                 fix: rustup component add clippy --toolchain stable-x86_64-unknown-linux-gnu"]
+        );
+        assert_eq!(
+            found[0].notes,
+            ["rustc 1.91.0 meets rust-version 1.85", "rustfmt installed"]
+        );
+
+        // Checks that use neither component don't need them.
+        let test = checks(&[("test", "cargo test")]);
+        let found = check_rust_toolchains(&rust, "app", &repo, &test, None);
+        assert!(found[0].ok(), "{}", found[0].detail());
+        assert_eq!(found[0].notes, ["rustc 1.91.0 meets rust-version 1.85"]);
+    }
+
+    #[test]
+    fn without_a_rust_version_doctor_reports_the_toolchain_and_compares_nothing() {
+        let (_home, repo, root) = folders("[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+        let rust = fake(|_, command| match command {
+            ACTIVE => Ok("stable-x86_64-unknown-linux-gnu (default)".into()),
+            RUSTC => Ok("rustc 1.91.0 (f8297e351 2025-10-28)".into()),
+            other => panic!("ran {other}"),
+        });
+        let test = checks(&[("test", "cargo test")]);
+        let found = check_rust_toolchains(&rust, "app", &repo, &test, None);
+        assert!(found[0].ok());
+        assert_eq!(
+            found[0].detail(),
+            "stable-x86_64-unknown-linux-gnu from the default toolchain; \
+             rustc 1.91.0, no rust-version in Cargo.toml to compare with"
+        );
+
+        // A folder whose checks don't run Cargo isn't asked about.
+        let nothing = fake(|_, command| panic!("ran {command}"));
+        let npm = checks(&[("test", "npm test"), ("lint", "npx eslint .")]);
+        assert!(check_rust_toolchains(&nothing, "web", &repo, &npm, Some(&root)).is_empty());
+    }
+
+    #[test]
+    fn worktrees_without_an_override_use_the_repositorys_toolchain_file() {
+        let (_home, repo, root) = folders(PACKAGE_1_85);
+        std::fs::write(
+            repo.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.86.0\"\n",
+        )
+        .unwrap();
+        let file = repo.join("rust-toolchain.toml");
+        let pinned = format!(
+            "1.86.0-x86_64-unknown-linux-gnu (overridden by '{}')",
+            file.display()
+        );
+        let rust = fake(|dir, command| match command {
+            ACTIVE if dir == repo.as_path() => Ok(pinned.clone()),
+            ACTIVE => Ok("1.80.0-x86_64-unknown-linux-gnu (default)".into()),
+            RUSTC if dir == repo.as_path() => Ok("rustc 1.86.0 (05f9846f8 2025)".into()),
+            other => panic!("ran {other} in {}", dir.display()),
+        });
+        let test = checks(&[("test", "cargo test")]);
+        let found = check_rust_toolchains(&rust, "app", &repo, &test, Some(&root));
+        assert_eq!(found[0].source, Some(ToolchainSource::ToolchainFile(file)));
+        assert!(found[0].ok() && found[1].ok(), "{found:?}");
+        assert_eq!(
+            found[1].notes,
+            [
+                "no override here, so tasks' worktrees use the repository's \
+                 rust-toolchain.toml as the folder does"
+            ]
+        );
+    }
+
+    fn share(path: &Path, commands: &[(&str, &str)], worktrees: bool) -> Share {
+        Share {
+            name: "app".into(),
+            path: path.to_path_buf(),
+            max_access: crate::llm::Access::Full,
+            checks: checks(commands),
+            worktrees,
+            task_limit: None,
+            mcp: BTreeMap::new(),
+            team: None,
+            team_model: false,
+            team_approval: false,
+            pull_requests: false,
+            pull_request_approval: false,
+            pull_request_checks: Vec::new(),
+            ci_checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn peers_learn_a_shares_toolchain_where_its_checks_run_without_paths() {
+        let (_home, repo, root) = folders(PACKAGE_1_85);
+        let overridden = format!(
+            "1.70.0-x86_64-pc-windows-msvc (directory override for '{}')",
+            root.display()
+        );
+        let rust = fake(|dir, command| match command {
+            ACTIVE if dir == root.as_path() => Ok(overridden.clone()),
+            ACTIVE => Ok("stable-x86_64-pc-windows-msvc (default)".into()),
+            RUSTC if dir == root.as_path() => Ok("rustc 1.70.0 (90c5418 2023)".into()),
+            RUSTC => Ok("rustc 1.91.0 (f8297e351 2025-10-28)".into()),
+            COMPONENT_LIST => Ok(COMPONENTS.into()),
+            other => panic!("ran {other}"),
+        });
+        let commands = [
+            ("clippy", "cargo clippy -- -D warnings"),
+            ("test", "cargo test"),
+            ("lint", "npx eslint ."),
+        ];
+
+        // Tasks' worktrees run the checks under the worktree root's old override.
+        let toolchain = share_toolchain(&rust, &share(&repo, &commands, true), &root).unwrap();
+        assert_eq!(
+            serde_json::to_value(&toolchain).unwrap(),
+            serde_json::json!({
+                "rustc": "1.70.0",
+                "source": "directory_override",
+                "rust_version": "1.85",
+                "meets": false,
+                "failing": ["clippy", "test"],
+            })
+        );
+        assert_eq!(
+            toolchain.warning().as_deref(),
+            Some("Rust 1.70.0, needs 1.85: its clippy and test checks will fail")
+        );
+
+        // Tasks in the folder itself run them under its default.
+        let toolchain = share_toolchain(&rust, &share(&repo, &commands, false), &root).unwrap();
+        assert_eq!(
+            serde_json::to_value(&toolchain).unwrap(),
+            serde_json::json!({
+                "rustc": "1.91.0",
+                "source": "default",
+                "rust_version": "1.85",
+                "meets": true,
+            })
+        );
+        assert_eq!(toolchain.warning(), None);
+
+        // Nothing to say of a folder whose checks don't run Cargo.
+        let npm = share(&repo, &[("test", "npm test")], true);
+        assert_eq!(share_toolchain(&rust, &npm, &root), None);
+    }
+
+    #[test]
+    fn a_missing_clippy_fails_only_the_checks_that_use_it() {
+        let (_home, repo, root) = folders("[package]\nname = \"app\"\n");
+        let rust = fake(|_, command| match command {
+            ACTIVE => Ok("1.93.1-x86_64-unknown-linux-gnu (default)".into()),
+            RUSTC => Ok("rustc 1.93.1 (01f6ddf75 2026-02-11)".into()),
+            COMPONENT_LIST => Ok("cargo-x86_64-unknown-linux-gnu\nrustfmt-x86_64\n".into()),
+            other => panic!("ran {other}"),
+        });
+        let commands = [
+            ("lint", "cargo fmt --check && cargo clippy"),
+            ("test", "cargo test"),
+        ];
+        let toolchain = share_toolchain(&rust, &share(&repo, &commands, false), &root).unwrap();
+        assert_eq!(
+            (
+                toolchain.meets,
+                &toolchain.missing[..],
+                &toolchain.failing[..]
+            ),
+            (None, &["clippy".to_owned()][..], &["lint".to_owned()][..])
+        );
+        assert_eq!(
+            toolchain.warning().as_deref(),
+            Some("Rust 1.93.1 without clippy: its lint check will fail")
+        );
+        assert!(toolchain.holds_back(&["lint".to_owned()]));
+        assert!(!toolchain.holds_back(&["test".to_owned()]));
+    }
+
+    #[test]
+    fn a_shares_toolchain_is_measured_at_start_then_hourly_or_when_its_checks_change() {
+        let (_home, repo, _root) = folders(PACKAGE_1_85);
+        let app = share(&repo, &[("test", "cargo test")], true);
+        let start = Instant::now();
+        let mut toolchains = Toolchains::default();
+        assert_eq!(
+            toolchains.due(std::slice::from_ref(&app), start),
+            std::slice::from_ref(&app)
+        );
+        let old = ShareToolchain {
+            rustc: Some("1.80.0".into()),
+            meets: Some(false),
+            failing: vec!["test".into()],
+            ..ShareToolchain::default()
+        };
+        assert!(toolchains.record(&app, start, Some(old.clone())));
+        assert_eq!(toolchains.get("app"), Some(&old));
+
+        let later = start + TOOLCHAIN_EVERY - Duration::from_secs(1);
+        assert!(toolchains.due(std::slice::from_ref(&app), later).is_empty());
+        let hour = start + TOOLCHAIN_EVERY;
+        assert_eq!(
+            toolchains.due(std::slice::from_ref(&app), hour),
+            std::slice::from_ref(&app)
+        );
+        // The same answer again isn't news for peers.
+        assert!(!toolchains.record(&app, hour, Some(old.clone())));
+
+        let mut clippy = app.clone();
+        clippy.checks.insert("clippy".into(), "cargo clippy".into());
+        assert_eq!(
+            toolchains.due(std::slice::from_ref(&clippy), hour),
+            std::slice::from_ref(&clippy)
+        );
+
+        // A folder no longer shared is forgotten.
+        assert!(toolchains.due(&[], hour).is_empty());
+        assert_eq!(toolchains.get("app"), None);
+    }
 }
