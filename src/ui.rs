@@ -29,7 +29,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::agent::{Agent, Event, Network, PeerInfo};
-use crate::audit::{AuditLog, Outcome};
+use crate::audit::{AuditLog, MergeHoldFrom, Outcome};
 use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::plan::{ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore, StepState};
@@ -1662,7 +1662,8 @@ pub async fn hold_pull_in_running_ui(
 ) -> Result<Option<String>> {
     let action = if release { "release" } else { "hold" };
     let path = format!("/api/pr/{action}");
-    ask_running_ui(profile, reqwest::Method::POST, &path, &json!({ "pr": pr })).await
+    let body = json!({ "pr": pr, "from": crate::audit::MergeHoldFrom::CommandLine });
+    ask_running_ui(profile, reqwest::Method::POST, &path, &body).await
 }
 
 /// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left to
@@ -1686,7 +1687,7 @@ pub async fn freeze_merges_in_running_ui(
     profile: &Profile,
     frozen: bool,
 ) -> Result<Option<String>> {
-    let body = json!({ "frozen": frozen });
+    let body = json!({ "frozen": frozen, "from": crate::audit::MergeHoldFrom::CommandLine });
     let path = "/api/plans/merge-freeze";
     ask_running_ui(profile, reqwest::Method::PUT, path, &body).await
 }
@@ -5221,13 +5222,15 @@ async fn resume_step_route(
 /// Holds (or with `release`, releases) the merge of pull request step `step` of running plan
 /// `plan` for `by` (#1125), audited and said in the activity: what to tell its owner, or a
 /// 404 for a plan that isn't running here or an unknown step, a 400 for a step that isn't a
-/// pull request step, and a 409 for one that already is so or a step that ended.
+/// pull request step, and a 409 for one that already is so or a step that ended. `from` is
+/// where the ask came from (#1198), as the audit record and the activity say.
 fn hold_merge(
     shared: &Shared,
     plan: u64,
     step: &str,
     release: bool,
     by: &str,
+    from: MergeHoldFrom,
 ) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
@@ -5294,6 +5297,7 @@ fn hold_merge(
             ts_ms: now_ms() as u64,
             merge_hold: event,
             by: by.to_owned(),
+            from: Some(from),
             run,
             step: Some(step.to_owned()),
             pull: pull.map(|pull| pull.url),
@@ -5306,15 +5310,16 @@ async fn hold_step_route(
     State(s): State<AppState>,
     Path((id, step)): Path<(u64, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let message = hold_merge(&s, id, &step, false, "you")?;
+    let message = hold_merge(&s, id, &step, false, "you", MergeHoldFrom::WebUi)?;
     Ok(Json(json!({ "message": message })))
 }
 
+/// Only a step card's Release hold… and the Merging card's held pull requests ask this.
 async fn release_step_route(
     State(s): State<AppState>,
     Path((id, step)): Path<(u64, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let message = hold_merge(&s, id, &step, true, "you")?;
+    let message = hold_merge(&s, id, &step, true, "you", MergeHoldFrom::WebUi)?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -5322,6 +5327,16 @@ async fn release_step_route(
 #[serde(deny_unknown_fields)]
 struct HoldPullRequest {
     pr: String,
+}
+
+/// A hold or release of pull request `pr`: `from` is `command_line` from `proofkin pr`, and
+/// left out by other clients of the API (#1198).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoldPullRequestAsk {
+    pr: String,
+    #[serde(default)]
+    from: Option<MergeHoldFrom>,
 }
 
 /// The running plan and pull request step of pull request `pr` (its number or URL), or a
@@ -5377,21 +5392,23 @@ fn pull_request_step(shared: &Shared, pr: &str) -> Result<(u64, String), ApiErro
 
 async fn hold_pull_request(
     State(s): State<AppState>,
-    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<HoldPullRequestAsk>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
-    let message = hold_merge(&s, plan, &step, false, "you")?;
+    let from = ask.from.unwrap_or(MergeHoldFrom::Api);
+    let message = hold_merge(&s, plan, &step, false, "you", from)?;
     Ok(Json(json!({ "message": message })))
 }
 
 async fn release_pull_request(
     State(s): State<AppState>,
-    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<HoldPullRequestAsk>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
-    let message = hold_merge(&s, plan, &step, true, "you")?;
+    let from = ask.from.unwrap_or(MergeHoldFrom::Api);
+    let message = hold_merge(&s, plan, &step, true, "you", from)?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -5492,6 +5509,10 @@ fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErro
 #[serde(deny_unknown_fields)]
 struct MergeFreezeSetting {
     frozen: bool,
+    /// Where it came from (#1198): the web UI and `proofkin plans merge` say; other clients
+    /// of the API leave it out.
+    #[serde(default)]
+    from: Option<MergeHoldFrom>,
 }
 
 fn merge_freeze_json(profile: &Profile) -> Value {
@@ -5514,7 +5535,7 @@ async fn change_merge_freeze_setting(
     let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
     let changed =
         crate::plan::freeze_merges(&s.info.profile, setting.frozen, "you").map_err(bad_request)?;
-    let Some(record) = changed else {
+    let Some(mut record) = changed else {
         let error = if setting.frozen {
             "every merge is already held"
         } else {
@@ -5522,6 +5543,7 @@ async fn change_merge_freeze_setting(
         };
         return Err((StatusCode::CONFLICT, Json(json!({ "error": error }))));
     };
+    record.from = Some(setting.from.unwrap_or(MergeHoldFrom::Api));
     s.agent.report_merge_hold(&s.info.profile, &record);
     s.send(json!({ "type": "plan-settings" }));
     let profile = s.info.profile.reload().map_err(bad_request)?;

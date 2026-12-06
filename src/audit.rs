@@ -347,12 +347,36 @@ pub enum MergeHoldEvent {
     Thaw,
 }
 
+/// Where a merge hold or release came from (#1198): a step card or the Merging card of the
+/// web UI, `proofkin pr`/`proofkin plans merge`, or another client of the web UI's API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeHoldFrom {
+    WebUi,
+    CommandLine,
+    Api,
+}
+
+impl MergeHoldFrom {
+    /// In words: "the web UI", "the command line" or "the API".
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::WebUi => "the web UI",
+            Self::CommandLine => "the command line",
+            Self::Api => "the API",
+        }
+    }
+}
+
 /// That a pull request's merge, or every merge, was held or released, by whom, and where.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeHoldRecord {
     pub ts_ms: u64,
     pub merge_hold: MergeHoldEvent,
     pub by: String,
+    /// Where it came from; none for the plan's own `merge=hold` and records before #1198.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<MergeHoldFrom>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +396,9 @@ impl MergeHoldRecord {
             MergeHoldEvent::Thaw => "All merges released (single holds stay)",
         };
         let mut text = format!("{what} by {}", self.by);
+        if let Some(from) = self.from {
+            text.push_str(&format!(" from {}", from.words()));
+        }
         if let Some(step) = &self.step {
             text.push_str(&format!(": step {step}"));
             if let Some(run) = &self.run {
@@ -864,6 +891,7 @@ mod tests {
             ts_ms: 1,
             merge_hold: MergeHoldEvent::Hold,
             by: "you".into(),
+            from: None,
             run: Some("r1".into()),
             step: Some("ship".into()),
             pull: Some("https://github.com/o/r/pull/7".into()),
@@ -872,6 +900,7 @@ mod tests {
             ts_ms: 2,
             merge_hold: MergeHoldEvent::Thaw,
             by: "you".into(),
+            from: None,
             run: None,
             step: None,
             pull: None,
@@ -895,6 +924,53 @@ mod tests {
         assert_eq!(
             thawed.text(),
             "All merges released (single holds stay) by you"
+        );
+    }
+
+    #[test]
+    fn a_merge_hold_record_keeps_where_it_came_from_and_says_it_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let release = |from| MergeHoldRecord {
+            ts_ms: 1,
+            merge_hold: MergeHoldEvent::Release,
+            by: "you".into(),
+            from: Some(from),
+            run: None,
+            step: Some("ship".into()),
+            pull: Some("https://github.com/o/r/pull/1190".into()),
+        };
+        let records = [
+            release(MergeHoldFrom::WebUi),
+            release(MergeHoldFrom::CommandLine),
+            release(MergeHoldFrom::Api),
+        ];
+        for record in &records {
+            log.record_merge_hold(record);
+        }
+        let line = std::fs::read_to_string(log.path()).unwrap();
+        assert!(line.contains(r#""from":"web_ui""#), "{line}");
+        assert!(line.contains(r#""from":"command_line""#), "{line}");
+        let read: Vec<MergeHoldRecord> = AuditLog::read_records(log.path(), 10)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::MergeHold(hold) => Some(hold),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, records);
+        let said: Vec<String> = records.iter().map(MergeHoldRecord::text).collect();
+        assert_eq!(
+            said,
+            [
+                "Merge hold released by you from the web UI: step ship \
+                 (https://github.com/o/r/pull/1190)",
+                "Merge hold released by you from the command line: step ship \
+                 (https://github.com/o/r/pull/1190)",
+                "Merge hold released by you from the API: step ship \
+                 (https://github.com/o/r/pull/1190)",
+            ]
         );
     }
 }

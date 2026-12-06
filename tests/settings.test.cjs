@@ -25,6 +25,12 @@
 // approve:  Pull request reviews (#1128) adds approving per repository and peer, off by default:
 //   ask or auto, with never-approve paths and limits shown only then, wrong limits named inline;
 //   the list says how it approves for whom, and Stop approving asks, then turns it off.
+// merging:  GitHub and the tracker › Merging (#1198): its three switches (role="switch") show
+//   their state and set it; the merge queue's is disabled, saying why, while automatic merges are
+//   off; Hold all merges says who held them, since when and how many pull requests are ready and
+//   waiting, and turning it off asks first.
+// held:     the same card's held pull requests: each with its link, plan, step, who held it and
+//   when; Release… asks first, then releases only that one; the empty list says how to hold one.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -32,7 +38,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "merging", "held"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -174,6 +180,8 @@ answer("GET /api/plans/merge", { mode: "owner" });
 answer("PUT /api/plans/merge", (body) => body);
 answer("GET /api/plans/merge-queue", { mode: "strict" });
 answer("PUT /api/plans/merge-queue", (body) => body);
+answer("GET /api/plans/merge-freeze", { freeze: null });
+answer("PUT /api/plans/merge-freeze", (body) => ({ freeze: body.frozen ? { by: "you", at_ms: Date.UTC(2026, 11, 6, 9) } : null }));
 answer("GET /api/plans/cancel-ci-on-conflict", { enabled: true });
 answer("PUT /api/plans/cancel-ci-on-conflict", (body) => body);
 answer("GET /api/plans/checks", { mode: "local" });
@@ -291,7 +299,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -316,7 +324,7 @@ function confirmWith(yes) {
 
 async function loadAll() {
   S.renderMe();
-  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
+  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadMergeFreezeSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
     S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
   S.settingsRefresh();
 }
@@ -364,7 +372,7 @@ async function sectionsCases() {
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
-    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict", "cancel-ci": "On",
+    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",
   };
@@ -461,12 +469,12 @@ async function sectionsCases() {
   assert.deepEqual(await writes(() => fire($("#plan-merge"), "click")),
     [{ method: "PUT", path: "/api/plans/merge", body: { mode: "auto" } }]);
   S.settingsRefresh();
-  assert.equal(nowValue("merge"), "On");
+  assert.equal(nowValue("merge"), "On, one at a time");
   // The merge queue (#1093) saves through /api/plans/merge-queue.
   assert.deepEqual(await writes(() => fire($("#plan-merge-queue"), "click")),
     [{ method: "PUT", path: "/api/plans/merge-queue", body: { mode: "off" } }]);
   S.settingsRefresh();
-  assert.equal(nowValue("merge-queue"), "Off");
+  assert.equal(nowValue("merge"), "On, as soon as CI passes");
   // Cancelling CI on conflicts (#1145) saves through /api/plans/cancel-ci-on-conflict.
   assert.equal($("#plan-cancel-ci").textContent, "Leave CI running on conflicts");
   assert.deepEqual(await writes(() => fire($("#plan-cancel-ci"), "click")),
@@ -642,7 +650,7 @@ async function routesCases() {
   answer("GET /api/plans/merge", { mode: "auto" });
   await S.loadMergeSetting();
   S.settingsRefresh();
-  assert.equal($("#setting-merge-value .setting-now-value").textContent, "On");
+  assert.equal($("#setting-merge-value .setting-now-value").textContent, "On, one at a time");
 
   // Leaving the page (Back to the conversation, or the browser's Back) shows the main page and
   // brings focus back to the Settings link.
@@ -1099,7 +1107,219 @@ async function approveCases() {
   assert.equal(words(field("account")), "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
 }
 
-const cases = { sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases, proposals: proposalsCases, approve: approveCases };
+// ---------- merging ----------
+const iso = (ms) => new Date(ms).toISOString();
+/// A running pull request step of plan `plan`: `pull` its pull request's number, `held` its
+/// merge hold, `ready` whether its pull request is ready to merge.
+const pullStep = ({ id, plan, step, pull = null, held = null, ready = true, ...more }) => ({
+  id, plan, step, pull_request: true, status: "running", target: "belton:app", provider: "copilot", started_ms: 1,
+  progress: {
+    phase: "pull_request", text: ready ? "ready to merge" : "fixing CI",
+    ...(ready ? { ready_pull_request: { head: "abc" } } : {}),
+    ...(pull ? { pull: { number: pull, url: `https://github.com/ada/app/pull/${pull}` } } : {}),
+  },
+  ...(held ? { paused: { merge: held } } : {}),
+  ...more,
+});
+
+async function mergingCases() {
+  // The Merging card draws again with the tasks, as renderTasks does on the page.
+  sandbox.renderTasks = () => sandbox.renderMergeCard();
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  const box = $('[data-setting="merge"]');
+  assert.equal(words($("#setting-merge-h")), "Merging");
+  const auto = $("#plan-merge");
+  const queue = $("#plan-merge-queue");
+  const freeze = $("#plan-merge-freeze");
+  assert.deepEqual(box.querySelectorAll('[role="switch"]'), [auto, queue, freeze], "one card, three switches");
+  assert.equal($('[data-setting="merge-queue"]'), null, "the merge queue isn't a card of its own");
+
+  // Each switch is named by its setting, not by an action, and reads out its state and what it does.
+  const named = [[auto, "Merge pull requests automatically"], [queue, "One at a time (merge queue)"], [freeze, "Hold all merges"]];
+  for (const [control, name] of named) {
+    assert.equal(control.localName, "button");
+    assert.equal(words(control), name);
+    const described = control.getAttribute("aria-describedby").split(" ");
+    const id = control.getAttribute("id");
+    assert.ok(described.includes(`${id}-state`) && described.includes(`${id}-hint`), `${id} reads its state and hint`);
+    for (const ref of described) assert.ok(box.contains(document.getElementById(ref)), `${id} describes with #${ref}`);
+  }
+  assert.equal(words($("#plan-merge-hint")),
+    "On: the boss merges a plan's pull request with your GitHub account once its CI passes and its sign-offs are approved. Off: you merge them on GitHub.");
+  const costs = words($("#plan-merge-queue-hint"));
+  assert.match(costs, /^On: each pull request is brought up to date with main and merges only after its CI passes again\. This is slower, but two pull requests can't break main together\./);
+  assert.match(costs, /Off: each merges as soon as its CI passes\. This is faster, but pull requests that pass at the same time can conflict or break main\.$/);
+  assert.match(words($("#plan-merge-freeze-hint")), /^For a release\. Pull requests stay ready, and none merges until you turn this off\./);
+
+  // Now: automatic merges off, so the merge queue (on) is disabled, and says why.
+  const state = (control) => words($(`#${control.getAttribute("id")}-state`));
+  assert.equal(auto.getAttribute("aria-checked"), "false");
+  assert.equal(state(auto), "Off");
+  assert.ok(!auto.disabled);
+  assert.equal(queue.getAttribute("aria-checked"), "true");
+  assert.equal(state(queue), "On");
+  assert.ok(queue.disabled, "the merge queue does nothing while automatic merges are off");
+  assert.equal(words($("#plan-merge-queue-why")),
+    "Not used while automatic merges are off: you merge pull requests on GitHub. Turn on Merge pull requests automatically to change it.");
+  assert.ok(queue.getAttribute("aria-describedby").split(" ").includes("plan-merge-queue-why"), "its reason is read with it");
+  assert.deepEqual(await writes(() => fire(queue, "click")), [], "it changes nothing then");
+  assert.equal(freeze.getAttribute("aria-checked"), "false");
+  assert.equal(state(freeze), "Off");
+  assert.ok(!freeze.disabled);
+
+  // Automatic merges on: the switch says so, and the merge queue can change.
+  assert.deepEqual(await writes(() => fire(auto, "click")),
+    [{ method: "PUT", path: "/api/plans/merge", body: { mode: "auto" } }]);
+  assert.equal(auto.getAttribute("aria-checked"), "true");
+  assert.equal(state(auto), "On");
+  assert.ok(!queue.disabled);
+  assert.equal(words($("#plan-merge-queue-why")), "");
+  assert.deepEqual(await writes(() => fire(queue, "click")),
+    [{ method: "PUT", path: "/api/plans/merge-queue", body: { mode: "off" } }]);
+  assert.equal(queue.getAttribute("aria-checked"), "false");
+  assert.equal(state(queue), "Off");
+  S.settingsRefresh();
+  assert.equal(nowValue("merge"), "On, as soon as CI passes");
+  assert.deepEqual(await writes(() => fire(queue, "click")),
+    [{ method: "PUT", path: "/api/plans/merge-queue", body: { mode: "strict" } }]);
+  assert.equal(queue.getAttribute("aria-checked"), "true");
+
+  // Hold all merges: who held them, since when, and how many pull requests are ready and waiting.
+  sandbox.state.tasks = [
+    pullStep({ id: 1, plan: 3, step: "ship", pull: 1190 }),
+    pullStep({ id: 2, plan: 4, step: "docs", pull: 1191 }),
+    pullStep({ id: 3, plan: 4, step: "api", pull: 1192, ready: false }),
+    pullStep({ id: 4, plan: 5, step: "old", pull: 1180, status: "done", finished_ms: 9 }),
+  ];
+  assert.deepEqual(await writes(() => fire(freeze, "click")),
+    [{ method: "PUT", path: "/api/plans/merge-freeze", body: { frozen: true, from: "web_ui" } }]);
+  assert.equal(freeze.getAttribute("aria-checked"), "true");
+  const since = iso(Date.UTC(2026, 11, 6, 9));
+  assert.equal(state(freeze), `On: held by you since ${since} · 2 ready and waiting`);
+  S.settingsRefresh();
+  assert.equal(nowValue("merge"), "On, one at a time · all held");
+  // Another becomes ready: the count follows the tasks.
+  sandbox.state.tasks[2] = pullStep({ id: 3, plan: 4, step: "api", pull: 1192 });
+  sandbox.renderTasks();
+  assert.equal(state(freeze), `On: held by you since ${since} · 3 ready and waiting`);
+
+  // Turning it off asks first; Cancel keeps every merge held.
+  freeze.focus();
+  const cancelled = writes(() => fire(freeze, "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Release all merges?");
+  assert.equal(words($("#confirm-body")),
+    "The boss merges each pull request as soon as it's ready: CI passed and sign-offs approved. 3 are ready now. Pull requests held one by one stay held.");
+  assert.equal(words($("#confirm-ok")), "Release all merges");
+  confirmWith(false);
+  assert.deepEqual(await cancelled, [], "Cancel releases nothing");
+  assert.equal(freeze.getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, freeze);
+  const released = writes(() => fire(freeze, "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await released,
+    [{ method: "PUT", path: "/api/plans/merge-freeze", body: { frozen: false, from: "web_ui" } }]);
+  assert.equal(freeze.getAttribute("aria-checked"), "false");
+  assert.equal(state(freeze), "Off");
+
+  // A refusal shows inline in the server's words; the switch stays as it was.
+  answer("PUT /api/plans/merge", () => {
+    throw new Error("profile 'boss' is busy");
+  });
+  await fire(auto, "click");
+  assert.equal(words($("#plan-merge-error")), "profile 'boss' is busy");
+  assert.equal(auto.getAttribute("aria-checked"), "true");
+  assert.equal($("#plan-merge-error").getAttribute("role"), "alert");
+  assert.deepEqual(toasts.filter((t) => t.kind === "error"), []);
+}
+
+// ---------- held ----------
+async function heldCases() {
+  sandbox.renderTasks = () => sandbox.renderMergeCard();
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  const list = $("#plan-merge-holds");
+  assert.ok($('[data-setting="merge"]').contains(list), "the list is on the Merging card");
+  assert.equal(list.getAttribute("aria-labelledby"), "plan-merge-holds-h");
+  assert.equal(words($("#plan-merge-holds-h")), "Held pull requests");
+
+  // None held: it says how to hold one.
+  sandbox.state.tasks = [pullStep({ id: 1, plan: 3, step: "ship", pull: 1190 })];
+  sandbox.renderTasks();
+  assert.equal(words(list), "None held. To hold one, use Hold merge on its step's card in Tasks.");
+
+  // Each held pull request: linked, its plan and step, who held it and when, and Release….
+  const at = Date.UTC(2026, 11, 6, 8, 58, 7);
+  sandbox.state.tasks = [
+    pullStep({ id: 1, plan: 3, step: "ship", pull: 1190, held: { by: "you", at_ms: at } }),
+    pullStep({ id: 2, plan: 4, step: "docs", held: { by: "you (merge=hold)", at_ms: at + 1000 }, ready: false }),
+    pullStep({ id: 3, plan: 4, step: "api", pull: 1192 }),
+    pullStep({ id: 4, plan: 5, step: "old", pull: 1180, held: { by: "you", at_ms: at }, status: "done", finished_ms: 9 }),
+    pullStep({ id: 5, plan: 6, step: "theirs", pull: 1170, held: { by: "you", at_ms: at }, for_peer: "alice" }),
+  ];
+  sandbox.renderTasks();
+  const rows = () => list.querySelectorAll("li.merge-hold");
+  assert.deepEqual(rows().map(words), [
+    `#1190 · plan 3, step ship Held by you · ${iso(at)} Release…`,
+    `Step docs's pull request · plan 4, step docs Held by you (merge=hold) · ${iso(at + 1000)} Release…`,
+  ]);
+  const link = rows()[0].querySelector("a");
+  assert.equal(link.getAttribute("href"), "https://github.com/ada/app/pull/1190");
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.equal(link.getAttribute("aria-label"), "Pull request #1190 (opens a new tab)");
+  assert.deepEqual(rows().map((r) => r.querySelector("button").getAttribute("aria-label")),
+    ["Release the hold on #1190", "Release the hold on step docs's pull request"]);
+
+  // Release… asks first; Cancel releases nothing.
+  answer("POST /api/plans/3/steps/ship/release", { message: "Released the merge hold of step ship of plan 3" });
+  const release = () => rows()[0].querySelector("button");
+  release().focus();
+  const cancelled = writes(() => fire(release(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Release the hold on #1190?");
+  assert.equal(words($("#confirm-body")), "The boss merges it as soon as it's ready: CI passed and sign-offs approved.");
+  assert.equal(words($("#confirm-ok")), "Release hold");
+  confirmWith(false);
+  assert.deepEqual(await cancelled, [], "Cancel releases nothing");
+  assert.equal(rows().length, 2);
+
+  // Confirmed, it releases that one only, and focus stays on its button.
+  const released = writes(() => fire(release(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await released, [{ method: "POST", path: "/api/plans/3/steps/ship/release", body: undefined }]);
+  assert.equal(toasts.at(-1).text, "Released the merge hold of step ship of plan 3");
+  assert.equal(document.activeElement, release());
+  // Once the agent's state says so, the row goes, and the other stays.
+  sandbox.state.tasks[0] = pullStep({ id: 1, plan: 3, step: "ship", pull: 1190 });
+  sandbox.renderTasks();
+  assert.deepEqual(rows().map((r) => r.querySelector("button").getAttribute("aria-label")),
+    ["Release the hold on step docs's pull request"]);
+
+  // With every merge held, the question says it waits for that release too; a refusal shows
+  // inline in the server's words.
+  sandbox.state.mergeFreeze = { by: "you", at_ms: at };
+  answer("POST /api/plans/4/steps/docs/release", () => {
+    throw new Error("step docs's merge isn't held");
+  });
+  const refused = writes(() => fire(release(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Release the hold on step docs's pull request?");
+  assert.match(words($("#confirm-body")), /All merges are held now too: it waits until you release them\.$/);
+  confirmWith(true);
+  assert.deepEqual(await refused, [{ method: "POST", path: "/api/plans/4/steps/docs/release", body: undefined }]);
+  assert.equal(words($("#plan-merge-holds-error")), "step docs's merge isn't held");
+  assert.equal(rows().length, 1);
+}
+
+const cases = {
+  sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
+  proposals: proposalsCases, approve: approveCases, merging: mergingCases, held: heldCases,
+};
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
   (err) => {

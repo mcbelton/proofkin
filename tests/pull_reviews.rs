@@ -4052,6 +4052,112 @@ fn a_ci_fix_also_runs_the_folders_check_named_like_the_failed_ci_check() {
 }
 
 #[test]
+fn a_ci_fix_pushes_after_the_quick_checks_when_ci_ran_the_failed_check_faster_than_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_pushes_after_the_quick_checks_when_ci_ran_the_failed_check_faster_than_the_worker",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            // SAFETY: this test runs alone in its own process, before its agents start.
+            unsafe { std::env::set_var("PROOFKIN_HOME", home.path()) };
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            // This worker's `test` usually takes 10 minutes; CI ran the failed one in 1.
+            let command = f.worker.shares().get("app").unwrap().checks["test"].clone();
+            let id = format!(
+                "test:{}",
+                proofkin::evidence::sha256_hex(command.as_bytes())
+            );
+            let slow = json!({"millis": 600_000, "finished": true});
+            let slots = home.path().join("check-slots");
+            fs::create_dir_all(&slots).unwrap();
+            fs::write(
+                slots.join("durations.json"),
+                json!({ id: [slow, slow, slow] }).to_string(),
+            )
+            .unwrap();
+            *f.reviewer.checks.lock().unwrap() = vec!["fmt".into()];
+            f.fail_ci_named("test");
+            f.state["checks"][0]["startedAt"] = json!("2026-12-06T10:00:00Z");
+            f.state["checks"][0]["completedAt"] = json!("2026-12-06T10:01:00Z");
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                f.signed
+            );
+            // Only the quick check ran on the fix: CI's run on the new head verifies it.
+            assert_eq!(
+                f.round_checks_on("valid CI fix 1"),
+                [("fmt".to_owned(), false)]
+            );
+            let comments = f.ci_comments();
+            for expected in [
+                "Checks passed: `fmt`.",
+                "CI verifies the fix: it runs `test` on the new head",
+                "CI ran `test` in 1 min; this worker usually takes 10 min",
+            ] {
+                assert!(comments[0].contains(expected), "{comments:?}");
+            }
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one() {
+    with_fake_gh(
+        "a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            // The base has the Node test file CI's log names; the round merges it in first.
+            let log = serde_json::to_string(&f.dir.path().join("check-runs.jsonl")).unwrap();
+            f.advance_main(
+                "round.test.cjs",
+                &format!(
+                    "const fs = require('node:fs');
+const text = fs.readFileSync('README.md', 'utf8');
+const run = {{ name: 'failing tests', readme: text.trim(), main: false }};
+fs.appendFileSync({log}, JSON.stringify(run) + String.fromCharCode(10));
+if (!text.startsWith('valid')) process.exitCode = 1;
+"
+                ),
+            );
+            *f.reviewer.checks.lock().unwrap() =
+                vec!["failing tests".into(), "fmt".into(), "test".into()];
+            f.fail_ci_named("test");
+            let mut lines: Vec<String> = f.state["jobLog"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            lines[100] = "not ok 1 - round.test.cjs".to_owned();
+            f.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert_eq!(
+                f.round_checks_on("valid CI fix 1"),
+                [
+                    ("failing tests".to_owned(), false),
+                    ("fmt".to_owned(), false),
+                    ("test".to_owned(), false),
+                ]
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains("Checks passed: `failing tests`, `fmt`, `test`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn pull_request_checks_run_in_review_conflict_and_ci_fix_rounds() {
     with_fake_gh(
         "pull_request_checks_run_in_review_conflict_and_ci_fix_rounds",

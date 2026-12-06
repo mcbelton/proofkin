@@ -5730,9 +5730,10 @@ async fn the_cancel_ci_on_conflict_setting_defaults_to_on_and_persists_both_valu
     server.stopped().await.unwrap();
 }
 
-/// Issue #1093: a queued pull request's plan card shows its place in its repository's merge
-/// queue while it runs, and the Settings page's switch says what it does, "Saving…" while it
-/// saves, and a refusal inline (tests/merge_queue.test.cjs, run in node).
+/// Issue #1093, #1198: a queued pull request's plan card shows its place in its repository's
+/// merge queue while it runs, and the Merging card's One at a time switch shows its state,
+/// "Saving…" while it saves, a refusal inline, and is disabled, saying why, while automatic
+/// merges are off (tests/merge_queue.test.cjs, run in node).
 #[test]
 fn the_plan_card_shows_the_place_in_the_merge_queue() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_queue.test.cjs");
@@ -6024,12 +6025,88 @@ async fn holding_all_merges_is_saved_to_the_profile_audited_and_released() {
     server.stopped().await.unwrap();
 }
 
-/// Issue #1125: a pull request step's card says its merge is held, by whom and since when,
-/// whether it is ready, and offers Hold merge or Release hold ("Holding…" while it asks); the
-/// Plans card's Hold all merges says so on every card and shows refusals inline
-/// (tests/merge_holds.test.cjs, run in node).
+/// Issue #1198: a hold or release records where it came from, the web UI, the command line
+/// (`proofkin plans merge`, through the running web UI) or another client of the API, and the
+/// activity line says so.
+#[tokio::test]
+async fn a_merge_hold_or_release_records_where_it_came_from_and_the_activity_says_so() {
+    use proofkin::audit::{AuditRecord, MergeHoldEvent, MergeHoldFrom};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-freeze";
+    let held = page
+        .call(
+            "PUT",
+            path,
+            Some(json!({ "frozen": true, "from": "web_ui" })),
+        )
+        .await;
+    assert_eq!(held.status, 200, "{}", held.body);
+    let said = ui::freeze_merges_in_running_ui(&profile, false)
+        .await
+        .unwrap();
+    assert!(said.is_some_and(|said| said.starts_with("Released every merge")));
+    let api = page
+        .call("PUT", path, Some(json!({ "frozen": true })))
+        .await;
+    assert_eq!(api.status, 200, "{}", api.body);
+    let unknown = page
+        .call(
+            "PUT",
+            path,
+            Some(json!({ "frozen": false, "from": "mail" })),
+        )
+        .await;
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+    let audited: Vec<(MergeHoldEvent, Option<MergeHoldFrom>)> =
+        AuditLog::read_records(&profile.audit_path(), 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::MergeHold(hold) => Some((hold.merge_hold, hold.from)),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        audited,
+        [
+            (MergeHoldEvent::Freeze, Some(MergeHoldFrom::WebUi)),
+            (MergeHoldEvent::Thaw, Some(MergeHoldFrom::CommandLine)),
+            (MergeHoldEvent::Freeze, Some(MergeHoldFrom::Api)),
+        ]
+    );
+    let lines = [
+        "All merges held by you from the web UI",
+        "All merges released (single holds stay) by you from the command line",
+        "All merges held by you from the API",
+    ];
+    tokio::time::timeout(wait(), async {
+        loop {
+            let feed = resume_feed(&page).await;
+            if lines
+                .iter()
+                .all(|line| feed.iter().any(|text| text == line))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the activity says where: {:?}", lines));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1125, #1198: a pull request step's card says its merge is held, by whom and since
+/// when, and whether it is ready; it offers Hold merge ("Holding…" while it asks) next to Pause
+/// step, and once held, Release hold… in the notice of the hold, not in Hold merge's place: it
+/// asks first, Cancel releases nothing, and it says "Releasing…" while it asks. With every merge
+/// held each card says so (tests/merge_holds.test.cjs, run in node).
 #[test]
-fn the_pull_request_card_holds_and_releases_its_merge_and_the_plans_card_holds_all_merges() {
+fn a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_holds.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
@@ -15214,6 +15291,24 @@ fn the_audit_log_shows_each_review_done_for_a_peer() {
 #[test]
 fn the_pull_request_reviews_setting_sets_approving_per_repository_and_peer() {
     settings_cases("approve");
+}
+
+/// Issue #1198: GitHub and the tracker › Merging is one card with three switches
+/// (`role="switch"`, `aria-checked`) named by their setting, each reading out its state and a
+/// plain description; they set their setting; the merge queue's is disabled, saying why, while
+/// automatic merges are off; Hold all merges says who held them, since when and how many pull
+/// requests are ready and waiting, and turning it off asks first.
+#[test]
+fn the_merging_card_switches_show_their_state_and_set_it() {
+    settings_cases("merging");
+}
+
+/// Issue #1198: the Merging card lists each held pull request (linked) with its plan, step, who
+/// held it and when; Release… asks first, then releases only that one (a refusal inline in the
+/// server's words); with none held it says how to hold one.
+#[test]
+fn the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking() {
+    settings_cases("held");
 }
 
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on

@@ -148,7 +148,19 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   is drawn again only when its step changed, and keeps the focused field.
 - **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The
   title names the object; the body says what is lost and what stays; the confirm
-  button repeats the verb ("Delete schedule").
+  button repeats the verb ("Delete schedule"). A release that leads to a merge asks
+  first too, and says when the merge happens: "Release the hold on #1190? The boss
+  merges it as soon as it's ready: CI passed and sign-offs approved." (#1198). Such a
+  button never takes the place of another (Hold merge next to Pause step): put it with
+  what it releases, so a click meant for a neighbour, or one while the card is drawn
+  again, can't land on it.
+- **Settings switches:** an on/off setting is a `<button role="switch">` with
+  `aria-checked`, named by the setting, not the action ("Merge pull requests
+  automatically", not "Turn off automatic merges"). Under it, a state line (`On`, `Off`,
+  or what on means now: "On: held by you since 09:00 · 2 ready and waiting") and a plain
+  description of what each choice does and costs, both in its `aria-describedby`. A
+  switch that does nothing while another is off is disabled, and a line in its
+  `aria-describedby` says why. Related switches share one card (Settings › Merging).
 - **Toasts:** confirmation of something that happened ("Imported plugin x"). They
   never carry the only copy of an error that belongs to a form, and never cover the
   composer: they show at the bottom left on wide screens and at the top on phones.
@@ -300,6 +312,6 @@ status), not every update.
 - [ ] Light and dark themes checked.
 - [ ] Keyboard only: reach, use and leave every new control and dialog.
 - [ ] Empty, loading and error states present and worded per this guide.
-- [ ] Destructive actions use the in-page confirm dialog.
+- [ ] Destructive actions, and releases that lead to a merge, use the in-page confirm dialog.
 - [ ] Secrets never appear in the page or its responses.
 - [ ] No console errors; no `innerHTML` with peer or plugin text.

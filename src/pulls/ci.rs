@@ -68,6 +68,8 @@ pub struct FailedCheck {
     pub(crate) name: String,
     /// The failed job's run and job IDs.
     job: Option<(NonZeroU64, NonZeroU64)>,
+    /// How long CI took to run it, when GitHub says when it started and completed.
+    pub(crate) millis: Option<u64>,
 }
 
 /// A failed required check, or any failed check if GitHub requires none on the pull request
@@ -138,7 +140,11 @@ pub(super) async fn failed_check(
                 .replace('`', "'")
                 .trim()
                 .to_owned();
-            let failed = FailedCheck { name, job };
+            let failed = FailedCheck {
+                name,
+                job,
+                millis: run_millis(&check),
+            };
             match (required, job.is_some()) {
                 (true, true) => return Ok(Some(failed)),
                 (true, false) => required_without_log.get_or_insert(failed),
@@ -608,6 +614,7 @@ End your answer with one line: Reason: <what failed and what you changed, in one
         Self {
             name: name.to_owned(),
             job: None,
+            millis: None,
         }
     }
 
