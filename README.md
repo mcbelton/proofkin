@@ -1109,7 +1109,8 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
-| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default |
+| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
+| `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -3091,7 +3092,8 @@ ship after ok pr @alice:shop
   top of reviewing (above): it approves only where it reviews, per peer and repository.
 
   ```
-  proofkin share reviews <folder|owner/repo> on --for boss[,carol] --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] --profile P
+  proofkin share reviews <folder|owner/repo> on --for boss[,carol] --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS] --profile P
+  proofkin share approve-auto [allowed|forbidden] --profile P
   ```
 
   or, in its web UI, **Approve** in **Settings › This agent › Pull request reviews**, with
@@ -3119,11 +3121,24 @@ ship after ok pr @alice:shop
     The model's review can only find problems; it never waives a condition. `ask` checks
     the same and shows the owner what held and what didn't.
 
-  An approval is an `APPROVE` review with the peer's own account, saying it was automatic
-  (or its owner's) and on what: the checks, its review, the model and skill, and the
-  evidence run. A decline says which condition failed. Both go to the peer's audit log and
-  feed. The boss's Peers card badges peers that approve (**approves PRs** automatically,
-  **approves if asked** when their owner decides).
+  An approval is an `APPROVE` review with the peer's own account. One its owner agreed to
+  says so, and on what: the checks, its review, the model and skill, and the evidence run.
+  An automatic one is marked, so that readers and audits can tell it from a person's. Its
+  body starts `Automated approval by Proofkin for <login>: its conditions held.` (the
+  peer's GitHub login), says that no person decided it, and names each of the seven
+  conditions as code found it on that head. Then it links the evidence: the head commit and
+  its checks, its own review, each signed step's commit and the evidence run. A decline
+  says which condition failed. All of them go to the peer's audit log and feed. The boss's
+  Peers card badges peers that approve (**approves PRs** automatically, **approves if
+  asked** when their owner decides).
+  - **Comment-only**: with `--comment-only` (only with `--approve auto`; in the web UI,
+    **Post a comment, not an approval**), the peer posts its automatic decisions as a
+    `COMMENT` review, never `APPROVE`, with the same marked body and a line that says so.
+    A comment counts toward no required review, so a person still approves. The boss asks
+    such a peer last (with `approvers=auto`, once per head, when no peer that approves is
+    left to ask), and doesn't make people wait for it. The step's card says `commented,
+    not an approval`, the audit log `Commented on … automatically`, and the Peers card
+    doesn't badge it as approving.
 
   For each approval its pull request still needs (code-owned paths first, then the count
   and the last push), the boss asks, once the head's checks are green:
@@ -3142,15 +3157,58 @@ ship after ok pr @alice:shop
   `people` (people only) or `none` (no one is asked to approve).
 
   Some organizations forbid automated approvals, or require a person's: check yours
-  before you turn `auto` on, and use `ask` or keep it off where they do.
+  before you turn `auto` on, and use `ask` or `--comment-only`, or keep it off, where they
+  do.
+  - **Forbidding `auto`**: `proofkin share approve-auto forbidden` forbids this profile's
+    automatic approvals. `allowed`, the default, lets you choose `auto` again, and without
+    a value it shows whether they are allowed and what forbids them. An enterprise forbids
+    them for every profile on a machine with the environment variable
+    `PROOFKIN_APPROVE_AUTO=forbidden`, or a managed settings file holding
+    `{"approve_auto": "forbidden"}`: the one `PROOFKIN_MANAGED_SETTINGS` names,
+    `%ProgramData%\Proofkin\managed-settings.json` on Windows,
+    `/Library/Application Support/Proofkin/managed-settings.json` on macOS or
+    `/etc/proofkin/managed-settings.json` elsewhere. A digital worker follows its owner's
+    profile too. Any of them that forbids it wins, and one that can't be read forbids it.
+    While it is forbidden, `auto` is refused in the CLI, in the web UI (**Approve
+    automatically** can't be chosen, and the form says what forbids it) and in its API
+    (`POST /api/reviews` answers `automatic approvals are forbidden by …: choose ask or
+    off`). Every `auto` setting becomes `ask`, keeping its limits, with a feed item for
+    each change. A running agent does that at once, since it watches the profiles and the
+    managed settings files; otherwise `share approve-auto` does it and prints each change.
+    Requests then wait in the owner's **Approvals**, which say that automatic approvals
+    are forbidden and by what.
+  - **Another person's agent**: a peer whose GitHub login you set (`proofkin peers github`)
+    is that person's agent, unless the login is your own. With no login set, it is also
+    treated as another person's agent rather than as your own, and `auto` stays refused
+    until `proofkin peers github <peer> <login>` identifies that person. Approving its pull
+    requests automatically posts approvals of that person's changes with your account,
+    which can meet a two-person review rule though no person read the change. So turning
+    `auto` on for it needs a confirmation that names that person: `--confirm-person <login>`
+    in the CLI, **Approve automatically for @login's agent?** in the web UI, and
+    `"confirm_person": ["<login>"]` in its API. Without it the change is refused, naming
+    the person and how to confirm.
+
   Tests: `lib::pulls::peer_approve::*`, `lib::plan::peer_approvals::*`,
   `lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them`,
+  `lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead`,
   `lib::plan::approvers_say_who_a_pull_request_step_asks_to_approve`,
   `ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer`,
   `ui::the_pull_request_card_says_who_approves_what_and_the_state`,
   `ui::the_peers_card_badges_peers_that_approve_automatically_or_by_asking`,
-  `ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline` and
-  `ui::the_audit_log_shows_each_approval_and_decline_for_a_peer`.
+  `ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline`,
+  `ui::the_audit_log_shows_each_approval_and_decline_for_a_peer`,
+  `ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent`,
+  `ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent` and
+  `ui::the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people`.
+  The marked body and its evidence links:
+  `lib::pulls::peer_approve::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body`;
+  comment-only:
+  `lib::pulls::peer_approve::comment_only_posts_a_comment_never_an_approval` and
+  `lib::pulls::peer_approve::comment_only_peers_are_asked_last`; the policy:
+  `lib::pulls::peer_approve::forbidding_auto_turns_it_into_ask_keeping_the_limits` and
+  `lib::pulls::peer_approve::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids`;
+  the confirmation:
+  `lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling
@@ -7846,6 +7904,19 @@ A worker decides exactly what each peer can see:
   the branch using the GitHub account the profile uses for repositories. Neither this
   setting nor `draft=on` gives peers more folder access, bypasses opening approval,
   or lets the agent merge a pull request.
+- `proofkin share reviews … --approve auto` lets a peer's agent approve its pull requests
+  with your GitHub account when code finds that every condition held, so an approval can
+  come though no person read the change. Such a review is marked: it starts `Automated
+  approval by Proofkin for <login>: its conditions held.`, names the conditions and links
+  the evidence, so that readers and audits can tell it from a person's. `--comment-only`
+  posts those decisions as a `COMMENT` review instead, which meets no required-review
+  rule. Turning `auto` on for another person's agent (a peer whose GitHub login isn't
+  yours) needs a confirmation that names that person, in the CLI, the web UI and its API.
+  `proofkin share approve-auto forbidden`, `PROOFKIN_APPROVE_AUTO=forbidden` or a managed
+  settings file holding `{"approve_auto": "forbidden"}` forbids `auto`: the CLI, the web
+  UI and its API refuse it, and existing `auto` settings become `ask`, with a feed item.
+  A setting that can't be read forbids it too
+  ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)).
 
 | | `data` (built in) | A folder you add |
 | --- | --- | --- |

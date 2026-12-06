@@ -13,6 +13,7 @@ use super::{Agent, Event, Inner};
 use crate::audit::PeerReviewRecord;
 use crate::github::Repo;
 use crate::protocol::Message;
+use crate::pulls::peer_approve::ApproveMode;
 use crate::pulls::peer_review::{
     REVIEW_WAIT, ReviewAnswer, ReviewAsk, ReviewOutcome, ReviewerInfo, now_ms,
 };
@@ -80,10 +81,20 @@ impl Inner {
         let account = reviewer.account();
         let repos = self.linked_repos();
         let account = account.as_ref().map(|(h, l)| (h.as_str(), l.as_str()));
-        self.shares
+        let mut infos = self
+            .shares
             .lock()
             .unwrap()
-            .reviews_for(&name, &repos, account)
+            .reviews_for(&name, &repos, account);
+        // While automatic approvals are forbidden (#1209), `auto` asks its owner: say so.
+        let auto = |info: &ReviewerInfo| info.approve_mode() == ApproveMode::Auto;
+        if infos.iter().any(auto) && reviewer.auto_approvals().is_forbidden() {
+            for info in infos.iter_mut().filter(|info| auto(info)) {
+                info.approve = Some(ApproveMode::Ask.as_str().to_owned());
+                info.comment_only = false;
+            }
+        }
+        infos
     }
 
     /// Reviews `ask`'s pull request for `peer`, if this agent's owner opted in for it: the

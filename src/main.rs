@@ -3135,10 +3135,17 @@ comments or requests changes. It approves only with --approve:
         with at least one check run; no review thread that counts is unresolved; its own
         review of that head found nothing blocking; no never-approve path is touched and
         the change is within --max-lines (default 1000); --per-hour isn't reached
-        (default 10); and the Proofkin evidence the request carries verifies.
+        (default 10); and the Proofkin evidence the request carries verifies. Its review
+        starts \"Automated approval by Proofkin for <your login>: its conditions held\",
+        names the conditions and links the evidence. With --comment-only it posts that as
+        a comment, never an approval, so it counts toward no required review.
 Never-approve paths are always .github/**, CODEOWNERS, **/CODEOWNERS and Proofkin's policy
 files; --never-approve adds more (comma-separated globs). Some organizations forbid
-automated approvals: check yours before you turn on auto.
+automated approvals: check yours before you turn on auto. `proofkin share approve-auto
+forbidden` refuses auto for this profile, as an enterprise can for every profile.
+A peer whose GitHub login you set (peers github) is that person's agent: turning auto on
+for it needs --confirm-person <login>, since approvals of that person's changes with your
+account can meet a two-person review rule though no person read the change.
 --engine says what reviews:
   skill:code-review   this agent's model with the code-review skill (the default)
   skill:<name>        this agent's model with another of its skills
@@ -3149,6 +3156,7 @@ examples:
   proofkin share reviews app on --for boss --profile alice
   proofkin share reviews acme/app on --for boss,carol --engine agent:security --model claude-opus-5.5 --profile alice
   proofkin share reviews app on --for boss --approve auto --never-approve 'migrations/**' --max-lines 400 --profile alice
+  proofkin share reviews app on --for carol --approve auto --comment-only --confirm-person octocat --profile alice
   proofkin share reviews app off --for carol --profile alice")]
     Reviews {
         /// A shared folder linked to the repository, or owner/repo.
@@ -3184,6 +3192,38 @@ examples:
         /// The most pull requests it approves automatically per hour (default 10).
         #[arg(long, value_name = "N")]
         per_hour: Option<u32>,
+        /// With --approve auto: post its automatic decisions as a comment review, never an
+        /// approval, so that they count toward no required review.
+        #[arg(long)]
+        comment_only: bool,
+        /// Confirms approving automatically for another person's agent: that person's
+        /// GitHub login (comma-separated for several).
+        #[arg(long, value_name = "LOGINS", value_delimiter = ',')]
+        confirm_person: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Allow or forbid this profile's automatic approvals (share reviews --approve auto), or
+    /// show whether they are allowed.
+    #[command(after_help = "\
+forbidden refuses --approve auto, here and in the web UI and its API, and turns every
+`auto` into `ask`: each request then waits in your Approvals. A running agent does that
+with a notice in its feed; otherwise this command does and prints it. allowed (the
+default) lets you choose auto again, and changes no setting back.
+An enterprise forbids them for every profile on a machine with the environment variable
+PROOFKIN_APPROVE_AUTO=forbidden, or a managed settings file holding
+{\"approve_auto\": \"forbidden\"}: the one PROOFKIN_MANAGED_SETTINGS names, or
+%ProgramData%\\Proofkin\\managed-settings.json on Windows,
+/Library/Application Support/Proofkin/managed-settings.json on macOS and
+/etc/proofkin/managed-settings.json elsewhere. A digital worker follows its owner's
+profile too. Any of them that forbids it wins, and one that can't be read forbids it.
+examples:
+  proofkin share approve-auto --profile alice
+  proofkin share approve-auto forbidden --profile alice")]
+    ApproveAuto {
+        /// allowed or forbidden (leave it out to show the setting).
+        #[arg(value_parser = ["allowed", "forbidden"])]
+        state: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -8690,16 +8730,18 @@ fn run_share(command: ShareCommand) -> Result<()> {
             never_approve,
             max_lines,
             per_hour,
+            comment_only,
+            confirm_person,
             profile,
         } => {
-            use proofkin::pulls::peer_approve::{ApproveMode, ApprovePolicy};
+            use proofkin::pulls::peer_approve::{ApproveMode, ApprovePolicy, confirm_people};
             use proofkin::pulls::peer_review::{PeerReviewer as _, ProfileReviewer, ReviewEngine};
             let profile = Profile::open(&profile.name)?;
             let on = state == "on";
             let engine = engine.as_deref().map(ReviewEngine::parse).transpose()?;
             let limits = !never_approve.is_empty() || max_lines.is_some() || per_hour.is_some();
             let approve = approve.as_deref().map(ApproveMode::parse).transpose()?;
-            if !on && (approve.is_some() || limits) {
+            if !on && (approve.is_some() || limits || comment_only) {
                 bail!(
                     "turning reviews off stops approving too: leave out --approve and its limits"
                 );
@@ -8707,9 +8749,30 @@ fn run_share(command: ShareCommand) -> Result<()> {
             if limits && approve.is_none_or(|mode| mode == ApproveMode::Off) {
                 bail!("--never-approve, --max-lines and --per-hour go with --approve ask or auto");
             }
+            if comment_only && approve != Some(ApproveMode::Auto) {
+                bail!("--comment-only goes with --approve auto");
+            }
+            if let Some(mode) = approve {
+                // Refused while this profile, its owner or the enterprise forbids it (#1209).
+                profile.auto_approvals().check(mode)?;
+            }
+            let peers = profile.trust()?.peers;
+            let own_login = ProfileReviewer::new(profile.clone(), None)
+                .account()
+                .map(|(_, login)| login);
             let data = profile.data_folder();
             let (offer, _) =
                 proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
+                    if approve == Some(ApproveMode::Auto) {
+                        // Another person's agent: its approvals post with this account (#1209).
+                        let people = shares.auto_for_other_people(
+                            &repo,
+                            &requesters,
+                            &peers,
+                            own_login.as_deref(),
+                        );
+                        confirm_people(&people, &confirm_person, "--confirm-person {login}")?;
+                    }
                     shares.set_reviews(&repo, on, &requesters, engine, model)?;
                     if let Some(mode) = approve {
                         let policy = ApprovePolicy {
@@ -8721,6 +8784,7 @@ fn run_share(command: ShareCommand) -> Result<()> {
                                 .collect(),
                             max_lines,
                             per_hour,
+                            comment_only,
                         };
                         shares.set_approve(&repo, &requesters, policy)?;
                     }
@@ -8750,28 +8814,65 @@ fn run_share(command: ShareCommand) -> Result<()> {
                 ),
             }
             if let Some(offer) = &offer {
+                let auto = profile.auto_approvals();
                 for name in &offer.requesters {
                     let Some(policy) = offer.approve_for(name) else {
                         continue;
                     };
+                    let how = match auto.effective(policy.mode) {
+                        ApproveMode::Auto if policy.comment_only => {
+                            "comments automatically, never approving (comment-only)"
+                        }
+                        mode => mode.describe(),
+                    };
                     println!(
-                        "  for {name}, it {} (never: {}; at most {} changed lines, {} an hour)",
-                        policy.mode.describe(),
+                        "  for {name}, it {how} (never: {}; at most {} changed lines, {} an hour)",
                         policy.never_approve().join(", "),
                         policy.max_lines(),
                         policy.per_hour()
                     );
                 }
             }
-            if on
-                && ProfileReviewer::new(profile.clone(), None)
-                    .account()
-                    .is_none()
-            {
+            if on && own_login.is_none() {
                 println!(
                     "it reviews once this profile is signed in to GitHub: proofkin github login --gh-user <login> --profile {}",
                     profile.name
                 );
+            }
+        }
+        ShareCommand::ApproveAuto { state, profile } => {
+            use proofkin::pulls::peer_approve::AutoApprove;
+            let profile = Profile::open(&profile.name)?;
+            if let Some(state) = state {
+                let value = AutoApprove::parse(&state)?;
+                profile.set_approve_auto(value)?;
+                println!(
+                    "profile '{}': this profile's setting: automatic approvals {}",
+                    profile.name,
+                    value.as_str()
+                );
+            }
+            let profile = profile.reload()?;
+            let Some(by) = profile.auto_approvals().forbidden_by else {
+                println!(
+                    "profile '{}': automatic approvals are allowed (share reviews --approve auto)",
+                    profile.name
+                );
+                return Ok(());
+            };
+            println!(
+                "profile '{}': automatic approvals are forbidden by {by}",
+                profile.name
+            );
+            if profile.is_running() {
+                println!(
+                    "its running agent turns every `auto` into `ask`, with a notice in its feed"
+                );
+            } else {
+                let (changed, _) = profile.update_shares(|shares| Ok(shares.forbid_auto()))?;
+                for change in changed {
+                    println!("  {change}");
+                }
             }
         }
         ShareCommand::Remove { name, profile } => {
@@ -10231,7 +10332,8 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     );
     // What the factory publishes can change (the web UI, the command line): peers hear of it.
     agent.watch_catalog(Duration::from_secs(3));
-    // Model settings changed while it runs (the CLI, the owner's) apply right away.
+    // Model settings changed while it runs (the CLI, the owner's) apply right away; so does
+    // forbidding automatic approvals (the profile's or the enterprise's, #1209).
     agent.watch_models(
         profile.clone(),
         executor.clone().map(|e| e as Arc<dyn Executor>),

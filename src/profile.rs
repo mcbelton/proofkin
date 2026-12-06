@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::llm::Provider;
+use crate::pulls::peer_approve::{AutoApprove, AutoPolicy};
 
 /// Inherited credential/config variables that must not leak into an agent's
 /// provider processes; each agent sets its own instead.
@@ -502,6 +503,11 @@ pub struct ProfileConfig {
     /// ranges (the Plans card's "Automatic limits", #1114); off, it only proposes them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan_auto_limits: bool,
+    /// Whether this agent may approve peers' pull requests automatically (`proofkin share
+    /// approve-auto`, #1209): forbidden, `auto` is refused and asks its owner where it was
+    /// set. An enterprise may forbid it for every profile (see [`Profile::auto_approvals`]).
+    #[serde(default, skip_serializing_if = "AutoApprove::is_allowed")]
+    pub approve_auto: AutoApprove,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1121,6 +1127,36 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.plan_merge = mode;
         profile.write_config()
+    }
+
+    /// Allows or forbids this agent's automatic approvals (#1209). Turning `auto` settings
+    /// into `ask` is the caller's: see [`crate::shares::ShareStore::forbid_auto`].
+    pub fn set_approve_auto(&self, value: AutoApprove) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.approve_auto = value;
+        profile.write_config()
+    }
+
+    /// Whether this agent's automatic approvals are forbidden (#1209), and by what: its own
+    /// setting, for a digital worker its owner's, then the enterprise's
+    /// (`PROOFKIN_APPROVE_AUTO`, the managed settings files). Any one that forbids them
+    /// does; one that can't be read does too.
+    pub fn auto_approvals(&self) -> AutoPolicy {
+        let mut sources = vec![(
+            "this profile's setting".to_owned(),
+            Ok(self.config.approve_auto),
+        )];
+        if let Some(owner) = &self.config.owner {
+            let source = format!("profile {owner}, its owner");
+            let value = self
+                .account_profile()
+                .map(|account| account.config.approve_auto)
+                .map_err(|e| format!("{e:#}"));
+            sources.push((source, value));
+        }
+        sources.extend(crate::pulls::peer_approve::enterprise_auto_sources());
+        AutoPolicy::of(&sources)
     }
 
     /// Whether automatic merges take turns in a merge queue (see [`PlanMergeQueue`]).

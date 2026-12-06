@@ -246,6 +246,27 @@ impl TrustedPeer {
     pub fn addr(&self) -> EndpointAddr {
         EndpointAddr::from_parts(self.id, self.addrs.iter().cloned())
     }
+
+    /// The GitHub login of the other person this peer belongs to, if it is not known to be
+    /// the owner's own. `Some("")` means another person whose login is not known. An entry
+    /// is the owner's own only when a GitHub login on it names the owner's account; missing
+    /// or blank account information therefore fails closed.
+    pub fn other_person(&self, own_login: Option<&str>) -> Option<String> {
+        let login = self
+            .github
+            .as_deref()
+            .map(str::trim)
+            .map(|login| login.trim_start_matches('@'))
+            .filter(|login| !login.is_empty());
+        let own = login.is_some_and(|login| {
+            own_login.is_some_and(|own| {
+                own.trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(login)
+            })
+        });
+        (!own).then(|| login.unwrap_or_default().to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

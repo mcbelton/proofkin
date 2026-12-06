@@ -1798,9 +1798,10 @@ function peerReviewsBadge(p) {
 
 /** A peer that approves pull requests for this agent (#1128): "approves PRs" when it
  * approves automatically on its owner's conditions, "approves if asked" when its owner
- * decides each, with the repositories in its title. */
+ * decides each, with the repositories in its title. One that only comments its automatic
+ * decisions (comment-only, #1209) approves nothing. */
 function peerApprovesBadge(p) {
-  const approving = (p.reviews ?? []).filter((r) => r.approve === "auto" || r.approve === "ask");
+  const approving = (p.reviews ?? []).filter((r) => (r.approve === "auto" && !r.comment_only) || r.approve === "ask");
   if (!approving.length) return null;
   const auto = approving.some((r) => r.approve === "auto");
   const lines = approving.map((r) => `${r.repo} ${r.approve === "auto" ? "automatically, on its owner's conditions" : "when its owner approves"}`);
@@ -2657,12 +2658,16 @@ function peerReviewNode(r) {
 }
 
 /** A peer asked to approve a pull request step's pull request (#1128): "src/: belton-devbox
- * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval. */
+ * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval.
+ * A comment-only peer's decision is a comment, which approves nothing (#1209). */
 function peerApprovalNode(a) {
-  const how = a.mode === "ask" ? "approves if its owner agrees" : "approves automatically";
+  const how = a.mode === "ask" ? "approves if its owner agrees"
+    : a.comment_only ? "comments automatically (comment-only)" : "approves automatically";
   const what = a.what === "approvals" ? "an approval" : a.what === "last push" ? "the last push" : a.what;
   const since = reviewMinutes(Date.now() - a.since_ms);
-  const state = {
+  // Every condition held, and it posted a comment instead of approving, as its owner set.
+  const commented = a.state === "declined" && Boolean(a.comment_only && a.url);
+  const state = commented ? "commented, not an approval" : {
     reviewing: `reviewing, ${since}`,
     waiting_owner: `waiting for its owner, ${since}`,
     approved: "approved",
@@ -2670,11 +2675,12 @@ function peerApprovalNode(a) {
     timed_out: `no answer: ${a.reason ?? "it timed out"}`,
     failed: `couldn't approve: ${a.reason ?? "no reason given"}`,
   }[a.state] ?? a.state;
-  const problem = ["declined", "timed_out", "failed"].includes(a.state);
+  const problem = !commented && ["declined", "timed_out", "failed"].includes(a.state);
+  const posted = commented ? "comment" : "approval";
   return el("p", { class: `task-progress peer-approval ${a.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(a.since_ms)}` },
     `${what}: ${a.peer} ${how}: ${state}`,
     a.url ? " · " : null,
-    a.url ? externalLink(a.url, "approval", `${a.peer}'s approval on GitHub`) : null);
+    a.url ? externalLink(a.url, posted, `${a.peer}'s ${posted} on GitHub`) : null);
 }
 
 /** The review threads of a pull request step that no round acts on, for a person (#1213):
@@ -5093,12 +5099,22 @@ function peerReviewsValue(info) {
   return info.offers.map((o) => `${o.repo} for ${o.requesters.join(", ")}`).join(" · ");
 }
 
-/** How it approves for each peer (#1128): "approves automatically for boss; asks you for carol". */
+/** How it approves for each peer (#1128): "approves automatically for boss; asks you for carol";
+ * "comments automatically for boss, never approving" when its owner has it post automatic
+ * decisions as comments (comment-only, #1209). */
 function peerApproveText(o) {
   const words = { auto: "approves automatically", ask: "asks you before approving" };
   const parts = Object.entries(o.approve ?? {}).filter(([, p]) => words[p.mode])
-    .map(([name, p]) => `${words[p.mode]} for ${name}`);
+    .map(([name, p]) => (p.mode === "auto" && p.comment_only
+      ? `comments automatically for ${name}, never approving`
+      : `${words[p.mode]} for ${name}`));
   return parts.join("; ");
+}
+
+/** Whether an offer has this agent post approvals for someone: asking its owner, or
+ * automatically and not comment-only. */
+function peerApprovesSomeone(o) {
+  return Object.values(o.approve ?? {}).some((p) => p.mode === "ask" || (p.mode === "auto" && !p.comment_only));
 }
 
 /** An offer in words: "ada/app for boss, carol · code-review (gpt-5) · runs the folder's checks". */
@@ -5137,8 +5153,36 @@ function peerReviewsBody(typed) {
     if (never.length) body.never_approve = never;
     if (maxLines !== null) body.max_lines = maxLines;
     if (perHour !== null) body.per_hour = perHour;
+    // Its automatic decisions as comments, never approvals (#1209).
+    if (typed.approve === "auto" && typed.commentOnly) body.comment_only = true;
   }
   return { body };
+}
+
+/** The peers `body` newly turns approving automatically on for that are another person's
+ * agents (#1209), with that person's GitHub login: [{ name, login }]. */
+function peerReviewsPeople(info, body) {
+  if (body.approve !== "auto") return [];
+  const offer = (info?.offers ?? []).find((o) => o.repo.toLowerCase() === body.repo.toLowerCase());
+  return body.requesters.filter((name) => info?.people?.[name] && offer?.approve?.[name]?.mode !== "auto")
+    .map((name) => ({ name, login: info.people[name] }));
+}
+
+/** The confirmation naming the people whose agents `people` are, before this agent decides
+ * on their changes automatically with its GitHub account (#1209). */
+function peerReviewsConfirmation(people, commentOnly) {
+  const one = people.length === 1;
+  const whose = people.map((p) => `${p.name} is @${p.login}'s agent`).join("; ");
+  const changes = one ? `@${people[0].login}'s changes` : "their changes";
+  const effect = commentOnly
+    ? `With comment-only, this agent posts its automatic decisions on ${changes} as comments with its GitHub account; they count toward no required review.`
+    : `Approving ${one ? "its" : "their"} pull requests automatically posts approvals of ${changes} with this agent's GitHub account, which can meet a two-person review rule though no person read the change.`;
+  return {
+    title: one ? `Approve automatically for @${people[0].login}'s agent?` : "Approve automatically for other people's agents?",
+    body: `${whose}. ${effect}`,
+    confirm: "Approve automatically",
+    focusFallback: () => $("#peer-reviews-save"),
+  };
 }
 
 function renderPeerReviewsHow() {
@@ -5148,7 +5192,9 @@ function renderPeerReviewsHow() {
   $("#peer-reviews-model-field").hidden = $("#peer-reviews-engine").value === "copilot-review";
   const names = how.name === "Agent role" ? peerReviews?.agents : peerReviews?.skills;
   $("#peer-reviews-names").replaceChildren(...(names ?? []).map((value) => el("option", { value })));
-  $("#peer-reviews-approve-limits").hidden = $("#peer-reviews-approve").value === "off";
+  const approve = $("#peer-reviews-approve").value;
+  $("#peer-reviews-approve-limits").hidden = approve === "off";
+  $("#peer-reviews-comment-only-field").hidden = approve !== "auto";
   const never = peerReviews?.never_approve ?? [];
   $("#peer-reviews-never-hint").textContent = `Comma-separated, like CODEOWNERS patterns, added to ${never.join(", ")}.`;
   $("#peer-reviews-max-lines-hint").textContent = `Empty: ${peerReviews?.max_lines ?? 1000}. Larger changes are declined.`;
@@ -5157,12 +5203,19 @@ function renderPeerReviewsHow() {
 
 function renderPeerReviews() {
   const info = peerReviews;
-  const approving = (info?.offers ?? []).some((o) => peerApproveText(o));
+  const approving = (info?.offers ?? []).some(peerApprovesSomeone);
   $("#peer-reviews-account").textContent = !info ? "Loading…"
     : !info.serving ? "This agent reviews only while it serves peers: start it with --serve."
     : info.login && approving ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes, and approvals where a repository below says so.`
     : info.login ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes; never approvals.`
     : "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.";
+  // Forbidden by this profile, its owner's or the enterprise's setting (#1209): auto can't be chosen.
+  const forbidden = info?.auto_forbidden_by;
+  $("#peer-reviews-approve").querySelector('option[value="auto"]').disabled = Boolean(forbidden);
+  $("#peer-reviews-approve-forbidden").hidden = !forbidden;
+  $("#peer-reviews-approve-forbidden").textContent = forbidden
+    ? `Approving automatically is forbidden by ${forbidden}: choose Ask me or Don't approve. Where it was on, this agent asks you instead.`
+    : "";
   $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
     el("span", { class: "small", text: peerReviewOfferText(o) }),
     peerApproveText(o) ? el("button", {
@@ -5216,10 +5269,18 @@ async function savePeerReviews(event) {
     never: $("#peer-reviews-never").value,
     maxLines: $("#peer-reviews-max-lines").value,
     perHour: $("#peer-reviews-per-hour").value,
+    commentOnly: $("#peer-reviews-comment-only").checked,
   });
   if (!body) {
     error.textContent = problem;
     return;
+  }
+  // Another person's agent: its owner confirms, naming that person, before this agent decides
+  // on their changes automatically with its GitHub account (#1209).
+  const people = peerReviewsPeople(peerReviews, body);
+  if (people.length) {
+    if (!await confirmDialog(peerReviewsConfirmation(people, body.comment_only))) return;
+    body.confirm_person = [...new Set(people.map((p) => p.login))];
   }
   savingPeerReviews = true;
   renderPeerReviewsControls();
@@ -5227,7 +5288,8 @@ async function savePeerReviews(event) {
     peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
     $("#peer-reviews-form").reset();
     for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
-    const approving = { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
+    const approving = body.comment_only ? "; comments automatically, never approving"
+      : { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
     toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}${approving}`);
   } catch (err) {
     error.textContent = err.message;
@@ -9116,14 +9178,16 @@ async function loadAudit() {
           e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null)));
       continue;
     }
-    // Not a task: this agent approved, or declined approving, a peer's pull request (#1128).
+    // Not a task: this agent approved, or declined approving, a peer's pull request (#1128),
+    // or commented, its owner having it post automatic decisions as comments (#1209).
     if (e.peer_approval) {
-      const problem = e.peer_approval !== "approved";
+      const problem = e.peer_approval !== "approved" && !e.commented;
+      const posted = e.commented ? "comment" : "approval";
       list.append(el("li", { class: `audit-item peer-approval-entry${problem ? " declined" : ""}` },
-        el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : "Approved"} a pull request for ${e.requester}` }),
+        el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : e.commented ? "Commented on" : "Approved"} a pull request for ${e.requester}` }),
         el("div", { class: "task-meta" }, stamp(e.ts_ms),
           e.url ? " · " : null,
-          e.url ? externalLink(e.url, "approval", "The approving review on GitHub") : null)));
+          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approving review on GitHub") : null)));
       continue;
     }
     if (e.requested_by || e.event) {
