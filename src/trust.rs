@@ -19,8 +19,70 @@ use crate::workiq::content::Audience;
 
 pub const DEFAULT_TASKS_PER_HOUR: u32 = 20;
 
+/// The tasks an hour a new allowlist entry for another person's peer may delegate (#1211).
+pub const OTHER_PERSON_TASKS_PER_HOUR: u32 = 5;
+
 fn default_tasks_per_hour() -> u32 {
     DEFAULT_TASKS_PER_HOUR
+}
+
+/// What a new allowlist entry may do unless its owner chooses otherwise (#1211): today's
+/// defaults for the owner's own peers, least privilege for another person's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultGrant {
+    pub access: Access,
+    pub tasks_per_hour: u32,
+    pub can_upgrade: bool,
+    pub can_control: bool,
+}
+
+impl DefaultGrant {
+    /// The defaults for a peer that is `other_person`'s machine, or the owner's own.
+    pub fn for_peer(other_person: bool) -> Self {
+        if other_person {
+            Self {
+                access: Access::WorkspaceWrite,
+                tasks_per_hour: OTHER_PERSON_TASKS_PER_HOUR,
+                can_upgrade: false,
+                can_control: false,
+            }
+        } else {
+            Self {
+                access: Access::ReadOnly,
+                tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
+                can_upgrade: false,
+                can_control: false,
+            }
+        }
+    }
+}
+
+/// Whether giving `access` to a peer needs its owner's explicit choice that it allows shell
+/// commands: full access for another person's peer does (#1211).
+pub fn needs_shell_consent(access: Access, other_person: bool) -> bool {
+    other_person && access == Access::Full
+}
+
+/// Why full access for another person's peer is refused without that choice.
+pub const SHELL_CONSENT: &str = "full access lets another person's tasks run shell commands \
+    on this machine (in an offline sandbox); choose it explicitly to allow that";
+
+/// A key a successor statement replaced (see [`crate::keys::KeySuccessor`]): it works as its
+/// successor until `until`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retiring {
+    pub successor: EndpointId,
+    /// When it stops working, in Unix seconds.
+    pub until: u64,
+}
+
+/// What a revocation dropped (see [`TrustStore::apply_revocation`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// The names of the allowlist entries it dropped.
+    pub names: Vec<String>,
+    /// Every key it dropped, with old keys that worked as those entries.
+    pub ids: Vec<EndpointId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +260,18 @@ pub struct TrustStore {
     /// availability and limits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub control_scopes: BTreeMap<String, ControlScope>,
+    /// Peers that are another person's machines, not the owner's own (#1211): new entries
+    /// for them get least privilege by default (see [`DefaultGrant`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub others: BTreeSet<EndpointId>,
+    /// Each peer's recovery key, by its endpoint ID, as its first hello told it: a
+    /// revocation that recovery key signs drops the peer (see [`Self::apply_revocation`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovery: BTreeMap<String, EndpointId>,
+    /// Keys a successor statement replaced, by endpoint ID: each works as its successor's
+    /// entry until its grace period ends (see [`Self::apply_successors`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retiring: BTreeMap<String, Retiring>,
 }
 
 impl TrustStore {
@@ -230,11 +304,174 @@ impl TrustStore {
     }
 
     pub fn get(&self, id: &EndpointId) -> Option<&TrustedPeer> {
-        self.peers.iter().find(|p| &p.id == id)
+        self.get_at(id, crate::runs::unix_now())
+    }
+
+    /// The entry `id` works as at `now` (Unix seconds): its own, or for a key a successor
+    /// statement replaced, its successor's until the grace period ends.
+    pub fn get_at(&self, id: &EndpointId, now: u64) -> Option<&TrustedPeer> {
+        if let Some(peer) = self.peers.iter().find(|p| &p.id == id) {
+            return Some(peer);
+        }
+        if self.retiring.is_empty() {
+            return None;
+        }
+        let retiring = self.retiring.get(&id.to_string())?;
+        if now >= retiring.until {
+            return None;
+        }
+        self.peers.iter().find(|p| p.id == retiring.successor)
+    }
+
+    /// The keys that still work as `id`'s entry until their grace period ends.
+    pub fn retiring_for(&self, id: &EndpointId) -> Vec<EndpointId> {
+        self.retiring
+            .iter()
+            .filter(|(_, r)| &r.successor == id)
+            .filter_map(|(old, _)| old.parse().ok())
+            .collect()
+    }
+
+    /// Whether `id` is another person's peer, not the owner's own (#1211).
+    pub fn is_other_person(&self, id: &EndpointId) -> bool {
+        self.others.contains(id)
+    }
+
+    /// Marks `id` as another person's peer, or as the owner's own.
+    pub fn set_other_person(&mut self, id: EndpointId, other_person: bool) {
+        if other_person {
+            self.others.insert(id);
+        } else {
+            self.others.remove(&id);
+        }
+    }
+
+    /// Records `recovery` as the allowlisted peer `id`'s recovery key, the first time its
+    /// hello tells one; one already recorded is never replaced. Says whether it recorded it.
+    pub fn remember_recovery(&mut self, id: &EndpointId, recovery: EndpointId) -> bool {
+        if recovery == *id
+            || !self.peers.iter().any(|p| &p.id == id)
+            || self.recovery.contains_key(&id.to_string())
+        {
+            return false;
+        }
+        self.recovery.insert(id.to_string(), recovery);
+        true
+    }
+
+    /// Moves the trust and grants of each key the successor statements in `chain` replace
+    /// to its successor, at `now` (Unix seconds); the old key works as the new one until the
+    /// statement's grace period ends. Every statement must be signed by its old key, and
+    /// each one's old key be the one before's new key. Statements for keys this allowlist
+    /// never had are skipped, as are those it already applied, and a new key allowlisted
+    /// already keeps its own entry; gives the names of the entries that moved.
+    pub fn apply_successors(
+        &mut self,
+        chain: &[crate::keys::KeySuccessor],
+        now: u64,
+    ) -> Result<Vec<String>> {
+        if chain.is_empty() || chain.len() > crate::keys::MAX_CHAIN {
+            bail!("give 1 to {} successor statements", crate::keys::MAX_CHAIN);
+        }
+        for statement in chain {
+            statement.verify(now)?;
+        }
+        if chain.windows(2).any(|pair| pair[0].new != pair[1].old) {
+            bail!("each successor statement must follow from the one before");
+        }
+        if let Some(statement) = chain.iter().find(|s| self.ignored.contains(&s.new)) {
+            bail!("the new key {} is ignored here", statement.new.fmt_short());
+        }
+        let newest = chain[chain.len() - 1].new;
+        let mut known = self.peers.iter().any(|p| p.id == newest);
+        let mut moved = Vec::new();
+        for statement in chain {
+            let (old, new) = (statement.old, statement.new);
+            let Some(index) = self.peers.iter().position(|p| p.id == old) else {
+                known |= self
+                    .retiring
+                    .get(&old.to_string())
+                    .is_some_and(|r| r.successor == new);
+                continue;
+            };
+            known = true;
+            let mut peer = self.peers.remove(index);
+            let (old_key, new_key) = (old.to_string(), new.to_string());
+            let scope = self.control_scopes.remove(&old_key);
+            let recovery = self.recovery.remove(&old_key);
+            let other_person = self.others.remove(&old);
+            if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
+                // The new key's own entry stays as its owner set it.
+                moved.push(entry.name.clone());
+            } else {
+                moved.push(peer.name.clone());
+                peer.id = new;
+                self.peers.push(peer);
+                self.peers.sort_by(|a, b| a.name.cmp(&b.name));
+                match scope {
+                    Some(scope) => self.control_scopes.insert(new_key.clone(), scope),
+                    None => self.control_scopes.remove(&new_key),
+                };
+                match recovery {
+                    Some(recovery) => self.recovery.insert(new_key.clone(), recovery),
+                    None => self.recovery.remove(&new_key),
+                };
+                self.set_other_person(new, other_person);
+            }
+            for retiring in self.retiring.values_mut() {
+                if retiring.successor == old {
+                    retiring.successor = new;
+                }
+            }
+            self.retiring.remove(&new_key);
+            self.retiring.insert(
+                old_key,
+                Retiring {
+                    successor: new,
+                    until: statement.grace_until,
+                },
+            );
+        }
+        if !known {
+            bail!("none of these keys is on this allowlist");
+        }
+        self.retiring.retain(|_, r| r.until > now);
+        Ok(moved)
+    }
+
+    /// Drops every key whose recovery key signed `revocation`, at `now` (Unix seconds), with
+    /// the old keys that still work as them: they're refused from then on, without notices.
+    pub fn apply_revocation(
+        &mut self,
+        revocation: &crate::keys::Revocation,
+        now: u64,
+    ) -> Result<Dropped> {
+        revocation.verify(now)?;
+        let revoked: Vec<EndpointId> = self
+            .recovery
+            .iter()
+            .filter(|(_, recovery)| **recovery == revocation.recovery)
+            .filter_map(|(id, _)| id.parse().ok())
+            .collect();
+        if revoked.is_empty() {
+            bail!("no key on this allowlist has that recovery key");
+        }
+        let mut dropped = Dropped::default();
+        for id in revoked {
+            if let Some(peer) = self.peers.iter().find(|p| p.id == id) {
+                dropped.names.push(peer.name.clone());
+            }
+            dropped.ids.extend(self.retiring_for(&id));
+            dropped.ids.push(id);
+            self.ignore(id);
+        }
+        Ok(dropped)
     }
 
     /// What `id`'s control grant covers, if it may control this agent at all.
     pub fn control_scope(&self, id: &EndpointId) -> ControlScope {
+        // An old key that works as its successor has the successor's grant.
+        let id = self.get(id).map_or(*id, |p| p.id);
         self.control_scopes
             .get(&id.to_string())
             .copied()
@@ -274,6 +511,13 @@ impl TrustStore {
             .unwrap_or_default()
     }
 
+    /// Whether the entry `allow` would replace (same id or name) is another person's peer,
+    /// so re-allowing a peer without saying keeps it.
+    pub fn other_person_of(&self, id: &EndpointId, name: &str) -> bool {
+        self.replaced(id, name)
+            .is_some_and(|p| self.others.contains(&p.id))
+    }
+
     /// The entry `allow` would replace: the one with id `id`, else the one named `name`.
     fn replaced(&self, id: &EndpointId, name: &str) -> Option<&TrustedPeer> {
         self.peers
@@ -298,17 +542,34 @@ impl TrustStore {
         // Updating grants does not resume a peer.
         peer.paused |= self.get(&peer.id).is_some_and(|p| p.paused);
         self.ignored.remove(&peer.id);
+        // Allowing a key a successor statement replaced takes it back as a peer of its own.
+        self.retiring.remove(&peer.id.to_string());
         self.peers
             .retain(|p| p.id != peer.id && p.name != peer.name);
         self.peers.push(peer);
         self.peers.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
-    /// Refuses a key without notices, taking back any allowlist entry for that key.
+    /// Refuses a key without notices, taking back any allowlist entry for that key, and the
+    /// old keys that worked as it.
     pub fn ignore(&mut self, id: EndpointId) {
+        for old in self.retiring_for(&id) {
+            self.retiring.remove(&old.to_string());
+            self.ignored.insert(old);
+        }
         self.peers.retain(|p| p.id != id);
-        self.control_scopes.remove(&id.to_string());
+        self.forget(&id);
         self.ignored.insert(id);
+    }
+
+    /// Forgets what this allowlist keeps about `id` beside its entry.
+    fn forget(&mut self, id: &EndpointId) {
+        let key = id.to_string();
+        self.control_scopes.remove(&key);
+        self.recovery.remove(&key);
+        self.retiring.remove(&key);
+        self.retiring.retain(|_, r| &r.successor != id);
+        self.others.remove(id);
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.
@@ -319,12 +580,12 @@ impl TrustStore {
         self.peers.retain(|p| {
             let keep = p.name != name_or_id && Some(p.id) != id;
             if !keep {
-                removed.push(p.id.to_string());
+                removed.push(p.id);
             }
             keep
         });
         for id in removed {
-            self.control_scopes.remove(&id);
+            self.forget(&id);
         }
         self.peers.len() != before
     }
@@ -557,5 +818,245 @@ mod tests {
         assert_eq!(TrustStore::load(&path).unwrap(), store);
         assert!(store.remove("bob"));
         assert!(!store.remove("bob"));
+    }
+
+    #[test]
+    fn a_new_entry_for_another_persons_peer_gets_least_privilege_defaults() {
+        // Another person's peer: workspace-write, no upgrades or control, fewer tasks.
+        let other = DefaultGrant::for_peer(true);
+        assert_eq!(other.access, Access::WorkspaceWrite);
+        assert!(!other.can_upgrade && !other.can_control);
+        assert!(other.tasks_per_hour < DEFAULT_TASKS_PER_HOUR);
+        // Full access for it needs the explicit choice that allows shell commands.
+        assert!(needs_shell_consent(Access::Full, true));
+        assert!(!needs_shell_consent(Access::WorkspaceWrite, true));
+        assert!(SHELL_CONSENT.contains("shell commands"));
+        // The owner's own peer keeps today's defaults, full access included.
+        let own = DefaultGrant::for_peer(false);
+        assert_eq!(
+            own,
+            DefaultGrant {
+                access: Access::ReadOnly,
+                tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
+                can_upgrade: false,
+                can_control: false,
+            }
+        );
+        assert!(!needs_shell_consent(Access::Full, false));
+        // The mark is kept, and goes with the entry.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let mut store = TrustStore::default();
+        let carol = peer("carol");
+        store.allow(carol.clone());
+        store.set_other_person(carol.id, true);
+        store.save(&path).unwrap();
+        let mut loaded = TrustStore::load(&path).unwrap();
+        assert!(loaded.is_other_person(&carol.id));
+        // Re-allowing it under its name, with a new key, keeps the mark unless told otherwise.
+        assert!(loaded.other_person_of(&SecretKey::generate().public(), "carol"));
+        assert!(!loaded.other_person_of(&SecretKey::generate().public(), "dave"));
+        loaded.remove("carol");
+        assert!(!loaded.is_other_person(&carol.id));
+    }
+
+    /// An allowlist that trusts the boss `old` with grants, a control scope and a recovery
+    /// key, and its successor statement to `new`, signed at `now`.
+    fn trusting(
+        old: &SecretKey,
+        new: &SecretKey,
+        now: u64,
+    ) -> (TrustStore, TrustedPeer, crate::keys::KeySuccessor) {
+        let boss = TrustedPeer {
+            id: old.public(),
+            can_delegate: true,
+            can_control: true,
+            tasks_per_hour: 7,
+            access: Access::WorkspaceWrite,
+            shares: vec!["data".into(), "repo".into()],
+            github: Some("octocat".into()),
+            ..peer("boss")
+        };
+        let mut store = TrustStore::default();
+        store.allow(boss.clone());
+        store.allow(peer("carol"));
+        let scope = ControlScope {
+            availability: true,
+            limits: false,
+        };
+        store.set_control_scope(&boss.id, scope);
+        store.set_other_person(boss.id, true);
+        assert!(store.remember_recovery(&boss.id, SecretKey::generate().public()));
+        let statement =
+            crate::keys::KeySuccessor::sign(old, new.public(), now, crate::keys::DEFAULT_GRACE)
+                .unwrap();
+        (store, boss, statement)
+    }
+
+    #[test]
+    fn rotation_moves_trust_and_grants_to_the_new_key() {
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let now = 1_700_000_000;
+        let (mut store, boss, statement) = trusting(&old, &new, now);
+        let scope = store.control_scope(&old.public());
+        let recovery = store.recovery[&old.public().to_string()];
+        assert_eq!(
+            store
+                .apply_successors(std::slice::from_ref(&statement), now)
+                .unwrap(),
+            ["boss"]
+        );
+        // The new key has the old one's entry: its name, grants, scope, recovery and mark.
+        let moved = store.get_at(&new.public(), now).unwrap();
+        assert_eq!(
+            moved,
+            &TrustedPeer {
+                id: new.public(),
+                ..boss
+            }
+        );
+        assert_eq!(store.control_scope(&new.public()), scope);
+        assert_eq!(store.recovery[&new.public().to_string()], recovery);
+        assert!(store.is_other_person(&new.public()));
+        assert_eq!(store.peers.len(), 2, "one entry for the boss, and carol's");
+        assert!(store.peers.iter().all(|p| p.id != old.public()));
+        // Applying it again changes nothing; a later rotation follows on from it.
+        let before = store.clone();
+        assert!(
+            store
+                .apply_successors(std::slice::from_ref(&statement), now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store, before);
+        let newer = SecretKey::generate();
+        let next = crate::keys::KeySuccessor::sign(
+            &new,
+            newer.public(),
+            now + 60,
+            crate::keys::DEFAULT_GRACE,
+        )
+        .unwrap();
+        store
+            .apply_successors(&[statement, next], now + 60)
+            .unwrap();
+        assert_eq!(
+            store.get_at(&newer.public(), now + 60).unwrap().name,
+            "boss"
+        );
+        // Both older keys work as the newest until their grace periods end.
+        assert_eq!(
+            store.get_at(&old.public(), now + 60).unwrap().id,
+            newer.public()
+        );
+        assert_eq!(
+            store.get_at(&new.public(), now + 60).unwrap().id,
+            newer.public()
+        );
+        // A key this allowlist never had moves nothing.
+        let stranger = SecretKey::generate();
+        let unknown = crate::keys::KeySuccessor::sign(
+            &stranger,
+            SecretKey::generate().public(),
+            now,
+            crate::keys::DEFAULT_GRACE,
+        )
+        .unwrap();
+        let error = store.apply_successors(&[unknown], now).unwrap_err();
+        assert_eq!(error.to_string(), "none of these keys is on this allowlist");
+    }
+
+    #[test]
+    fn the_old_key_is_refused_after_the_grace_period() {
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let now = 1_700_000_000;
+        let (mut store, _, statement) = trusting(&old, &new, now);
+        store
+            .apply_successors(std::slice::from_ref(&statement), now)
+            .unwrap();
+        // Until the grace period ends, the old key works as the new one, with its grants.
+        let last = statement.grace_until - 1;
+        assert_eq!(store.get_at(&old.public(), last).unwrap().id, new.public());
+        assert_eq!(store.retiring_for(&new.public()), [old.public()]);
+        // From then on it is refused, and the new key keeps working.
+        assert!(store.get_at(&old.public(), statement.grace_until).is_none());
+        assert!(store.get_at(&new.public(), statement.grace_until).is_some());
+        // Ignoring the new key refuses the old one at once too.
+        store.ignore(new.public());
+        assert!(store.get_at(&old.public(), now).is_none());
+        assert!(store.ignored.contains(&old.public()));
+    }
+
+    #[test]
+    fn a_successor_statement_not_signed_by_the_old_key_is_refused() {
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let now = 1_700_000_000;
+        let (mut store, boss, statement) = trusting(&old, &new, now);
+        // Signed by the new key (or any other) instead of the old one.
+        let forged = crate::keys::KeySuccessor {
+            signature: crate::keys::KeySuccessor::sign(
+                &new,
+                SecretKey::generate().public(),
+                now,
+                crate::keys::DEFAULT_GRACE,
+            )
+            .unwrap()
+            .signature,
+            ..statement.clone()
+        };
+        let before = store.clone();
+        let error = store.apply_successors(&[forged], now).unwrap_err();
+        assert!(
+            error.to_string().contains("isn't signed by that key"),
+            "{error}"
+        );
+        assert_eq!(store, before);
+        assert_eq!(store.get(&boss.id).unwrap().id, old.public());
+        assert!(store.get_at(&new.public(), now).is_none());
+        // A chain whose links don't follow on from each other is refused too.
+        let stray = crate::keys::KeySuccessor::sign(
+            &SecretKey::generate(),
+            SecretKey::generate().public(),
+            now,
+            crate::keys::DEFAULT_GRACE,
+        )
+        .unwrap();
+        assert!(store.apply_successors(&[statement, stray], now).is_err());
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn a_revocation_signed_with_the_recovery_key_drops_the_key() {
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let now = 1_700_000_000;
+        let (mut store, _, statement) = trusting(&old, &new, now);
+        let recovery = SecretKey::generate();
+        store.recovery.clear();
+        assert!(store.remember_recovery(&old.public(), recovery.public()));
+        // A recovery key once known is never replaced, so a hello can't take it over.
+        assert!(!store.remember_recovery(&old.public(), SecretKey::generate().public()));
+        store.apply_successors(&[statement], now).unwrap();
+        // A revocation another key signed is refused and drops nothing.
+        let forged = crate::keys::Revocation {
+            recovery: recovery.public(),
+            ..crate::keys::Revocation::sign(&SecretKey::generate(), now)
+        };
+        assert!(store.apply_revocation(&forged, now).is_err());
+        assert!(store.get_at(&new.public(), now).is_some());
+        // One the recovery key signed drops the key it recovers, with the old one that
+        // still worked as it.
+        let revocation = crate::keys::Revocation::sign(&recovery, now);
+        let dropped = store.apply_revocation(&revocation, now).unwrap();
+        assert_eq!(dropped.names, ["boss"]);
+        assert!(dropped.ids.contains(&new.public()) && dropped.ids.contains(&old.public()));
+        for id in [new.public(), old.public()] {
+            assert!(store.get_at(&id, now).is_none());
+            assert!(store.ignored.contains(&id));
+        }
+        assert!(store.get_by_name("carol").is_some(), "other peers stay");
+        assert!(
+            store.apply_revocation(&revocation, now).is_err(),
+            "nothing left to drop"
+        );
     }
 }

@@ -860,6 +860,17 @@ pub struct AgentConfig {
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
+    /// The profile whose saved allowlist successor statements and revocations change, with
+    /// the live one (see [`crate::keys`]). None: they change only the live allowlist.
+    pub key_profile: Option<crate::profile::Profile>,
+    /// The successor statements of this agent's earlier keys, oldest first, the last one
+    /// naming its key: it shows them to each peer it dials (see [`crate::keys::rotate`]).
+    pub key_successors: Vec<crate::keys::KeySuccessor>,
+    /// Its owner's recovery key, told to peers in its hello (see
+    /// [`crate::keys::make_recovery_key`]).
+    pub recovery: Option<EndpointId>,
+    /// Warn its owner when a requester delegates unusually (see [`crate::unusual`]).
+    pub watch_delegation: bool,
 }
 
 impl AgentConfig {
@@ -908,6 +919,10 @@ impl AgentConfig {
             standin: None,
             rust_tools: None,
             reviewer: None,
+            key_profile: None,
+            key_successors: Vec::new(),
+            recovery: None,
+            watch_delegation: false,
         }
     }
 }
@@ -1067,6 +1082,19 @@ pub enum Event {
         name: String,
         id: EndpointId,
         entries: usize,
+    },
+    /// The requester `name` (`id`) delegates unusually: its tasks an hour, or the access
+    /// they use, is well above its usual (see [`crate::unusual`]).
+    UnusualDelegation {
+        name: String,
+        id: EndpointId,
+        text: String,
+    },
+    /// A peer's key changed on this allowlist, or a peer dropped this agent from its own
+    /// (see [`crate::keys`]); `warn` when its owner should look.
+    PeerKey {
+        warn: bool,
+        text: String,
     },
 }
 
@@ -2218,6 +2246,18 @@ struct Inner {
     approved_at: Mutex<Vec<(String, String, u64)>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
+    /// See [`AgentConfig::key_profile`].
+    key_profile: Option<crate::profile::Profile>,
+    /// See [`AgentConfig::key_successors`].
+    key_successors: Vec<crate::keys::KeySuccessor>,
+    /// The peers that took this agent's successor statements since it started.
+    successors_presented: Mutex<HashSet<EndpointId>>,
+    /// See [`AgentConfig::recovery`].
+    recovery: Option<EndpointId>,
+    /// Limits the key requests ([`crate::keys::ALPN`]) each key may send.
+    key_rate: crate::keys::RateLimit,
+    /// What each requester usually delegates, if its owner is warned of the unusual.
+    delegation_watch: Option<Mutex<crate::unusual::Watch>>,
 }
 
 struct Refusals {
@@ -2269,7 +2309,7 @@ impl Agent {
             &config.services,
             config.dns_resolver,
         )?;
-        let mut alpns = vec![ALPN.to_vec()];
+        let mut alpns = vec![ALPN.to_vec(), crate::keys::ALPN.to_vec()];
         if invites.is_some() {
             alpns.push(crate::invite::ALPN.to_vec());
         }
@@ -2395,6 +2435,14 @@ impl Agent {
             pull_approvals: Mutex::new(BTreeMap::new()),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
+            key_profile: config.key_profile,
+            key_successors: config.key_successors,
+            successors_presented: Mutex::new(HashSet::new()),
+            recovery: config.recovery,
+            key_rate: crate::keys::RateLimit::default(),
+            delegation_watch: config
+                .watch_delegation
+                .then(|| Mutex::new(crate::unusual::Watch::default())),
         });
         if inner.machine.is_some() {
             tokio::spawn(inner.clone().watch_machine());
@@ -2415,6 +2463,18 @@ impl Agent {
             agent.watch_pause(profile);
         }
         tokio::spawn(inner.clone().watch_controls());
+        // Keys a successor statement replaced stop working when their grace periods end.
+        let retiring: Vec<(EndpointId, u64)> = inner
+            .trust
+            .lock()
+            .unwrap()
+            .retiring
+            .iter()
+            .filter_map(|(old, r)| Some((old.parse().ok()?, r.until)))
+            .collect();
+        for (old, until) in retiring {
+            inner.retire_at(old, until);
+        }
         tokio::spawn(accept_loop(inner, invites));
         Ok((agent, rx))
     }
@@ -2982,27 +3042,84 @@ impl Agent {
         });
     }
 
-    /// Ignores a peer live. Persisting the ignore is up to the caller.
+    /// Ignores a peer live, with the old keys that still worked as it. Persisting the ignore
+    /// is up to the caller.
     pub fn ignore_peer(&self, id: EndpointId) {
-        self.inner.trust.lock().unwrap().ignore(id);
-        if let Some(peer) = self.inner.peers.lock().unwrap().get(&id) {
-            peer.close.notify_one();
+        let ids = {
+            let mut trust = self.inner.trust.lock().unwrap();
+            let mut ids = trust.retiring_for(&id);
+            ids.push(id);
+            trust.ignore(id);
+            ids
+        };
+        let peers = self.inner.peers.lock().unwrap();
+        for id in ids {
+            if let Some(peer) = peers.get(&id) {
+                peer.close.notify_one();
+            }
         }
+    }
+
+    /// Drops the allowlisted peer `id` at once (`proofkin peers revoke`): ignores it live,
+    /// closing its connections, then tells it so; gives what it answered. Persisting the
+    /// ignore is up to the caller.
+    pub async fn revoke_peer(&self, id: EndpointId) -> Result<String> {
+        let saved = self
+            .inner
+            .trust
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|p| (p.id, p.addr()));
+        let (id, addr) = saved.unwrap_or_else(|| (id, EndpointAddr::new(id)));
+        let addr = match self.inner.peers.lock().unwrap().get(&id) {
+            Some(peer) => peer.addr.clone(),
+            None => addr,
+        };
+        self.ignore_peer(id);
+        crate::keys::ask(&self.inner.endpoint, addr, &crate::keys::Request::Dropped)
+            .await?
+            .into_result()
+    }
+
+    /// Marks the peer `id` live as another person's peer, or as its owner's own (see
+    /// [`TrustStore::set_other_person`]). Persisting it is up to the caller.
+    pub fn set_other_person(&self, id: EndpointId, other_person: bool) {
+        self.inner
+            .trust
+            .lock()
+            .unwrap()
+            .set_other_person(id, other_person);
+    }
+
+    /// The warnings of the last day that a requester delegated unusually, newest first
+    /// (see [`crate::unusual`]).
+    pub fn unusual_delegations(&self) -> Vec<crate::unusual::Warning> {
+        self.inner
+            .delegation_watch
+            .as_ref()
+            .map(|watch| watch.lock().unwrap().recent(crate::runs::unix_now()))
+            .unwrap_or_default()
     }
 
     /// Removes a peer (by name or id) from the allowlist and disconnects it.
     /// Returns whether it was on the allowlist.
     pub fn remove_trusted(&self, name_or_id: &str) -> bool {
-        let ids: Vec<EndpointId> = {
+        let (ids, removed) = {
             let mut trust = self.inner.trust.lock().unwrap();
-            let ids = trust
+            let ids: Vec<EndpointId> = trust
                 .peers
                 .iter()
                 .filter(|p| p.name == name_or_id || p.id.to_string() == name_or_id)
                 .map(|p| p.id)
                 .collect();
+            let removed = !ids.is_empty();
+            // The old keys that still worked as them go with them.
+            let mut all: Vec<EndpointId> =
+                ids.iter().flat_map(|id| trust.retiring_for(id)).collect();
+            all.extend(ids);
             trust.remove(name_or_id);
-            ids
+            (all, removed)
         };
         let peers = self.inner.peers.lock().unwrap();
         for id in &ids {
@@ -3010,7 +3127,7 @@ impl Agent {
                 peer.close.notify_one();
             }
         }
-        !ids.is_empty()
+        removed
     }
 
     /// Queues a chat message for every connected, allowlisted peer.
@@ -4166,6 +4283,16 @@ async fn accept_loop(inner: Arc<Inner>, invites: Option<crate::invite::Acceptor>
         let invites = invites.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
+            if conn.alpn() == crate::keys::ALPN {
+                // Successor statements and revocations: any key may send them, and what
+                // they change their signatures decide (see `Inner::apply_key_request`).
+                let apply = inner.clone();
+                crate::keys::serve(conn, &inner.key_rate, move |from, request| {
+                    apply.apply_key_request(from, request)
+                })
+                .await;
+                return;
+            }
             if conn.alpn() == crate::invite::ALPN {
                 if let Some(invites) = invites
                     && !inner.controls.is_standby()
@@ -4222,6 +4349,7 @@ fn dial_with(
         let Some(dialing) = Dialing::begin(&inner, id) else {
             return Ok(());
         };
+        inner.present_successors(&addr).await;
         let (conn, send, recv) = async {
             let conn = inner.endpoint.connect(addr, ALPN).await?;
             let (send, recv) = conn.open_bi().await?;
@@ -4710,6 +4838,212 @@ impl Inner {
 
     fn is_trusted(&self, id: &EndpointId) -> bool {
         self.trust.lock().unwrap().get(id).is_some()
+    }
+
+    /// Shows the peer at `addr` the successor statements of this agent's earlier keys,
+    /// until it has answered them once since this agent started, so a peer that trusts an
+    /// earlier key moves that trust to this one before they connect (see [`crate::keys`]).
+    async fn present_successors(&self, addr: &EndpointAddr) {
+        if self.key_successors.is_empty()
+            || self.successors_presented.lock().unwrap().contains(&addr.id)
+        {
+            return;
+        }
+        let request = crate::keys::Request::Successors {
+            chain: self.key_successors.clone(),
+        };
+        // A peer that answers, even to refuse, has seen them; one that can't be reached
+        // sees them on a later dial.
+        if crate::keys::ask(&self.endpoint, addr.clone(), &request)
+            .await
+            .is_ok()
+        {
+            self.successors_presented.lock().unwrap().insert(addr.id);
+        }
+    }
+
+    /// Closes the connection of the key `old`, which works as its successor until `until`
+    /// (Unix seconds), when that grace period ends, unless it is trusted again by then (see
+    /// [`TrustStore::get_at`]).
+    fn retire_at(self: &Arc<Self>, old: EndpointId, until: u64) {
+        let wait = Duration::from_secs(until.saturating_sub(crate::runs::unix_now()));
+        let inner = Arc::downgrade(self);
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            if inner.is_trusted(&old) {
+                return;
+            }
+            if let Some(peer) = inner.peers.lock().unwrap().get(&old) {
+                peer.close.notify_one();
+            }
+        });
+    }
+
+    /// Applies what a key request from `from` asks (see [`crate::keys::Request`]) to the
+    /// saved allowlist and the live one; says what it did, or why it refused.
+    fn apply_key_request(
+        self: &Arc<Self>,
+        from: EndpointId,
+        request: crate::keys::Request,
+    ) -> Result<String> {
+        let now = crate::runs::unix_now();
+        match request {
+            crate::keys::Request::Successors { chain } => {
+                // Keys this takes off the allowlist close their connections when their grace
+                // periods end; keys that already worked as another have their timers.
+                let (moved, retired) = self.change_trust(|trust| {
+                    let trusted: Vec<EndpointId> = chain
+                        .iter()
+                        .map(|s| s.old)
+                        .filter(|old| trust.peers.iter().any(|p| p.id == *old))
+                        .collect();
+                    let moved = trust.apply_successors(&chain, now)?;
+                    let retired: Vec<(EndpointId, u64)> = trusted
+                        .into_iter()
+                        .filter_map(|old| Some((old, trust.retiring.get(&old.to_string())?.until)))
+                        .collect();
+                    Ok((moved, retired))
+                })?;
+                let Some(last) = chain.last().filter(|_| !moved.is_empty()) else {
+                    return Ok("nothing to move: this allowlist trusts the new key".to_owned());
+                };
+                for (old, until) in retired {
+                    self.retire_at(old, until);
+                }
+                let old_key = match last.grace_until.saturating_sub(now).div_ceil(3600) {
+                    0 => "its old key no longer works".to_owned(),
+                    1 => "its old key works for 1 more hour".to_owned(),
+                    hours => format!("its old key works for {hours} more hours"),
+                };
+                let _ = self.events.send(Event::PeerKey {
+                    warn: false,
+                    text: format!(
+                        "{} rotated its key: it now connects as {}, with the same grants; \
+                         {old_key}",
+                        moved.join(", "),
+                        last.new.fmt_short(),
+                    ),
+                });
+                Ok(format!("moved {} to the new key", moved.join(", ")))
+            }
+            crate::keys::Request::Revoke { revocation } => {
+                let dropped =
+                    self.change_trust(|trust| trust.apply_revocation(&revocation, now))?;
+                {
+                    let peers = self.peers.lock().unwrap();
+                    for id in &dropped.ids {
+                        if let Some(peer) = peers.get(id) {
+                            peer.close.notify_one();
+                        }
+                    }
+                }
+                let names = if dropped.names.is_empty() {
+                    let ids: Vec<String> = dropped
+                        .ids
+                        .iter()
+                        .map(|id| id.fmt_short().to_string())
+                        .collect();
+                    ids.join(", ")
+                } else {
+                    dropped.names.join(", ")
+                };
+                let _ = self.events.send(Event::PeerKey {
+                    warn: true,
+                    text: format!(
+                        "{names}: its owner revoked its key with their recovery key; it is \
+                         off the allowlist and ignored"
+                    ),
+                });
+                Ok(format!("dropped {names}"))
+            }
+            crate::keys::Request::Dropped => {
+                let name = self
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .get(&from)
+                    .map(|p| p.name.clone());
+                let name = name.ok_or_else(|| anyhow!("not on the allowlist"))?;
+                let _ = self.events.send(Event::PeerKey {
+                    warn: true,
+                    text: format!(
+                        "{name} dropped this agent from its allowlist: it no longer takes this \
+                         agent's connections"
+                    ),
+                });
+                Ok("noted".to_owned())
+            }
+        }
+    }
+
+    /// Makes `change` to the saved allowlist, if this agent has one, and to the live one.
+    /// Gives what the live change gave, or the saved one's when only that succeeded (the
+    /// live allowlist lacks entries saved while it runs).
+    fn change_trust<T>(&self, change: impl Fn(&mut TrustStore) -> Result<T>) -> Result<T> {
+        let saved = self
+            .key_profile
+            .as_ref()
+            .map(|profile| profile.update_trust(&change).map(|(out, _)| out));
+        let live = {
+            let mut trust = self.trust.lock().unwrap();
+            let mut changed = trust.clone();
+            let out = change(&mut changed);
+            if out.is_ok() {
+                *trust = changed;
+            }
+            out
+        };
+        match (live, saved) {
+            (Ok(out), _) | (Err(_), Some(Ok(out))) => Ok(out),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Keeps the recovery key an allowlisted peer's hello tells, the first time it tells
+    /// one (see [`TrustStore::remember_recovery`]), live and in the saved allowlist.
+    fn remember_recovery(&self, id: EndpointId, recovery: EndpointId) {
+        if !self.trust.lock().unwrap().remember_recovery(&id, recovery) {
+            return;
+        }
+        if let Some(profile) = self.key_profile.clone() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = profile.update_trust(|trust| {
+                    trust.remember_recovery(&id, recovery);
+                    Ok(())
+                }) {
+                    eprintln!("could not save a peer's recovery key: {error:#}");
+                }
+            });
+        }
+    }
+
+    /// Warns this agent's owner when the requester `id` (`name`, with its limit of
+    /// `per_hour` tasks an hour) delegates unusually: its tasks an hour, or the `access`
+    /// they use, well above its usual (see [`crate::unusual`]).
+    fn watch_delegation(&self, id: EndpointId, name: &str, access: Access, per_hour: u32) {
+        let Some(watch) = &self.delegation_watch else {
+            return;
+        };
+        let now = crate::runs::unix_now();
+        let warning = watch
+            .lock()
+            .unwrap()
+            .admitted(id, name, now, access, per_hour);
+        if let Some(warning) = warning {
+            let _ = self.events.send(Event::UnusualDelegation {
+                name: warning.name,
+                id,
+                text: warning.text,
+            });
+        }
     }
 
     fn admit_connection(self: &Arc<Self>, id: EndpointId) -> bool {
@@ -5570,12 +5904,14 @@ impl Inner {
     /// Checks the allowlist permission, the shared folder and the hourly quota for
     /// a task from `id`; returns where and with what access it may run.
     fn admit_task(&self, id: &EndpointId, task: &LlmTask) -> Result<(TaskContext, Share)> {
-        let (name, can_delegate, per_hour, grant, granted_shares) = {
+        let (entry, name, can_delegate, per_hour, grant, granted_shares) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
                 .ok_or_else(|| anyhow!("not on the allowlist"))?;
             (
+                // An old key that still works as its successor counts as that key.
+                peer.id,
                 peer.name.clone(),
                 peer.can_delegate,
                 peer.tasks_per_hour,
@@ -5716,7 +6052,7 @@ impl Inner {
         }
         let now = Instant::now();
         let mut log = self.task_log.lock().unwrap();
-        let recent = log.entry(*id).or_default();
+        let recent = log.entry(entry).or_default();
         while recent
             .front()
             .is_some_and(|t| now.duration_since(*t) > HOUR)
@@ -5742,6 +6078,8 @@ impl Inner {
                 })?;
         }
         recent.push_back(now);
+        drop(log);
+        self.watch_delegation(entry, &name, access, per_hour);
         let mut ctx = TaskContext::new(access, share.path.clone());
         ctx.mcp = mcp;
         Ok((ctx, share))
@@ -10924,6 +11262,7 @@ async fn run_connection(
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
         reviews: inner.reviews_for(&peer_id),
+        recovery: inner.recovery,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -10958,6 +11297,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         reviews,
+        recovery,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -10971,6 +11311,9 @@ async fn run_connection(
         .get(&peer_id)
         .map(|p| p.name.clone())
         .unwrap_or(announced);
+    if let Some(recovery) = recovery {
+        inner.remember_recovery(peer_id, recovery);
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let close = Arc::new(Notify::new());

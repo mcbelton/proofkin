@@ -36,7 +36,9 @@ use crate::plan::{ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore
 use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
-use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
+use crate::trust::{
+    DefaultGrant, M365Grant, SHELL_CONSENT, Ticket, TrustStore, TrustedPeer, needs_shell_consent,
+};
 use crate::workiq::notice::Notifier;
 
 mod capacity;
@@ -1042,6 +1044,8 @@ impl Shared {
                         .copied()
                         .unwrap_or_default(),
                     "connected": peers.iter().any(|p| p.id == t.id),
+                    // Another person's machine, which gets least privilege by default.
+                    "other_person": allowlist.is_other_person(&t.id),
                 })
             })
             .collect();
@@ -2132,6 +2136,15 @@ async fn start_inner(
                              (it isn't sent again; the sign-off still waits): {error}"
                         ),
                     );
+                }
+                Event::UnusualDelegation { text, .. } => {
+                    pump.system("warn", format!("Unusual delegation: {text}"));
+                    // The Health card lists it.
+                    pump.send(json!({ "type": "ops" }));
+                }
+                Event::PeerKey { warn, text } => {
+                    pump.system(if warn { "warn" } else { "info" }, text);
+                    pump.broadcast_peers();
                 }
             }
         }
@@ -7490,6 +7503,8 @@ async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
             "unclaimed": runs.iter().filter(|r| r.claims == 0).count(),
         },
         "knowledge": profile.knowledge().list(),
+        // Requesters that delegated well above their usual in the last day, newest first.
+        "unusual_delegation": s.agent.unusual_delegations(),
     })))
 }
 
@@ -9602,9 +9617,15 @@ struct AllowBody {
     name: Option<String>,
     #[serde(default)]
     delegate: bool,
+    /// Absent: the default for whose peer it is (see [`DefaultGrant`]), as for `access`.
     tasks_per_hour: Option<u32>,
+    access: Option<Access>,
+    /// Whether it is another person's peer; absent keeps what the entry this replaces had.
+    other_person: Option<bool>,
+    /// The owner's explicit choice that another person's peer may run shell commands here,
+    /// which its full access needs.
     #[serde(default)]
-    access: Access,
+    allow_shell: bool,
     /// Folders the peer's tasks may use (default: the `data` share).
     shares: Option<Vec<String>>,
     /// The peer's Microsoft 365 grant; absent keeps the one of the entry this replaces,
@@ -9672,12 +9693,26 @@ impl std::fmt::Display for PeerNotAllowed {
 
 impl std::error::Error for PeerNotAllowed {}
 
+/// Full access for another person's peer without the choice that allows shell commands.
+#[derive(Debug)]
+struct ShellConsentNeeded;
+
+impl std::fmt::Display for ShellConsentNeeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(SHELL_CONSENT)
+    }
+}
+
+impl std::error::Error for ShellConsentNeeded {}
+
 fn trust_edit_error(error: anyhow::Error) -> ApiError {
     if error.is::<PeerNotAllowed>() {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": error.to_string() })),
         )
+    } else if error.is::<ShellConsentNeeded>() {
+        bad_request(error)
     } else {
         internal(format!("{error:#}"))
     }
@@ -9702,9 +9737,18 @@ async fn allow_peer(
     let shares = granted_shares(&s, body.delegate, body.shares)?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let peer = s
+    let (peer, other) = s
         .edit_trust(
             |trust| {
+                let other = body
+                    .other_person
+                    .unwrap_or_else(|| trust.other_person_of(&ticket.addr.id, &name));
+                // Another person's peer gets least privilege unless chosen otherwise.
+                let defaults = DefaultGrant::for_peer(other);
+                let access = body.access.unwrap_or(defaults.access);
+                if body.delegate && needs_shell_consent(access, other) && !body.allow_shell {
+                    return Err(ShellConsentNeeded.into());
+                }
                 let peer = TrustedPeer {
                     name: name.clone(),
                     id: ticket.addr.id,
@@ -9713,11 +9757,9 @@ async fn allow_peer(
                     can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
                     can_control: trust.get(&ticket.addr.id).is_some_and(|p| p.can_control),
                     paused: false,
-                    tasks_per_hour: body
-                        .tasks_per_hour
-                        .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),
+                    tasks_per_hour: body.tasks_per_hour.unwrap_or(defaults.tasks_per_hour),
                     access: if body.delegate {
-                        body.access
+                        access
                     } else {
                         Access::ReadOnly
                     },
@@ -9727,12 +9769,19 @@ async fn allow_peer(
                     agents: trust.agents_of(&ticket.addr.id, &name),
                 };
                 trust.allow(peer.clone());
-                Ok(peer)
+                trust.set_other_person(peer.id, other);
+                Ok((peer, other))
             },
-            |agent, peer| agent.allow(peer.clone()),
+            |agent, (peer, other)| {
+                agent.allow(peer.clone());
+                agent.set_other_person(peer.id, *other);
+            },
         )
         .map_err(trust_edit_error)?;
-    let words = grant_words(&peer);
+    let mut words = grant_words(&peer);
+    if other {
+        words.insert(0, "another person's peer".to_owned());
+    }
     s.system(
         "info",
         if words.is_empty() {
@@ -9835,6 +9884,11 @@ struct PeerGrantBody {
     m365: Option<Option<M365Body>>,
     /// The peer's GitHub account; absent keeps the one set, empty forgets it.
     github: Option<String>,
+    /// Whether it is another person's peer; absent keeps what is set.
+    other_person: Option<bool>,
+    /// The owner's explicit choice that another person's peer may run shell commands here.
+    #[serde(default)]
+    allow_shell: bool,
 }
 
 /// Changes what an allowlisted peer may do (with its Microsoft 365 grant and GitHub
@@ -9857,22 +9911,29 @@ async fn change_peer(
     }
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let (peer, scope) = s
+    let (peer, scope, other) = s
         .edit_trust(
             |trust| {
-                if let Some(scope) = body.control_scope {
-                    let id = trust
-                        .peers
-                        .iter()
-                        .find(|peer| peer.id.to_string() == id)
-                        .ok_or(PeerNotAllowed)?
-                        .id;
-                    trust.set_control_scope(&id, scope);
+                let found = trust
+                    .peers
+                    .iter()
+                    .find(|peer| peer.id.to_string() == id)
+                    .ok_or(PeerNotAllowed)?
+                    .id;
+                let other = body
+                    .other_person
+                    .unwrap_or_else(|| trust.is_other_person(&found));
+                if body.delegate && needs_shell_consent(body.access, other) && !body.allow_shell {
+                    return Err(ShellConsentNeeded.into());
                 }
+                if let Some(scope) = body.control_scope {
+                    trust.set_control_scope(&found, scope);
+                }
+                trust.set_other_person(found, other);
                 let peer = trust
                     .peers
                     .iter_mut()
-                    .find(|peer| peer.id.to_string() == id)
+                    .find(|peer| peer.id == found)
                     .ok_or(PeerNotAllowed)?;
                 if let Some(given) = m365 {
                     peer.m365 = given;
@@ -9889,7 +9950,7 @@ async fn change_peer(
                 peer.can_delegate = body.delegate;
                 peer.tasks_per_hour = body
                     .tasks_per_hour
-                    .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR);
+                    .unwrap_or(DefaultGrant::for_peer(other).tasks_per_hour);
                 peer.access = if body.delegate {
                     body.access
                 } else {
@@ -9898,9 +9959,12 @@ async fn change_peer(
                 peer.shares = shares;
                 let peer = peer.clone();
                 let scope = trust.control_scope(&peer.id);
-                Ok((peer, scope))
+                Ok((peer, scope, other))
             },
-            |agent, (peer, _)| agent.allow(peer.clone()),
+            |agent, (peer, _, other)| {
+                agent.allow(peer.clone());
+                agent.set_other_person(peer.id, *other);
+            },
         )
         .map_err(trust_edit_error)?;
     if body.can_control == Some(true) {
@@ -9932,6 +9996,9 @@ async fn change_peer(
             "chat only (it may not delegate tasks)"
         };
         words.insert(0, tasks.to_owned());
+    }
+    if other {
+        words.insert(0, "another person's peer".to_owned());
     }
     s.system(
         "info",

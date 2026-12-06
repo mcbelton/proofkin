@@ -1174,6 +1174,7 @@ function renderPeers() {
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: t.name, title: t.name }),
+          t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
           t.paused ? el("span", { class: "badge paused", title: "Paused by you: this agent sends it no new work", text: "paused" }) : null),
         el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
         // What it may ask of this agent, when it may run tasks here (the note above the list
@@ -7199,6 +7200,14 @@ async function loadOps() {
     ? `evidence runs: ${counts([[r.passed, "passed"], [r.failed, "failed"], [r.unclaimed, "without claims"]])}`
     : "no evidence runs";
   health.append(el("p", { class: "task-meta", text: `Last 24 h: ${tasks} · ${runs}` }));
+  // Peers that delegate well above their usual, before their tasks-per-hour limit stops them (#1211).
+  const unusual = ops.unusual_delegation ?? [];
+  if (unusual.length) {
+    health.append(el("div", { class: "unusual-delegation" },
+      el("strong", { text: `Unusual delegation (${unusual.length})` }),
+      el("ul", {}, ...unusual.map((w) => el("li", {},
+        el("span", { class: "muted", text: `${stamp(w.ts_ms)} ` }), w.text)))));
+  }
   if (ops.incidents.length) {
     health.append(el("details", {}, el("summary", { text: `Incident log (${ops.incidents.length})` }),
       el("ol", { class: "incident-log" }, ...ops.incidents.map((e) => el("li", { class: `incident ${e.kind}` },
@@ -9505,6 +9514,8 @@ function syncDelegateFields() {
   $("#access-field").hidden = !on;
   $("#shares-field").hidden = !on;
   const chosen = $("#add-access").value;
+  // Full access for another person's peer needs an explicit choice (#1211).
+  $("#shell-field").hidden = !(on && chosen === "full" && $("#add-other").checked);
   const hint = [];
   if (chosen === "full") {
     hint.push("Shell commands run in an OS sandbox: writes only in the folder, no network.");
@@ -9516,6 +9527,16 @@ function syncDelegateFields() {
 /** A Microsoft 365 grant's labels and Work IQ tools show while its checkbox is ticked. */
 function syncM365Fields() {
   $("#m365-grant-fields").hidden = !$("#add-m365").checked;
+}
+
+/** Adding a peer, its defaults follow whose machine it is: least privilege for another person's. */
+function syncOtherPerson() {
+  if (!grantPeer) {
+    const other = $("#add-other").checked;
+    $("#add-access").value = other ? "workspace-write" : "read-only";
+    $("#add-rate").value = other ? 5 : 20;
+  }
+  syncDelegateFields();
 }
 
 /** Ticks the folders in `selected` (default: the data folder). */
@@ -9572,6 +9593,9 @@ function openGrantDialog(peer, opener) {
   grantOpener = opener;
   renderShareChecks(peer.shares?.length ? peer.shares : ["data"]);
   $("#add-delegate").checked = !!peer.can_delegate;
+  $("#add-other").checked = !!peer.other_person;
+  // Full access it already has was chosen explicitly.
+  $("#add-allow-shell").checked = !!peer.other_person && !!peer.can_delegate && peer.access === "full";
   $("#add-rate").value = peer.tasks_per_hour ?? 20;
   $("#add-access").value = peer.can_delegate ? peer.access ?? "read-only" : "read-only";
   $("#add-github").value = peer.github ?? "";
@@ -9602,11 +9626,14 @@ async function submitAdd(e) {
   errorBox.textContent = "";
   labelsInput.removeAttribute("aria-invalid");
   const delegate = $("#add-delegate").checked;
+  const other = $("#add-other").checked;
   const grant = {
     delegate,
-    tasks_per_hour: delegate ? Number($("#add-rate").value) || 20 : null,
+    tasks_per_hour: delegate ? Number($("#add-rate").value) || (other ? 5 : 20) : null,
     access: delegate ? $("#add-access").value : "read-only",
     shares: delegate ? [...document.querySelectorAll("#add-shares input:checked")].map((i) => i.value) : null,
+    other_person: other,
+    allow_shell: !$("#shell-field").hidden && $("#add-allow-shell").checked,
   };
   // Empty forgets a peer's account when changing it; adding a peer again keeps the one it had.
   const github = $("#add-github").value.trim().replace(/^@/, "");
@@ -10539,6 +10566,7 @@ function init() {
   $("#add-form").addEventListener("submit", submitAdd);
   $("#add-delegate").addEventListener("change", syncDelegateFields);
   $("#add-access").addEventListener("change", syncDelegateFields);
+  $("#add-other").addEventListener("change", syncOtherPerson);
   $("#add-m365").addEventListener("change", syncM365Fields);
   $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
   $("#invite-open").addEventListener("click", () => {

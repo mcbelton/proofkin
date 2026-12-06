@@ -902,7 +902,9 @@ Agents connect with [iroh](https://iroh.computer):
 
 - **Identity:** each profile has an ed25519 key, created on first use and kept in its
   secret store. Its public half, the **endpoint id**, is the agent's address. QUIC/TLS
-  proves every connection really comes from that key.
+  proves every connection really comes from that key. `proofkin peers rotate-key` replaces
+  it, and a recovery key kept offline revokes it
+  ([Rotating and revoking keys](#rotating-and-revoking-keys)).
 - **Reachability:** agents behind home or office NAT connect directly using UDP hole
   punching; if that fails, traffic goes through public iroh relays over HTTPS (still
   end-to-end encrypted; the relay can't read it). Agents are found by endpoint id through
@@ -912,9 +914,12 @@ Agents connect with [iroh](https://iroh.computer):
 - **Allowlist (mutual):** an agent only opens ordinary peer connections to or from keys on
   its profile's allowlist (`<profile>\peers.json`). Unknown keys are refused
   (`! refused connection from <id>`). Both sides must allowlist each other.
-  The separate [invite exchange](#add-a-worker-on-another-machine) can add a new key.
+  The separate [invite exchange](#add-a-worker-on-another-machine) can add a new key, and
+  the [key exchange](#rotating-and-revoking-keys) can move an entry to the key its old key
+  names, or drop it.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
-  you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20) per hour.
+  you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20, or 5 for
+  [another person's peer](#another-persons-peers)) per hour.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
   allowlisted peer at startup and every 30 seconds, so the mesh reforms after restarts.
 
@@ -1102,7 +1107,7 @@ with `/ticket`.
 | Peers command | Description |
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
-| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
+| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
 | `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
@@ -1116,6 +1121,10 @@ with `/ticket`.
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
+| `proofkin peers revoke <name-or-id> --profile P` | Drop a peer at once and tell it: its key is ignored from then on, its connections close, and its owner's feed says P dropped it |
+| `proofkin peers rotate-key [--grace 24h] --profile P` | Replace P's identity key: each allowlisted peer moves its trust, with its grants, to the new key, and the old key works there until the grace period ends ([Rotating and revoking keys](#rotating-and-revoking-keys)) |
+| `proofkin peers recovery-key --out FILE --profile P` | Make P's recovery key, once, when you set P up; keep the file offline |
+| `proofkin peers revoke-key --recovery-key FILE [--profile P] <ticket-or-id>...` | Revoke the key that recovery key recovers on each named peer, from any machine with the file; `--profile` reaches them through P's own relays and lookup |
 | `proofkin invite [NAME] --profile P [--share FOLDER[=OWNER/REPO]] [--check NAME=COMMAND] [--model MODEL] [--effort LEVEL] [--expires TIME]` | Make a single-use invite and print its `proofkin join` command |
 | `proofkin invite --list --profile P` | Show invite names, status, and expiry, not their codes |
 | `proofkin invite --revoke NAME --profile P` | Take back an invite without removing a peer that already joined |
@@ -1160,8 +1169,9 @@ proofkin network clear --profile alice   # back to n0's public relays and lookup
 - They apply in internet mode. `--network local` stays direct-only.
 - A digital worker without its own uses its owner's. Restart the agent to apply a change.
 - `proofkin join` uses the joining profile's settings, so run `proofkin network set` for it
-  first. `proofkin doctor --profile P` prints the `network services` line and checks that
-  the profile's relay is reachable.
+  first. So do `proofkin peers rotate-key` and `peers revoke`; `peers revoke-key` uses those
+  of the profile its `--profile` names. `proofkin doctor --profile P` prints the
+  `network services` line and checks that the profile's relay is reachable.
 
 The test `lib::network::an_agent_with_self_hosted_relays_and_lookup_uses_them_and_never_n0s`
 gives an agent a fake relay, a fake lookup service and a DNS resolver that records every
@@ -1280,6 +1290,102 @@ The boss's activity feed reports the join or refusal. Run `proofkin invite --lis
 to see status, or `proofkin invite --revoke laptop --profile boss` to cancel an unused invite.
 Revoking a used invite doesn't change either allowlist. To stop the boss from delegating
 work, remove the boss from the worker's allowlist.
+
+### Another person's peers
+
+Mark a peer that is another person's machine, not one of yours, with `--other-person`
+(`proofkin peers allow <ticket> --profile P --delegate --other-person`), or tick **This is
+another person's machine** when you add or change it in the web UI's Allowlist. A new entry
+for another person's peer starts with least privilege. Your own peers keep the defaults
+they always had:
+
+| | Your own peer | Another person's peer |
+| --- | --- | --- |
+| Access of its tasks (`--access`) | `read-only` | `workspace-write`: may edit files, not run shell commands |
+| Tasks an hour (`--tasks-per-hour`) | 20 | 5 |
+| Upgrades (`peers upgrades`) | off | off |
+| Availability and limits (`peers control`) | off | off |
+
+Change any of them as for other peers. `full` access lets a peer's tasks run shell commands
+on your machine (in [the shell sandbox](#the-shell-sandbox-full), with no network), so for
+another person's peer it needs an explicit choice: `--access full --allow-shell`, or ticking
+**Let another person's tasks run shell commands on this machine** in the dialog. Without it,
+`peers allow` and the web UI refuse and change nothing. Allowing the peer again keeps its
+mark; `--no-other-person`, or unticking the box, makes it one of yours. `peers list` and the
+Allowlist show **another person's** on such a peer.
+
+`lib::trust::a_new_entry_for_another_persons_peer_gets_least_privilege_defaults` checks both
+columns' defaults, and
+`ui::another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice` that
+the web UI refuses full access for another person's peer without the choice (claim
+SEC-PEERS-1).
+
+### Unusual delegation
+
+A running agent watches what each peer delegates to it, and warns you when that is well above
+the peer's usual, before the peer's `--tasks-per-hour` stops it. The feed says **Unusual
+delegation: ...** and the web UI's **Health** panel lists the warning for a day when:
+
+- the peer's tasks in the last hour pass the most it delegated in any earlier hour of the
+  last week and reach twice that (at least 10), or the last task its hourly limit allows if
+  that comes first; at most once an hour per peer. A peer with a limit of 3 an hour and no
+  earlier tasks is warned about with its 3rd task, before its 4th is refused.
+- a task uses more access than every earlier task of the peer (at least 3) used, such as
+  `full` after `read-only` tasks.
+
+An agent learns each peer's usual in memory: after a restart it learns it again.
+`lib::unusual::unusual_delegation_is_warned_about_before_the_limit` and
+`agents::unusual_delegation_warns_the_owner_before_the_hourly_limit` check that the warning
+comes before the hourly limit refuses the peer (claim SEC-UNUSUAL-1).
+
+### Rotating and revoking keys
+
+A profile's key reaches every peer that allowlists it, within each grant. Three commands
+limit what a stolen or misused key can do:
+
+- **Rotate:** `proofkin peers rotate-key --profile boss [--grace 24h]` makes a new identity
+  key, and the old key signs a successor statement that names it. Proofkin sends the
+  statement to each allowlisted peer at once, and the agent shows it to each peer it dials
+  until that peer has answered once since the agent started, so peers that were offline get
+  it later. A peer that trusts the old key moves its entry to the new key, with its name,
+  grants, shared folders, Microsoft 365 grant, GitHub account, control grant, recovery key
+  and whether it is another person's peer, and its feed says so. The old key keeps working
+  there as the new one until the grace period ends (default 24 hours, from `0s` to `30d`);
+  then the peer closes the old key's connections and refuses it from then on. A statement the
+  old key didn't sign moves nothing, and nor does one for a key the peer never allowlisted; a
+  peer that already allowlisted the new key keeps that entry. Restart the agent to connect
+  with the new key (`peers id` shows it). A profile whose key comes from
+  `PROOFKIN_IDENTITY_FILE` changes it in that file instead.
+- **Revoke with a recovery key:** when you set up a profile, run
+  `proofkin peers recovery-key --out boss-recovery.key --profile boss` and move the file,
+  readable only by you, to offline storage. A profile makes one recovery key. Once its agent
+  (re)starts, its hello tells each peer the recovery key's public half; a peer keeps the
+  first one it hears for that key, and moves it with the key on a rotation. If you lose the
+  machine, run `proofkin peers revoke-key --recovery-key boss-recovery.key <ticket-or-id>...`
+  from any machine that has the file (add `--profile P` to reach the peers through P's own
+  relays and lookup, as below). Each named peer that receives the revocation drops
+  every key that recovery key recovers, with the old keys that still worked as them, ignores
+  them from then on, and says so in its feed. A revocation the recovery key didn't sign is
+  refused. Run the command again for peers it couldn't reach.
+- **Drop one peer:** `proofkin peers revoke <name> --profile P` takes a peer off P's allowlist
+  at once, ignores its key and closes its connections, then tells it, so its owner's feed
+  says P dropped it. `peers allow` takes it back.
+
+Successor statements and revocations travel on their own protocol, which any key may use, at
+most 10 requests a minute per key: only their signatures decide what they change. `rotate-key`
+and `revoke` reach peers through the profile's own relays and lookup when it has them
+([Enterprise networks](#enterprise-networks-and-github-policies)), and `revoke-key` through
+those of the profile `--profile` names; without them, through n0's public ones.
+
+`lib::trust::rotation_moves_trust_and_grants_to_the_new_key`,
+`lib::trust::the_old_key_is_refused_after_the_grace_period` and
+`lib::trust::a_successor_statement_not_signed_by_the_old_key_is_refused` check the allowlist;
+`agents::a_successor_statement_moves_a_peers_trust_and_grants_to_the_new_key` and
+`agents::the_old_keys_connection_closes_when_its_grace_period_ends` check a running peer
+(claim SEC-KEYS-1).
+`agents::a_revocation_signed_with_the_recovery_key_drops_the_key_on_the_peers_that_receive_it`
+and `agents::revoking_a_peer_drops_it_at_once_and_tells_it` check both revocations (claim
+SEC-KEYS-2).
 
 ## Verify the setup
 
@@ -7591,6 +7697,22 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
+- One profile's key reaches every peer that allowlists it, within each grant, so its reach
+  is limited ([Rotating and revoking keys](#rotating-and-revoking-keys)):
+  - A new entry for [another person's peer](#another-persons-peers) gets least privilege:
+    `workspace-write` access, 5 tasks an hour, no upgrades and no control. Full access for it,
+    which runs shell commands, needs the explicit `--allow-shell` choice.
+  - `proofkin peers rotate-key` moves each peer's trust, with its grants, to a new key with a
+    successor statement the old key signs; the old key works only until the grace period
+    ends, when the peer closes its connections, and a statement the old key didn't sign is
+    refused.
+  - A recovery key, made at setup and kept offline, revokes the profile's key on the peers
+    that receive its signed revocation, for example after losing the machine.
+    `proofkin peers revoke` drops one peer at once and tells it.
+  - Successor statements and revocations use their own protocol, which any key may use, at
+    most 10 requests a minute per key; only their signatures decide what they change.
+  - A peer warns its owner when a requester delegates [unusually](#unusual-delegation), well
+    above its usual tasks an hour or access, before the hourly limit stops it.
 - A machine invite is a single-use bearer secret: anyone who has the command can use it
   before it expires or is revoked. Share it privately. The boss signs the setup, prints
   the code once, and saves only the secret's hash and invite status. Verify the boss's endpoint
@@ -7606,7 +7728,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   [Shared folders](#shared-folders)), by default your profile's `.proofkin-data` folder, read-only.
   Your `--workspace` and every other folder stay private. A peer cannot choose a path or
   raise its access: each task gets the **lower** of the peer's grant
-  (`peers allow ... --delegate --access <level>`, default `read-only`) and the folder's
+  (`peers allow ... --delegate --access <level>`, default `read-only`, or `workspace-write`
+  for another person's peer) and the folder's
   maximum (`share add ... --access <level>`). Your own tasks get `--access` in `--workspace`.
 - Microsoft 365 content is off for every peer until you grant it:
   `peers allow ... --m365 General,Public,unlabeled` lets a peer receive Work IQ context

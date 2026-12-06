@@ -1033,6 +1033,13 @@
         <span>Name <span class="muted">(optional with a ticket)</span></span>
         <input id="add-name" type="text" maxlength="64" spellcheck="false">
       </label>
+      <div class="field">
+        <label class="check">
+          <input id="add-other" type="checkbox" aria-describedby="other-hint">
+          <span>This is another person's machine</span>
+        </label>
+        <span class="muted small" id="other-hint">Another person's peer starts with least privilege: its tasks may edit files but not run shell commands, at most 5 an hour, and it may not upgrade this agent or set its availability.</span>
+      </div>
       <label class="field">
         <span>GitHub account <span class="muted">(optional)</span></span>
         <input id="add-github" type="text" maxlength="39" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="octocat…" aria-describedby="github-hint">
@@ -1055,6 +1062,13 @@
         </select>
         <span class="muted small" id="access-hint"></span>
       </label>
+      <div class="field" id="shell-field" hidden>
+        <label class="check">
+          <input id="add-allow-shell" type="checkbox" aria-describedby="shell-hint">
+          <span>Let another person's tasks run shell commands on this machine</span>
+        </label>
+        <span class="muted small" id="shell-hint">Full access for another person's peer needs this choice. Their commands run in an offline sandbox; choose it only for people you trust with this machine.</span>
+      </div>
       <fieldset class="field" id="shares-field" hidden>
         <legend>Folders their tasks may use</legend>
         <div id="add-shares" class="share-checks"></div>
