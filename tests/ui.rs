@@ -13180,8 +13180,9 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// ones don't); once one is ticked a bar offers Clear selected (N), Select failed and Select
 /// all finished. Clearing asks once, sends only their IDs and keeps the rest, focus and
 /// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
-/// clears the done and cancelled ones, shows only when one can go and says the failed ones
-/// stay until they are picked; a plan and the runs that resume it clear together, from one
+/// clears the done and cancelled ones, is disabled saying why while none can go and says the
+/// failed ones stay until they are picked; the head counts the failed ones and offers Select
+/// failed; a failed plan a going resume takes up says where it's resumed; a plan and the runs that resume it clear together, from one
 /// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
 fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {

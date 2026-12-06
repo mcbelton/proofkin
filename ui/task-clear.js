@@ -61,6 +61,43 @@ function taskClearFinished(tasks) {
   return taskClearItems(tasks).filter((i) => i.status !== "failed");
 }
 
+/** Why Clear finished is disabled while nothing can be cleared. */
+const TASK_CLEAR_NOTHING = "Nothing finished to clear: plans that run, wait or are being resumed stay";
+
+/** The families in `tasks` whose earlier run failed and that a resume still going takes up:
+ * their first plan's id → the plan going on from it. They can't be cleared until it ends. */
+function taskClearResumed(tasks) {
+  const families = planFamilies(tasks);
+  const found = new Map();
+  for (const p of families.values()) {
+    if (p.id !== p.root || !p.children.length) continue;
+    const plans = planFamilyMembers(families, p.id);
+    const newest = planFamilyNewest(families, p.id);
+    const failed = plans.some((id) => id !== newest.id && families.get(id).steps.some((s) => s.status === "failed"));
+    if (failed && newest.steps.some(taskClearGoing)) found.set(p.id, newest.id);
+  }
+  return found;
+}
+
+/** The Tasks head: Clear finished, disabled with the reason while nothing can be cleared, and
+ * how many failed plans and tasks are kept, with Select failed. */
+function renderTaskClearHead(tasks) {
+  const button = $("#clear-tasks-btn");
+  const none = !taskClearFinished(tasks).length;
+  if (none && button.contains(document.activeElement)) $("#tasks-h").focus();
+  button.disabled = none;
+  if (none) button.setAttribute("title", TASK_CLEAR_NOTHING);
+  else button.removeAttribute("title");
+  taskClearSay($("#clear-tasks-why"), none ? TASK_CLEAR_NOTHING : "");
+  const failed = taskClearItems(tasks).filter((i) => i.status === "failed").length;
+  const count = $("#task-failed-count");
+  count.hidden = !failed;
+  taskClearSay(count, failed ? `${failed} failed, kept until you clear them` : "");
+  const select = $("#select-failed-head-btn");
+  if (!failed && select.contains(document.activeElement)) $("#tasks-h").focus();
+  select.hidden = !failed;
+}
+
 /** Keeps in `picked` only what `tasks` can still clear: one cleared elsewhere, or that runs
  * again, goes. */
 function taskClearPrune(picked, tasks) {
@@ -109,11 +146,16 @@ function taskClearName(item) {
  * had it before the list was drawn again (`focused`, its key). */
 function taskClearMark(list, tasks, focused = null) {
   const items = new Map(taskClearItems(tasks).map((i) => [i.key, i]));
+  const resumed = taskClearResumed(tasks);
   for (const card of list.children) {
     const key = card.hasAttribute("data-plan") ? `plan:${card.getAttribute("data-plan")}`
       : card.hasAttribute("data-task") ? `task:${card.getAttribute("data-task")}` : null;
     const item = items.get(key);
     const top = card.querySelector(".plan-head, .task-top");
+    const going = card.hasAttribute("data-plan") ? resumed.get(Number(card.getAttribute("data-plan"))) : undefined;
+    if (!item && top && going != null) {
+      top.append(el("span", { class: "muted small task-clear-note", text: `Resumed in plan ${going}; clear it with that run` }));
+    }
     if (!item || !top) continue;
     const box = el("input", {
       type: "checkbox", "data-clear": key, "aria-label": taskClearName(item), checked: taskClearPicked.has(key),
@@ -213,5 +255,6 @@ async function clearPickedTasks() {
 function initTaskClear() {
   $("#clear-selected-btn").addEventListener("click", clearPickedTasks);
   $("#select-failed-btn").addEventListener("click", () => taskClearSelectAll("failed"));
+  $("#select-failed-head-btn").addEventListener("click", () => taskClearSelectAll("failed"));
   $("#select-finished-btn").addEventListener("click", () => taskClearSelectAll("finished"));
 }
