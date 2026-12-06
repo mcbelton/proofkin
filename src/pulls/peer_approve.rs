@@ -584,22 +584,31 @@ impl Facts {
     }
 }
 
-/// Whether every condition holds: what each says, or the first that failed (or wasn't
-/// checked). Nothing else decides an automatic approval.
+/// Whether every condition holds: what each says, or the first that failed (or, when none
+/// did, the first that wasn't checked). Nothing else decides an automatic approval.
 pub fn decide(facts: &Facts) -> Result<Vec<String>, Decline> {
-    let mut held = Vec::new();
-    for condition in Condition::ALL {
-        match facts.get(condition) {
-            Some(Ok(text)) => held.push(format!(
+    // Checking stops at the first condition that fails, which can leave a lower-numbered one
+    // unchecked: the failure is the reason, not the condition it never reached.
+    let failed = Condition::ALL
+        .into_iter()
+        .find_map(|condition| match facts.get(condition) {
+            Some(Err(why)) => Some(Decline::new(condition, why.clone())),
+            _ => None,
+        });
+    if let Some(decline) = failed {
+        return Err(decline);
+    }
+    Condition::ALL
+        .into_iter()
+        .map(|condition| match facts.get(condition) {
+            Some(Ok(text)) => Ok(format!(
                 "{}. {}: {text}",
                 condition.number(),
                 condition.name()
             )),
-            Some(Err(why)) => return Err(Decline::new(condition, why.clone())),
-            None => return Err(Decline::new(condition, "not checked")),
-        }
-    }
-    Ok(held)
+            _ => Err(Decline::new(condition, "not checked")),
+        })
+        .collect()
 }
 
 /// A check on the head, as GitHub reports it.
