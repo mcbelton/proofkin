@@ -48,6 +48,7 @@ pub mod playbooks;
 pub mod plugins;
 pub mod preview;
 pub mod profile;
+pub mod project;
 pub mod protocol;
 pub mod pulls;
 pub mod ready;

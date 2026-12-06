@@ -153,6 +153,10 @@ enum Command {
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
     #[command(subcommand)]
     Squad(SquadCommand),
+    /// Projects of several repositories (an app and its services): their plans are tracked
+    /// in one repository, and their pull requests merge in the order their changes land.
+    #[command(subcommand)]
+    Project(ProjectCommand),
     /// Evidence runs: saved plan runs with a verdict per claim and signed evidence.
     #[command(subcommand)]
     Runs(RunsCommand),
@@ -1543,6 +1547,49 @@ name a squad of yours).")]
 }
 
 #[derive(Subcommand)]
+enum ProjectCommand {
+    /// Create or replace a project of several linked repositories.
+    #[command(after_help = "\
+examples:
+  proofkin project create shop --repo acme/web --repo acme/api --repo acme/infra --order acme/infra,acme/api
+A plan with `project: shop` is tracked in the project's tracker (by default its first --repo),
+and its pull requests merge in the project's order: here acme/infra's first, then acme/api's,
+then acme/web's. Draft one with proofkin plan draft --project shop.")]
+    Create {
+        name: String,
+        /// A repository it links, in the order their changes land unless --order says
+        /// (repeatable, or comma-separated): at least two.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required = true,
+            value_name = "OWNER/REPO"
+        )]
+        repo: Vec<String>,
+        /// The repositories whose changes land first, in order (comma-separated); the
+        /// others follow in the order --repo gives them.
+        #[arg(long, value_delimiter = ',', value_name = "OWNER/REPO")]
+        order: Vec<String>,
+        /// The repository its plans' runs are tracked in (default: the first --repo).
+        #[arg(long, value_name = "OWNER/REPO")]
+        tracker: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List projects, with their repositories in the order their changes land.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a project: plans that name it no longer check out.
+    Remove {
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
 enum KbCommand {
     /// List topics (troubleshooting guides are marked).
     List {
@@ -2660,6 +2707,10 @@ struct PlanDraftArgs {
     /// Write the plan to this file instead of stdout.
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
+    /// The project of several repositories it plans in (proofkin project create): its steps
+    /// go to the folders linked to its repositories, and its pull requests merge in order.
+    #[arg(long, value_name = "NAME")]
+    project: Option<String>,
     /// Seconds to wait for the profile's peers to connect.
     #[arg(long, default_value_t = 10)]
     wait: u64,
@@ -4185,6 +4236,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Workiq(command)) => run_workiq(command).await,
         Some(Command::Standin(command)) => run_standin(command).await,
         Some(Command::Squad(command)) => run_squad(command),
+        Some(Command::Project(command)) => run_project(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
         Some(Command::Checks(ChecksCommand::Run {
@@ -7385,6 +7437,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 from,
                 note,
                 out,
+                project,
                 wait,
                 network,
                 profile,
@@ -7415,6 +7468,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 plan,
                 note,
                 tree: None,
+                project,
             };
             let drafted = proofkin::plan_draft::draft_offline(
                 &profile,
@@ -8495,6 +8549,61 @@ fn run_squad(command: SquadCommand) -> Result<()> {
             }
             squads.save(&profile.squads_path())?;
             println!("profile '{}': removed squad {name}", profile.name);
+        }
+    }
+    Ok(())
+}
+
+fn run_project(command: ProjectCommand) -> Result<()> {
+    use proofkin::project::{Project, ProjectStore};
+    match command {
+        ProjectCommand::Create {
+            name,
+            repo,
+            order,
+            tracker,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let project = Project::new(&name, &repo, &order, tracker.as_deref())?;
+            ProjectStore::update(&profile.projects_path(), |store| {
+                store.set(project.clone());
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': project {} = {}, in the order their changes land; tracked in {}",
+                profile.name,
+                project.name,
+                project.repos.join(", "),
+                project.tracker
+            );
+        }
+        ProjectCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let store = ProjectStore::load(&profile.projects_path())?;
+            if store.projects.is_empty() {
+                println!(
+                    "profile '{}' has no project: create one with proofkin project create",
+                    profile.name
+                );
+            }
+            for project in store.projects {
+                println!(
+                    "  {:<12} {}; tracked in {}",
+                    project.name,
+                    project.repos.join(", "),
+                    project.tracker
+                );
+            }
+        }
+        ProjectCommand::Remove { name, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let path = profile.projects_path();
+            if ProjectStore::load(&path)?.get(&name).is_none() {
+                bail!("profile '{}' has no project {name}", profile.name);
+            }
+            ProjectStore::update(&path, |store| Ok(store.remove(&name)))?;
+            println!("profile '{}': removed project {name}", profile.name);
         }
     }
     Ok(())

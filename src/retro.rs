@@ -1731,6 +1731,7 @@ mod tests {
             recipients: Recipients::default(),
             tracker: None,
             tasks_tracker: None,
+            projects: Default::default(),
             profile: None,
         };
         let prompt = prompt(
