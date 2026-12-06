@@ -113,7 +113,7 @@ function page() {
     renderFeed: () => { seen.feed = context.state.feed; },
     rememberPrivate: noop, renderPlanDraftModels: noop, renderPeers: noop, renderTasks: noop,
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
-    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop,
+    loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadChecksSetting: noop,
     loadUpgradeSettings: noop, loadKeepAwake: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop, loadPlaybooks: async () => {},
     loadSkills: async () => {}, loadGithub: async () => {}, loadWorkiq: async () => {},
