@@ -1487,6 +1487,31 @@ report after api,tests @helper Write a one-paragraph status report
   member's typical check times by folder, as in `w1  in app: lint 3.1 s, test 4 min (last
   run timed out)`, and the web UI's **Squads** card shows the same under each member
   (*Typical check times in app: …*).
+- **Steps go where they should finish soonest.** When every member a squad step (`#any`
+  included) could go to, after the rules above that leave members out (a timed-out check,
+  a machine under a floor, a Rust toolchain that will fail, a full queue, the boss's own
+  machine), reports its machine's resources and has a recent passing run of the step's
+  checks in its folder, the boss forecasts each one from what it already knows, with no
+  model call: a 5-minute allowance for the model for each round of tasks ahead of the step
+  there (and its machine's task budget) and one for its own, then its checks' typical time
+  there, stretched while they want more of its processors than are idle (as their measured
+  processor time says). Its checks start no sooner than the heavy steps of the plan already
+  running on that machine should end (a step whose checks typically take 5 minutes or more:
+  what is left of its running check's usual time, else all of its checks' time). The step
+  goes where it should finish soonest, and:
+  - not where its checks' typical peak memory would leave less available than the
+    machine's memory floor, or whose processors are past its CPU ceiling (90%, or the
+    limit set with `proofkin agent limits --cpu-ceiling`, see **Limits per agent**), while
+    another member has room;
+  - for a heavy step, not on a machine already running one of the plan's heavy steps while
+    another machine has room.
+
+  Its progress says why when that isn't the least busy member first by name: *on
+  belton-devbox-ai: 70% CPU free, claims usually 9 min there, expected to finish in 14 min,
+  belton-devbox's in 20 min; belton-devbox skipped: 2 builds running on its machine*. The
+  forecast only orders the members those rules and the owner's limits leave, and the
+  worker's own admission still decides when the step starts. When one member has no
+  telemetry (an older agent, or no run in that folder yet), members are ordered as above.
 - `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that takes longer, on
   every peer working on it; it fails with the reason. Time the machine sleeps doesn't count.
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
