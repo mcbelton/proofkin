@@ -4631,6 +4631,7 @@ fn pr_commit<'a>(
 /// What pull request step `step` asks its peer for: to open it from the branch of the work
 /// before it in its folder there (that of the step whose branch has all of it), titled
 /// with the step's own words, else that step's.
+/// Use the step as defined in `plan` to find its sources, and `peer` to find their commits.
 pub(crate) fn pr_ask(
     plan: &Plan,
     step: &Step,
@@ -7160,17 +7161,17 @@ pub(crate) async fn run_plan_reporting(
         let mut changed = true;
         while changed {
             changed = false;
-            for step in &plan.steps {
+            for original in &plan.steps {
                 if ctx.cancellation.requested() || interruption.stopped() || agent.standby() {
                     break 'run;
                 }
                 if !matches!(
-                    states[&step.id],
+                    states[&original.id],
                     StepState::Waiting | StepState::WaitingForPeer { .. }
                 ) {
                     continue;
                 }
-                let routed_step = routed(plan, step, &targets, &states);
+                let routed_step = routed(plan, original, &targets, &states);
                 let step = &*routed_step;
                 if let Some(dep) = step.after.iter().find(|d| {
                     matches!(
@@ -7834,7 +7835,7 @@ pub(crate) async fn run_plan_reporting(
                     if step.pr {
                         let ask = pull
                             .and_then(|pull| pull.ask(step, &peer))
-                            .map_or_else(|| pr_ask(plan, step, &states, &peer.name), Ok);
+                            .map_or_else(|| pr_ask(plan, original, &states, &peer.name), Ok);
                         match ask {
                             Ok(mut ask) => {
                                 if let Some(takeover) = &ask.takeover {
