@@ -395,6 +395,7 @@ async function api(path, options = {}) {
   if (!res.ok) {
     const err = new Error(body.error || `${res.status} ${res.statusText}`);
     err.body = body;
+    err.status = res.status;
     throw err;
   }
   return body;
@@ -4148,12 +4149,12 @@ function renderPlanExplain() {
     return;
   }
   const p = playbooks.find((x) => x.name === state.playbook);
-  const text = p ? playbookText(p) : !$("#composer-input").value.trim() ? PLAN_INTRO : null;
+  const text = p?.outline ? playbookText(p) : !$("#composer-input").value.trim() ? PLAN_INTRO : null;
   box.hidden = !text;
   if (text) {
     // Collapsed unless its owner opened it (remembered): the plan box stays in view.
     const details = el("details", { open: localStorage.getItem(EXPLAIN_KEY) === "open" },
-      el("summary", { text: p ? `From the ${p.name} playbook: what it does` : "What is a plan?" }), renderMarkdown(text));
+      el("summary", { text: p?.outline ? `From the ${p.name} playbook: what it does` : "What is a plan?" }), renderMarkdown(text));
     details.addEventListener("toggle", () => localStorage.setItem(EXPLAIN_KEY, details.open ? "open" : "closed"));
     box.replaceChildren(details);
   }
@@ -4215,26 +4216,54 @@ function showPlaybookDetail(name) {
   if (!p) return;
   playbookPicker.name = name;
   const o = p.outline;
+  const remove = p.saved ? el("button", { type: "button", class: "btn small danger", text: "Remove playbook", "aria-label": `Remove the saved playbook ${p.name}` }) : null;
+  remove?.addEventListener("click", () => removePlaybook(p.name));
   $("#playbook-detail").replaceChildren(
     el("h3", { text: p.name }),
+    p.saved ? el("p", { class: "muted small", text: "Saved from a plan in this profile (Graph view › Save as a playbook…)." }) : null,
     el("p", { class: "muted", text: p.description }),
-    el("h4", { text: "What it does" }),
-    el("ol", {}, ...o.steps.map((s) => el("li", {}, inlineMd(s)))),
-    el("h4", { text: "What it proves" }),
-    el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
-    el("h4", { text: "What you need" }),
-    el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
-    p.text ? el("p", {}, el("button", {
+    ...(o ? [
+      el("h4", { text: "What it does" }),
+      el("ol", {}, ...o.steps.map((s) => el("li", {}, inlineMd(s)))),
+      el("h4", { text: "What it proves" }),
+      el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
+      el("h4", { text: "What you need" }),
+      el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
+    ] : [el("p", { class: "form-error", text: "Its plan no longer reads as a plan: save it again from the plan editor, or remove it." })]),
+    p.text || remove ? el("p", { class: "pb-detail-actions" }, p.text ? el("button", {
       type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
       onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
-    }, "View graph")) : null);
+    }, "View graph") : null, remove) : null);
+}
+
+/// Removes saved playbook `name`, once its owner confirms; the built-in ones stay.
+async function removePlaybook(name) {
+  const ok = await confirmDialog({
+    title: `Remove the playbook ${name}?`,
+    body: "It is no longer offered when you start a plan. Plans you started from it, and their runs, stay.",
+    confirm: "Remove playbook",
+    danger: true,
+    focusFallback: () => $("#playbook-choices input:checked"),
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/playbooks/${encodeURIComponent(name)}`, { method: "DELETE" });
+    await loadPlaybooks();
+    if ($("#playbook-dialog").open) {
+      if (playbooks.length) openPlaybookPicker();
+      else $("#playbook-dialog").close();
+    }
+    toast(`Removed the playbook ${name}`);
+  } catch (err) {
+    $("#playbook-error").textContent = err.message;
+  }
 }
 
 /// Playbook `p`'s plan with each {{var}} as its default, else its name: who and where are
 /// asked next.
 function playbookPlanText(p) {
   const value = (name) => p.vars?.find((v) => v.name === name)?.default || name;
-  return p.text.replace(/\{\{(\w+)\}\}/g, (_, name) => value(name));
+  return p.text.replace(/\{\{([A-Za-z0-9_-]+)\}\}/g, (_, name) => value(name));
 }
 
 /// Opens the playbook picker: every playbook with what it is for, and the details of
@@ -4251,9 +4280,9 @@ function openPlaybookPicker() {
     radio.addEventListener("change", () => showPlaybookDetail(p.name));
     return el("label", { class: "pick-card" }, radio,
       el("span", { class: "pick-body" },
-        el("span", { class: "pick-name", text: p.name }),
+        el("span", { class: "pick-name" }, p.name, p.saved ? el("span", { class: "badge neutral pick-saved", text: "Saved" }) : null),
         el("span", { class: "pick-desc", text: p.description }),
-        el("span", { class: "pick-meta", text: `${nOf(p.outline.steps.length, "step")} · proves ${nOf(p.outline.claims.length, "claim")}` })));
+        el("span", { class: "pick-meta", text: p.outline ? `${nOf(p.outline.steps.length, "step")} · proves ${nOf(p.outline.claims.length, "claim")}` : "Its plan no longer reads as a plan" })));
   }));
   showPlaybookDetail(want);
   setPlaybookStep("pick");

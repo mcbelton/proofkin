@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "UI-WORKFLOW-DESCRIBE-1044",
+      "area": "ui",
+      "claim": "In the plan editor's Graph tab, Describe a workflow… (issue #1044) takes the owner's words, asks a model for a plan as Draft with a model does (POST /api/plans/draft), and shows the drafted plan as a graph to review, edit and run; its error shows inline in the server's words, keeping what was typed.",
+      "tests": [
+        "ui::describing_a_workflow_gives_a_plan_shown_as_its_graph"
+      ]
+    },
+    {
+      "id": "UI-WORKFLOW-IMPROVE-1044",
+      "area": "ui",
+      "claim": "Improve this workflow… (issue #1044) asks a model (POST /api/plans/improve) to suggest changes to a plan: steps that can run in parallel, missing checks or reviews, approvals at risky steps, cheaper models for simple steps. The model reads the plan and, for its last finished run, each step's result, agent, timing and checks, never their output. Each suggestion is checked to fit the plan as one step line and asked again otherwise. Suggestions show on the graph as added, removed and changed nodes, and the owner accepts or rejects each one; nothing is applied, and no task or run starts, until they accept one, and an accepted one can be undone.",
+      "tests": [
+        "ui::improving_a_workflow_applies_only_the_suggestions_the_owner_accepts",
+        "lib::plan_improve::a_suggestion_must_fit_the_plan_as_one_step_line",
+        "lib::plan_improve::a_step_is_written_again_with_the_text_under_it",
+        "lib::plan_improve::the_plans_last_run_is_read_with_its_results_and_timings_never_its_output"
+      ]
+    },
+    {
+      "id": "UI-WORKFLOW-SAVE-PLAYBOOK-1044",
+      "area": "ui",
+      "claim": "Save as a playbook… (issue #1044) saves a plan with its variables ({{change}}, {{peer}}) and a description to the profile's playbooks (POST /api/playbooks), checked like a built-in one. It is offered, marked Saved, with its variables when starting a plan from a playbook, and fills in like a built-in one. A name in use is refused unless Replace is ticked, a built-in name, a bad variable, an unreadable plan or a blank description are refused, and Remove playbook deletes a saved one but never a built-in one.",
+      "tests": [
+        "ui::a_plan_saved_as_a_playbook_is_offered_with_its_variables",
+        "lib::playbooks::a_saved_playbook_is_checked_kept_and_filled_in_like_a_built_in_one"
+      ]
+    },
+    {
+      "id": "PLAYBOOK-DEVELOP-SDLC-1044",
+      "area": "plans",
+      "claim": "The built-in playbooks/develop-sdlc.plan (issue #1044) is the flow Proofkin is developed with: the change's issue, model steps on chosen agents each running the quick checks with the last one running all of CI's checks, a pull request step that handles review, conflict and CI rounds, then review, merge and a release once a batch is in. Rendered with its variables, it passes the plan check.",
+      "tests": [
+        "lib::playbooks::the_develop_sdlc_playbook_passes_the_plan_check"
+      ]
+    }
+  ]
+}

@@ -1620,6 +1620,40 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pd-problems .bad { color: var(--danger); }
 .pd-problems .warn { color: var(--text); }
 .pd-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+/* The designer's workflow forms: Describe a workflow, Improve this workflow, Save as a playbook. */
+.pd-flows { padding-top: 2px; }
+.pd-flows .btn[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.pd-form { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.pd-form-body { display: flex; flex-direction: column; gap: 10px; }
+.pd-form-body > p { margin: 0; }
+.pd-form-body .form-error:empty { display: none; }
+.pd-form-body .form-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.pd-form-h { font-size: 15px; margin: 0; }
+.pd-form textarea { width: 100%; min-height: 84px; resize: vertical; }
+.pd-suggested { display: flex; flex-direction: column; gap: 8px; }
+.pd-suggested > p { margin: 0; }
+.pd-suggestions { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.pd-suggestion {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border);
+  border-left: 4px solid var(--info); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.pd-suggestion[data-mark="added"] { border-left-color: var(--success); }
+.pd-suggestion[data-mark="removed"] { border-left-color: var(--danger); border-left-style: dashed; }
+.pd-suggestion p { margin: 0; font-size: 13px; }
+.pd-suggest-line { margin: 0; padding: 6px 8px; overflow-x: auto; background: var(--surface); border-radius: var(--radius-sm); font: 12.5px var(--mono); }
+.pd-suggest-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.pd-suggest-none { margin: 0; }
+.pd-preview { min-width: 0; }
+.pg-mark { fill: var(--text); font-size: 11px; font-weight: 700; }
+.pg-node[data-mark="added"] .pg-box { stroke: var(--success); stroke-width: 2.5; }
+.pg-node[data-mark="removed"] .pg-box { stroke: var(--danger); stroke-width: 2.5; stroke-dasharray: 6 4; }
+.pg-node[data-mark="changed"] .pg-box { stroke: var(--info); stroke-width: 2.5; }
+.pg-node[data-mark]:focus .pg-box { stroke: var(--focus); stroke-width: 3; }
+.pg-swatch { display: inline-block; width: 16px; height: 10px; border: 2px solid var(--info); border-radius: 2px; }
+.pg-swatch[data-mark="added"] { border-color: var(--success); }
+.pg-swatch[data-mark="removed"] { border-color: var(--danger); border-style: dashed; }
+.pick-saved { margin-left: 6px; vertical-align: middle; }
+.pb-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .pg-node[data-selected="true"] .pg-box { stroke: var(--accent); stroke-width: 3; }
 .pg-node[data-selected="true"]:focus .pg-box { stroke: var(--focus); stroke-width: 4; }
 .pg-port { fill: var(--surface); stroke: var(--accent); stroke-width: 2; cursor: crosshair; }
@@ -1648,6 +1682,11 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   .pg-port { fill: Canvas; stroke: CanvasText; }
   .pg-linking { stroke: Highlight; }
   .pd-panel { border-color: CanvasText; }
+  .pd-form, .pd-suggestion { border-color: CanvasText; }
+  .pg-mark { fill: CanvasText; }
+  .pg-node[data-mark] .pg-box { stroke: CanvasText; stroke-width: 3; }
+  .pg-node[data-mark]:focus .pg-box { stroke: Highlight; }
+  .pg-swatch { border-color: CanvasText; }
 }
 #plan-draft-status:empty,
 #plan-draft-list-error:empty { display: none; }

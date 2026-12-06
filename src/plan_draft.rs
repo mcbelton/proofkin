@@ -308,7 +308,7 @@ impl Available {
     }
 
     /// What it holds, for the model: names, never contents.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let mut text = String::from(
             "Peers and digital workers connected now (@peer), with their role and the \
              providers they run, and each folder they share with you (@peer:folder): the \

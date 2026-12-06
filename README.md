@@ -1837,6 +1837,47 @@ text set with `textContent`, every action from the keyboard with visible focus, 
 step marked by more than color, and AA contrast in the light and dark themes and Windows
 high contrast.
 
+#### Designing a workflow
+
+The **Graph** view's toolbar also has three buttons. Each opens a short form above the graph;
+Escape or **Cancel** (**Close**) closes it and puts the focus back on its button.
+
+- **Describe a workflow…**: say in words what the workflow does ("each change is built on
+  alice, reviewed by the qa squad, then I sign it off"). Your profile's model drafts the
+  plan, as **Draft with a model…** does (`POST /api/plans/draft`), and the plan's text is
+  replaced with it and shown as a graph to review, edit and run. Ctrl+Z puts back the plan
+  you had. If the model can't draft one, its error shows in the form and your words stay.
+- **Improve this workflow…**: a model reads the plan and, if it ran, its last run's results
+  and timings: each step's result, agent, how long after the start it finished, its checks
+  with their times and its error. It never reads the steps' output. Then it suggests changes,
+  such as steps that can run in parallel, missing checks or reviews, sign-offs before risky
+  steps, or cheaper models for simple steps (`POST /api/plans/improve` with `{"plan": ...}`,
+  and `"run"` to read a given run; the answer's `suggestions` are
+  `{kind: add|remove|change, step, line, why}`). Each suggestion must fit the plan as one
+  step line; when one doesn't, the model is asked again (up to three tries in all), and any
+  that still don't fit are left out and counted. The suggestions are listed, and a
+  graph shows the plan with all of them, each step marked **Added**, **Removed** or
+  **Changed** by its border and a label, not by color alone. **Accept** or **Reject** each
+  one. Nothing changes until you accept one, and no task or run starts. An accepted one is an
+  ordinary edit, so Undo takes it back. The activity feed records each request, with the
+  model and how many tries it took.
+- **Save as a playbook…**: keeps the plan with your profile's playbooks (`playbooks.json`
+  in the profile's folder) under a name (lowercase letters, digits and dashes) and a
+  one-line description. The plan's `{{variable}}` placeholders are its variables, listed in
+  the form; the built-in defaults apply (`folder` is `app`, `approver` is `me`). The plan
+  must read as a plan once they are filled in. A name you already saved is refused unless
+  you tick **Replace the playbook saved under this name**, and a built-in playbook's name is
+  refused. **Start from a playbook…** then offers
+  it with a **Saved** badge, its description and its variables, and fills it in like a
+  built-in one. **Remove playbook** in its details deletes it after you confirm. The API:
+  `GET /api/playbooks` (each with `saved`), `POST /api/playbooks`
+  `{"name", "description", "text", "replace"}` and `DELETE /api/playbooks/NAME`.
+
+The forms follow the [UX guidelines](docs/ux-guidelines.md): labels above fields and hints
+under them, one primary button ("Drafting…", "Suggesting…", "Saving…" while it runs),
+errors inline in the server's words, every action from the keyboard, and AA contrast in the
+light and dark themes and Windows high contrast.
+
 #### Live status
 
 Every peer working for you says what it is doing, and the UI and CLI show it as it changes:
@@ -2848,6 +2889,7 @@ proofkin playbook show learn --set peer=alice > learn.plan                      
 proofkin playbook show spec --set peer=alice --set change="Wishlist" --set change_id=wish > wish.plan  # spec first
 proofkin playbook show design --set peer=alice --set change="Wishlist" --set change_id=wish > design.plan  # then design and reviews
 proofkin playbook show release --set peer=alice --set folder=repo > release.plan    # release a tracked repository
+proofkin playbook show develop-sdlc --set peer=alice --set issue="#12" > change.plan  # how Proofkin itself is developed
 proofkin playbook explain sdlc --set reviewers=any                                   # what it does and needs
 ```
 
@@ -2873,6 +2915,7 @@ where, and the plan is filled in and checked.
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
+| `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
 
 For `brief`, give `subject` and `audience`; `approver` defaults to `me`:
 
@@ -6827,7 +6870,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
-- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory and release plan templates; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
+- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
