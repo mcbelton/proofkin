@@ -643,6 +643,12 @@ function renderMe() {
               : "Preview prototype/index.html of this folder in a sandboxed tab",
             onclick: (e) => openPreview({ share: s.name }, e.currentTarget),
           }, s.preview === "review pack" ? "Preview review pack" : "Preview prototype") : null,
+          el("button", {
+            type: "button", class: "btn small link",
+            title: "Read this folder's Markdown documents and their diagrams, drawn in a sandbox",
+            "aria-label": `Documents of ${s.name}`,
+            onclick: (e) => docsView.open({ share: s.name }, e.currentTarget),
+          }, "Documents"),
           s.name === "data" ? null : el("div", { class: "share-team" },
             el("button", {
               type: "button", class: "btn small", "aria-label": `Editing task limit for ${s.name}`,
@@ -4162,7 +4168,12 @@ async function openRun(id) {
     renderRunResume(id, run);
     $("#run-prototypes").replaceChildren(...(run.previews ?? []).map((p) =>
       el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ run: id, step: p.step }, e.currentTarget) },
-        `${previewText(p.label)} of step ${p.step}`)));
+        `${previewText(p.label)} of step ${p.step}`)),
+      run.documents ? el("button", {
+        type: "button", class: "btn small",
+        title: "Read the Markdown documents this run's steps wrote, with their diagrams, drawn in a sandbox",
+        onclick: (e) => docsView.open({ run: id }, e.currentTarget),
+      }, `Documents (${run.documents})`) : "");
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
     renderRunGraph(run.graph ?? []);
@@ -5976,6 +5987,11 @@ async function loadGithub() {
         el("span", { class: "badge neutral", text: r.branch })),
       el("div", { class: "repo-actions" },
         el("button", { type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
+        el("button", {
+          type: "button", class: "btn small", "aria-label": `Documents of ${r.slug}`,
+          title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
+          onclick: (e) => docsView.open({ repo: r.name }, e.currentTarget),
+        }, "Documents"),
         el("button", { type: "button", class: "btn small danger", onclick: () => unlinkRepo(r) }, "Unlink")),
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
@@ -8426,8 +8442,9 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog", "#graph-dialog", "#move-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog"]) guardDialog($(id));
   initDevelop();
+  docsView.init();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();

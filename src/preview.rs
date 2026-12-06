@@ -34,7 +34,7 @@ const MAX_PREVIEWS: usize = 50;
 pub const PREVIEW_CSP: &str = "sandbox allow-scripts allow-forms allow-modals; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'";
 
 /// A safe relative path: plain segments only.
-fn clean(path: &str) -> Option<String> {
+pub(crate) fn clean(path: &str) -> Option<String> {
     let ok = !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
@@ -65,6 +65,19 @@ fn add(files: &mut Sources, total: &mut usize, path: String, content: Vec<u8>) -
 /// The previewable files a patch (`git diff`) creates. Files it only changes are
 /// left out (their earlier content isn't in the patch), as are binary files.
 pub fn sources_from_patch(patch: &str) -> Sources {
+    let (mut files, mut total) = (Sources::new(), 0);
+    for (path, content) in new_files_in_patch(patch, previewable) {
+        if !add(&mut files, &mut total, path, content) {
+            break;
+        }
+    }
+    files
+}
+
+/// The files a patch (`git diff`) creates whose path `keep` accepts, in the patch's order.
+/// Files it only changes are left out (their earlier content isn't in the patch), as are
+/// binary files and unsafe paths.
+pub fn new_files_in_patch(patch: &str, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
     struct Entry {
         path: Option<String>,
         new: bool,
@@ -103,12 +116,12 @@ pub fn sources_from_patch(patch: &str) -> Sources {
         } else if let Some(path) = line.strip_prefix("+++ ") {
             let path = path.trim_end_matches('\r');
             let path = path.strip_prefix("b/").unwrap_or(path);
-            entry.path = previewable(path).then(|| path.to_owned());
+            entry.path = (clean(path).is_some() && keep(path)).then(|| path.to_owned());
         } else if line.starts_with("@@") {
             in_hunk = true;
         }
     }
-    let (mut files, mut total) = (Sources::new(), 0);
+    let mut files = Vec::new();
     for e in entries {
         let Some(path) = e.path.filter(|_| e.new) else {
             continue;
@@ -117,9 +130,7 @@ pub fn sources_from_patch(patch: &str) -> Sources {
         if !e.no_final_newline && !e.lines.is_empty() {
             text.push('\n');
         }
-        if !add(&mut files, &mut total, path, text.into_bytes()) {
-            break;
-        }
+        files.push((path, text.into_bytes()));
     }
     files
 }
@@ -200,7 +211,7 @@ pub fn label(sources: &Sources) -> Option<&'static str> {
 }
 
 /// The review documents in the order reviewers take them, with their labels.
-const REVIEWS: &[(&str, &str)] = &[
+pub(crate) const REVIEWS: &[(&str, &str)] = &[
     ("review/technical.md", "Technical review (deck)"),
     ("review/product.md", "Product review (deck)"),
     ("review/leadership.md", "Leadership review (deck)"),
@@ -219,7 +230,7 @@ const DESIGN_ORDER: &[&str] = &[
     "design/operations.md",
 ];
 
-fn design_rank(path: &str) -> usize {
+pub(crate) fn design_rank(path: &str) -> usize {
     DESIGN_ORDER
         .iter()
         .position(|p| path == *p || (p.ends_with('/') && path.starts_with(p)))
@@ -312,40 +323,55 @@ pub fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// Previews by capability (a random id, the only thing needed to open one).
+/// A kept preview: when it was made, its files and the policy they're served with.
+type Kept = (Instant, Arc<Files>, &'static str);
+
+/// Previews by capability (a random id, the only thing needed to open one), each with the
+/// Content-Security-Policy its files are served with.
 #[derive(Default)]
 pub struct Previews {
-    inner: Mutex<HashMap<String, (Instant, Arc<Files>)>>,
+    inner: Mutex<HashMap<String, Kept>>,
 }
 
 impl Previews {
     /// Keeps `files` for a while; returns the capability, or None if there is no
     /// `index.html` to open.
     pub fn add(&self, files: Files) -> Option<String> {
+        self.add_with_policy(files, PREVIEW_CSP)
+    }
+
+    /// As [`Previews::add`], served with `csp` (a sandbox: see [`crate::docs::DOCS_CSP`]).
+    pub fn add_with_policy(&self, files: Files, csp: &'static str) -> Option<String> {
         if !files.contains_key("index.html") {
             return None;
         }
         let cap = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
         let mut map = self.inner.lock().unwrap();
-        map.retain(|_, (made, _)| made.elapsed() < TTL);
+        map.retain(|_, (made, _, _)| made.elapsed() < TTL);
         while map.len() >= MAX_PREVIEWS {
             let oldest = map
                 .iter()
-                .min_by_key(|(_, (made, _))| *made)
+                .min_by_key(|(_, (made, _, _))| *made)
                 .map(|(k, _)| k.clone())
                 .expect("not empty");
             map.remove(&oldest);
         }
-        map.insert(cap.clone(), (Instant::now(), Arc::new(files)));
+        map.insert(cap.clone(), (Instant::now(), Arc::new(files), csp));
         Some(cap)
     }
 
     /// File `path` of preview `cap` (`index.html` for a folder).
     pub fn file(&self, cap: &str, path: &str) -> Option<(&'static str, Vec<u8>)> {
-        let files = {
+        self.serve(cap, path).map(|(kind, body, _)| (kind, body))
+    }
+
+    /// File `path` of preview `cap`: its content type, content and Content-Security-Policy.
+    pub fn serve(&self, cap: &str, path: &str) -> Option<(&'static str, Vec<u8>, &'static str)> {
+        let (files, csp) = {
             let mut map = self.inner.lock().unwrap();
-            map.retain(|_, (made, _)| made.elapsed() < TTL);
-            map.get(cap)?.1.clone()
+            map.retain(|_, (made, _, _)| made.elapsed() < TTL);
+            let (_, files, csp) = map.get(cap)?;
+            (files.clone(), *csp)
         };
         let path = path.trim_start_matches('/');
         let path = if path.is_empty() || path.ends_with('/') {
@@ -354,7 +380,7 @@ impl Previews {
             path.to_owned()
         };
         let content = files.get(&clean(&path)?)?.clone();
-        Some((content_type(&path), content))
+        Some((content_type(&path), content, csp))
     }
 }
 

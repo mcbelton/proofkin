@@ -18,6 +18,7 @@ Read `spec/SPEC.md`, `spec/openapi.json`, `prototype/` and the knowledge given (
 - One `##` section per workflow, titled with the user story it implements (`## Add an item (US-1)`); every story in the spec appears.
 - A UML sequence diagram (`sequenceDiagram`) per workflow: actor, web app, API, stores and external services, the HTTP calls of the contract (method and path) and the error paths with `alt`/`else`.
 - At least one state diagram (`stateDiagram-v2`) of an entity or a screen, or an activity diagram (`flowchart`) of a process.
+- A use case diagram, if the spec has several actors or many stories, under `## Use case diagram`. Mermaid has no use case type (`usecaseDiagram` fails), so write it as a `flowchart LR`: each actor a node of class `actor` (`M[Member]:::actor`, or `class M,A actor`, styled with `classDef actor`), each use case a rounded node (`uc1([Add an item])`), the system a `subgraph`, and a link from each actor to every use case it takes part in (`M --> uc1`). `design:arch` checks each actor has a link.
 
 ## Rules
 - Mermaid only, in ```` ```mermaid ```` blocks: they render on GitHub and in VS Code. Keep labels short; avoid parentheses and quotes inside node labels.

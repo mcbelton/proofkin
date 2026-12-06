@@ -24,6 +24,7 @@
   <script src="/task-clear.js?v={{version}}" defer></script>
   <script src="/plan-family.js?v={{version}}" defer></script>
   <script src="/develop.js?v={{version}}" defer></script>
+  <script src="/docs.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -94,6 +95,7 @@
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
     </div>
+    <button type="button" class="btn small" id="docs-open" title="Read the Markdown documents and diagrams of a run's result, a shared folder or a linked repository">Documents</button>
     <a class="btn small settings-link" id="settings-open" href="#settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"></path></svg>Settings
     </a>
@@ -2079,6 +2081,42 @@
         <button type="submit" class="btn primary" id="pr-submit">Push and open</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="docs-dialog" class="wide tall" aria-labelledby="docs-h" aria-describedby="docs-desc">
+    <div class="dialog-body docs-body">
+      <div class="card-head">
+        <h2 id="docs-h">Documents</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="docs-tab" hidden title="Open these documents in a sandboxed tab of their own">Open in a new tab</button>
+          <button type="button" class="btn small" id="docs-close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="docs-desc">The Markdown documents of spec/, design/, review/, docs/ and the README, with their Mermaid diagrams. They are drawn in a sandbox with no network, apart from this page.</p>
+      <form id="docs-form" class="docs-form" novalidate>
+        <label class="field"><span>Documents of</span>
+          <select id="docs-source">
+            <option value="run">A run's result</option>
+            <option value="share">A folder this agent shares (read only)</option>
+            <option value="repo">A linked repository</option>
+          </select>
+        </label>
+        <label class="field" id="docs-run-field"><span>Run</span><select id="docs-run"></select></label>
+        <label class="field" id="docs-share-field" hidden><span>Folder</span><select id="docs-share"></select></label>
+        <label class="field" id="docs-repo-field" hidden><span>Repository</span><select id="docs-repo"></select></label>
+        <label class="field" id="docs-at-field" hidden><span>Branch or pull request <span class="muted">(optional)</span></span>
+          <input id="docs-at" type="text" spellcheck="false" autocomplete="off" placeholder="main or #12" aria-describedby="docs-at-hint">
+          <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read through GitHub with this profile's account.</span>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="docs-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="docs-submit">Show documents</button>
+        </div>
+      </form>
+      <p class="form-error" id="docs-error" role="alert"></p>
+      <p class="muted small" id="docs-status" role="status"></p>
+      <iframe id="docs-frame" class="docs-frame" title="Documents" sandbox="allow-scripts" allow="clipboard-write" referrerpolicy="no-referrer" hidden></iframe>
+    </div>
   </dialog>
 
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
