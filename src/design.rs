@@ -19,7 +19,8 @@
 //! `review/`: Marp decks for the technical, product and leadership reviews, and a
 //! customer feedback document (`review:decks`); and the rehearsal of the reviews,
 //! `rehearsal.md`, with each audience's likely verdict, the actions their concerns
-//! lead to and prepared answers (`review:rehearsal`).
+//! lead to and prepared answers (`review:rehearsal`); and a model's review of the
+//! documents, `ai-review.md` (`review:findings`, see [`crate::docs_review`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,6 +40,7 @@ pub fn run(name: &str, dir: &Path) -> Report {
         "design:ops" => check_ops(dir),
         "review:decks" => check_review(dir),
         "review:rehearsal" => check_rehearsal(dir),
+        crate::docs_review::CHECK => crate::docs_review::check(dir),
         _ => Report {
             problems: vec![format!("unknown built-in check {name}")],
             notes: vec![],
@@ -1710,6 +1712,10 @@ const STARTER: &[(&str, &str)] = &[
     (
         "review/rehearsal.md",
         include_str!("../design-starter/review/rehearsal.md"),
+    ),
+    (
+        "review/ai-review.md",
+        include_str!("../design-starter/review/ai-review.md"),
     ),
 ];
 

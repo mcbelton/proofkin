@@ -2088,6 +2088,7 @@ checks:
   design:arch design:data design:threats             the design package (design/)
   design:tests design:ops
   review:decks review:rehearsal                      the review pack (review/) and its rehearsal
+  review:findings                                    a model's review of the documents (review/ai-review.md)
   agent:blueprint agent:evals agent:report           an agent kept as code (agent/, proofkin factory init)
 'all' (the default) runs the spec checks, and the design, review and agent checks when
 design/, review/ and agent/ exist; name a check or a group (spec, design, review, agent)
@@ -6144,6 +6145,10 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
             // A rehearsal is optional: the rehearse playbook writes it.
             if !dir.join("review").join("rehearsal.md").exists() {
                 names.retain(|n| *n != "review:rehearsal");
+            }
+            // So is a model's review of the documents: the review-docs playbook writes it.
+            if !dir.join(proofkin::docs_review::REVIEW).exists() {
+                names.retain(|n| *n != proofkin::docs_review::CHECK);
             }
             // An agent kept as code, with its report once it was evaluated.
             if dir.join("agent").is_dir() {
@@ -10478,6 +10483,13 @@ mod tests {
         }
         let all = spec_checks("all", dir.path()).unwrap();
         assert!(all.contains(&"review:decks") && !all.contains(&"review:rehearsal"));
+        assert!(!all.contains(&"review:findings"));
+        std::fs::write(dir.path().join("review/ai-review.md"), "# Review\n").unwrap();
+        assert!(
+            spec_checks("all", dir.path())
+                .unwrap()
+                .contains(&"review:findings")
+        );
         std::fs::write(dir.path().join("review/rehearsal.md"), "# Rehearsal\n").unwrap();
         assert!(
             spec_checks("all", dir.path())

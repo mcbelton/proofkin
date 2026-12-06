@@ -74,9 +74,10 @@ const planSuggest = (() => {
     "context", "save", "agent", "workiq", "levels", "changes", "delegate", "reviewers", "update", "comments",
     "ci", "draft", "merge", "move-after",
   ];
-  // The header lines in the order they are offered; claim: may be given more than once, the
-  // others once, and kind:, about:, model: and effort: only before the claims and steps.
-  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks"];
+  // The header lines in the order they are offered; claim: and wait: may be given more than
+  // once, the others once, and kind:, about:, model: and effort: only before the claims and steps.
+  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks", "wait"];
+  const REPEATED_HEADERS = new Set(["claim", "wait"]);
   const EARLY_HEADERS = new Set(["kind", "about", "model", "effort"]);
 
   /// Who can run a plan's step, as choices for the suggestions after @ and #, from what the
@@ -353,7 +354,7 @@ const planSuggest = (() => {
     let n = ids.size + 1;
     while (ids.has(`step${n}`)) n++;
     const headers = HEADER_ORDER.filter((h) => planText.GRAMMAR.headers.includes(h)
-      && (h === "claim" || !kinds.includes(h)) && !(body && EARLY_HEADERS.has(h)));
+      && (REPEATED_HEADERS.has(h) || !kinds.includes(h)) && !(body && EARLY_HEADERS.has(h)));
     return [
       { value: `step${n}`, keys: [`step${n}`], detail: "a new step: its name, then who runs it, its options and what to do" },
       ...headers.map((h) => ({ value: `${h}:`, keys: [`${h}:`], detail: meanings().headers[h] })),

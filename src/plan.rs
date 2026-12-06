@@ -77,6 +77,9 @@ use crate::workiq::notice::{Notifier, SignOff};
 
 pub mod merge_queue;
 mod merges;
+pub mod waits;
+
+pub use waits::{Overlap, Wait, WaitOn};
 
 /// Longest prerequisite result passed on to a dependent step.
 pub(crate) const MAX_DEP_CHARS: usize = 8_000;
@@ -818,6 +821,9 @@ pub struct Plan {
     /// by default, as the profile says (`proofkin plan checks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<crate::profile::PlanChecks>,
+    /// What the plan waits for before any step starts (`wait:` lines, #1094).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<Wait>,
 }
 
 impl Plan {
@@ -841,6 +847,7 @@ impl Plan {
         let mut kind = None;
         let mut about = None;
         let mut checks = None;
+        let mut waits = Vec::new();
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut n = 0;
@@ -930,6 +937,8 @@ impl Plan {
                             )
                         })
                 }
+            } else if let Some(rest) = line.strip_prefix("wait:") {
+                waits::parse_line(rest, &mut waits)
             } else if let Some(rest) = line.strip_prefix("about:") {
                 let (continuation, next) = continuation_after(&lines, at);
                 n = next;
@@ -964,6 +973,7 @@ impl Plan {
             kind,
             about,
             checks,
+            waits,
         };
         (plan.validate().map(|()| plan), untracked)
     }
@@ -1688,6 +1698,12 @@ its own sign-offs to the boss's model.
 folder's pull request CI also runs, at most one: `local` on the worker, `ci` left to the pull \
 request's CI, `auto` wherever they finished faster in recent runs (CI while either time is \
 unknown). Without it, the profile's setting decides (`local` by default).
+- `wait: #N`, `wait: owner/repo#N` or `wait: plan N`: hold the whole plan, before any step \
+starts, until issue N of the plans' tracker repository is closed as completed (a pull \
+request: merged), or until plan N (running or run here) has finished with its pull requests \
+merged. A plan may have several, each once. If what it waits for fails, or is closed as not \
+planned, the plan waits for its owner. Use it for plans that change the same files as a \
+running plan, so their pull requests don't conflict.
 - A step: `id [after a,b] [approve|team|pr] who [or #squad] [using provider] [options] what to do`.
 
 A step's id is letters, digits, '-', '_' or '.', and unique in the plan. `after a,b` runs it \
@@ -2733,6 +2749,9 @@ pub enum Edit {
         header: &'static str,
         value: Option<String>,
     },
+    /// Adds a header line that a plan may have several of (`wait: plan 175`), unless the plan
+    /// has that line already.
+    AddHeader { header: &'static str, value: String },
     /// Removes a claim's line.
     RemoveClaim { claim: String },
 }
@@ -4924,6 +4943,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         kind: None,
         about: None,
         checks: None,
+        waits: Vec::new(),
     }
 }
 
@@ -5295,6 +5315,14 @@ pub struct Paused {
     /// What each step's pull request was last told of its hold (one comment per change).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merge_told: BTreeMap<String, HoldTold>,
+    /// What its `wait:` lines hold the whole plan for, until each is met (#1094), as its card
+    /// says it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<WaitOn>,
+    /// The running plans and open pull requests that touch the files its steps name (#1094):
+    /// a warning on its card, which holds nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<Overlap>,
 }
 
 /// That pull request `pull` (its URL) was told its merge is held, or released.
@@ -5307,7 +5335,19 @@ pub struct HoldTold {
 impl Paused {
     /// Whether nothing is paused (merge holds aren't pauses: see [`Paused::merge_holds`]).
     pub fn is_empty(&self) -> bool {
-        self.plan.is_none() && self.steps.is_empty()
+        self.plan.is_none()
+            && self.steps.is_empty()
+            && self.waits.is_empty()
+            && self.overlaps.is_empty()
+    }
+
+    /// Whether no step that hasn't started may start: the plan is paused, or waits.
+    pub fn holds_plan(&self) -> bool {
+        self.plan.is_some() || !self.waits.is_empty()
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        self.holds_plan() || self.steps.contains_key(id)
     }
 
     /// Whether there is nothing to keep: no pause, and no merge hold or what goes with one.
@@ -5474,14 +5514,88 @@ impl RunPauses {
         self.tx.borrow().steps.contains_key(id)
     }
 
-    /// Whether step `id` may do nothing now: the plan or the step is paused.
+    /// Whether step `id` may do nothing now: the plan or the step is paused, or the plan
+    /// waits.
     pub fn holds(&self, id: &str) -> bool {
-        let paused = self.tx.borrow();
-        paused.plan.is_some() || paused.steps.contains_key(id)
+        self.tx.borrow().holds(id)
     }
 
     fn any(&self) -> bool {
-        !self.tx.borrow().is_empty()
+        let paused = self.tx.borrow();
+        paused.holds_plan() || !paused.steps.is_empty()
+    }
+
+    /// What the plan waits for now (see [`Paused::waits`]).
+    pub fn waits(&self) -> Vec<WaitOn> {
+        self.tx.borrow().waits.clone()
+    }
+
+    /// Holds the plan until `wait` is met as well, and drops the overlaps it settles; false
+    /// if the plan waits for it already.
+    pub fn wait_for(&self, wait: Wait) -> bool {
+        self.change(|p| {
+            if p.waits.iter().any(|w| w.wait == wait) {
+                return false;
+            }
+            p.overlaps.retain(|o| !o.waited_by(&wait));
+            p.waits.push(WaitOn::new(wait));
+            true
+        })
+    }
+
+    /// Lets the plan start without waiting any more; false if it didn't wait.
+    pub fn stop_waiting(&self) -> bool {
+        self.change(|p| !std::mem::take(&mut p.waits).is_empty())
+    }
+
+    /// Takes in what each wait's dependency is now: a met wait no longer holds the plan, the
+    /// others say why it still waits. Gives the waits met now and the texts of those that
+    /// newly wait for the owner.
+    pub fn saw(&self, seen: Vec<(Wait, waits::Status)>) -> (Vec<Wait>, Vec<String>) {
+        let mut met = Vec::new();
+        let mut blocked = Vec::new();
+        self.change(|p| {
+            let mut changed = false;
+            for (wait, status) in seen {
+                let Some(at) = p.waits.iter().position(|w| w.wait == wait) else {
+                    continue;
+                };
+                let (text, is_blocked) = match status {
+                    waits::Status::Met => {
+                        p.waits.remove(at);
+                        met.push(wait);
+                        changed = true;
+                        continue;
+                    }
+                    waits::Status::Waiting(text) => (text, false),
+                    waits::Status::Blocked(text) => (text, true),
+                };
+                let on = &mut p.waits[at];
+                if is_blocked && !on.blocked {
+                    blocked.push(text.clone());
+                }
+                if on.text != text || on.blocked != is_blocked {
+                    on.text = text;
+                    on.blocked = is_blocked;
+                    changed = true;
+                }
+            }
+            changed
+        });
+        (met, blocked)
+    }
+
+    /// Shows `overlaps` on the plan's card in place of those it showed, but those its waits
+    /// settle.
+    pub fn set_overlaps(&self, mut overlaps: Vec<Overlap>) {
+        self.change(|p| {
+            overlaps.retain(|o| !p.waits.iter().any(|w| o.waited_by(&w.wait)));
+            if p.overlaps == overlaps {
+                return false;
+            }
+            p.overlaps = overlaps;
+            true
+        });
     }
 
     /// A flag that is true while step `id` [`holds`](Self::holds), and the future that keeps
@@ -5498,10 +5612,7 @@ impl RunPauses {
         let id = id.to_owned();
         let forward = async move {
             loop {
-                let held = {
-                    let paused = changes.borrow_and_update();
-                    paused.plan.is_some() || paused.steps.contains_key(&id)
-                };
+                let held = changes.borrow_and_update().holds(&id);
                 tx.send_if_modified(|was| std::mem::replace(was, held) != held);
                 if changes.changed().await.is_err() {
                     std::future::pending::<()>().await;

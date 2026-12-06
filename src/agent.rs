@@ -275,7 +275,60 @@ fn pull_work_basis(
     basis
 }
 
-/// The checks a pull request round runs: the signed work's, then the folder's pull request
+/// A pull request round's failure when its model ended without finishing.
+const MODEL_UNFINISHED: &str = "the model didn't finish";
+
+/// A merge or its resolution changed files other than the conflicts, which a conflict
+/// round may not change.
+#[derive(Debug)]
+struct OutsideConflicts {
+    /// The model's resolution, not the merge itself, changed them.
+    resolution: bool,
+    files: Vec<String>,
+}
+
+impl std::fmt::Display for OutsideConflicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.resolution {
+            "the merge resolution"
+        } else {
+            "the merge"
+        };
+        write!(
+            f,
+            "{what} changed files other than the conflicts: {}",
+            conflicts_named(&self.files)
+        )
+    }
+}
+
+impl std::error::Error for OutsideConflicts {}
+
+/// Why a conflict round left its conflicts to a person, as a sentence, redacted and cut, and
+/// whether another round can help: it can when the model failed or the machine stopped it.
+fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, bool) {
+    if let Some(outside) = error.downcast_ref::<OutsideConflicts>() {
+        let who = if outside.resolution {
+            "The model's resolution"
+        } else {
+            "The merge"
+        };
+        let named = crate::plan::cut_text(&conflicts_named(&outside.files), 300);
+        let why = format!("{who} also changed {named}, which a conflict round may not change.");
+        return (crate::redact::redact(&why).0, false);
+    }
+    let reason = crate::redact::redact(&format!("{error:#}")).0;
+    let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+    let reason = reason.trim_end_matches('.');
+    let stopped = error.is::<MachineStop>();
+    let why = if model_failed && !stopped {
+        format!("The round gave up because the model didn't finish: {reason}.")
+    } else {
+        format!("The round gave up because {reason}.")
+    };
+    (why, stopped || model_failed)
+}
+
 /// checks, each once. Without pull request checks, a CI fix also runs the folder's check
 /// named like the failed CI check, when the requester may run it. A CI fix in a folder whose
 /// pull requests' CI runs some checks runs only the quick ones: CI runs the rest, and the
@@ -7376,10 +7429,11 @@ impl Inner {
                     bail!("the merge adds conflict markers");
                 }
                 if !outside.is_empty() {
-                    bail!(
-                        "the merge changed files other than the conflicts: {}",
-                        conflicts_named(&outside)
-                    );
+                    return Err(OutsideConflicts {
+                        resolution: false,
+                        files: outside,
+                    }
+                    .into());
                 }
                 let tree = wt.resolution_tree().await?;
                 // The merge queue merges what CI tests next: check that it still builds.
@@ -7663,6 +7717,25 @@ impl Inner {
                 } else {
                     format!("conflicts with {target}{where_}: they need resolving by hand")
                 };
+                let model_failed = failures.last().is_some_and(|why| why == MODEL_UNFINISHED);
+                let (why, again) = conflict_round_why(&error, model_failed);
+                let help = if again {
+                    let boss = if crate::profile::name_ok(boss) {
+                        boss
+                    } else {
+                        "<boss>"
+                    };
+                    format!(
+                        "Another round can help: `proofkin pr retry {} --profile {boss}`, or \
+                         **Try another round** on the step's card.",
+                        opened.number
+                    )
+                } else {
+                    "Another round would give up the same way: resolve it by hand, then \
+                     **Try again**."
+                        .to_owned()
+                };
+                let note = format!("{note}. {why} {help}");
                 let mut comment = note.clone();
                 let fix_failures = !merge_failures.is_empty();
                 for (index, failure) in merge_failures.iter().enumerate() {
@@ -7689,7 +7762,7 @@ All three machine tries stopped. The last stopped because {}.",
                         crate::runs::one_line(&format!("{error:#}")),
                     );
                 }
-                (None, comment, format!("{note} ({error:#})"))
+                (None, comment, note)
             }
         };
         retry.needs_person = head.is_none();
@@ -7993,7 +8066,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(MachineStop(format!("the model timed out: {error:#}")).into());
                     }
                     Err(error) if used < attempts => {
-                        retry.failures.push("the model didn't finish".to_owned());
+                        retry.failures.push(MODEL_UNFINISHED.to_owned());
                         let changes = if activity.is_some() {
                             match wt.diff_stat().await {
                                 Ok(stat) => Some(stat),
@@ -8021,7 +8094,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         continue;
                     }
                     Err(error) => {
-                        retry.failures.push("the model didn't finish".to_owned());
+                        retry.failures.push(MODEL_UNFINISHED.to_owned());
                         return Err(error);
                     }
                 };
@@ -8045,8 +8118,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         "the merge resolution changed files other than the conflicts: {named}"
                     );
                     if checks.is_empty() {
-                        retry.failures.push(why.clone());
-                        bail!("{why}");
+                        retry.failures.push(why);
+                        return Err(OutsideConflicts {
+                            resolution: true,
+                            files: staged.outside,
+                        }
+                        .into());
                     }
                     retry.failures.push(why);
                     return Ok(VerifiedPullTask {

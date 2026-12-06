@@ -1083,6 +1083,11 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
 .step-chip.paused .chip-review { color: var(--warn); }
 .plan-paused .badge.paused { margin-right: 6px; }
+/* What a plan waits for, and the plans and pull requests that change the same files (#1094). */
+.plan-waits .badge, .plan-overlaps .badge { margin-right: 6px; }
+.plan-waits .btn, .plan-overlaps .btn { margin-left: 8px; }
+.plan-overlaps { list-style: none; margin: 4px 0; padding: 0; }
+.plan-overlaps > li { margin: 2px 0; }
 /* The step's name stays on one line (open-pr, not open- / pr); its target gives way first. */
 .step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
@@ -1817,6 +1822,20 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .docs-frame { flex: 1; min-height: 320px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
 .docs-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .docs-frame[hidden] { display: none; }
+.docs-review { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+.docs-review[hidden], .docs-findings[hidden] { display: none; }
+.docs-review h3 { margin: 0; font-size: 14px; flex: 1 1 100%; }
+.docs-review-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.docs-review-row .docs-review-pick { flex: 1 1 220px; min-width: 0; }
+.docs-review-row .docs-review-pick select { max-width: 100%; }
+.docs-review > p { margin: 0; }
+.docs-findings { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.docs-findings legend { font-weight: 600; padding: 0 4px; }
+.docs-findings > p { margin: 0 0 6px; }
+.docs-findings-list { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.docs-finding { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: baseline; }
+.docs-finding > p { grid-column: 2; margin: 0; overflow-wrap: anywhere; }
+.docs-finding input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); }
 .tabs [role="tab"] {
   border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer;

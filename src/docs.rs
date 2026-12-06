@@ -6,7 +6,8 @@
 //! ([`crate::preview::Previews`]) under [`DOCS_CSP`]: an opaque origin with no network,
 //! where `ui/docs-reader.js` draws them with `ui/markdown.js` and the vendored Mermaid
 //! (`vendor/mermaid`). The page that opens the view gets the preview's address and the
-//! documents' paths, never their text.
+//! documents' paths, never their text; only the findings of a model's review
+//! (`review/ai-review.md`, see [`crate::docs_review`]) reach it, as text to pick from.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -164,14 +165,25 @@ pub fn script_json(value: &Value) -> String {
         .replace('&', "\\u0026")
 }
 
-/// The sandbox's page for `docs`: the documents as JSON data (never markup), read by
-/// `ui/docs-reader.js`, which this server serves under `/docs-sandbox/`.
+/// The sandbox's page for `docs`: the documents as JSON data (never markup), with the
+/// findings of a model's review among them ([`crate::docs_review`]) to show beside their
+/// documents, read by `ui/docs-reader.js`, which this server serves under `/docs-sandbox/`.
 pub fn site(title: &str, source: &str, docs: &Documents) -> Files {
     let documents: Vec<Value> = ordered(docs)
         .into_iter()
         .map(|(path, text)| json!({ "path": path, "text": text }))
         .collect();
-    let data = json!({ "title": title, "source": source, "documents": documents });
+    let findings: Vec<Value> = crate::docs_review::findings_in(docs)
+        .iter()
+        .map(crate::docs_review::Finding::json)
+        .collect();
+    let data = json!({
+        "title": title,
+        "source": source,
+        "documents": documents,
+        "review": crate::docs_review::REVIEW,
+        "findings": findings,
+    });
     let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
