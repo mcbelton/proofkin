@@ -44,6 +44,9 @@ const cases = [
   ["A delegate header inside a step stays task text",
     planText.formatPlan(planText.parsePlan("a @x Do it\n  delegate: off")).text,
     "a @x Do it\n  delegate: off"],
+  ["Builder preserves where checks CI also runs go",
+    planText.formatPlan(planText.parsePlan("checks: auto\na @x Do it")).text,
+    "checks: auto\n\na @x Do it"],
   // Skills clicked in an empty plan start a step, then add up.
   ["skill in an empty plan", part("|", "skill=adr"), "step1 @worker:repo skill=adr [What to do]"],
   ["a second skill", part("step1 @worker:repo skill=adr |What to do", "skill=api-contract"),

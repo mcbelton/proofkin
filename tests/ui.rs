@@ -3982,7 +3982,7 @@ async fn delete_tasks(page: &ChatPage, body: &str) -> Response {
 /// `DELETE /api/tasks` with a list of plans and tasks clears only those, a plan with all
 /// its steps, and the rest stay. It refuses, clearing nothing, a list that names nothing,
 /// a plan or task it doesn't have, a plan's step, or one that hasn't finished. Without a
-/// list it still clears every finished one (a going plan keeps its steps).
+/// list it still clears every finished one that didn't fail (a going plan keeps its steps).
 #[tokio::test]
 async fn delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest() {
     let home = tempfile::tempdir().unwrap();
@@ -4825,6 +4825,41 @@ async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes(
     assert_eq!(
         profile.reload().unwrap().config.plan_merge,
         PlanMerge::Owner
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1049: the Tasks panel's switch for where the checks a folder's pull request CI
+/// also runs go: local by default, each mode saved to the profile, a bad one refused.
+#[tokio::test]
+async fn the_tasks_checks_setting_defaults_to_local_and_persists_each_mode() {
+    use proofkin::profile::PlanChecks;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/checks";
+    assert_eq!(page.call("GET", path, None).await.json()["mode"], "local");
+    for (mode, expected) in [
+        ("ci", PlanChecks::Ci),
+        ("auto", PlanChecks::Auto),
+        ("local", PlanChecks::Local),
+    ] {
+        let response = page.call("PUT", path, Some(json!({ "mode": mode }))).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["mode"], mode);
+        assert_eq!(profile.reload().unwrap().config.plan_checks, expected);
+        assert_eq!(page.call("GET", path, None).await.json()["mode"], mode);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "mode": "sometimes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_checks,
+        PlanChecks::Local
     );
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
@@ -6615,6 +6650,163 @@ async fn resume_requests_arriving_at_once_start_one_run() {
     server.stopped().await.unwrap();
 }
 
+/// One plan ID everywhere: a plan's ID is never used again, even after Clear finished and a
+/// restart; each run record keeps its plan's ID, a resume's record and its feed line name both
+/// plans, and `proofkin runs list` and `runs show` say them.
+#[tokio::test]
+async fn plan_ids_are_kept_in_run_records_and_not_reused_after_clear_finished_and_a_restart() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text = "retro: off\nfirst approve @me First\nsecond after first approve @me Second";
+    let started = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    let first_plan = started["plan"].as_u64().unwrap();
+    let first = open_signoff(&page).await;
+    approve_signoff(&page, &first).await;
+    assert_ne!(open_signoff(&page).await, first);
+    let task = format!("/api/tasks/{}", started["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    let stopped = cancelled.json()["run"].as_str().unwrap().to_owned();
+
+    let resumed = page
+        .call(
+            "POST",
+            &format!("/api/runs/{stopped}/resume"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let resumed_plan = resumed.json()["plan"].as_u64().unwrap();
+    let next = resumed.json()["run"].as_str().unwrap().to_owned();
+    assert!(resumed_plan > first_plan);
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let runs = runs_listed(page.port, &page.token, 2).await;
+    let listed = |id: &str| runs.iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(listed(&stopped)["plan"], first_plan);
+    assert_eq!(listed(&next)["plan"], resumed_plan);
+    assert_eq!(listed(&next)["resumes_plan"], first_plan);
+    let record = RunRecord::load(&profile.runs_dir(), &stopped).unwrap();
+    assert_eq!((record.plan, record.resumes_plan), (Some(first_plan), None));
+    let record = RunRecord::load(&profile.runs_dir(), &next).unwrap();
+    assert_eq!(
+        (record.plan, record.resumes_plan),
+        (Some(resumed_plan), Some(first_plan))
+    );
+    let state = page.call("GET", "/api/state", None).await.json();
+    let said = format!("Resuming run {stopped} (plan {first_plan}) in plan {resumed_plan}: ");
+    assert!(
+        state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["text"].as_str().is_some_and(|t| t.starts_with(&said))),
+        "{}",
+        state["feed"]
+    );
+
+    // Clear finished lets every task go; the IDs given so far are still never used again.
+    let going = tokio::time::timeout(wait(), async {
+        while task_statuses(&page)
+            .await
+            .iter()
+            .any(|(_, status)| status == "running" || status == "waiting")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        going.is_ok(),
+        "tasks still going: {:?}",
+        task_statuses(&page).await
+    );
+    let highest = task_ids(&page).await.into_iter().max().unwrap();
+    let cleared = page.call("DELETE", "/api/tasks", None).await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(task_ids(&page).await, Vec::<u64>::new());
+    wait_kept(&profile.tasks_path(), "").await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    // Two agents of one profile never run at once: let this one's last save land.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let again = start_plan_on(&page, "only approve @me Again?").await;
+    let third_plan = again["plan"].as_u64().unwrap();
+    assert!(
+        third_plan > highest,
+        "plan {third_plan} after IDs up to {highest}"
+    );
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let runs = runs_listed(page.port, &page.token, 3).await;
+    let third = runs
+        .iter()
+        .find(|r| r["plan"] == third_plan)
+        .unwrap_or_else(|| panic!("no run of plan {third_plan}: {runs:?}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(["runs"])
+            .args(args)
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        assert!(out.status.success(), "{}", said(&out.stderr));
+        said(&out.stdout)
+    };
+    let list = cli(&["list"]);
+    let line = |id: &str| {
+        list.lines()
+            .find(|l| l.split_whitespace().next() == Some(id))
+            .unwrap_or_else(|| panic!("run {id} isn't listed: {list}"))
+            .to_owned()
+    };
+    assert!(
+        line(&stopped).ends_with(&format!("  plan {first_plan}")),
+        "{list}"
+    );
+    assert!(
+        line(&next).ends_with(&format!("  plan {resumed_plan}, resumes plan {first_plan}")),
+        "{list}"
+    );
+    assert!(
+        line(&third).ends_with(&format!("  plan {third_plan}")),
+        "{list}"
+    );
+    let shown = cli(&["show", &next]);
+    assert!(
+        shown.contains(&format!("\n- Plan {resumed_plan}\n")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "It resumes evidence run {stopped} (plan {first_plan}): "
+        )),
+        "{shown}"
+    );
+    let shown = cli(&["show", &third]);
+    assert!(
+        shown.contains(&format!("\n- Plan {third_plan}\n")),
+        "{shown}"
+    );
+}
+
 /// A run the boss resumed by itself is linked with its try (`automatic`: try 1 of 2), in
 /// GET /api/state and in GET /api/runs, which the page reads again as runs change; and once
 /// that run stops too, the next try is listed pending in both, due 20 minutes after it.
@@ -7138,6 +7330,21 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(runs[0]["steps_done"], 1, "{runs:?}");
     let id = runs[0]["id"].as_str().unwrap().to_owned();
     let details = get(format!("/api/runs/{id}")).await;
+    // Its graph: each step with how it ended, the review applying impl's work.
+    let graph = details["graph"].as_array().unwrap();
+    let shape: Vec<Value> = graph
+        .iter()
+        .map(|s| json!([s["id"], s["kind"], s["status"], s["apply"]]))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            json!(["impl", "model", "done", null]),
+            json!(["review", "model", "failed", "impl"]),
+        ],
+        "{details}"
+    );
+    assert_eq!(graph[1]["after"], json!(["impl"]), "{details}");
     let resume = &details["resume"];
     assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{details}");
     assert_eq!(resume["runs"], serde_json::json!(["review"]), "{details}");
@@ -8095,6 +8302,7 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
         host: "github.com".into(),
         project: None,
         open_runs: Vec::new(),
+        hide_plan_details: false,
     }
     .save(&profile.tracker_path())
     .unwrap();
@@ -8589,6 +8797,11 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             .contains("the peer you pick")
     );
     assert_eq!(discover["claims"].as_array().unwrap().len(), 4);
+    // Each gives its plan, with its {{var}} parts, for its graph in the picker.
+    assert_eq!(
+        books["playbooks"][2]["text"],
+        include_str!("../playbooks/sdlc.plan")
+    );
     let post = |path: &str, body: &str| {
         let (host, token, path, body) = (
             host.clone(),
@@ -8926,6 +9139,7 @@ impl TrackerFixture {
                 host: "github.com".into(),
                 project: None,
                 open_runs: vec![number],
+                hide_plan_details: false,
             }
             .save(&slot.path(&self.profile))
             .unwrap();
@@ -11604,8 +11818,11 @@ async fn the_page_follows_the_ux_guidelines() {
         "/link.js",
         "/menu.js",
         "/avatars.js",
+        "/layout.js",
         "/tools.js",
         "/plan-text.js",
+        "/plan-graph.js",
+        "/plan-designer.js",
         "/plan-colors.js",
         "/plan-suggest.js",
         "/plan-tree.js",
@@ -11706,7 +11923,8 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// ones don't); once one is ticked a bar offers Clear selected (N), Select failed and Select
 /// all finished. Clearing asks once, sends only their IDs and keeps the rest, focus and
 /// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
-/// still clears them all; a plan and the runs that resume it clear together, from one
+/// clears the done and cancelled ones, shows only when one can go and says the failed ones
+/// stay until they are picked; a plan and the runs that resume it clear together, from one
 /// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
 fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
@@ -11842,6 +12060,158 @@ fn the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the plan graph's cases (tests/plan_graph.test.cjs) in node, which
+/// loads ui/plan-text.js and ui/plan-graph.js as the page does, on the small fake page of
+/// tests/fake-page.cjs.
+fn plan_graph_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_graph.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan graph's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A plan's text gives its graph: a node per step with its kind (model, squad, approval,
+/// pull request, team, availability, Microsoft 365), where it runs, its model (its own or
+/// the plan's, none for a sign-off, team or pull request step) and checks; an arrow per
+/// `after`, and an `apply` as one dashed "apply" arrow; layers left to right, the steps
+/// that can run at once in one column. A playbook's plan draws too.
+#[test]
+fn the_plan_graph_draws_after_apply_approval_team_and_pull_request_steps_from_the_plan_text() {
+    plan_graph_cases("text");
+}
+
+/// A 30-step plan, with a wide fan-out, joins and applies, lays out with no two nodes
+/// overlapping, every node inside the drawing and every arrow going to a later column.
+#[test]
+fn the_plan_graph_lays_out_a_30_step_plan_without_overlapping_nodes() {
+    plan_graph_cases("large");
+}
+
+/// A running plan's steps (as GET /api/tasks gives them) show their status on their nodes
+/// and in their accessible names: waiting, running with its activity, paused, done, failed,
+/// skipped, cancelled, and resumed in the plan that runs it again; with links to their
+/// issue and pull request, and Enter or a click showing the step's task. Drawn again as
+/// the steps move on, focus stays on its step.
+#[test]
+fn a_running_plans_statuses_show_on_its_graph_nodes() {
+    plan_graph_cases("live");
+}
+
+/// Tab goes through the graph's nodes in plan order and the arrow keys follow its arrows;
+/// the zoom keys zoom and fit; the plan check's problems mark their steps; the table view
+/// lists the same steps and stays chosen when the graph is drawn again.
+#[test]
+fn the_plan_graph_is_keyboard_navigable_and_has_a_table_view() {
+    plan_graph_cases("keys");
+}
+
+/// Runs one section of the workflow designer's cases (tests/plan_designer.test.cjs) in node,
+/// which loads ui/plan-text.js, ui/plan-graph.js and ui/plan-designer.js as the page does, on
+/// the small fake page of tests/fake-page.cjs, with `input` on its stdin; returns its output.
+fn plan_designer_cases(section: &str, input: &str) -> String {
+    use std::io::Write;
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_designer.test.cjs");
+    let mut child = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must be installed to run the plan designer's tests");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().last() == Some(&format!("ok: {section}")),
+        "{stdout}"
+    );
+    stdout.into_owned()
+}
+
+/// Each edit on the plan's graph rewrites its text as expected and keeps its comments and
+/// the lines it didn't change: a step of each kind added or deleted, two steps connected
+/// (after) or their arrow removed, what a step applies, and each option of the side panel
+/// (where it runs, provider, model, effort, checks and attempts, timeout, issue, skills,
+/// context, its Markdown instructions, its name); refused edits (a loop, a step after
+/// itself, a name taken) say why. The plan check's problems go on their steps, and undo and
+/// redo go back and forth through the edits.
+#[test]
+fn each_graph_edit_rewrites_the_plan_text_and_keeps_its_comments() {
+    plan_designer_cases("edits", "");
+}
+
+/// Every playbook's plan, and a plan with comments, blank lines, odd spacing and an unnamed
+/// step, goes from text to graph to text byte for byte unchanged; an arrow drawn and
+/// removed again gives the same graph.
+#[test]
+fn a_plan_goes_from_text_to_graph_and_back_unchanged() {
+    plan_designer_cases("roundtrip", "");
+}
+
+/// The designer from the keyboard: Enter on a step edits it in the side panel (each field
+/// labelled, errors under their field keeping what was typed, Escape back to the step);
+/// Add step adds one of the chosen kind after it; the panel's Runs after boxes draw and
+/// remove arrows, and dragging from a step's handle is a shortcut for them; Delete deletes
+/// a step and focus moves on; Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z (and the buttons) undo and
+/// redo; problems show on their nodes and in the panel; text typed draws it again.
+#[test]
+fn the_plan_designer_edits_steps_from_the_keyboard_with_undo_and_redo() {
+    plan_designer_cases("editor", "");
+}
+
+/// An edit on the graph that breaks a plan the check accepts (a step on a peer that isn't
+/// connected) gets the check's problem (POST /api/plans/check) on that step's node and in
+/// the side panel, not on the others.
+#[tokio::test]
+async fn a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let printed = plan_designer_cases("break", "");
+    let edit: Value = serde_json::from_str(printed.lines().next().unwrap()).unwrap();
+    let before = boss
+        .call(
+            "POST",
+            "/api/plans/check",
+            Some(json!({ "text": edit["before"] })),
+        )
+        .await;
+    assert_eq!(before.status, 200, "{}", before.body);
+    assert_eq!(before.json()["ok"], true, "{}", before.body);
+    let after = boss
+        .call(
+            "POST",
+            "/api/plans/check",
+            Some(json!({ "text": edit["after"] })),
+        )
+        .await;
+    assert_eq!(after.status, 200, "{}", after.body);
+    let after = after.json();
+    assert_eq!(after["ok"], false, "{after}");
+    plan_designer_cases(
+        "marks",
+        &json!({ "text": edit["after"], "check": after }).to_string(),
+    );
 }
 
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
@@ -12745,6 +13115,26 @@ fn peers_are_grouped_by_machine_with_its_resources_budget_and_warnings() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A connected peer whose folder's Rust toolchain will fail its Cargo checks shows a warning
+/// chip for that folder in its words ("app: Rust 1.93.1, needs 1.94: its clippy and test
+/// checks will fail"), as text, with where its owner finds the fix; a peer that reports none
+/// shows nothing (tests/peer-toolchain.test.cjs, run in node).
+#[test]
+fn a_peer_whose_rust_will_fail_a_folders_checks_shows_a_warning_chip() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-toolchain.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer toolchain tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Machine limits dialog shows the limits a controlled peer reports exactly, sends them
 /// back with each empty field at its default, and names a field that is wrong (a ceiling
 /// outside 1 to 100%, a budget under one task) without sending anything
@@ -12779,6 +13169,59 @@ fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A connected peer's card is compact: its name, how busy it is and its version. Details (a
+/// button with aria-expanded and aria-controls) shows its endpoint id, providers, machine,
+/// upgrade hints and buttons, keeps focus as the list redraws, and leaves the other cards
+/// compact (tests/peer-compact.test.cjs, run in node on ui/index.html's peers card).
+#[test]
+fn a_compact_peer_card_shows_its_details_when_expanded() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-compact.test.cjs"))
+        .output()
+        .expect("node must be installed to run the compact peer card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the page layout's cases (tests/layout.test.cjs) in node, on ui/layout.js.
+fn layout_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("layout.test.cjs"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the page layout tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The side panes collapse to their rails and expand, any pane is maximized (one at a time, a
+/// collapsed one expanding to fill the page), and the borders resize within their limits and
+/// the room there is; the layout is kept in the browser's storage and read back, broken or
+/// out-of-range layouts take the defaults, and Reset forgets it.
+#[test]
+fn the_side_panes_collapse_maximize_and_resize_and_the_layout_is_kept_until_reset() {
+    layout_cases("state");
+}
+
+/// On ui/index.html's own layout: the kept layout comes back; each pane and card has a button
+/// with aria-expanded, aria-controls and a name, and the borders are separators with their
+/// size; clicks, arrow keys, drags and the narrow screen's tabs change, show and keep the
+/// layout; Skip to message box shows it; Reset layout clears what was kept.
+#[test]
+fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
+    layout_cases("page");
 }
 
 #[test]
@@ -17875,6 +18318,8 @@ fn standin_logged(profile: &Profile) -> u64 {
         asker: who("adele@contoso.com", "Adele Vance"),
         chat: "19:payments@thread.v2".into(),
         question_id: None,
+        team_id: None,
+        root_id: None,
         question: String::new(),
         decision: Decision::TakeMessage,
         rule: 8,

@@ -319,6 +319,11 @@ pub struct PullRequestCheck {
     pub required: bool,
     /// The conclusion of a completed check, its current status, or a commit status state.
     pub result: String,
+    /// How long a finished check run took, when its requester asked for CI times (see
+    /// [`crate::llm::LlmTask::record_ci_times`]); absent otherwise, so other records sign as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub millis: Option<u64>,
 }
 
 impl MergedPullRequest {
@@ -378,12 +383,47 @@ fn own_status(name: &str) -> bool {
 /// `deferred` failed on the worker without the change too: which of the merged head's CI
 /// checks decided instead (the required ones, or all when none are), and their verdict.
 pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> String {
-    let clean = |text: &str| text.replace(char::is_control, " ").replace('`', "'");
-    let names = deferred
+    let (checks, fail) = if deferred.len() == 1 {
+        ("check", "fails")
+    } else {
+        ("checks", "fail")
+    };
+    format!(
+        "The worker's {checks} {} {fail} on the worker without the change too, so the pull \
+         request's CI decided: {}.",
+        named_checks(deferred),
+        ci_verdict(pull)
+    )
+}
+
+/// What a pull request step says once its pull request merged, when its work left checks
+/// `left` to the pull request's CI: that CI was their gate, and its verdict.
+pub(crate) fn ci_left(left: &[String], pull: &MergedPullRequest) -> String {
+    let checks = if left.len() == 1 { "check" } else { "checks" };
+    format!(
+        "The work's {checks} {} {} {}, so that CI was the gate: {}.",
+        named_checks(left),
+        if left.len() == 1 { "was" } else { "were" },
+        crate::evidence::LEFT_TO_CI,
+        ci_verdict(pull)
+    )
+}
+
+fn clean_text(text: &str) -> String {
+    text.replace(char::is_control, " ").replace('`', "'")
+}
+
+fn named_checks(names: &[String]) -> String {
+    names
         .iter()
-        .map(|name| format!("`{}`", clean(name)))
+        .map(|name| format!("`{}`", clean_text(name)))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+/// Which of the merged head's CI checks decide (the required ones, or all when none are),
+/// and their verdict.
+fn ci_verdict(pull: &MergedPullRequest) -> String {
     let any_required = pull.checks.iter().any(|check| check.required);
     let deciding = pull
         .checks
@@ -392,9 +432,9 @@ pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> Strin
         .map(|check| {
             format!(
                 "`{}`{}: {}",
-                clean(check.name.trim()),
+                clean_text(check.name.trim()),
                 if check.required { " (required)" } else { "" },
-                clean(check.result.trim())
+                clean_text(check.result.trim())
             )
         })
         .collect::<Vec<_>>();
@@ -405,23 +445,14 @@ pub(crate) fn ci_decided(deferred: &[String], pull: &MergedPullRequest) -> Strin
         ChecksVerdict::NotStarted => "didn't run",
     };
     let short: String = pull.head.chars().take(12).collect();
-    let (checks, fail) = if deferred.len() == 1 {
-        ("check", "fails")
-    } else {
-        ("checks", "fail")
-    };
-    let decided = if deciding.is_empty() {
+    if deciding.is_empty() {
         format!("GitHub reported no CI check on its merged head `{short}`")
     } else {
         format!(
             "it {verdict} on its merged head `{short}`: {}",
             deciding.join(", ")
         )
-    };
-    format!(
-        "The worker's {checks} {names} {fail} on the worker without the change too, so the pull \
-         request's CI decided: {decided}."
-    )
+    }
 }
 
 /// Whether a check's result (see [`PullRequestCheck::result`]) means it hasn't finished.
@@ -456,6 +487,8 @@ pub struct Status {
     pub conflict: Option<Conflict>,
     /// The head of a pull request whose branch is in the linked repository.
     pub head: Option<PullHead>,
+    /// The branch it merges into.
+    pub base: Option<String>,
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
@@ -518,6 +551,8 @@ pub struct Asked {
     pub by: String,
     /// The evidence run it is part of.
     pub run: Option<String>,
+    /// That run's plan ID (see [`crate::runs::RunRecord::plan`]).
+    pub plan: Option<u64>,
     /// Its plan step; none when it was asked for from a finished run's card.
     pub step: Option<String>,
     /// This agent's owner approved opening it (the folder has them approve each one).
@@ -806,16 +841,26 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
     }
     let by = clean(&asked.by);
     let run = asked.run.as_deref().map(clean);
-    body += &match (&asked.step, &run) {
-        (Some(_), _) => {
+    body += &match (&asked.step, &run, asked.plan) {
+        (Some(_), Some(run), Some(plan)) => {
+            format!(
+                "Opened by Proofkin for **{by}**, as a pull request step of their plan {plan} (run `{run}`).\n"
+            )
+        }
+        (Some(_), _, _) => {
             format!("Opened by Proofkin for **{by}**, as a pull request step of their plan.\n")
         }
-        (None, Some(run)) => {
+        (None, Some(run), Some(plan)) => {
+            format!(
+                "Opened by Proofkin for **{by}**, who asked for it from their plan {plan} (evidence run `{run}`).\n"
+            )
+        }
+        (None, Some(run), None) => {
             format!(
                 "Opened by Proofkin for **{by}**, who asked for it from their evidence run `{run}`.\n"
             )
         }
-        (None, None) => format!("Opened by Proofkin for **{by}**, who asked for it.\n"),
+        (None, None, _) => format!("Opened by Proofkin for **{by}**, who asked for it.\n"),
     };
     if let Some(approval) = &asked.approval {
         let note = code(&approval.note);
@@ -988,6 +1033,7 @@ impl PullRequests for ProfilePulls {
             state: state.to_owned(),
             conflict,
             head,
+            base: pr["baseRefName"].as_str().map(str::to_owned),
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             draft_mergeable,
@@ -1298,6 +1344,7 @@ mod tests {
         let from_run = Asked {
             by: "boss".into(),
             run: Some("20261123-064022-169d7".into()),
+            plan: None,
             step: None,
             approval: Some(OwnerApproval {
                 by: "alice".into(),
@@ -1311,6 +1358,33 @@ mod tests {
         assert_eq!(number_of("https://github.com/acme/app/pull/12"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/pull/12/"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/issues/12"), None);
+    }
+
+    /// A pull request a plan's step opens names the plan's ID and its run (#1030), as one
+    /// asked for from a finished run's card does.
+    #[test]
+    fn a_pull_requests_description_names_its_plan_id_and_run() {
+        let asked = Asked {
+            by: "boss".into(),
+            run: Some("20261205-235915-688d4".into()),
+            plan: Some(136),
+            step: Some("ship".into()),
+            approval: None,
+        };
+        assert_eq!(
+            description(&["acme/app#3".into()], "acme/app", &asked, &[]),
+            "Closes #3\n\nOpened by Proofkin for **boss**, as a pull request step of their plan \
+             136 (run `20261205-235915-688d4`).\n"
+        );
+        let from_card = Asked {
+            step: None,
+            ..asked
+        };
+        assert_eq!(
+            description(&[], "acme/app", &from_card, &[]),
+            "Opened by Proofkin for **boss**, who asked for it from their plan 136 (evidence run \
+             `20261205-235915-688d4`).\n"
+        );
     }
 
     #[test]
@@ -1350,6 +1424,7 @@ mod tests {
             &Asked {
                 by: "boss".into(),
                 run: Some("20261123-064022-169d7".into()),
+                plan: None,
                 step: Some("ship".into()),
                 approval: None,
             },
@@ -1401,6 +1476,7 @@ mod tests {
                     name: name.into(),
                     required,
                     result: result.into(),
+                    millis: None,
                 })
                 .collect()
         }
@@ -1452,6 +1528,7 @@ mod tests {
             name: name.into(),
             required,
             result: result.into(),
+            millis: None,
         };
         let pull = |checks| MergedPullRequest {
             number: 7,
@@ -1482,6 +1559,17 @@ mod tests {
         let none = ci_decided(&["claims".into()], &pull(Vec::new()));
         let decided = "CI decided: GitHub reported no CI check on its merged head `0123456789ab`.";
         assert!(none.ends_with(decided), "{none}");
+        // Issue #1049: checks the boss left to the pull request's CI say that CI was their
+        // gate, with its verdict.
+        assert_eq!(
+            ci_left(&["claims".into()], &passed),
+            "The work's check `claims` was left to the pull request's CI, so that CI was the \
+             gate: it passed on its merged head `0123456789ab`: `build` (required): SUCCESS."
+        );
+        assert!(
+            ci_left(&["claims".into(), "test".into()], &failed)
+                .starts_with("The work's checks `claims`, `test` were left to the pull")
+        );
     }
 
     #[test]

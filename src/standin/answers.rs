@@ -2,9 +2,12 @@
 //! docs/stand-in.md): `proofkin standin queue answer` and the queue's Answer in the web UI.
 //!
 //! The owner writes an answer to a question in the queue, then sends it to the asker, saves
-//! it to one of the stand-in's topics, or both. Sending posts it in the question's Teams chat
-//! as the owner, quoting the question, with Work IQ's `replyWithQuote` (see
-//! [`chats::post_owner_answer`]): it is the owner's own words, so it carries no label. Saving
+//! it to one of the stand-in's topics, or both. Sending posts it as the owner where the
+//! question was asked (see [`send_to`] and [`chats::post_owner_answer`]): in a Teams chat,
+//! quoting the question, with Work IQ's `replyWithQuote`; in a watched Teams channel, in the
+//! question's thread, with `create_entity` and the thread's `replies`. A channel's question
+//! logged before the log kept its thread can't be sent, only saved. It is the owner's own
+//! words, so it carries no label. Saving
 //! appends the question and the answer to the first knowledge base topic the stand-in topic
 //! answers from, as an FAQ entry with a heading of its own ("Answered by *Name* on *date*."),
 //! which the stand-in's next answers from that topic recall. Either marks the question done.
@@ -19,6 +22,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::away::Failure;
+use super::channels::{self, Thread};
 use super::chats::{self, NotPosted};
 use super::log::{self, Entry, OwnerAnswer, Posting, Saved};
 use super::{StandIn, cut, one_line, owner_name};
@@ -38,7 +42,7 @@ const MAX_HEADING: usize = 200;
 pub struct Answer {
     /// The answer, in the owner's words.
     pub text: String,
-    /// Whether to send it to the asker, in the question's Teams chat.
+    /// Whether to send it to the asker, in the question's Teams chat or channel thread.
     pub send: bool,
     /// The stand-in topic to save it to as an FAQ entry, if any.
     pub save_to: Option<String>,
@@ -109,8 +113,8 @@ pub async fn answer(
              both",
         ));
     }
-    let message = if answer.send {
-        Some(teams_message(&entry)?)
+    let to = if answer.send {
+        Some(send_to(&entry).map_err(|why| Refused::error("send", why))?)
     } else {
         None
     };
@@ -120,9 +124,9 @@ pub async fn answer(
     };
 
     let mut sent = None;
-    if let Some(message) = message {
+    if let Some(to) = to {
         let client = connect();
-        let posted = chats::post_owner_answer(client.as_ref().ok(), &entry.chat, message, text);
+        let posted = chats::post_owner_answer(client.as_ref().ok(), &to, text);
         match posted.await {
             Ok(id) => sent = Some(Posting::Posted { at: now, id }),
             Err(not_posted) => {
@@ -183,28 +187,83 @@ pub async fn answer(
     log::record_answer(profile, &entry.id, answered)
 }
 
-/// The Teams message of the question of `entry`, which the answer quotes: refused for a
-/// question that wasn't asked in a Teams chat (a peer's or an agent's), or without its
-/// message's ID.
-fn teams_message(entry: &Entry) -> Result<&str> {
-    let in_teams = entry.chat.starts_with("19:") && check_chat_id(&entry.chat).is_ok();
-    match entry.question_id.as_deref() {
-        Some(message) if in_teams && !message.trim().is_empty() => Ok(message),
-        _ if !in_teams => Err(Refused::error(
-            "send",
-            format!(
-                "the question wasn't asked in a Teams chat but in {}, so your answer can't be \
-                 sent there: answer them there yourself, or only save it to a topic",
-                entry.chat
+/// Where sending the owner's answer to a question posts it: in a Teams chat, quoting the
+/// question, or in the thread of a watched Teams channel the question was asked in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendTo {
+    /// The chat `chat`, quoting its message `message`, the question.
+    Chat { chat: String, message: String },
+    /// The thread `thread` of the channel `channel`.
+    Thread { channel: String, thread: Thread },
+}
+
+impl SendTo {
+    /// Where the answer goes, as the web UI's queue says it: `chat` or `thread`.
+    pub fn place(&self) -> &'static str {
+        match self {
+            Self::Chat { .. } => "chat",
+            Self::Thread { .. } => "thread",
+        }
+    }
+
+    /// Where the answer goes, in words.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Chat { chat, .. } => format!("the Teams chat {chat}, quoting their question"),
+            Self::Thread { channel, thread } => format!(
+                "their question's thread in the Teams channel {channel} (team {}, first \
+                 message {})",
+                thread.team, thread.root
             ),
-        )),
-        _ => Err(Refused::error(
-            "send",
-            "the log doesn't have the question's Teams message to quote, so your answer can't \
-             be sent: answer them in Teams yourself, or only save it to a topic",
-        )),
+        }
     }
 }
+
+/// Where sending the owner's answer to the question of `entry` posts it: in its Teams chat,
+/// quoting it, or in its thread of a watched channel. Refused, saying why, for a question that
+/// wasn't asked in Teams (a peer's or an agent's), a channel's logged without its thread, and
+/// one without its message's ID.
+pub fn send_to(entry: &Entry) -> Result<SendTo, String> {
+    let chat = entry.chat.as_str();
+    if !chat.starts_with("19:") || check_chat_id(chat).is_err() {
+        return Err(format!(
+            "the question wasn't asked in a Teams chat but in {chat}, so your answer can't be \
+             sent there: answer them there yourself, or only save it to a topic"
+        ));
+    }
+    if let Some(thread) = entry.thread() {
+        if !channels::thread_ok(chat, &thread) {
+            return Err(format!(
+                "the log keeps IDs for the thread of the question in the Teams channel {chat} \
+                 that aren't ones Teams gives, so your answer can't be sent: answer them in \
+                 the thread yourself, or only save it to a topic"
+            ));
+        }
+        return Ok(SendTo::Thread {
+            channel: chat.to_owned(),
+            thread,
+        });
+    }
+    if entry.team_id.is_some() || entry.root_id.is_some() || channels::is_channel(chat) {
+        return Err(format!(
+            "the question was asked in the Teams channel {chat}, and the log doesn't have its \
+             thread (it was logged before Proofkin kept it), so your answer can't be sent: \
+             answer them in the thread yourself, or only save it to a topic"
+        ));
+    }
+    match entry.question_id.as_deref() {
+        Some(message) if !message.trim().is_empty() => Ok(SendTo::Chat {
+            chat: chat.to_owned(),
+            message: message.to_owned(),
+        }),
+        _ => Err(NO_MESSAGE.to_owned()),
+    }
+}
+
+/// Why an answer can't be sent to a chat's question logged without its message's ID.
+const NO_MESSAGE: &str = "the log doesn't have the question's Teams message to quote, so your \
+                          answer can't be sent: answer them in Teams yourself, or only save it \
+                          to a topic";
 
 /// Where saving to the stand-in topic `name` (in any case) of `profile` adds the FAQ entry:
 /// refused when the stand-in has no such topic, or its first knowledge base topic is gone.
@@ -319,9 +378,10 @@ pub fn describe_answered(entry: &Entry) -> String {
     };
     let mut it = "your answer";
     if let Some(Posting::Posted { id, .. }) = &answer.sent {
+        let place = send_to(entry).map_or_else(|_| entry.chat.clone(), |to| to.describe());
         text.push_str(&format!(
-            "Sent your answer to {} in {}, quoting their question (message {id}).\n",
-            entry.asker.name, entry.chat
+            "Sent your answer to {} in {place} (message {id}).\n",
+            entry.asker.name
         ));
         it = "it";
     }
@@ -454,7 +514,7 @@ mod tests {
             )),
             model: None,
         };
-        log::record(profile, &question, &judged).unwrap()
+        log::record(profile, &question, None, &judged).unwrap()
     }
 
     /// Work IQ that answers each `do_action` with `answer`, recording its arguments.
@@ -601,8 +661,9 @@ mod tests {
         assert_eq!(
             describe_answered(&answered),
             format!(
-                "Sent your answer to Megan Bowen in {CHAT}, quoting their question (message \
-                 reply-1).\nThe question {} is done: it no longer waits for you.\n",
+                "Sent your answer to Megan Bowen in the Teams chat {CHAT}, quoting their \
+                 question (message reply-1).\nThe question {} is done: it no longer waits for \
+                 you.\n",
                 entry.id
             )
         );
@@ -825,6 +886,90 @@ mod tests {
             log_before
         );
         assert_eq!(knowledge(&profile), kb_before);
+    }
+
+    /// A question from a watched channel logged before the log kept its thread (an entry with
+    /// the channel's ID and no team or first message) can't be sent: the refusal says so and
+    /// how to answer instead, nothing is posted, sent or logged, and the queue says it can't
+    /// be sent where a chat's question says where its answer goes. Saving it to a topic still
+    /// works.
+    #[tokio::test]
+    async fn a_channel_question_logged_without_its_thread_is_refused_sending_but_can_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let chat = taken(&profile, CHAT, MESSAGE);
+        let channel = "19:old0a1b2c@thread.tacv2";
+        let old = taken(&profile, channel, "1700000000005");
+        let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+        let logged = String::from_utf8(log_before.clone()).unwrap();
+        assert!(
+            !logged.contains("team_id") && !logged.contains("root_id"),
+            "{logged}"
+        );
+        assert_eq!(old.thread(), None);
+        let kb_before = knowledge(&profile);
+
+        for save_to in [None, Some("payments-release".to_owned())] {
+            let sending = Answer {
+                text: ANSWER.to_owned(),
+                send: true,
+                save_to,
+            };
+            let error = answer(&profile, &old.id, &sending, no_connection, NOW)
+                .await
+                .unwrap_err();
+            let (field, reason) = refusal(&error);
+            assert_eq!(field, "send");
+            assert_eq!(
+                reason,
+                format!(
+                    "the question was asked in the Teams channel {channel}, and the log \
+                     doesn't have its thread (it was logged before Proofkin kept it), so your \
+                     answer can't be sent: answer them in the thread yourself, or only save it \
+                     to a topic"
+                )
+            );
+        }
+        assert_eq!(
+            std::fs::read(profile.standin_log_path()).unwrap(),
+            log_before
+        );
+        assert_eq!(knowledge(&profile), kb_before);
+
+        let queue = log::queue(&profile, NOW).unwrap();
+        let shown = log::describe_queue("alice", &queue);
+        assert!(
+            shown.contains(&format!(
+                "  send      posts your answer in the Teams chat {CHAT}, quoting their \
+                 question\n"
+            )),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!(
+                "  send      the question was asked in the Teams channel {channel}, and the \
+                 log doesn't have its thread"
+            )),
+            "{shown}"
+        );
+
+        let saving = Answer {
+            text: ANSWER.to_owned(),
+            send: false,
+            save_to: Some("payments-release".to_owned()),
+        };
+        let answered = answer(&profile, &old.id, &saving, no_connection, NOW)
+            .await
+            .unwrap();
+        assert_eq!(answered.done, Some(NOW));
+        assert_eq!(answered.answers[0].sent, None);
+        assert!(knowledge(&profile).contains(ANSWER));
+        let ids: Vec<String> = log::queue(&profile, NOW)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, [chat.id]);
     }
 
     /// A send that fails is logged with why, in words and never Work IQ's, and then nothing is

@@ -24,13 +24,25 @@ its definition of done.
 
 ## Layout
 
-- Three columns on wide screens (sidebar, conversation, panels). From 1180 px down,
+- Three columns on wide screens (peers pane, conversation, tasks pane), with a border
+  between them. From 1180 px down,
   the panels move below and **the page scrolls**, while the conversation keeps the
   window's height beside the sidebar and stays in view (sticky), so its composer is
   always on screen; no region gets a fixed share of the viewport that can squeeze
-  another. On phones (760 px and less) one column: conversation, panels, then sidebar.
+  another. On phones (760 px and less) one pane at a time, picked with tabs
+  (Conversation, Tasks, Peers; a `tablist` whose arrow keys, Home and End move).
   The feed scrolls in itself and the composer stays short (the conversation picker on
   one line with its label, no keyboard hint), so both fit the first screen.
+- The layout is the owner's (ui/layout.js): the side panes collapse to a rail with their
+  title and counts, any pane can be maximized, the borders between panes and between the
+  feed and the message box resize, cards and the message box collapse. Each such control is
+  a `<button>` with `aria-expanded`, `aria-controls` and a name (its own text,
+  `aria-label` or the heading it collapses); a border is a focusable `role="separator"`
+  with `aria-valuenow` that moves with the arrow keys as well as by dragging. Sizes have
+  limits that leave the conversation its room. The layout is kept per browser and
+  **Reset layout** returns to the default. Details that a list repeats for every row (a
+  peer card's machine, hints and buttons) go behind a disclosure button (**Details**) that
+  keeps its focus as the list redraws.
 - The composer never hides its text box or its main button: long helper content
   (the plan explainer) is collapsed by default, remembers whether its owner opened
   it, and the composer scrolls inside itself rather than overflowing. Open, the plan
@@ -96,6 +108,27 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
+- **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, a
+  focusable node (`role="button"` when it does something, else `role="img"`) per step,
+  laid out left to right in columns of steps that can run at once. Tab goes through the
+  nodes in plan order, and the arrow keys follow the arrows. Each node's accessible name
+  says its kind, who runs it and its status in words; color and the bar beside it come
+  second. It always has a legend and a **Table** view of the same steps and links, keeps
+  focus, the view and how it was moved when it is drawn again, and sets SVG text with
+  `textContent` only. Pan, zoom and fit to view work from the keyboard too (+, −, 0).
+- **Plan designer** (`planDesigner.mount()` in `ui/plan-designer.js`): the plan graph,
+  editable, beside a side panel (an `aside`) with the chosen step's options. The plan's
+  text stays the source of truth: an edit rewrites only its steps' lines, keeping comments.
+  Every action has a keyboard path: Enter on a node edits it in the panel and focuses its
+  first field, Escape in the panel goes back to the node (not out of the dialog), Delete
+  deletes the focused step and moves focus to its neighbour, Ctrl+Z and Ctrl+Y (or
+  Ctrl+Shift+Z) undo and redo. The panel's **Runs after** boxes draw and remove arrows;
+  dragging from a node's handle (`aria-hidden`) is only a shortcut. The chosen node is
+  marked with `aria-current` and a thicker border, not color alone. Toolbar buttons that
+  can't act yet use `aria-disabled` so they stay focusable. Field changes apply on
+  `change`; a refused one shows in its `.form-error` (`role="alert"`) under the field,
+  keeping what was typed, and what an edit did is said in a polite live region. The panel
+  is drawn again only when its step changed, and keeps the focused field.
 - **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The
   title names the object; the body says what is lost and what stays; the confirm
   button repeats the verb ("Delete schedule").

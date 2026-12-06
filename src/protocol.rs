@@ -625,6 +625,113 @@ impl MachineInfo {
     }
 }
 
+/// The Rust toolchain a shared folder's Cargo checks get on the agent that shares it, as it
+/// measured it there (at start, then at most hourly; see [`crate::setup::share_toolchain`]):
+/// versions and where the toolchain comes from, never paths. Older agents send none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareToolchain {
+    /// `rustc --version`'s version, e.g. `1.93.1`. None: Rust didn't answer there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rustc: Option<String>,
+    /// Where rustup took the toolchain from.
+    pub source: ToolchainOrigin,
+    /// The repository's `rust-version` (the package's, else the workspace's), if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_version: Option<String>,
+    /// Whether `rustc` meets `rust-version`. None: nothing to compare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meets: Option<bool>,
+    /// The components a check uses that aren't installed (`clippy`, `rustfmt`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// The folder's checks that run Cargo and will fail with this toolchain, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<String>,
+}
+
+/// Where rustup took a folder's toolchain from, without the path it names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolchainOrigin {
+    /// The machine's default (`rustup default`).
+    Default,
+    /// `rustup override set` on the folder or one above it.
+    DirectoryOverride,
+    /// `RUSTUP_TOOLCHAIN` where the agent started.
+    Environment,
+    /// The repository's `rust-toolchain.toml`.
+    ToolchainFile,
+    /// Something rustup said that isn't one of those.
+    Other,
+    /// Rust didn't answer, or a newer agent named a source this one doesn't know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ToolchainOrigin {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Default => "its default toolchain",
+            Self::DirectoryOverride => "a directory override",
+            Self::Environment => "RUSTUP_TOOLCHAIN",
+            Self::ToolchainFile => "the repository's rust-toolchain.toml",
+            Self::Other | Self::Unknown => "rustup",
+        }
+    }
+}
+
+impl ShareToolchain {
+    /// What is wrong, when a check will fail: "Rust 1.93.1, needs 1.94: its clippy and test
+    /// checks will fail". None while its Cargo checks can pass.
+    pub fn warning(&self) -> Option<String> {
+        if self.failing.is_empty() {
+            return None;
+        }
+        let mut problem = match &self.rustc {
+            Some(version) => format!("Rust {version}"),
+            None => "Rust doesn't answer there".to_owned(),
+        };
+        if self.meets == Some(false)
+            && let Some(need) = &self.rust_version
+        {
+            problem.push_str(&format!(", needs {need}"));
+        }
+        if self.rustc.is_some() && !self.missing.is_empty() {
+            let separator = if self.meets == Some(false) { ", " } else { " " };
+            problem.push_str(&format!("{separator}without {}", and_list(&self.missing)));
+        }
+        let checks = if self.failing.len() == 1 {
+            "check"
+        } else {
+            "checks"
+        };
+        Some(format!(
+            "{problem}: its {} {checks} will fail",
+            and_list(&self.failing)
+        ))
+    }
+
+    /// Whether work in the folder should go elsewhere when it can: its Rust is older than
+    /// `rust-version` or doesn't answer, or it fails one of `checks` (a step's `verify=`).
+    pub fn holds_back(&self, checks: &[String]) -> bool {
+        !self.failing.is_empty()
+            && (self.meets == Some(false)
+                || self.rustc.is_none()
+                || checks.iter().any(|c| self.failing.contains(c)))
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// A factory release a peer publishes, as its catalog lists it: what it is for, the most
 /// access it asks for and how its evaluation went. Never knowledge, outputs or paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,6 +784,9 @@ pub struct Origin {
     /// The requester's evidence run (a plan run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// That run's plan ID on the requester's side (see [`crate::runs::RunRecord::plan`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
     /// The plan step it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
@@ -1077,6 +1187,79 @@ mod tests {
         let partial: MachineResources =
             serde_json::from_value(serde_json::json!({ "processors": 4 })).unwrap();
         assert_eq!(partial.summary(), "4 processors");
+    }
+
+    /// A share's toolchain rides in its share info: older peers, which don't know it, still
+    /// read the share, a newer agent's unknown source reads as unknown, and share info from
+    /// an older agent has none. Its warning says what fails and why.
+    #[test]
+    fn a_shares_toolchain_keeps_older_peers_working_and_says_what_will_fail() {
+        use crate::shares::ShareInfo;
+        #[derive(Debug, Deserialize)]
+        struct OlderShareInfo {
+            name: String,
+            access: crate::llm::Access,
+            checks: Vec<String>,
+        }
+
+        let toolchain = ShareToolchain {
+            rustc: Some("1.93.1".into()),
+            source: ToolchainOrigin::DirectoryOverride,
+            rust_version: Some("1.94".into()),
+            meets: Some(false),
+            missing: vec!["clippy".into(), "rustfmt".into()],
+            failing: vec!["clippy".into(), "fmt".into(), "test".into()],
+        };
+        let share = ShareInfo {
+            name: "app".into(),
+            access: crate::llm::Access::Full,
+            checks: vec!["clippy".into(), "fmt".into(), "test".into()],
+            toolchain: Some(toolchain.clone()),
+            ..ShareInfo::default()
+        };
+        let json = serde_json::to_value(&share).unwrap();
+        assert_eq!(json["toolchain"]["source"], "directory_override");
+        assert_eq!(
+            serde_json::from_value::<ShareInfo>(json.clone()).unwrap(),
+            share
+        );
+        let older: OlderShareInfo = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            (older.name.as_str(), older.access, older.checks.len()),
+            ("app", crate::llm::Access::Full, 3)
+        );
+        let mut newer = json;
+        newer["toolchain"]["source"] = "a_newer_source".into();
+        let newer: ShareInfo = serde_json::from_value(newer).unwrap();
+        assert_eq!(newer.toolchain.unwrap().source, ToolchainOrigin::Unknown);
+        let old: ShareInfo =
+            serde_json::from_value(serde_json::json!({ "name": "app", "access": "full" })).unwrap();
+        assert_eq!(old.toolchain, None);
+
+        assert_eq!(
+            toolchain.warning().as_deref(),
+            Some(
+                "Rust 1.93.1, needs 1.94, without clippy and rustfmt: its clippy, fmt and test \
+                 checks will fail"
+            )
+        );
+        let silent = ShareToolchain {
+            rustc: None,
+            failing: vec!["test".into()],
+            ..ShareToolchain::default()
+        };
+        assert_eq!(
+            silent.warning().as_deref(),
+            Some("Rust doesn't answer there: its test check will fail")
+        );
+        assert!(silent.holds_back(&[]));
+        let fine = ShareToolchain {
+            rustc: Some("1.95.0".into()),
+            meets: Some(true),
+            ..ShareToolchain::default()
+        };
+        assert_eq!(fine.warning(), None);
+        assert!(!fine.holds_back(&["test".into()]));
     }
 
     /// The boss reads from a machine report whether its agent holds tasks back (memory or a

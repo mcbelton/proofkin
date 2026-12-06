@@ -865,18 +865,30 @@
     {
       "id": "UI-3",
       "area": "web ui",
-      "claim": "The web UI's task list outlives a restart: the latest 200 tasks are kept in the profile with long outputs cut, a task the agent stopped in the middle comes back cancelled saying why (reported once), unless it is a step of a plan run that goes on (PLAN-2), task ids go on from the kept ones, and Clear finished lets the finished tasks go while running ones stay.",
+      "claim": "The web UI's task list outlives a restart: the latest 200 tasks are kept in the profile with long outputs cut, a task the agent stopped in the middle comes back cancelled saying why (reported once), unless it is a step of a plan run that goes on (PLAN-2), task ids go on from the kept ones, and Clear finished lets the finished tasks that didn't fail go while running ones stay (UI-3C).",
       "tests": ["ui::tasks_outlive_a_restart_and_finished_ones_can_be_cleared"]
     },
     {
       "id": "UI-3B",
       "area": "web ui",
-      "claim": "Tasks can clear only some finished work: each done, failed or cancelled plan or task card has a checkbox (running and waiting ones and a plan that goes on don't), and once one is ticked a bar offers Clear selected (N), Select failed and Select all finished, with Clear finished still clearing them all. Clearing asks once, saying how many, keeps evidence runs, keeps focus in the panel and tells screen readers what is selected; a refusal shows inline in the agent's words and keeps the picks. DELETE /api/tasks with a list of plan and task IDs clears only those, a plan with all its steps, and refuses the whole list, clearing nothing, when it names nothing, an unknown plan or task, a plan's step or one that hasn't finished; without a list it clears every finished one as before.",
+      "claim": "Tasks can clear only some finished work: each done, failed or cancelled plan or task card has a checkbox (running and waiting ones and a plan that goes on don't),       and once one is ticked a bar offers Clear selected (N), Select failed and Select all finished, with Clear finished still clearing the finished ones that didn't fail (UI-3C). Clearing asks once, saying how many, keeps evidence runs, keeps focus in the panel and tells screen readers what is selected; a refusal shows inline in the agent's words and keeps the picks. DELETE /api/tasks with a list of plan and task IDs clears only those, failed ones included, a plan with all its steps, and refuses the whole list, clearing nothing, when it names nothing, an unknown plan or task, a plan's step or one that hasn't finished; without a list it clears every finished one but failed work (UI-3C).",
       "tests": [
         "ui::delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest",
         "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
       ]
     },
+          {
+            "id": "UI-3C",
+            "area": "web ui",
+            "claim": "Clear finished keeps failed work until the owner clears it by name: DELETE /api/tasks without a body lets done and cancelled plans and tasks go, with their skipped steps, but keeps a task on its own that failed and a plan family (a plan and the runs that resume it) whose newest run failed; a family whose newest run is done or cancelled goes whole, its earlier failed runs with it, and a plan that goes on, or that a going resume continues, stays. Clearing chosen plans and tasks still clears failed ones. The Clear finished button shows only when something that didn't fail can go, its confirmation says failed plans and tasks stay until they are ticked (or picked with Select failed) and cleared with Clear selected, and afterwards the failed ones are left. When the task list grows past its limit (500, and 200 kept across restarts), done and cancelled work goes first, oldest first, and failed work goes, oldest first, only when that isn't enough.",
+            "tests": [
+              "lib::ui::clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go",
+              "lib::ui::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on",
+              "lib::ui::prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work",
+              "lib::ui::the_oldest_finished_tasks_go_first_and_a_plans_steps_together",
+              "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
+            ]
+          },
     {
       "id": "UI-4",
       "area": "ui",
@@ -971,6 +983,17 @@
         "lib::pulls::only_task_branches_are_asked_for",
         "lib::pulls::a_description_closes_the_issues_and_names_who_asked",
         "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
+      "id": "PR-ROUND-CHECKS",
+      "area": "plans",
+      "claim": "A folder's owner can name checks every pull request round must pass: proofkin share pull-requests <folder> --checks <names> stores them on the share (share list shows them); each must be one of the folder's checks, an unknown name is refused, and --checks \"\" clears them. Review rounds, conflict resolutions and CI fixes run the signed work's checks plus those, each once. Without them, a CI fix also runs the folder's check named like the failed CI check (or the job part of a workflow / job name), when there is one. When the pull request's base has commits its head lacks, a review round or CI fix first merges the fetched base into its worktree as Merge <base> into <branch>, so the model works and the checks run on what CI builds; a base that conflicts is left to the conflict update. The round pushes the merge and its change together, after the sign-offs, and its comment says it merged the base first. The round's report and comment name every check it ran.",
+      "tests": [
+        "lib::shares::pull_request_checks_are_the_folders_own_and_can_be_cleared",
+        "pull_reviews::a_ci_fix_also_runs_the_folders_check_named_like_the_failed_ci_check",
+        "pull_reviews::pull_request_checks_run_in_review_conflict_and_ci_fix_rounds",
+        "pull_reviews::a_ci_fix_on_a_head_behind_its_base_checks_and_pushes_the_merge_with_the_base"
       ]
     },
     {
@@ -1226,11 +1249,32 @@
     {
       "id": "PLAN-RESUME-FAMILY",
       "area": "web ui",
-      "claim": "A plan and the runs that resume it are one card in Tasks: each resuming run shows inside the card of the run it resumes, a second resume inside the first, titled with how it started (\"Resumed automatically · try 1 of 2 · plan 71\" or \"Resumed manually · plan 72\"), in tab order and as a labelled list screen readers announce as the card's group. The outer card's bar and line show the newest run's state; an earlier run's failed step shows resumed, linking to the plan that took it up. Resume… is offered only by the newest run once it stopped: on an earlier run it is disabled, saying \"Resumed in plan N\", and while a resume goes on it says \"Resuming in plan N\". A run with a pending automatic resume says when it is due, which try of how many and why the run stopped, with Resume now, which takes the pending resume over; two quick clicks send one request, and a refusal shows inline in the server's words. With automatic resumes turned off the card says so. /api/runs names, for each automatic resume, which try it was, with the pending tries as /api/state has them. Clear finished and Clear selected take a family together, from one checkbox on its outer card, only once its newest run finished; the agent keeps a plan while a resume of it goes on.",
+      "claim": "A plan and the runs that resume it are one card in Tasks: each resuming run shows inside the card of the run it resumes, a second resume inside the first, titled with how it started (\"Resumed automatically · try 1 of 2 · plan 71 · resumes plan 70\" or \"Resumed manually · plan 72 · resumes plan 71\"), in tab order and as a labelled list screen readers announce as the card's group. The outer card's bar and line show the newest run's state; an earlier run's failed step shows resumed, linking to the plan that took it up. Resume… is offered only by the newest run once it stopped: on an earlier run it is disabled, saying \"Resumed in plan N\", and while a resume goes on it says \"Resuming in plan N\". A run with a pending automatic resume says when it is due, which try of how many and why the run stopped, with Resume now, which takes the pending resume over; two quick clicks send one request, and a refusal shows inline in the server's words. With automatic resumes turned off the card says so. /api/runs names, for each automatic resume, which try it was, with the pending tries as /api/state has them. Clear finished and Clear selected take a family together, from one checkbox on its outer card, only once its newest run finished; the agent keeps a plan while a resume of it goes on.",
       "tests": [
         "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume",
         "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card",
         "lib::ui::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on"
+      ]
+    },
+    {
+      "id": "PLAN-ID-1",
+      "area": "plans",
+      "claim": "Each plan has one plan ID everywhere (part 1 of issue #1030): its number is never given to another plan or task, even after Clear finished let every task go and the agent restarted; its card is titled \"Plan 7 · started ...\" (a resume's card \"... · plan 8 · resumes plan 7\"); its run record (run.json) and /api/runs keep it as plan, and a resume's record keeps the plan it resumes as resumes_plan; proofkin runs list ends each run's line with \"plan 8, resumes plan 7\" and runs show says \"- Plan 8\" and \"It resumes evidence run <id> (plan 7)\"; starting a resume by hand says \"Resuming run <id> (plan 7) in plan 8\". Team runs carry no plan ID, so their signed records are unchanged.",
+      "tests": [
+        "ui::plan_ids_are_kept_in_run_records_and_not_reused_after_clear_finished_and_a_restart",
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume"
+      ]
+    },
+    {
+      "id": "PLAN-RECORD-1",
+      "area": "tracking",
+      "claim": "Every tracked plan has a structured plan record on GitHub (part 2 of issue #1030). When the plan starts, the boss posts one comment on the run's issue, in place of the earlier about-text comment. It holds: a heading \"Plan 136 · run `<id>` · **<boss>** · started <UTC> UTC · <status>\"; a line with the plan's kind, effort, tracker and the issues it works on; a table of its steps (step, runs on, provider and model, effort, checks, attempts, timeout, after and apply, issue, status); its about: text; each step's instructions in a collapsed details; and the plan's text in a collapsed fenced block. Everything is redacted like other GitHub posts, and local paths and endpoint IDs are taken out too. A record over GitHub's 65,536-character limit leaves out the steps' instructions, then the plan's text, then its description, and says what it left out. The boss edits the comment in place (updateIssueComment) as steps change, at most once every 30 seconds, putting later changes into the next edit; the run's end edits it at once. The record then shows each step's status, start and end, result (failed with why, or skipped), pull request and merge commit, the resumes with both plan and run IDs, and the verdict. A step's own issue gets \"Plan N (run `<id>`) works on this in step `<step>` on <agent:folder>\", linking the record, when the step starts. The end comment and a resume's 🔁 comment name the plan IDs, a resume both, and link the record, and a pull request step's description names its plan and run. With proofkin tracker link <repo> --plan-details off, step instructions and the plan's text stay off GitHub: not in the record, the step issues (titled \"Step <id>\") or the run's issue, which keep the table and statuses.",
+      "tests": [
+        "lib::tracker::a_plan_record_has_the_plan_and_run_ids_the_steps_table_instructions_and_text_redacted",
+        "lib::tracker::the_plan_record_is_edited_as_steps_go_at_most_every_30_seconds_until_the_verdict",
+        "lib::tracker::a_steps_issue_is_told_its_step_started_and_a_resume_names_both_plans",
+        "lib::tracker::with_plan_details_off_instructions_and_plan_text_stay_off_github",
+        "lib::pulls::a_pull_requests_description_names_its_plan_id_and_run"
       ]
     },
     {
@@ -1787,7 +1831,7 @@
     {
       "id": "INT-1",
       "area": "integrations",
-      "claim": "Other agents connect over MCP (Streamable HTTP: the stateless 2026-07-28 revision, whose headers must match the body, with server/discover; and the initialize-based revisions before it) with the profile's integration token: off until the owner turns it on, valid only for MCP and A2A (and the web UI's token not there), refused from other sites' pages, and dead as soon as it's turned off. Their       tools list peers, delegate tasks to peers (never this machine), check and run plans and return their evidence reports, and their work shows up as the owner's tasks; a delegate, run_plan or get_task call that waits and comes with a progress token and Accept: text/event-stream is answered as a stream of notifications/progress (the work's status each time it changes, with an increasing progress) and then its result, on both revisions, while any other request gets one JSON body; what they send is size-capped, and only the latest finished tasks are kept (the oldest go first, a plan's steps together).",
+      "claim": "Other agents connect over MCP (Streamable HTTP: the stateless 2026-07-28 revision, whose headers must match the body, with server/discover; and the initialize-based revisions before it) with the profile's integration token: off until the owner turns it on, valid only for MCP and A2A (and the web UI's token not there), refused from other sites' pages, and dead as soon as it's turned off. Their       tools list peers, delegate tasks to peers (never this machine), check and run plans and return their evidence reports, and their work shows up as the owner's tasks; a delegate, run_plan or get_task call that waits and comes with a progress token and Accept: text/event-stream is answered as a stream of notifications/progress (the work's status each time it changes, with an increasing progress) and then its result, on both revisions, while any other request gets one JSON body; what they send is size-capped, and only the latest finished tasks are kept (the oldest go first, failed ones last, a plan's steps together).",
       "tests": [
               "connect::mcp_clients_follow_a_task_with_progress_notifications",
         "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a",
@@ -2464,6 +2508,25 @@
         {
           "check": "workiq: *",
           "needs": "PROOFKIN_LIVE_WORKIQ"
+        }
+      ]
+    },
+    {
+      "id": "WIQ-1058",
+      "area": "work-iq",
+      "claim": "The live Work IQ check has an opt-in write phase (issue #1058): only with PROOFKIN_LIVE_WORKIQ_WRITES=1, PROOFKIN_LIVE_WORKIQ_ACCOUNT and PROOFKIN_LIVE_WORKIQ_WRITES_CHAT does scripts/live_workiq.py run proofkin workiq check-writes, and without the flag it writes nothing at all (scripts/live_workiq.py --writes-only runs it against the fake Work IQ CLI in the test suite). check-writes runs only with the account the profile signs in to, as --account names it, and writes only to the owner's own surfaces through Proofkin's own writers: a mail to the account's own address (as a sign-off notice by mail), a message in the Teams chat the owner names once Microsoft Graph says the account is a member of it (as a notice in Teams), and the Teams status message (as the stand-in sets it, only while the owner has none of their own, expiring after 15 minutes). Each write is read back by its run's marker and cleaned up: the mail deleted, the Teams message soft-deleted, the status message cleared and read back as cleared. What it can't clean up is reported. Every call is in the audit file and counts toward a budget as in production: the mail and the message the profile's (purpose notice), the status message's calls the stand-in's own (purpose stand-in), the other read-backs and clean-ups as the owner's command. The script checks each surface, that the audit's change calls are exactly the writes made with their purposes, and that the profile's daily count grew by exactly its non-stand-in calls; it prints no email address.",
+      "tests": [
+        "workiq_cli::the_write_check_writes_only_to_the_owners_surfaces_reads_each_back_and_cleans_up",
+        "workiq_cli::the_write_check_reports_what_it_left_and_never_replaces_the_owners_status",
+        "workiq_cli::the_write_check_posts_only_in_a_chat_the_account_is_a_member_of",
+        "workiq_e2e::live_writes_happen_only_with_the_flag_and_only_on_the_owners_own_surfaces",
+        "workiq_e2e::check_writes_runs_only_with_the_account_the_profile_signed_in_to",
+        "lib::workiq::write_check::an_id_goes_in_a_path_only_as_one_segment"
+      ],
+      "live": [
+        {
+          "check": "workiq writes: *",
+          "needs": "PROOFKIN_LIVE_WORKIQ_WRITES"
         }
       ]
     },
@@ -3201,7 +3264,7 @@
     {
       "id": "TRK-9",
       "area": "tracking",
-      "claim": "A tracked run's issues say what kind of work the plan is and describe it. With kind:, the issues the run makes get the kind's label (bug, feature, enhancement, documentation for docs, task) and an issue type: the run's issue Bug for bug, Feature for feature and enhancement, Task for docs and task; each step issue Task. Labels and types are found by name in the repository, ignoring case, when the run's tracking starts, and given as the issues are created; a missing label is created first, with a fixed colour and a one-line description; a repository without issue types, or without that type, gives no type; a label or type that can't be found or made leaves the issues without it, the issues are still made, and the run's tracking problems say so. The run's issue holds the about: text, redacted and cut at 6,000 characters, in an About section before What it must prove and Steps, and is titled by its first line unless track: gives a title. Issues a person named (track: #N, issue=#N, a step sub-issue taken over from an earlier run) keep their type and labels as they keep their text; on track: #N the run comments the about text once, when it starts. A plan without kind: and about: makes the same GitHub calls as before.",
+      "claim": "A tracked run's issues say what kind of work the plan is and describe it. With kind:, the issues the run makes get the kind's label (bug, feature, enhancement, documentation for docs, task) and an issue type: the run's issue Bug for bug, Feature for feature and enhancement, Task for docs and task; each step issue Task. Labels and types are found by name in the repository, ignoring case, when the run's tracking starts, and given as the issues are created; a missing label is created first, with a fixed colour and a one-line description; a repository without issue types, or without that type, gives no type; a label or type that can't be found or made leaves the issues without it, the issues are still made, and the run's tracking problems say so. The run's issue holds the about: text, redacted and cut at 6,000 characters, in an About section before What it must prove and Steps, and is titled by its first line unless track: gives a title. Issues a person named (track: #N, issue=#N, a step sub-issue taken over from an earlier run) keep their type and labels as they keep their text; on track: #N the about text reaches the issue once, when the run starts, in its plan record (PLAN-RECORD-1). A plan without kind: and about: makes the same GitHub calls as before, but for its plan record.",
       "tests": [
         "lib::tracker::a_bug_plans_run_issue_is_a_bug_and_its_step_issues_tasks_all_labelled_bug",
         "lib::tracker::a_missing_label_is_made_before_the_issues_that_get_it",
@@ -4224,6 +4287,18 @@
              "lib::standin::chats::a_channel_work_iq_does_not_give_keeps_its_checkpoint_and_the_chats_go_on"
            ]
          },
+    {
+      "id": "STAND-ANSWER-THREAD",
+      "area": "stand-in",
+      "claim": "The owner's answer from the queue to a question from a watched Teams channel is sent in the question's thread (issue #1028), run against a fake Work IQ. The log entry of a channel's question keeps its thread, the team's ID (team_id) and the thread's first message's ID (root_id), both optional, so older entries without them are still read. Send to asker posts the owner's own words in that thread with create_entity /teams/{teamId}/channels/{channelId}/messages/{rootId}/replies, in plain text with no AI label, once, on the profile's Work IQ budget (audited with purpose command), and never as a do_action to /chats/\u2026; a Teams chat's question is still answered with do_action /chats/{chatId}/messages/replyWithQuote quoting it. A channel's question logged before the log kept its thread can't be sent: proofkin standin queue answer --send and the web UI refuse it, naming the field send and saying why and what to do, posting nothing and changing nothing, and it can still be saved to a topic. proofkin standin queue and the web UI's queue (each entry's send_to) say for each question where sending an answer posts it (the Teams chat, or the channel's thread) or why it can't be sent, and the Answer\u2026 dialog's hint says it too.",
+      "tests": [
+        "lib::standin::chats::a_channel_question_taken_while_away_is_answered_from_the_queue_in_its_thread",
+        "lib::standin::answers::send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label",
+        "lib::standin::answers::a_channel_question_logged_without_its_thread_is_refused_sending_but_can_be_saved",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count",
+        "ui::the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it"
+      ]
+    },
     {
       "id": "STAND-DIGEST",
       "area": "stand-in",

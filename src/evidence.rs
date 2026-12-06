@@ -31,6 +31,9 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Characters of a check's output kept (its end, where failures are reported).
 const OUTPUT_TAIL: usize = 4_000;
 const DOMAIN: &[u8] = b"p2pagents-evidence-v1\n";
+/// What a record says of a check its requester left to the pull request's CI: it wasn't run,
+/// so it didn't pass here.
+pub const LEFT_TO_CI: &str = "left to the pull request's CI";
 
 pub(crate) const WORKER_CHECK_GUIDANCE: &str = concat!(
     "Do not change the build setup (toolchain files, CI workflows, dependency versions or ",
@@ -349,6 +352,11 @@ pub struct Evidence {
     pub attempts: u32,
     #[serde(default)]
     pub checks: Vec<CheckResult>,
+    /// Checks its requester left to the pull request's CI, which the worker didn't run (see
+    /// [`crate::llm::LlmTask::left_to_ci`]); absent when there were none, so other records
+    /// sign as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_to_ci: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitCommit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,6 +413,7 @@ impl Evidence {
             output_sha256: String::new(),
             attempts: 0,
             checks: Vec::new(),
+            left_to_ci: Vec::new(),
             git: None,
             approved: None,
             finished_unix: SystemTime::now()
@@ -521,6 +530,14 @@ impl Evidence {
                         .map(|why| format!("; {why}"))
                         .unwrap_or_default()
                 );
+            }
+        }
+        if !self.left_to_ci.is_empty() {
+            if self.checks.is_empty() {
+                text += &format!("**Checks** of {}:\n", self.signer);
+            }
+            for name in &self.left_to_ci {
+                text += &format!("- ⏭️ `{}`: {LEFT_TO_CI}\n", name.replace('`', "'"));
             }
         }
         if let Some(git) = &self.git {
@@ -1350,6 +1367,37 @@ mod tests {
         let mut forged = signed.clone();
         forged.context[0].results = 7;
         assert!(forged.verify(&key.public(), "out").is_err());
+    }
+
+    /// Issue #1049: a check left to the pull request's CI shows in the record's summary as
+    /// left there, not as passed; the record signs it, and one without such checks signs as
+    /// before (the field is left out).
+    #[test]
+    fn a_check_left_to_ci_is_signed_and_shown_as_left_not_passed() {
+        let key = SecretKey::generate();
+        let plain = serde_json::to_string(&record(&key).sign("out", &key)).unwrap();
+        assert!(!plain.contains("left_to_ci"), "{plain}");
+        let mut e = record(&key);
+        e.left_to_ci = vec!["claims".into()];
+        let summary = e.summary();
+        assert!(summary.contains("✅ `test`"), "{summary}");
+        assert!(
+            summary.contains("- ⏭️ `claims`: left to the pull request's CI"),
+            "{summary}"
+        );
+        assert!(!summary.contains("✅ `claims`"), "{summary}");
+        let signed = e.sign("out", &key);
+        signed.verify(&key.public(), "out").unwrap();
+        let mut forged = signed.clone();
+        forged.left_to_ci.clear();
+        assert!(forged.verify(&key.public(), "out").is_err());
+
+        let mut only = record(&key);
+        only.checks.clear();
+        only.left_to_ci = vec!["claims".into(), "te`st".into()];
+        let summary = only.summary();
+        assert!(summary.contains("**Checks** of worker:"), "{summary}");
+        assert!(summary.contains("`te'st`: left to"), "{summary}");
     }
 
     #[test]

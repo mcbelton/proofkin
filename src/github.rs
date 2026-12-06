@@ -499,12 +499,15 @@ impl GithubCredentials {
     }
 
     /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
-    /// The lease also prevents recreating a branch that was deleted while the model worked.
+    /// With `merge`, the commit is made on `merge`, a merge of the base into `head`, and both
+    /// are published. The lease also prevents recreating a branch that was deleted while the
+    /// model worked.
     pub(crate) async fn push_pr_commit(
         &self,
         repo: &Repo,
         branch: &str,
         head: &str,
+        merge: Option<&str>,
         commit: &str,
     ) -> Result<()> {
         if !crate::pulls::task_branch_ok(branch) {
@@ -514,7 +517,12 @@ impl GithubCredentials {
         let parent = self
             .git(dir, &["rev-parse", &format!("{commit}^1")])
             .await?;
-        if parent != head {
+        if let Some(merge) = merge {
+            let first = self.git(dir, &["rev-parse", &format!("{merge}^1")]).await?;
+            if parent != merge || first != head {
+                bail!("the commit doesn't build on the merge of the pull request's head");
+            }
+        } else if parent != head {
             bail!("the commit doesn't build on the pull request's head");
         }
         let target = format!("refs/heads/{branch}");

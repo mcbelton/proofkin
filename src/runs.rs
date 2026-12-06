@@ -51,6 +51,48 @@ pub struct StepRecord {
     pub state: StepState,
 }
 
+/// A step of a run as the page's graph draws it (see [`RunRecord::graph`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GraphStep {
+    pub id: String,
+    /// What runs it: "model", "squad", "approval", "pr", "team", "availability" or "workiq".
+    pub kind: &'static str,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply: Option<String>,
+    /// "waiting", "paused", "running", "done", "failed", "skipped" or "cancelled".
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<crate::tracker::IssueRef>,
+}
+
+/// What runs plan step `step`, as the page's graph names its kinds (ui/plan-graph.js).
+pub fn step_kind(step: &Step) -> &'static str {
+    if step.approve {
+        "approval"
+    } else if step.pr {
+        "pr"
+    } else if step.team.is_some() {
+        "team"
+    } else if step.availability.is_some() {
+        "availability"
+    } else if step.is_workiq() {
+        "workiq"
+    } else if matches!(step.target, crate::plan::Target::Squad(_)) {
+        "squad"
+    } else {
+        "model"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
@@ -84,6 +126,13 @@ pub struct RunRecord {
     /// New planning lessons saved for this run. Local only (not team evidence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lessons: Option<Vec<String>>,
+    /// The plan's ID in the web UI that ran it (the number on its card), never reused. Local
+    /// only: a team run that goes in signed evidence has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    /// The plan ID of the run this one resumes, when that run had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes_plan: Option<u64>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -118,6 +167,11 @@ pub struct RunSummary {
     pub resumes: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resumed_by: Vec<String>,
+    /// Its plan ID, and the plan ID of the run it resumes (see [`RunRecord::plan`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumes_plan: Option<u64>,
 }
 
 /// How resumes link a run (see [`crate::resume`]): the run it resumes and the runs that resume
@@ -222,6 +276,16 @@ pub(crate) fn step_outcome(state: &StepState, pull_request: bool) -> Option<Stri
     Some(status.to_owned())
 }
 
+/// A run's plan ID as `runs list` and its report say it, with the one of the run it resumes:
+/// "plan 7", "plan 7, resumes plan 3", or nothing when it has neither.
+pub fn plan_label(plan: Option<u64>, resumes_plan: Option<u64>) -> Option<String> {
+    let resumes = resumes_plan.map(|p| format!("resumes plan {p}"));
+    match (plan.map(|p| format!("plan {p}")), resumes) {
+        (Some(plan), Some(resumes)) => Some(format!("{plan}, {resumes}")),
+        (plan, resumes) => plan.or(resumes),
+    }
+}
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -263,8 +327,9 @@ pub fn utc(secs: u64) -> String {
     )
 }
 
-/// What a finished step proves on its own.
-fn step_verdict(record: &StepRecord) -> Verdict {
+/// What a finished step proves on its own. A step that left checks to its pull request's CI
+/// proves what that CI's verdict does (see [`RunRecord::ci_gate`]), once its own checks pass.
+fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -> Verdict {
     match &record.state {
         StepState::Waiting
         | StepState::WaitingForPeer { .. }
@@ -284,6 +349,9 @@ fn step_verdict(record: &StepRecord) -> Verdict {
                 Some(run) if *verified && run.passed() => Verdict::Proven,
                 _ => Verdict::Unverified,
             },
+            Some(e) if *verified && !e.left_to_ci.is_empty() && e.checks_passed() => {
+                ci_gate(record)
+            }
             Some(e) if *verified && !e.checks.is_empty() && e.checks_passed() => Verdict::Proven,
             _ => Verdict::Unverified,
         },
@@ -342,6 +410,8 @@ impl RunRecord {
             resumes: None,
             automatic_resume: None,
             lessons: None,
+            plan: None,
+            resumes_plan: None,
             steps: plan
                 .steps
                 .iter()
@@ -372,7 +442,10 @@ impl RunRecord {
                     .iter()
                     .filter(|s| s.step.claims.contains(&claim.id))
                     .collect();
-                let verdicts: Vec<Verdict> = steps.iter().map(|s| step_verdict(s)).collect();
+                let verdicts: Vec<Verdict> = steps
+                    .iter()
+                    .map(|s| step_verdict(s, |s| self.ci_gate(s)))
+                    .collect();
                 let verdict = if verdicts.is_empty() {
                     Verdict::Unverified
                 } else if verdicts.contains(&Verdict::Failed) {
@@ -397,6 +470,40 @@ impl RunRecord {
         self.steps
             .iter()
             .any(|s| matches!(s.state, StepState::Cancelled { .. }))
+    }
+
+    /// What the pull request CI that `record`'s step left checks to says: proven once a pull
+    /// request step of its folder signed that its merged head's CI passed, pending while one
+    /// hasn't finished, else unverified.
+    fn ci_gate(&self, record: &StepRecord) -> Verdict {
+        let mut pending = false;
+        for s in &self.steps {
+            if !s.step.pr || s.step.share != record.step.share {
+                continue;
+            }
+            match &s.state {
+                StepState::Done {
+                    evidence: Some(evidence),
+                    verified: true,
+                    ..
+                } if evidence
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|pull| pull.has_passing_checks()) =>
+                {
+                    return Verdict::Proven;
+                }
+                StepState::Waiting
+                | StepState::WaitingForPeer { .. }
+                | StepState::Running { .. } => pending = true,
+                _ => {}
+            }
+        }
+        if pending {
+            Verdict::Pending
+        } else {
+            Verdict::Unverified
+        }
     }
 
     /// A run passes when it wasn't cancelled, has claims and every one is proven.
@@ -440,7 +547,73 @@ impl RunRecord {
             },
             resumes: self.resumes.clone(),
             resumed_by: Vec::new(),
+            plan: self.plan,
+            resumes_plan: self.resumes_plan,
         }
+    }
+
+    /// The run's steps as the page's graph draws them (ui/plan-graph.js): in plan order, each
+    /// with its kind, where it ran, the steps it waits for and applies, and how it ended.
+    pub fn graph(&self) -> Vec<GraphStep> {
+        self.steps
+            .iter()
+            .map(|s| {
+                let step = &s.step;
+                let (status, activity) = match &s.state {
+                    StepState::Waiting => ("waiting", None),
+                    StepState::WaitingForPeer { progress } => (
+                        if progress.phase == crate::protocol::Phase::PeerPaused {
+                            "paused"
+                        } else {
+                            "waiting"
+                        },
+                        Some(progress.text.clone()),
+                    ),
+                    // Underway but only waiting (for GitHub, a slot...): waiting, as its card says.
+                    StepState::Running { progress, .. } => (
+                        if progress.as_ref().is_some_and(|p| {
+                            p.waiting.is_some() || p.phase == crate::protocol::Phase::Queued
+                        }) {
+                            "waiting"
+                        } else {
+                            "running"
+                        },
+                        progress.as_ref().map(|p| p.text.clone()),
+                    ),
+                    StepState::Done { .. } => ("done", None),
+                    StepState::Failed { .. } => ("failed", None),
+                    StepState::Skipped { .. } => ("skipped", None),
+                    StepState::Cancelled { .. } => ("cancelled", None),
+                };
+                GraphStep {
+                    id: step.id.clone(),
+                    kind: step_kind(step),
+                    target: format!(
+                        "{}{}",
+                        step.target,
+                        step.share
+                            .as_ref()
+                            .map(|f| format!(":{f}"))
+                            .unwrap_or_default()
+                    ),
+                    model: s
+                        .state
+                        .model()
+                        .map(str::to_owned)
+                        .or_else(|| step.model.clone()),
+                    checks: step.checks.clone(),
+                    after: step.after.clone(),
+                    apply: step.apply.clone(),
+                    status,
+                    activity: activity.filter(|a| !a.is_empty()),
+                    issue: self
+                        .tracked
+                        .as_ref()
+                        .and_then(|t| t.steps.get(&step.id))
+                        .cloned(),
+                }
+            })
+            .collect()
     }
 
     /// What the run was about, in a line: its first claim, else its first step's task.
@@ -582,6 +755,7 @@ impl RunRecord {
             effort: None,
             kind: None,
             about: None,
+            checks: None,
         };
         let state = StepState::from_delivered(peer.to_owned(), &step, delivered);
         let states = BTreeMap::from([("task".to_owned(), state)]);
@@ -790,16 +964,24 @@ impl RunRecord {
     pub fn render_markdown(&self) -> String {
         let mut md = format!("# Evidence run {}\n\n", self.id);
         md += &format!(
-            "- **Verdict: {}**\n- Run by {} (`{}`)\n- Started {} UTC, finished {} UTC\n\n",
+            "- **Verdict: {}**\n- Run by {} (`{}`)\n- Started {} UTC, finished {} UTC\n",
             self.verdict_line(),
             self.boss,
             short(&self.boss_id),
             utc(self.started_unix),
             utc(self.finished_unix)
         );
+        if let Some(plan) = self.plan {
+            md += &format!("- Plan {plan}\n");
+        }
+        md += "\n";
         if let Some(earlier) = &self.resumes {
+            let plan = self
+                .resumes_plan
+                .map(|p| format!(" (plan {p})"))
+                .unwrap_or_default();
             md += &format!(
-                "It resumes evidence run {earlier}: the steps that finished there are reused as they ended.\n\n"
+                "It resumes evidence run {earlier}{plan}: the steps that finished there are reused as they ended.\n\n"
             );
         }
         if let Some(automatic) = &self.automatic_resume {
@@ -896,7 +1078,7 @@ impl RunRecord {
             md += &format!(
                 "- Claims: {} ({})\n",
                 step.claims.join(", "),
-                step_verdict(s).label()
+                step_verdict(s, |s| self.ci_gate(s)).label()
             );
         }
         if let Some(apply) = &step.apply {
@@ -1094,6 +1276,24 @@ impl RunRecord {
                 .collect();
         }
         Ok(runs)
+    }
+
+    /// The highest plan ID a saved run in `runs_dir` has (see [`Self::plan`]), reading only
+    /// that from each record.
+    pub fn highest_plan(runs_dir: &Path) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Planned {
+            #[serde(default)]
+            plan: Option<u64>,
+        }
+        std::fs::read_dir(runs_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let bytes = std::fs::read(entry.path().join("run.json")).ok()?;
+                serde_json::from_slice::<Planned>(&bytes).ok()?.plan
+            })
+            .max()
     }
 
     /// Each saved run's id, the run it resumes and its automatic try, reading only those from
@@ -1352,6 +1552,59 @@ mod tests {
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
     }
 
+    /// Issue #1049: a step that left a check to its pull request's CI proves its claim only
+    /// once its own checks pass and its folder's pull request step signed that the merged
+    /// head's CI passed: pending while that step runs, unverified when it gave no such proof.
+    #[test]
+    fn a_step_that_left_checks_to_ci_proves_its_claim_by_the_pull_requests_ci() {
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        let text = "claim: C-1 the parser handles empty input\n\
+                    impl @worker:repo verify=fmt,claims claims=C-1 Fix the parser\n\
+                    ship after impl pr @worker:repo Fix the parser";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let mut base = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+        base.left_to_ci = vec!["claims".into()];
+        let work = |passed| {
+            let mut e = base.clone();
+            e.checks = task_evidence(&key, "fixed", passed).checks;
+            e.sign("fixed", &key)
+        };
+        let pull = |result: &str| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 2);
+            e.pull_request = Some(MergedPullRequest {
+                number: 7,
+                head: "abc".into(),
+                checks: vec![PullRequestCheck {
+                    name: "CI / test".into(),
+                    required: true,
+                    result: result.into(),
+                    millis: None,
+                }],
+            });
+            done("merged", Some(e.sign("merged", &key)), true)
+        };
+        let verdict = |work: StepState, ship: StepState| {
+            let states = BTreeMap::from([("impl".to_owned(), work), ("ship".to_owned(), ship)]);
+            RunRecord::new("boss", "x", text, &plan, &states, 0).claim_results()[0].verdict
+        };
+        let running = || StepState::Running {
+            peer: "worker".into(),
+            progress: None,
+        };
+        let worked = || done("fixed", Some(work(true)), true);
+        assert_eq!(verdict(worked(), StepState::Waiting), Verdict::Pending);
+        assert_eq!(verdict(worked(), running()), Verdict::Pending);
+        assert_eq!(verdict(worked(), pull("SUCCESS")), Verdict::Proven);
+        assert_eq!(verdict(worked(), pull("FAILURE")), Verdict::Unverified);
+        assert_eq!(
+            verdict(worked(), done("merged", None, false)),
+            Verdict::Unverified
+        );
+        let failing = done("fixed", Some(work(false)), true);
+        assert_eq!(verdict(failing, pull("SUCCESS")), Verdict::Unverified);
+    }
+
     #[test]
     fn the_run_report_and_the_card_warn_about_a_check_that_fails_without_the_change_alike() {
         let text = "impl @worker verify=fmt,claims,clippy Fix it";
@@ -1503,6 +1756,85 @@ mod tests {
         later.finished_unix += 3_600;
         let err = later.verify(None)[0].1.as_ref().unwrap_err().to_string();
         assert!(err.contains("outside this run"), "{err}");
+    }
+
+    #[test]
+    fn a_runs_graph_gives_each_step_its_kind_links_model_checks_and_status() {
+        let text = "model: gpt-5.1\n\
+                    impl @worker:app model=claude-sonnet-5.5 verify=test Fix it\n\
+                    review after impl #qa:app apply=impl verify=test Check it\n\
+                    lead after impl team @alice Hand it down\n\
+                    ok after review approve @me Sign it off\n\
+                    ship after ok pr @worker:app Open it\n\
+                    late after ship @worker Write it up";
+        let plan = Plan::parse(text).unwrap();
+        let mut states = BTreeMap::new();
+        states.insert("impl".to_owned(), done("fixed", None, false));
+        states.insert(
+            "review".to_owned(),
+            StepState::Running {
+                peer: "qa1".into(),
+                progress: Some(crate::protocol::Progress {
+                    text: "running the tests".into(),
+                    ..Default::default()
+                }),
+            },
+        );
+        states.insert(
+            "lead".to_owned(),
+            StepState::WaitingForPeer {
+                progress: crate::protocol::Progress {
+                    phase: crate::protocol::Phase::PeerPaused,
+                    text: "alice is paused".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        states.insert(
+            "ship".to_owned(),
+            StepState::failed(Some("worker".into()), "boom".into()),
+        );
+        states.insert(
+            "late".to_owned(),
+            StepState::Skipped {
+                reason: "ship failed".into(),
+            },
+        );
+        let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+        let graph = run.graph();
+        let shape: Vec<String> = graph
+            .iter()
+            .map(|g| {
+                format!(
+                    "{} {} {} after={} apply={}",
+                    g.id,
+                    g.kind,
+                    g.status,
+                    g.after.join(","),
+                    g.apply.as_deref().unwrap_or("-"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "impl model done after= apply=-",
+                "review squad running after=impl apply=impl",
+                "lead team paused after=impl apply=-",
+                "ok approval waiting after=review apply=-",
+                "ship pr failed after=ok apply=-",
+                "late model skipped after=ship apply=-",
+            ]
+        );
+        assert_eq!(graph[0].target, "@worker:app");
+        assert_eq!(graph[0].model.as_deref(), Some("claude-sonnet-5.5"));
+        assert_eq!(graph[0].checks, ["test"]);
+        assert_eq!(graph[1].activity.as_deref(), Some("running the tests"));
+        assert_eq!(graph[2].activity.as_deref(), Some("alice is paused"));
+        let json = serde_json::to_value(&graph[1]).unwrap();
+        assert_eq!(json["kind"], "squad");
+        assert_eq!(json["apply"], "impl");
+        assert_eq!(json["checks"], serde_json::json!(["test"]));
     }
 
     #[test]

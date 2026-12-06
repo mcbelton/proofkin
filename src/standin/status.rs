@@ -298,37 +298,10 @@ impl Status {
     /// The owner's status message in Work IQ's answer to the `fetch` of [`PRESENCE`]. The
     /// owner's text is only compared here, never kept.
     fn found(&self, result: &ToolResult, now: i64) -> Result<Found, Failure> {
-        let (answer, _) = result.answer_with_status();
-        let entity = answer
-            .pointer("/results/0")
-            .ok_or(Failure::UnreadablePresence)?;
-        let status = number(entity.get("statusCode")).ok_or(Failure::UnreadablePresence)?;
-        if status != 200 {
-            return Err(Failure::Status(u16::try_from(status).unwrap_or(u16::MAX)));
-        }
-        let data = entity
-            .get("data")
-            .filter(|data| data.is_object())
-            .ok_or(Failure::UnreadablePresence)?;
-        let message = match data.get("statusMessage") {
-            None | Some(Value::Null) => return Ok(Found::None),
-            Some(message) => message,
-        };
-        let content = match message.pointer("/message/content") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(content)) => plain(content),
-            Some(_) => return Err(Failure::UnreadablePresence),
-        };
-        let expired = message
-            .get("expiryDateTime")
-            .and_then(utc_seconds)
-            .is_some_and(|at| at <= now);
-        Ok(if content.is_empty() || expired {
-            Found::None
-        } else if self.kept.has(&content) {
-            Found::Ours
-        } else {
-            Found::Other
+        Ok(match current(result, now)? {
+            None => Found::None,
+            Some(content) if self.kept.has(&content) => Found::Ours,
+            Some(_) => Found::Other,
         })
     }
 
@@ -357,6 +330,37 @@ impl Status {
     }
 }
 
+/// The Teams status message in Work IQ's answer to the `fetch` of [`PRESENCE`], as plain
+/// text ([`plain`]): none when there is none, it is empty or it expired by `now`.
+pub(crate) fn current(result: &ToolResult, now: i64) -> Result<Option<String>, Failure> {
+    let (answer, _) = result.answer_with_status();
+    let entity = answer
+        .pointer("/results/0")
+        .ok_or(Failure::UnreadablePresence)?;
+    let status = number(entity.get("statusCode")).ok_or(Failure::UnreadablePresence)?;
+    if status != 200 {
+        return Err(Failure::Status(u16::try_from(status).unwrap_or(u16::MAX)));
+    }
+    let data = entity
+        .get("data")
+        .filter(|data| data.is_object())
+        .ok_or(Failure::UnreadablePresence)?;
+    let message = match data.get("statusMessage") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(message) => message,
+    };
+    let content = match message.pointer("/message/content") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(content)) => plain(content),
+        Some(_) => return Err(Failure::UnreadablePresence),
+    };
+    let expired = message
+        .get("expiryDateTime")
+        .and_then(utc_seconds)
+        .is_some_and(|at| at <= now);
+    Ok((!content.is_empty() && !expired).then_some(content))
+}
+
 /// Sets the status message to `wanted` with Work IQ's `do_action`, or clears it when `None`.
 async fn send(client: &Client, wanted: Option<&Wanted>) -> Result<(), Failure> {
     let change = action(wanted);
@@ -378,7 +382,7 @@ async fn send(client: &Client, wanted: Option<&Wanted>) -> Result<(), Failure> {
 }
 
 /// The `do_action` call that sets the status message to `wanted`, or clears it when `None`.
-fn action(wanted: Option<&Wanted>) -> Change {
+pub(crate) fn action(wanted: Option<&Wanted>) -> Change {
     let content = wanted.map_or("", |wanted| wanted.text.as_str());
     let mut status = json!({ "message": { "content": content, "contentType": "text" } });
     if let Some(expires) = wanted.and_then(|wanted| wanted.expires) {
@@ -402,7 +406,7 @@ fn graph_time(unix: i64) -> String {
 
 /// `text` as plain text, the way it is compared: without HTML tags, with `&nbsp;`, `&amp;` and
 /// quotes decoded and whitespace collapsed. Teams may give the message as HTML.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
     for c in text.chars() {

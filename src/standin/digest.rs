@@ -1285,7 +1285,7 @@ mod tests {
                     .then(|| Reply("Alice Smith's stand-in (AI): On Dec 18.".to_owned())),
                 model: None,
             };
-            log::record(&self.profile, &question, &judged).unwrap()
+            log::record(&self.profile, &question, None, &judged).unwrap()
         }
 
         /// The Work IQ calls since the last call: each one's tool and arguments.

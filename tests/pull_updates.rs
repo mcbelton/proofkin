@@ -2357,6 +2357,7 @@ async fn run_case(gh: &Path, case: Case) {
             task,
             Some(Origin {
                 run: keeps_receipts.then(|| RUN.to_owned()),
+                plan: None,
                 step: Some("ship".into()),
                 task: None,
             }),

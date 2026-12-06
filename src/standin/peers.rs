@@ -204,6 +204,6 @@ pub async fn ask(
             profile, &owner, &question, &posted, &absence, running, bridge,
         )
         .await;
-    log::record(profile, &question, &judged)?;
+    log::record(profile, &question, None, &judged)?;
     Ok(Asked::of(&judged))
 }

@@ -146,23 +146,78 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
   background: var(--surface); color: var(--text); box-shadow: var(--shadow); font-weight: 600;
 }
 
-/* Layout */
+/* Layout: the peers pane, a border, the conversation, a border, the tasks pane (ui/layout.js).
+   A side pane's width is the one its border was dragged to, or the default; collapsed, its
+   rail. */
 .layout {
+  --split: 16px; --rail: 44px;
+  --left-col: var(--left-w, clamp(300px, 22vw, 360px));
+  --right-col: var(--right-w, clamp(340px, 26vw, 440px));
   flex: 1; min-height: 0;
   display: grid;
-  grid-template-columns: clamp(300px, 22vw, 360px) minmax(0, 1fr) clamp(340px, 26vw, 440px);
-  gap: 16px; padding: 16px 20px;
+  grid-template-columns: var(--left-col) var(--split) minmax(0, 1fr) var(--split) var(--right-col);
+  padding: 16px 20px;
 }
 .sidebar, .tasks-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
 /* The sidebar and the conversation: cells of the layout's grid, except on mid-size
    screens, where they are a grid of their own (see below). */
 .layout-top { display: contents; }
+/* The tabs that show one pane at a time: phones only (see below). */
+.pane-tabs { display: none; }
+.pane-tabs [role="tab"] {
+  flex: 1; min-height: 36px; border: 0; border-bottom: 2px solid transparent; background: none;
+  color: var(--muted); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
+}
+.pane-tabs [role="tab"]:hover { color: var(--text); }
+.pane-tabs [role="tab"][aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+/* A side pane's head: its title and counts, Maximize and Collapse. It stays in view as the
+   pane scrolls, and is the pane's rail once collapsed. */
+.pane-head {
+  position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 6px;
+  background: var(--bg); padding: 2px 2px 2px 4px;
+}
+.tasks-panel .pane-head { background: var(--surface); }
+.pane-title { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.pane-counts { font-size: 12px; color: var(--muted); margin-right: auto; white-space: nowrap; }
+.pane-actions { display: inline-flex; align-items: center; gap: 2px; }
+.pane-btn {
+  display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; flex: none;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted); cursor: pointer;
+}
+.pane-btn:hover { background: var(--surface-2); color: var(--text); }
+.pane-btn[aria-expanded="true"]:not(.pane-toggle) { background: var(--accent-soft); color: var(--accent); }
+/* A border between panes: drag it, or focus it and use the arrow keys. */
+.pane-resizer { position: relative; cursor: col-resize; touch-action: none; border-radius: var(--radius-sm); }
+.pane-resizer::before {
+  content: ""; position: absolute; left: 50%; top: 50%; width: 4px; height: 36px;
+  transform: translate(-50%, -50%); border-radius: 2px; background: var(--muted); opacity: .45;
+}
+.pane-resizer:hover::before, .pane-resizer:focus-visible::before, .pane-resizer[data-dragging]::before,
+.composer-split:hover::before, .composer-split:focus-visible::before, .composer-split[data-dragging]::before {
+  background: var(--accent); opacity: 1;
+}
+.pane-resizer:focus-visible, .composer-split:focus-visible { outline-offset: -2px; }
+@media (forced-colors: active) {
+  .pane-resizer::before, .composer-split::before { background: CanvasText; opacity: 1; }
+  .pane-tabs [role="tab"][aria-selected="true"] { border-bottom-color: Highlight; }
+}
 .card, .tasks-panel {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
 .card { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+/* A card's heading with the button that collapses the card to it (ui/layout.js). */
+.card-title { display: inline-flex; align-items: center; gap: 4px; min-width: 0; margin-right: auto; }
+.card-toggle {
+  display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; flex: none;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted); cursor: pointer;
+}
+.card-toggle:hover { background: var(--surface-2); color: var(--text); }
+.card-toggle svg, .composer-toggle svg { transition: transform .15s; }
+.card-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.card > .card-body { display: flex; flex-direction: column; gap: 10px; }
+.card-body[hidden] { display: none; }
 .count { min-width: 22px; text-align: center; padding: 0 7px; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-size: 12px; font-weight: 600; }
 /* A count shows once its list has loaded: never a 0 that isn't data. */
 .count:empty { display: none; }
@@ -278,9 +333,11 @@ textarea { resize: vertical; }
 .feed { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 18px 18px; display: flex; flex-direction: column; gap: 6px; }
 .feed[hidden] { display: none; }
 .feed:focus-visible { outline-offset: -2px; }
-/* What the conversation shows: everything, messages or activity (only over the public feed). */
-.feed-bar { display: flex; justify-content: flex-end; padding: 10px 18px 0; }
-.feed-bar:has(+ .feed[hidden]) { display: none; }
+/* What the conversation shows: everything, messages or activity (only over the public feed),
+   and the button that makes the conversation fill the page. */
+.feed-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px 0; }
+.feed-bar #main-max { margin-right: auto; }
+.feed-bar:has(+ .feed[hidden]) .feed-filter { display: none; }
 .feed-filter button { padding: 3px 10px; font-size: 12.5px; min-height: 24px; }
 .msg { display: flex; gap: 10px; max-width: 78%; margin: 4px 0; }
 .msg-body { min-width: 0; }
@@ -372,7 +429,20 @@ textarea { resize: vertical; }
 .get-started .step-text span { color: var(--muted); font-size: 12.5px; }
 .get-started .dismiss { align-self: flex-end; }
 
-.composer { border-top: 1px solid var(--border); padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 72%; overflow-y: auto; overscroll-behavior: contain; }
+/* Between the feed and the message box: a border that resizes the message box (drag it, or
+   focus it and use the arrow keys) and the button that collapses it so the feed grows. */
+.composer-bar { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); padding-right: 14px; flex: none; }
+.composer-split { position: relative; flex: 1; align-self: stretch; min-height: 28px; cursor: row-resize; touch-action: none; border-radius: var(--radius-sm); }
+.composer-split::before {
+  content: ""; position: absolute; left: 50%; top: 50%; width: 36px; height: 4px;
+  transform: translate(-50%, -50%); border-radius: 2px; background: var(--muted); opacity: .45;
+}
+.composer-toggle { align-self: center; }
+.composer-toggle[aria-expanded="false"] svg { transform: rotate(180deg); }
+.main[data-composer="collapsed"] .composer { display: none; }
+.main[data-composer="collapsed"] .composer-split { visibility: hidden; }
+.main[data-composer-size] .composer { height: var(--composer-h); max-height: 85%; }
+.composer { padding: 4px 14px 10px; display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 72%; overflow-y: auto; overscroll-behavior: contain; }
 .composer-top { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .chat-options { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
 .chat-options[hidden], #chat-error:empty { display: none; }
@@ -548,8 +618,14 @@ textarea { resize: vertical; }
 .peer-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .peer-head .name { min-width: 0; max-width: 100%; }
 .peer-head .badge { flex: none; }
-.peer-meta, .peer-about, .peer-machine, .peer-desc, .trust-tasks, .peer .trust-m365, .peer .trust-github { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-.peer-meta .mono { font-size: 11.5px; }
+.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.peer-meta .mono, .peer-id .mono { font-size: 11.5px; }
+/* A compact peer card: Details opens what it is, its machine, its hints and its actions. */
+.peer-head .peer-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 2px; font-size: 12px; }
+.peer-toggle::after { content: ""; border: 4px solid transparent; border-top-color: currentColor; border-bottom: 0; transition: transform .15s; }
+.peer-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
+.peer-details { display: flex; flex-direction: column; margin-top: 4px; }
+.peer-details[hidden] { display: none; }
 /* The connected peers list groups peers under a row for their machine. */
 .list li.machine-group { display: block; padding: 8px 8px 2px; border-top: 1px solid var(--border); border-radius: 0; }
 .list li.machine-group:first-child { border-top: none; }
@@ -558,6 +634,8 @@ textarea { resize: vertical; }
 .machine-stats { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .machine-warnings { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .machine-warnings .badge { line-height: 1.4; padding: 1px 7px; overflow-wrap: anywhere; }
+/* A peer's folders whose Rust toolchain will fail their checks, then where the fix is. */
+.peer-toolchain { display: flex; flex-direction: column; gap: 2px; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .peer .sub { margin-top: 3px; }
 .peer-desc { display: block; }
@@ -750,7 +828,7 @@ textarea { resize: vertical; }
 .squad-members .avatar { margin-right: 2px; }
 .squad-members .squad-times { flex-basis: 100%; padding-left: 26px; }
 .audit-panel { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 4px; }
-.audit-panel > p { margin: 0 0 8px; }
+.audit-panel > p, .audit-panel > .card-body > p { margin: 0 0 8px; }
 .audit-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; background: var(--surface); }
 .audit-item .task-meta { margin-top: 4px; overflow-wrap: anywhere; }
 .audit-error { margin-top: 4px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
@@ -799,10 +877,10 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .task-top .badge.evidence { margin-left: auto; }
 .task-top .badge, .task-top .status { flex: none; white-space: nowrap; }
 .approvals-panel { border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; background: var(--warn-soft); }
-.approvals-panel > p { margin: 0 0 8px; }
+.approvals-panel > p, .approvals-panel > .card-body > p { margin: 0 0 8px; }
 /* Plans a lead kept with run_plan_after (develop.js), above Tasks while any waits. */
 .develop-after-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
-.develop-after-panel > p { margin: 0 0 8px; }
+.develop-after-panel > p, .develop-after-panel > .card-body > p { margin: 0 0 8px; }
 .develop-waiting details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
 .develop-waiting .form-error:empty { display: none; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
@@ -850,7 +928,7 @@ a.btn { text-decoration: none; }
 .btn.link:hover { background: none; text-decoration: underline; }
 .btn.danger { color: var(--danger); border-color: var(--danger); }
 .runs-panel { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 4px; }
-.runs-panel > p { margin: 0 0 8px; }
+.runs-panel > p, .runs-panel > .card-body > p { margin: 0 0 8px; }
 .run-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; background: var(--surface); }
 .run-open { all: unset; display: flex; width: 100%; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer; }
 .run-open:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
@@ -1248,6 +1326,22 @@ dialog form > .dialog-footer {
 .github-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .session-ended > [inert] { opacity: .4; }
 
+/* Wide screens: the panes side by side, the borders between them. */
+@media (min-width: 1181px) {
+  .sidebar { grid-column: 1; }
+  #peers-pane-resizer { grid-column: 2; }
+  .main { grid-column: 3; }
+  #tasks-pane-resizer { grid-column: 4; }
+  .tasks-panel { grid-column: 5; }
+  .layout[data-left="collapsed"] { --left-col: var(--rail); }
+  .layout[data-right="collapsed"] { --right-col: var(--rail); }
+  .layout[data-left="collapsed"] #peers-pane-resizer, .layout[data-right="collapsed"] #tasks-pane-resizer { visibility: hidden; }
+  .tasks-panel[data-collapsed] { padding: 6px 0; }
+  .tasks-panel[data-collapsed] .pane-head { flex-direction: column; padding: 0; }
+  .tasks-panel[data-collapsed] .pane-actions { flex-direction: column; order: -1; }
+  .tasks-panel[data-collapsed] :is(.pane-title, .pane-counts) { writing-mode: vertical-rl; margin: 0; }
+}
+
 /* Responsive: from 1180 px down the panels move below and the page scrolls, so no
    region is squeezed. The conversation keeps the window's height and stays in view
    while the panels beside it scroll (its composer never leaves the screen). A sticky
@@ -1256,12 +1350,34 @@ dialog form > .dialog-footer {
 @media (max-width: 1180px) {
   html, body { height: auto; }
   body { min-height: 100vh; }
-  .layout { grid-template-columns: minmax(0, 1fr); flex: none; }
-  .layout-top { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; }
+  .layout { grid-template-columns: minmax(0, 1fr); flex: none; gap: 16px; }
+  .layout-top { display: grid; grid-template-columns: var(--mid-left, 280px) minmax(0, 1fr); gap: 16px; }
+  .layout[data-left="collapsed"] .layout-top { --mid-left: var(--rail); }
+  .pane-resizer { display: none; }
   .sidebar { overflow: visible; }
   .main { position: sticky; top: 16px; align-self: start; height: calc(100vh - 92px); min-height: 420px; }
   .feed { min-height: 160px; }
   .tasks-panel { grid-column: 1 / -1; max-height: none; overflow: visible; }
+  .tasks-panel .pane-head { position: static; }
+}
+/* Not on phones (they show one pane at a time): a collapsed pane is its head, and the peers
+   pane's head stands up as a rail; a maximized pane fills the page alone. */
+@media (min-width: 761px) {
+  .pane[data-collapsed] > :not(.pane-head) { display: none; }
+  .pane[data-collapsed] { overflow: hidden; }
+  .sidebar[data-collapsed] { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 6px 0; }
+  .sidebar[data-collapsed] .pane-head { flex-direction: column; padding: 0; background: none; }
+  .sidebar[data-collapsed] .pane-actions { flex-direction: column-reverse; order: -1; }
+  .sidebar[data-collapsed] :is(.pane-title, .pane-counts) { writing-mode: vertical-rl; margin: 0; }
+  .pane[data-collapsed] .pane-btn:not(.pane-toggle) { display: none; }
+  .layout[data-maximized] { grid-template-columns: minmax(0, 1fr); }
+  .layout[data-maximized] .layout-top { grid-template-columns: minmax(0, 1fr); }
+  .layout[data-maximized] .pane-resizer,
+  .layout[data-maximized="left"] :is(.main, .tasks-panel),
+  .layout[data-maximized="main"] :is(.sidebar, .tasks-panel),
+  .layout[data-maximized="right"] .layout-top { display: none; }
+  .layout[data-maximized] :is(.sidebar, .main, .tasks-panel) { grid-column: 1 / -1; }
+  .layout[data-maximized="left"] .sidebar .card { max-width: 960px; }
 }
 @media (max-width: 760px) {
   .topbar { flex-wrap: wrap; padding: 10px 12px; gap: 10px; }
@@ -1270,12 +1386,17 @@ dialog form > .dialog-footer {
   .theme-switch span { display: none; }
   .layout { grid-template-columns: minmax(0, 1fr); padding: 12px; }
   .layout-top { display: contents; }
-  /* Phones: the conversation first, then tasks, then peers and identity. */
-  .main { position: static; height: auto; min-height: 75vh; order: 1; }
+  /* Phones: one pane at a time, picked by its tab (the conversation first). */
+  .pane-tabs { display: flex; position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--border); }
+  .layout[data-tab="main"] :is(.sidebar, .tasks-panel),
+  .layout[data-tab="left"] :is(.main, .tasks-panel),
+  .layout[data-tab="right"] :is(.main, .sidebar) { display: none; }
+  .pane-actions, #main-max { display: none; }
+  .pane-head { position: static; }
+  .composer-split { visibility: hidden; }
+  .main { position: static; height: auto; min-height: 75vh; }
   /* The feed scrolls in itself, so the composer stays on the first screen. */
   .main .feed { max-height: 50vh; }
-  .tasks-panel { order: 2; }
-  .sidebar { order: 3; }
   .msg { max-width: 92%; }
   .composer-top, .task-opts { gap: 8px; }
   /* A shorter composer, so the conversation keeps the room: the conversation picker on one
@@ -1362,6 +1483,128 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .plan-describe h3 { font-size: 15px; margin: 0; }
 .plan-describe p { margin: 0; }
 .plan-describe textarea { resize: vertical; }
+/* Graph: the plan's steps drawn from its text (ui/plan-graph.js), with the check's problems below. */
+.pg-view { display: none; }
+.editor-body[data-view="graph"] { grid-template-columns: minmax(0, 1fr); }
+.editor-body[data-view="graph"] .plan-builder,
+.editor-body[data-view="graph"] #plan-editor-text,
+.editor-body[data-view="graph"] #plan-editor-text-hint,
+.editor-body[data-view="graph"] .palette { display: none; }
+.editor-body[data-view="graph"] .pg-view { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; }
+
+/* The plan graph (ui/plan-graph.js): SVG nodes and arrows, a legend and a table. */
+.pg { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.pg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pg-zoom { display: inline-flex; gap: 4px; margin-left: auto; }
+.pg-zoom .btn { min-width: 32px; }
+.pg-caption { margin: 0; }
+.pg-help { margin: 0; }
+.pg-canvas { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+.pg-svg { display: block; width: 100%; height: clamp(240px, 52vh, 640px); cursor: grab; touch-action: none; user-select: none; }
+.pg-svg.pg-panning { cursor: grabbing; }
+.editor-body[data-view="graph"] .pg-svg { height: clamp(240px, 56vh, 760px); }
+.pg-edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.pg-edge-apply { stroke: var(--accent); stroke-dasharray: 6 4; stroke-width: 2; }
+.pg-arrowhead-after { fill: var(--muted); }
+.pg-arrowhead-apply { fill: var(--accent); }
+.pg-edge-label rect { fill: var(--surface-2); }
+.pg-edge-label text { fill: var(--accent); font-size: 11px; font-weight: 600; }
+.pg-node { cursor: pointer; outline: none; }
+.pg-node[role="img"] { cursor: default; }
+.pg-box { fill: var(--surface); stroke: var(--border); stroke-width: 1.5; }
+.pg-node:hover .pg-box { stroke: var(--muted); }
+.pg-node:focus-visible .pg-box, .pg-node:focus .pg-box { stroke: var(--focus); stroke-width: 3; }
+.pg-node[data-problem="warning"] .pg-box { stroke: var(--warn); stroke-width: 2; }
+.pg-node[data-problem="error"] .pg-box { stroke: var(--danger); stroke-width: 2; }
+.pg-node[data-problem]:focus .pg-box { stroke: var(--focus); stroke-width: 3; }
+.pg-name { fill: var(--text); font: 600 14px var(--mono); }
+.pg-line { fill: var(--muted); font-size: 12px; }
+.pg-status-line { fill: var(--text); font-weight: 600; }
+.pg-bar { fill: var(--border); }
+.pg-node[data-status="done"] .pg-bar, .pg-dot[data-status="done"] { fill: var(--success); background: var(--success); }
+.pg-node[data-status="failed"] .pg-bar, .pg-dot[data-status="failed"] { fill: var(--danger); background: var(--danger); }
+.pg-node[data-status="running"] .pg-bar, .pg-dot[data-status="running"] { fill: var(--accent); background: var(--accent); }
+.pg-node[data-status="paused"] .pg-bar, .pg-dot[data-status="paused"] { fill: var(--warn); background: var(--warn); }
+.pg-node[data-status="resumed"] .pg-bar, .pg-dot[data-status="resumed"] { fill: var(--info); background: var(--info); }
+.pg-node[data-status="waiting"] .pg-bar, .pg-node[data-status="skipped"] .pg-bar, .pg-node[data-status="cancelled"] .pg-bar,
+.pg-dot[data-status="waiting"], .pg-dot[data-status="skipped"], .pg-dot[data-status="cancelled"] { fill: var(--muted); background: var(--muted); }
+.pg-node[data-status="running"] .pg-bar { animation: pg-pulse 1.6s ease-in-out infinite; }
+@keyframes pg-pulse { 50% { opacity: 0.35; } }
+.pg-badge circle { fill: var(--danger); }
+.pg-node[data-problem="warning"] .pg-badge circle { fill: var(--warn); }
+.pg-badge text { fill: var(--on-danger); font-size: 14px; font-weight: 700; }
+.pg-link text { fill: var(--accent); font-size: 12px; text-decoration: underline; }
+.pg-link:focus { outline: none; }
+.pg-link:focus-visible text, .pg-link:hover text { fill: var(--accent-hover); font-weight: 600; }
+.pg-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--muted); }
+.pg-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.pg-legend svg { width: 28px; height: 10px; }
+.pg-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.pg-dot-problem {
+  display: inline-grid; place-items: center; width: 16px; height: 16px; background: var(--danger); color: var(--on-danger);
+  font-size: 11px; font-weight: 700;
+}
+.pg-table-box { overflow-x: auto; }
+.pg-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.pg-table th, .pg-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.pg-table thead th { color: var(--muted); font-weight: 600; }
+.pg-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* The workflow designer (ui/plan-designer.js): the graph, editable, with a side panel. */
+.pd { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.pd-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.pd-add { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pd-add label { font-size: 13px; font-weight: 600; }
+.pd-history { display: inline-flex; gap: 4px; margin-left: auto; }
+.pd-tools .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
+.pd-help { margin: 0; }
+.pd-error:empty { display: none; }
+.pd-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 12px; align-items: start; }
+.pd-graph { min-width: 0; }
+.pd-panel {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--surface); max-height: clamp(320px, 70vh, 900px); overflow-y: auto;
+}
+.pd-panel p { margin: 0; }
+.pd-h { font: 600 15px var(--mono); margin: 0; }
+.pd-h:focus { outline: none; }
+.pd-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; border: 0; padding: 0; margin: 0; }
+.pd-field > label, .pd-field > legend { font-size: 13px; font-weight: 600; padding: 0; }
+.pd-field .form-error:empty { display: none; }
+.pd-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.pd-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.pd-problems { margin: 0; padding-left: 18px; font-size: 13px; }
+.pd-problems .bad { color: var(--danger); }
+.pd-problems .warn { color: var(--text); }
+.pd-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.pg-node[data-selected="true"] .pg-box { stroke: var(--accent); stroke-width: 3; }
+.pg-node[data-selected="true"]:focus .pg-box { stroke: var(--focus); stroke-width: 4; }
+.pg-port { fill: var(--surface); stroke: var(--accent); stroke-width: 2; cursor: crosshair; }
+.pg-port:hover { fill: var(--accent); }
+.pg-linking { stroke: var(--accent); stroke-dasharray: 4 3; stroke-width: 2; pointer-events: none; }
+.pg-dot-port { background: var(--surface); border: 2px solid var(--accent); }
+@media (max-width: 900px) {
+  .pd-body { grid-template-columns: minmax(0, 1fr); }
+  .pd-panel { max-height: none; }
+}
+.run-graph h3 { font-size: 14px; margin: 12px 0 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .pg-node[data-status="running"] .pg-bar { animation: none; }
+}
+@media (forced-colors: active) {
+  .pg-box { fill: Canvas; stroke: CanvasText; }
+  .pg-node:focus .pg-box { stroke: Highlight; }
+  .pg-name, .pg-line, .pg-status-line, .pg-edge-label text, .pg-badge text { fill: CanvasText; }
+  .pg-edge { stroke: CanvasText; }
+  .pg-arrowhead-after, .pg-arrowhead-apply, .pg-bar, .pg-badge circle { fill: CanvasText; }
+  .pg-badge text { fill: Canvas; }
+  .pg-edge-label rect { fill: Canvas; }
+  .pg-link text { fill: LinkText; }
+  .pg-dot { forced-color-adjust: none; background: CanvasText; }
+  .pg-node[data-selected="true"] .pg-box { stroke: Highlight; stroke-width: 3; }
+  .pg-port { fill: Canvas; stroke: CanvasText; }
+  .pg-linking { stroke: Highlight; }
+  .pd-panel { border-color: CanvasText; }
+}
 #plan-draft-status:empty,
 #plan-draft-list-error:empty { display: none; }
 .plan-builder {

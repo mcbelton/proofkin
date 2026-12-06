@@ -1021,42 +1021,49 @@ function renderPeers() {
         onclick: () => requestPeerUpgrade(p),
       }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
     ].filter(Boolean);
-    // A title line (its name and what it's doing), a meta line, then what it is, then actions.
+    // Compact: its name and what it's doing, then its version and status. What it is, its
+    // machine, hints and actions open with Details.
+    const open = peerDetailsOpen.has(p.id);
+    const detailsId = `peer-details-${p.id}`;
     list.append(el("li", { class: "peer" },
       avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: p.name, title: p.name }),
-          loadBadge(p)),
+          loadBadge(p),
+          peerDetailsToggle(p, detailsId, open)),
         el("span", { class: "peer-meta" },
-          p.version ? `Proofkin v${p.version} · ` : null,
-          el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` }),
+          p.version ? `Proofkin v${p.version}` : "Version not reported",
           p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
           p.availability?.service ? el("span", {
             title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
             text: " · restarts on its own",
           }) : null),
-        el("span", { class: "sub" },
-          p.capabilities.length
-            ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
-            : el("span", { class: "badge neutral", text: "no providers" })),
-        about ? el("span", { class: "peer-about", text: about }) : null,
-        p.role ? peerDescription(p) : null,
-        machineLine(p),
-        p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
-          ? "Upgrading when idle" : "Installing upgrade" }) : null,
-        p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
-          p.upgrade_requests
-            ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
-              boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
-                : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
-              el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
-              boss ? "." : ", with this boss's name for BOSS."]
-            : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
-          : null,
+        el("div", { class: "peer-details", id: detailsId, hidden: !open },
+          el("span", { class: "peer-id" }, "Endpoint id ",
+            el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
+          el("span", { class: "sub" },
+            p.capabilities.length
+              ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
+              : el("span", { class: "badge neutral", text: "no providers" })),
+          about ? el("span", { class: "peer-about", text: about }) : null,
+          p.role ? peerDescription(p) : null,
+          machineLine(p),
+          peerToolchainWarnings(p),
+          p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
+            ? "Upgrading when idle" : "Installing upgrade" }) : null,
+          p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
+            p.upgrade_requests
+              ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
+                boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
+                  : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
+                el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
+                boss ? "." : ", with this boss's name for BOSS."]
+              : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
+            : null,
+          actions.length ? el("div", { class: "peer-actions" }, actions) : null),
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
-          text: peerUpgradeErrors.get(p.id) }) : null,
-        actions.length ? el("div", { class: "peer-actions" }, actions) : null)));
+          text: peerUpgradeErrors.get(p.id) }) : null)));
   }
 
   const trust = $("#trust-list");
@@ -1106,6 +1113,27 @@ function renderPeers() {
   hideResolvedRefusals();
   renderTaskOptions();
   syncEditorModels();
+  if (typeof layoutCounts === "function") layoutCounts();
+}
+
+/** The connected peers whose cards show their details. */
+const peerDetailsOpen = new Set();
+
+/** Details on a compact peer card: shows or hides what it is, its machine, its hints and its
+ * actions; focus stays on it as the list redraws. */
+function peerDetailsToggle(p, detailsId, open) {
+  const id = `peer-details-toggle-${p.id}`;
+  return el("button", {
+    type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
+    "aria-controls": detailsId, "aria-label": `Details of ${p.name}`,
+    title: open ? "Hide its machine, checks, hints and actions" : "Show its machine, checks, hints and actions",
+    onclick: () => {
+      if (open) peerDetailsOpen.delete(p.id);
+      else peerDetailsOpen.add(p.id);
+      renderPeers();
+      document.getElementById(id)?.focus();
+    },
+  }, "Details");
 }
 
 /** The rows of the connected peers list: each peer as `{ peer }`, under a row for its machine
@@ -1202,6 +1230,19 @@ function machineGroupRow(group) {
     group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
     group.warnings.length ? el("span", { class: "machine-warnings" },
       group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null);
+}
+
+/** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
+ * checks, as its agent measured it ("app: Rust 1.93.1, needs 1.94: its clippy and test checks
+ * will fail"), and where its owner finds the fix. Null when there is none. */
+function peerToolchainWarnings(p) {
+  const warnings = p.toolchain_warnings ?? [];
+  if (!warnings.length) return null;
+  return el("span", { class: "peer-toolchain" },
+    el("span", { class: "machine-warnings" },
+      warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
+    el("span", { class: "muted small",
+      text: "Steps that check work there go to another member when one can pass. On its machine, proofkin doctor --profile <its profile> names the fix." }));
 }
 
 /** The peer whose machine limits the dialog edits, and the button that opened it. */
@@ -2422,6 +2463,14 @@ function showStep(id) {
   card.focus({ preventScroll: true });
 }
 
+/** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
+ * and when it started. */
+function planTitle(planId, steps) {
+  const resumes = steps.find((s) => s.resumes)?.resumes;
+  const earlier = resumes ? state.runs.find((r) => r.id === resumes)?.plan : null;
+  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(steps[0].started_ms)}`;
+}
+
 /** A plan run (here, or a team run this agent leads for a peer): how far it is, its
  * steps in the order they can run, then each step. In a family (`plans`, see planFamilies)
  * the runs that resume it show inside its card, and the outer card sums up the newest run. */
@@ -2500,11 +2549,15 @@ function planNode(planId, steps, plans = null) {
   const head = el("div", { class: "plan-head" },
     el("span", {
       class: "task-title",
-      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step` : `Plan · started ${stamp(steps[0].started_ms)}`,
+      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps),
     }),
     el("span", { class: "head-actions" },
       planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
+      el("button", {
+        type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
+        onclick: (e) => openPlanGraph(planId, e.currentTarget),
+      }, "View graph"),
       ...resumeParts.actions,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
@@ -2532,7 +2585,8 @@ function renderTasks() {
   const focusedPick = taskClearFocused(list);
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
-  $("#clear-tasks-btn").hidden = !taskClearItems(state.tasks).length;
+  if (typeof layoutCounts === "function") layoutCounts();
+  $("#clear-tasks-btn").hidden = !taskClearFinished(state.tasks).length;
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
@@ -2560,11 +2614,87 @@ function renderTasks() {
   renderSquads();
   // A lead session's plan chips show their plan's status (ui/develop.js).
   if (typeof renderDevelopMade === "function") renderDevelopMade();
+  // A plan's graph, open, shows its steps as they run.
+  if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+}
+
+// ---------- a plan's graph (ui/plan-graph.js) ----------
+/// What the graph dialog shows: a plan of the Tasks list (`plan`), drawn again as it runs,
+/// or a fixed `graph` (a playbook's) titled `title`; focus goes back to `opener` when it closes.
+let graphShown = null;
+
+/// Opens the graph dialog on plan `planId`'s steps, live.
+function openPlanGraph(planId, opener) {
+  graphShown = { plan: planId, opener };
+  openGraphDialog();
+}
+
+/// Opens the graph dialog on `graph`, titled `title`.
+function openGraph(graph, title, opener) {
+  graphShown = { graph, title, opener };
+  openGraphDialog();
+}
+
+function openGraphDialog() {
+  drawGraphDialog();
+  const dialog = $("#graph-dialog");
+  if (!dialog.open) dialog.showModal();
+  planGraph.fit($("#graph-dialog-graph"));
+  if (!planGraph.focusFirst($("#graph-dialog-graph"))) $("#graph-close").focus();
+}
+
+/// Draws the graph dialog's graph, again as a plan's steps change: each step with its
+/// status, linked to its task, issue and pull request; a step that a later run did again
+/// says which plan resumed it.
+function drawGraphDialog() {
+  const shown = graphShown;
+  if (!shown) return;
+  const box = $("#graph-dialog-graph");
+  if (shown.graph) {
+    $("#graph-dialog-h").textContent = shown.title;
+    planGraph.show(box, shown.graph, { label: shown.title });
+    return;
+  }
+  const plans = planFamilies(state.tasks, state.runLinks ?? []);
+  const fam = plans.get(shown.plan);
+  if (!fam?.steps.length) {
+    $("#graph-dialog-h").textContent = `Plan ${shown.plan}`;
+    planGraph.show(box, { nodes: [], edges: [] }, { label: `Plan ${shown.plan}`, caption: "Its steps were cleared from Tasks." });
+    return;
+  }
+  const later = fam.children.at(-1) ?? null;
+  const resumedIn = (t) => (later != null && planFamilyStatus(t, fam, shownStatus) === "resumed" ? later : null);
+  const title = fam.parent != null ? planFamilyTitle(fam) : `Plan · started ${stamp(fam.steps[0].started_ms)}`;
+  const caption = [
+    fam.parent != null ? `It resumes plan ${fam.parent}.` : "",
+    later != null ? `Plan ${later} resumes it: the steps it runs again say so.` : "",
+  ].filter(Boolean).join(" ");
+  $("#graph-dialog-h").textContent = title;
+  planGraph.show(box, planGraph.fromTasks(fam.steps, { resumedIn }), {
+    label: title,
+    caption,
+    actionLabel: "Show its task",
+    onActivate: (n) => {
+      shown.opener = null;
+      $("#graph-dialog").close();
+      showStep(n.task);
+    },
+  });
+}
+
+/// Back to the button that opened the graph (a plan card's, drawn again since).
+function closedGraphDialog() {
+  const shown = graphShown;
+  graphShown = null;
+  if (!shown?.opener) return;
+  const back = shown.opener.isConnected ? shown.opener
+    : shown.plan != null ? document.getElementById(`plan-graph-btn-${shown.plan}`) : null;
+  back?.focus();
 }
 async function clearTasks() {
   const ok = await confirmDialog({
     title: "Clear finished tasks?",
-    body: "Done, failed, cancelled and skipped tasks leave this list (a plan's steps once the whole plan has ended, and a plan with the runs that resume it once the newest of them has). Running tasks stay, and so do evidence runs.",
+    body: "Done and cancelled plans and tasks leave this list, with their skipped steps (a plan with the runs that resume it once the newest of them has ended). Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected. Running tasks stay, and so do evidence runs.",
     confirm: "Clear finished",
     danger: true,
   });
@@ -3108,7 +3238,7 @@ async function loadRuns() {
         // What it was about is prose: its id only when it has no title.
         el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
         el("span", { class: `status ${status}`, text: verdict })),
-      el("div", { class: "task-meta" }, `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
+      el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
   }
 }
 
@@ -3228,6 +3358,61 @@ async function changeMergeSetting() {
   } finally {
     savingMerge = false;
     renderMergeSetting();
+  }
+}
+
+// Where the checks a folder's pull request CI also runs go (proofkin plan checks).
+const CHECKS_PLACES = [
+  { mode: "local", text: "On the worker", short: "on the worker",
+    hint: "Steps run every check before the pull request, as without this setting." },
+  { mode: "ci", text: "Left to the pull request's CI", short: "left to CI",
+    hint: "Steps skip the checks the folder's CI also runs; that CI is their gate." },
+  { mode: "auto", text: "Whichever is faster", short: "whichever is faster",
+    hint: "By the recorded times of the worker's check and the CI job; CI while either is unknown." },
+];
+let checksMode;
+let savingChecks = false;
+
+function renderChecksSetting() {
+  const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
+  const label = savingChecks ? "Saving…" : place ? `CI's checks: ${place.short}` : "Loading…";
+  $("#task-checks-control").replaceChildren(menuButton({
+    id: "task-checks", label,
+    ariaLabel: `${label}. Where steps run the checks a folder's pull request CI also runs`,
+    title: "Where steps run the checks a folder's pull request CI also runs",
+    disabled: savingChecks || !place,
+    items: CHECKS_PLACES.map((p) => ({
+      text: p.text, hint: p.hint, checked: p.mode === checksMode,
+      onclick: () => p.mode === checksMode ? undefined : changeChecksSetting(p.mode),
+    })),
+  }));
+}
+
+async function loadChecksSetting() {
+  try {
+    const { mode } = await api("/api/plans/checks");
+    if (!savingChecks) checksMode = mode;
+    $("#task-checks-error").textContent = "";
+  } catch (err) {
+    $("#task-checks-error").textContent = err.message;
+  }
+  renderChecksSetting();
+}
+
+async function changeChecksSetting(mode) {
+  savingChecks = true;
+  $("#task-checks-error").textContent = "";
+  renderChecksSetting();
+  try {
+    ({ mode: checksMode } = await api("/api/plans/checks", {
+      method: "PUT", body: JSON.stringify({ mode }),
+    }));
+  } catch (err) {
+    $("#task-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    $("#task-checks")?.focus();
   }
 }
 
@@ -3711,6 +3896,7 @@ async function openRun(id) {
         `${previewText(p.label)} of step ${p.step}`)));
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
+    renderRunGraph(run.graph ?? []);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
     // Already open when another run is opened from it (the run it resumes, or resumes it).
     if (!$("#run-dialog").open) $("#run-dialog").showModal();
@@ -3718,6 +3904,12 @@ async function openRun(id) {
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+/// The run's steps as a graph, over its report: each with how it ended, and its issue.
+function renderRunGraph(steps) {
+  $("#run-graph").hidden = !steps.length;
+  if (steps.length) planGraph.show($("#run-graph-view"), planGraph.fromSteps(steps), { label: "The run's steps" });
 }
 
 /** Saves run `id`'s run.json: anyone can re-check its signatures with
@@ -3996,7 +4188,18 @@ function showPlaybookDetail(name) {
     el("h4", { text: "What it proves" }),
     el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
     el("h4", { text: "What you need" }),
-    el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))));
+    el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
+    p.text ? el("p", {}, el("button", {
+      type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
+      onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
+    }, "View graph")) : null);
+}
+
+/// Playbook `p`'s plan with each {{var}} as its default, else its name: who and where are
+/// asked next.
+function playbookPlanText(p) {
+  const value = (name) => p.vars?.find((v) => v.name === name)?.default || name;
+  return p.text.replace(/\{\{(\w+)\}\}/g, (_, name) => value(name));
 }
 
 /// Opens the playbook picker: every playbook with what it is for, and the details of
@@ -4253,15 +4456,19 @@ function fixButton(f, input, box) {
 /// the fixes the check offers (in the plan builder, on the cards); true if it can run.
 async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
   const building = input.id === "plan-editor-text" && planBuilder.active();
+  const graphing = input.id === "plan-editor-text";
   if (!text.trim()) {
     box.hidden = true;
     planLayer()?.checked(input, text, []);
     if (building) planBuilder.checked(null);
+    if (graphing) planBuilder.graphChecked?.(null, text);
     return false;
   }
   const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
   // Each problem is underlined on its line of the plan's text, too.
   planLayer()?.checked(input, text, res.problems);
+  // And marked on its step in the Graph view.
+  if (graphing) planBuilder.graphChecked?.(res, text);
   if (building) {
     planBuilder.checked(res);
     return res.ok;
@@ -5147,6 +5354,7 @@ function runDialogFor(title) {
   $("#run-prototypes").replaceChildren();
   $("#run-workiq").hidden = true;
   $("#run-workiq").replaceChildren();
+  $("#run-graph").hidden = true;
   $("#run-download").hidden = true;
 }
 
@@ -6690,6 +6898,7 @@ function folderChoiceLabel(share, { details = false, lowerAccess = false } = {})
   if (details) {
     if (share.worktrees) parts.push("worktrees");
     if (share.checks?.length) parts.push(`checks: ${share.checks.join(", ")}`);
+    if (share.ci_checks?.length) parts.push(`its pull requests' CI also runs: ${share.ci_checks.join(", ")}`);
     if (share.mcp?.length) parts.push(`MCP: ${share.mcp.join(", ")}`);
   }
   return `${share.name} (${parts.filter(Boolean).join(", ")})`;
@@ -7404,7 +7613,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -7478,6 +7687,7 @@ function applyEvent(msg) {
     loadRuns().catch((err) => toast(err.message, "error"));
     loadDelegateSetting();
     loadMergeSetting();
+    loadChecksSetting();
     loadUpgradeSettings();
   }
   else if (msg.type === "tools") {
@@ -7564,6 +7774,7 @@ async function startSession() {
 
 function init() {
   applyTheme();
+  initLayout();
   markdownBoxes();
   // @ and # suggest as a message is typed, in the box with its switch (ui/plan-suggest.js).
   planSuggestions()?.on($("#chat-input"), true, CHAT_SUGGEST_SOURCES, { prose: true });
@@ -7725,6 +7936,8 @@ function init() {
     if (typeof loadStandinLog === "function") loadStandinLog();
   }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
+  $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
+  $("#graph-dialog").addEventListener("close", closedGraphDialog);
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
   $("#pull-form").addEventListener("submit", submitPull);
   $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
@@ -7823,7 +8036,7 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog"]) guardDialog($(id));
   initDevelop();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();

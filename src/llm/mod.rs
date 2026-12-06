@@ -131,6 +131,12 @@ pub struct LlmTask {
     /// The plan sends the work to a later pull request step in this folder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_pull_request: bool,
+    /// Of the folder's checks its pull requests' CI also runs, those the requester leaves to
+    /// that CI instead of [`LlmTask::checks`]: the worker doesn't run them, and its signed
+    /// evidence says so (see [`crate::evidence::Evidence::left_to_ci`]). Only peers whose
+    /// folder names such checks are sent them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_to_ci: Vec<String>,
     /// A patch (e.g. from another peer's step) applied in the task's own worktree
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +182,11 @@ pub struct LlmTask {
     /// requesters don't know about that signed field, so peers send it only on request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub record_pull_request_checks: bool,
+    /// With a pull request step: its signed CI evidence also has how long each check took
+    /// (see [`crate::pulls::PullRequestCheck::millis`]), which a requester that leaves
+    /// checks to CI compares with its workers' times. Older requesters don't ask for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_ci_times: bool,
     /// The agent the task acts as, as its requester resolved it (`agent=` on a plan step):
     /// a factory agent's `name@version`, else the agent's name. The worker's signed evidence
     /// and its audit name it (a deployed agent names its own release instead). Older
@@ -250,6 +261,7 @@ impl LlmTask {
             attempts: None,
             work_required_by: None,
             for_pull_request: false,
+            left_to_ci: Vec::new(),
             patch: None,
             mcp: Vec::new(),
             team: None,
@@ -260,6 +272,7 @@ impl LlmTask {
             issues: Vec::new(),
             pull_request: None,
             record_pull_request_checks: false,
+            record_ci_times: false,
             agent: None,
             lead: None,
         }

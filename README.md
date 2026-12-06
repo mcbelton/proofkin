@@ -142,6 +142,7 @@ the peer used the GitHub CLI's sign-in.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
@@ -742,7 +743,8 @@ and in `/peers`. An earlier release is marked **older than this boss**. For an o
 peer running v0.39.0 or later that allows requests from this boss, choose
 **Upgrade to vVERSION** or run `proofkin peers upgrade <name> --profile boss` to ask
 it once to install the boss's exact version. If the peer hasn't allowed the boss,
-the card and command say how to turn on permission. On a peer from before v0.39.0,
+the card and command say how to turn on permission (the button and the hint are under
+the card's **Details**). On a peer from before v0.39.0,
 run `proofkin --upgrade` on the peer, then restart its agent instead.
 
 In the peer's web UI, find the boss in **Allowlist**, choose **Change…**, turn on
@@ -878,7 +880,7 @@ with `/ticket`.
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
-| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
+| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off --profile P` | Let this peer set P's availability, or withdraw that permission (off by default) |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -1025,6 +1027,7 @@ In terminal 2, once `+ worker` appears:
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
+| `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
@@ -1758,6 +1761,82 @@ on GitHub, as the editor says). Each draft goes in the activity and the
 [audit log](#audit-log), with who asked, the provider, model and reasoning effort, the tries
 and the goal's SHA-256 (never its text).
 
+#### The plan graph
+
+A plan's steps can be seen as a graph: in the plan editor's **Graph** view, with **View
+graph** on a plan's card in **Tasks** and on a playbook in **Start from a playbook…**, and
+over the report of an **Evidence run**.
+
+- Each step is a box with its name, what it does (or, in a running plan, its status), its
+  kind (model step, squad step, approval, pull request step, team step, availability step
+  or Microsoft 365 step), who runs it and where, and its model and checks (`verify=`).
+- Each `after` is an arrow from the step it waits for; an `apply=` is a dashed arrow
+  labeled **apply**, from the step whose work it builds on.
+- It reads left to right in columns: the steps in one column can run at once.
+- The editor's graph is drawn from the plan's text, and again as the text changes. The plan
+  check's problems are marked on their steps, red for an error and amber for a warning.
+  You can edit the plan there too: see [Editing a plan on its graph](#editing-a-plan-on-its-graph).
+- A running plan's graph is live. Each step shows its status as its card does: waiting,
+  running with what it is doing, paused (its peer is paused), done, failed, skipped,
+  cancelled, or resumed, naming the plan that ran it again. Each links to its issue and pull
+  request, and Enter or a click shows its task. An evidence run's graph shows how each
+  step ended.
+- Drag to pan. **+** and **−** (or Ctrl+wheel, or the + and - keys) zoom, and **Fit to view**
+  (or 0) shows the whole plan. A legend says what the arrows and colors mean, and **Table**
+  lists the same steps, what each runs after and applies, its model, checks, status,
+  problems and links.
+- Tab goes through the steps in plan order. **Right** follows an arrow out of a step,
+  **Left** goes back along one, **Up** and **Down** move in a column, and **Home** and
+  **End** go to the first and last steps. Each step's name for screen readers says its kind,
+  who runs it, its status, model, checks, what it runs after and applies, and its problems.
+  Colors never say anything alone, and the graph follows the light and dark themes and
+  Windows high contrast.
+
+The page draws it as SVG in plain JavaScript (ui/plan-graph.js), with no library. The cards
+it draws from carry each step's `apply=`, checks and model, and `GET /api/runs/ID` gives a
+saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `checks`,
+`after`, `apply`, `status`, `activity` and `issue`.
+
+#### Editing a plan on its graph
+
+In the plan editor's **Graph** view you can edit the plan on its graph. The plan's text
+stays the source of truth: each edit rewrites only the lines of the steps it changes, and
+keeps your comments and the order of every other line. Typing in the **Text** view draws the
+graph again.
+
+- **Add a step**: choose its kind under **New step** (model, squad, approval, pull request,
+  team, Microsoft 365 or availability step) and press **Add step**. It goes after the plan's
+  last step and runs after the step you have chosen, if any. Until you say what it does, it
+  reads "What to do", and the plan check won't run it.
+- **Edit a step**: click it, or Tab to it and press Enter. The side panel shows its options:
+  its name, where it runs (`@agent:folder`, `#squad`, or for a sign-off `@me` or a
+  teammate), its provider and model, reasoning effort, checks (`verify=`) and how many
+  attempts, timeout, issue, skills, knowledge context, and its instructions in Markdown
+  (the first line goes on the step's line, the rest under it). A change is made when you
+  leave its field. If it doesn't fit, for example a target of the wrong kind, the error shows
+  under the field and what you typed stays. Escape goes back to the step on the graph.
+- **Connect steps**: in the panel, **Runs after** has a box for each step this one could run
+  after. Check one to draw an arrow, or uncheck it to remove the arrow. Dragging from a step's
+  round handle to another step is a shortcut that makes the second run after the first. A
+  loop or a step after itself is refused, and the editor says why.
+- **Builds on the work of** sets what the step applies (`apply=`). The step runs after that
+  step too, and its arrow is dashed.
+- **Delete a step**: **Delete step** in the toolbar or the panel, or Delete on a focused step.
+  Steps that ran after it or applied its work no longer do.
+- **Undo** and **Redo** (Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z) go back and forth through your
+  edits.
+- The plan check runs as you edit. Its problems show on their steps and in the panel.
+- **Show its line in the text** opens the **Text** view on the step's line.
+
+**Run plan**, and saving the plan as a playbook in the playbook dialog, work as before: both
+use the text.
+
+The designer is plain JavaScript (ui/plan-designer.js) built on the plan graph and the
+plan's text helpers (ui/plan-text.js). It follows the [UX guidelines](docs/ux-guidelines.md):
+text set with `textContent`, every action from the keyboard with visible focus, the chosen
+step marked by more than color, and AA contrast in the light and dark themes and Windows
+high contrast.
+
 #### Live status
 
 Every peer working for you says what it is doing, and the UI and CLI show it as it changes:
@@ -2045,6 +2124,7 @@ folder, in a repository linked to its profile:
 ```powershell
 proofkin share pull-requests shop --profile alice   # --off stops it; share list shows it
 proofkin share pull-requests shop --approve --profile alice   # you approve each one first
+proofkin share pull-requests shop --checks fmt,clippy,claims --profile alice   # see below
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
@@ -2203,6 +2283,52 @@ ship after ok pr @alice:shop
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- **Checks of a maintenance round.** A review round, a conflict resolution and a CI fix
+  run the `verify=` checks of the step that made the branch's work. Their owner can name
+  more of the folder's checks that every such round runs too, as the repository's CI does:
+  `proofkin share pull-requests shop --checks fmt,clippy,claims` (each must be one of the
+  folder's checks; `--checks ""` clears them; `share list` shows them). Each check runs
+  once. Without them, a CI fix also runs the folder's check named like the failed CI
+  check, if there is one: a failed job `test` (or `ci / test`) adds the folder's check
+  `test`. The round's progress and comment name every check it ran, and which passed.
+- **Checks left to the pull request's CI.** A folder's owner can say
+  which of its checks its pull requests' CI also runs:
+  `proofkin share checks shop --ci claims,test` (each must be one of the folder's checks,
+  and the folder must take pull request steps; `--ci ""` clears them). Peers see them with
+  the folder's checks (`share list` and the folder choices in the web UI say "its pull
+  requests' CI also runs"). The boss then chooses where a step runs those checks, when the
+  step's work goes to a pull request step:
+  - `local` (the default): on the worker, before the pull request, as without this setting.
+  - `ci`: left to the pull request's CI. The worker doesn't run them.
+  - `auto`: whichever finished them faster in the last runs. It compares the median of the
+    worker's last passing runs of the check in that folder with the median time of the CI
+    job named like the check (else the longest job) on that folder's last merged pull
+    requests whose CI passed. While either time is unknown, it picks `ci`.
+
+  Set it per profile with `proofkin plan checks local|ci|auto` or the **CI's checks** menu
+  next to **Tasks** in the web UI (`GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
+  and per plan with a `checks: local|ci|auto` line, which overrides the profile. The step's
+  task note says which checks were left, for example `claims left to the pull request's
+  CI`, and its evidence and card list each one as **left to the pull request's CI**, not
+  as passed. The pull request step's CI is then the gate: its result says the checks were
+  left to it and what CI said on the merged head, and the step records the head's CI
+  checks, with how long each job took, in its evidence. A claim of a step that left checks
+  to CI is pending while that pull request step runs, and proven only once the step
+  records that CI passed. Older workers run every check, and older bosses never leave one.
+- **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
+  also runs: CI runs those again on the fix. When CI's log names failing tests, the round
+  also runs just those on the worker, as a check named `failing tests`: Rust tests (cargo's
+  `test <name> ... FAILED` and the claims gate's `TEST FAILED <id>`) through the folder's
+  `cargo test` check (or plain `cargo test`), as `cargo test --locked -- <name>…`, and Node
+  test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
+  names and relative file paths are taken from the log, at most 30 of each. This needs
+  `full` access in the folder.
+- GitHub's CI builds a pull request's head merged into its current base. So when the base
+  has commits the head lacks, a review round or CI fix first merges the fetched base into
+  its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
+  that merge. A base that conflicts is left to the conflict update; the round works on
+  the head as before. The round pushes the merge with its change, and its comment says
+  so; both come after the sign-offs. A review round that changes nothing pushes neither.
 - In a folder whose checks include the claims gate (a `claims` check, or a repository with
   `evidence/claims.json` or an `evidence/claims/` folder), the model of a review round or a
   CI fix is told that a test it adds must be named in a claim in the claims files, or the
@@ -2385,6 +2511,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `delegate: off` | Keeps this plan's sign-offs and declined pull request comments for people, even if delegated sign-offs are on. |
+| `checks: local`, `ci` or `auto` | Says where steps whose work goes to a `pr` step run the checks their folder's pull request CI also runs: on the worker, [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster. Overrides the profile's `plan checks`. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
@@ -2661,7 +2788,7 @@ its peer committed work. With checks, the run claims they pass after the task (`
 it passes only if they did.
 
 ```powershell
-proofkin runs list --profile boss
+proofkin runs list --profile boss            # each run with its plan ID: plan 9, resumes plan 7
 proofkin runs show <id> --profile boss       # the report
 proofkin runs verify <id> --profile boss     # re-check every signature and patch hash
 proofkin runs verify --dir \\share\runs\<id> # ... from a run folder anyone sent you
@@ -3120,10 +3247,44 @@ isn't github.com). Other peers don't see it, and unlinked folders don't report a
 The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
 the clone's config. A worker builds in its clone and worktrees with the Rust toolchain
-rustup picks there; if its checks fail while CI is green, see
+rustup picks there. `proofkin doctor --profile <name>` shows it for each folder whose checks
+run Cargo, in the folder and in the profile's worktree root (`~/.proofkin-worktrees/<profile>`,
+for a folder shared with worktrees): the toolchain; where it comes from (the default, a
+directory override, `RUSTUP_TOOLCHAIN` or `rust-toolchain.toml`); `rustc`'s version against
+the repository's `rust-version` (the package's, else the workspace's); and, when a check
+uses them, whether `clippy` and `rustfmt` are installed. A line marked `MISS` ends with its
+fix, such as `rustup update stable`, `rustup override set stable --path <folder>` or
+`rustup component add clippy --toolchain <toolchain>`. Doctor only asks rustup and `rustc`
+(with `RUSTUP_AUTO_INSTALL=0`, so rustup 1.28.1 or later installs nothing) and changes
+nothing; it sees this shell's environment, so a `RUSTUP_TOOLCHAIN` set only where the agent
+starts doesn't show. If its checks fail while CI is green, see
 [A worker that can't build](docs/troubleshooting.md#a-worker-that-cant-build); if they are
 slow on Windows, see
 [Faster builds on a Windows worker](docs/troubleshooting.md#faster-builds-on-a-windows-worker).
+
+The agent measures the same thing for each folder it shares whose checks run Cargo, with
+its own environment, when it starts, when the folder's path, checks or worktrees change,
+and otherwise at most hourly. Its share info (`/peers`) then carries the folder's
+`toolchain`: `rustc`'s version, where the toolchain comes from (`default`,
+`directory_override`, `environment`, `toolchain_file`), the `rust_version` it needs and
+whether it `meets` it, the `missing` components and the checks that will be `failing`;
+versions and sources only, never toolchain names or paths. Older agents send none, and an
+older boss ignores it. The boss uses it three ways:
+
+- **Peers** shows a warning chip on the peer for each such folder, e.g.
+  `app: Rust 1.93.1, needs 1.94: its clippy and test checks will fail`, with a hint that
+  steps checking work there go to another member when one can pass. The chip is text only
+  (built with `textContent`), uses the existing warning badge colours (WCAG AA in both
+  themes) and adds no control, so keyboard use and focus are unchanged.
+- **The plan check warns** (it doesn't block) on a step whose `verify=` names a Cargo check
+  that will fail on every peer that can run it:
+  `verify=clippy will fail on w1's 'app': Rust 1.93.1, needs 1.94: its clippy and test
+  checks will fail; on its machine, proofkin doctor --profile <its profile> names the fix`.
+- **`#any` and squads prefer members whose Rust can pass**: after the machine headroom,
+  they skip a member whose toolchain is older than `rust-version`, doesn't answer, or will
+  fail one of the step's checks, and the step's progress says why
+  (`w1 skipped in 'app': Rust 1.93.1, needs 1.94: …`). If every member is held back, the
+  usual order decides.
 
 ```powershell
 gh auth login                                           # once, if you haven't (or github login --new, below)
@@ -3270,8 +3431,41 @@ When a run is tracked:
   account. A step's issue is *blocked by* the issues of the steps it runs after;
 - the plan's `about:` text is the run issue's **About** section (redacted, at most 6,000
   characters), before *What it must prove* and *Steps*, and its first line titles the
-  issue unless `track:` gives a title. With `track: #N`, the run comments the text on
-  that issue once, when it starts, after *📝 Run `<id>` of **<agent>**:*;
+  issue unless `track:` gives a title. With `track: #N`, the text reaches that issue in the
+  run's plan record (below);
+- the run's issue gets one **plan record** comment when the run starts. It is named for
+  the plan's ID, the number the web UI gives the plan (its card's *Plan 136*), next to
+  the run's ID:
+
+  ```text
+  ### 📋 Plan 136 · run `20261205-235915-688d4` · **boss** · started 2026-12-05 23:59:15 UTC · 🏗 running: 0 of 3 steps ended
+  Kind: feature · effort: high · tracker: acme/shop · works on #12.
+  | Step | Runs on | Provider and model | Effort | Checks | Attempts | Timeout | After and apply | Issue | Status |
+  ```
+
+  Each step has a row: the agent and folder (`@worker:app`) or squad (`#reviewers`) it runs
+  on, its provider and model, effort, checks (`verify=`), attempts, timeout, the steps it
+  runs after or whose work it applies, its issue and its status. After the table come the
+  plan's `about:` text, each step's instructions in a collapsed *details*, and the plan's
+  text in a collapsed fenced block, so the plan can be read and run again exactly. The
+  boss **edits the comment in place** as steps start and end, at most once every 30
+  seconds (later changes go into the next edit; the end of the run edits it at once):
+  each step's status, when it started and ended, its result (failed with why, or
+  skipped), its pull request and merge commit, the runs it resumes (both plan and run
+  IDs) and the verdict. A record longer than GitHub's 65,536-character comment limit
+  leaves out the steps' instructions, then the plan's text, then the description, and
+  says what it left out; the run's record on the boss keeps it all. A step's own issue
+  (`issue=#N`, or the sub-issue the run made) gets a short comment when the step starts:
+  *▶️ Plan 136 (run `…`) works on this in step `keep` on @worker:app*, linking the record.
+  The ✅, 🏁 and 🔁 comments and a pull request step's description name the plan ID too,
+  and a resume names both plans (*plan 133 resumes plan 115*). Everything posted is
+  redacted like the other comments, with local paths and endpoint IDs taken out as well.
+  To keep step instructions and the plan's text off GitHub, run
+  `proofkin tracker link acme/shop --plan-details off` (`on` to show them again; `tracker
+  link` without the option keeps the setting). The record, the run's issue and the step
+  issues then keep the table and the statuses, step issues are titled *Step <id>*,
+  and `tracker status` says *plan records: table and statuses only*. A run in a repository
+  that isn't linked follows the main tracker's setting;
 - with a `kind:` line, the run issue the run makes gets the kind's **issue type** and
   **label**, and each step issue it makes gets the type *Task* and the same label:
 
@@ -4198,7 +4392,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   ([live status](#live-status)), renders results as Markdown, can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
   and each task kept as evidence, to its **Evidence run**. A plan is one card with a bar of
-  its steps, its steps in the order they run, **Cancel plan** and **Evidence run**, and
+  its steps, its steps in the order they run, **View graph** (its steps as a
+  [graph](#the-plan-graph), live), **Cancel plan** and **Evidence run**, and
   **Resume…** once its run stopped (see [Resume…](#web-ui-resume) below); a
   [team step](#team-steps-handing-work-down-a-level) shows its lead's team steps under it,
   live. The latest 200 tasks are kept
@@ -4206,22 +4401,35 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
   but a plan's steps come back running: the plan goes on (see
   [squads and plans](#squads-and-plans)).
-  **Clear finished** lets the finished ones go (running ones stay). To clear only some, tick
+  **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
+  ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
+  newest run failed (see below), so you can look at them first, or while the boss waits to
+  resume them. The button shows only when something that didn't fail can go, and its
+  confirmation says so. To clear only some, failed ones included, tick
   the box on each finished plan or task card (done, failed or cancelled; running and waiting
   ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
   selected (N)**, which asks once, saying how many plans and tasks go. A plan goes with its
   steps, and evidence runs stay either way. The boxes are labeled for screen readers, the
   bar's buttons are reached with Tab, and once nothing is selected focus goes back to the
   **Tasks** heading. The page clears them with `DELETE /api/tasks` and a body such as
-  `{"plans": [7], "tasks": [3, 5]}`: only those go, and it refuses the whole list, clearing
-  nothing, if one of them hasn't finished (409), isn't in the list (404) or is a plan's step
-  (400: clear its plan). Without a body it clears every finished one, as **Clear finished** does.
+  `{"plans": [7], "tasks": [3, 5]}`: only those go, failed or not, and it refuses the whole
+  list, clearing nothing, if one of them hasn't finished (409), isn't in the list (404) or is
+  a plan's step (400: clear its plan). Without a body it clears every finished one but the
+  failed ones, as **Clear finished** does.
   A plan and the runs that resume it go together: they show as one card (see
   [Resume…](#web-ui-resume)) with one box, on the outer card, offered once the newest run
   has finished, and both **Clear finished** and **Clear selected** clear the whole family
-  (the agent keeps a plan while a run resuming it goes on).
+  (the agent keeps a plan while a run resuming it goes on). **Clear finished** keeps a family
+  whose newest run failed and clears one whose newest run is done or cancelled whole, its
+  earlier failed runs with it. When the list grows past 500 tasks (200 kept across restarts),
+  the oldest done and cancelled plans and tasks go first; failed ones go, oldest first, only
+  when that isn't enough.
+  Each plan's card is titled with its plan ID (*Plan 7 · started 10:42*), the number its
+  evidence run keeps (`plan` in `run.json`, shown by `proofkin runs list` and `runs show`).
+  A plan ID is never given to another plan or task, even after **Clear finished** and a
+  restart. Starting a resume names both plans: *Resuming run 1716… (plan 7) in plan 9*.
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
-  Ctrl+Enter runs it), or press **Open editor** for a full-size editor with three views of
+  Ctrl+Enter runs it), or press **Open editor** for a full-size editor with four views of
   the same plan:
   - **Builder** (forms, no syntax to learn): what must be true (claims), then a card per
     step, an agent task, a team task (handed to a peer's [team](#team-steps-handing-work-down-a-level);
@@ -4245,6 +4453,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     writes it into the other two views, checked; with a plan in the editor, say what
     should change. **Draft with a model…**, beside **Start from a playbook…**, opens the
     editor here. See [Drafting a plan with a model](#drafting-a-plan-with-a-model).
+  - **Graph**: the plan's steps drawn from its text and drawn again as it changes, with the
+    plan check's problems marked on their steps (red for an error, amber for a warning).
+    See [The plan graph](#the-plan-graph).
 
   The plan is checked as you go, and problems with a clear fix come with a button that
   makes it (in the builder, on the card they are about).
@@ -4404,7 +4615,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   out), the dialog says why in the agent's words, naming the step. A run and the runs that
   resume it are one card in **Tasks**: each resuming run shows inside the card of the run it
   resumes (a second resume inside the first), titled with how it started, such as
-  *Resumed automatically · try 1 of 2 · plan 71* or *Resumed manually · plan 72*. The outer
+  *Resumed automatically · try 1 of 2 · plan 71 · resumes plan 70* or *Resumed manually ·
+  plan 72 · resumes plan 71*. The outer
   card's bar and line show the newest run's state (*3 of 4 steps done · ship running in plan
   71*), and a failed or cancelled step of an earlier run shows **resumed**, linking to the
   plan that took it up. Only the newest run offers **Resume…**, once it has stopped: on an
@@ -4468,6 +4680,22 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   squeezing the composer, while the conversation and its composer stay in view. On phones
   the feed scrolls in itself and the composer is shorter, so both fit the first screen.
   Anything that deletes or withdraws something asks first, in the page, saying what stays.
+- **Your layout**: the peers pane (left) and the tasks pane (right) each have a head with
+  their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
+  Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
+  room; the same button expands it. **Maximize** makes a pane fill the page (the conversation
+  has one too, above the feed); press it again to show every pane. Drag the border between
+  two panes to resize them, or focus it (Tab) and use the arrow keys (Shift for bigger
+  steps, Home and End for the smallest and largest). Each card in a pane collapses to its
+  heading with the chevron beside it. Under the feed, **Message box** hides the message box
+  so the feed grows, and the border above it resizes the split between the feed and the
+  message box the same way. The layout is kept in this browser; **Reset layout** in the
+  header returns every pane, card and the message box to the default. On phones the panes
+  are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
+- **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
+  it is, its Proofkin version and whether it's older than this boss. **Details** opens the
+  rest: its endpoint id, providers, machine, upgrade hints and its buttons (**Availability**,
+  **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 
 The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (principles,
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of
@@ -4784,6 +5012,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 | Changes in Microsoft 365 your digital worker's task makes, each once you sign it off | `proofkin workiq changes on [--wait 5m]`, and `proofkin mcp add <folder> workiq --workiq --changes` | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
 | Being told by mail or in Teams when a sign-off waits for you | `proofkin workiq notices mail`, or `proofkin workiq notices teams --chat <id>` (`--list` shows your chats) | [Sign-off notices in Teams or mail](#sign-off-notices-in-teams-or-mail) |
 | What it cost and the limits | `proofkin workiq usage`, `proofkin workiq budget --per-day N --per-run N` | [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets) |
+| A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [5. Test it against your tenant](#5-test-it-against-your-tenant) |
 
 A first plan to try (`/plan first.plan` in the agent, or the web UI's plan editor), with one
 of your own digital workers as `helper`:
@@ -4839,6 +5068,27 @@ is shown), runs a plan with a `workiq=` step for its own digital worker (real Co
 GitHub CLI sign-in) and an `@workiq` step, then verifies the evidence and that every call only
 read. Your Microsoft 365 content stays out of its log. `python scripts/evidence.py --live`
 runs it too while `PROOFKIN_LIVE_WORKIQ` is set.
+
+It only reads unless you opt in to its write phase, which never runs in CI. Set
+`PROOFKIN_LIVE_WORKIQ_WRITES=1`, `PROOFKIN_LIVE_WORKIQ_ACCOUNT` (your account) and
+`PROOFKIN_LIVE_WORKIQ_WRITES_CHAT` (a Teams chat's id, from
+`proofkin workiq notices teams --list`; pick one with only you in it). Then it writes only to
+your own surfaces:
+
+- a mail to your account's own address;
+- a message in the Teams chat you named;
+- your Teams status message, set and then cleared. It sets one only while you have none of
+  your own, and that one expires after 15 minutes.
+
+Each write is read back and then cleaned up: the mail and the message are deleted, and the
+status message is cleared. The check reports anything it couldn't clean up. Every call is in
+the profile's audit file and counts toward the same budget it does in production. The mail
+and the message count toward the profile's budget. The status message counts toward the
+stand-in's own budget. `python scripts/live_workiq.py --writes-only` skips the GitHub
+sign-in, Copilot and the plan, and runs only the write phase. You can run the same check on
+its own with `proofkin workiq check-writes --account you@contoso.com --mail --chat <id>
+--status --profile alice`; it exits with 1 unless every write was written, read back and
+cleaned up. See [docs/work-iq.md](docs/work-iq.md#testing).
 
 ### Work IQ troubleshooting
 
@@ -5222,9 +5472,9 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
-| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question and the reply |
+| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread), or why it can't be sent |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
-| `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer in the asker's Teams chat as you, quoting their question, with no AI label, through your Work IQ account (and its daily budget). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat (a peer's) or whose message the log doesn't have, and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
+| `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer as you where they asked, with no AI label, once, through your Work IQ account (and its daily budget): in their Teams chat, quoting their question, or for a question from a watched channel, in its thread (`create_entity .../messages/{rootId}/replies`, the thread its log entry keeps). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat or watched channel (a peer's), whose message the log doesn't have, or from a channel and logged before Proofkin kept its thread (save it to a topic instead), and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
 | `proofkin standin digest [--since <duration>] --profile P` | Prints the digest of your time away (see **Digest** below): your time away so far while you are away, else your last one; `--since` covers that time instead, like `7d`. It also says where the last digest went |
 | `proofkin standin digest daily on\|off --profile P` | Also sends the digest each morning at the start of your working hours while you are away; off by default. `show`'s **digest** row says when digests go and where |
@@ -5258,12 +5508,15 @@ its title says how many questions wait (none shows when none do):
 
 - **Waiting for you**: the queue, as `standin queue` lists it, oldest first: each question
   the stand-in took a message for, or whose reply failed to post (saying why), with who
-  asked, when, where (the Teams chat, or the peer) and the question. **Done** marks it done,
+  asked, when, where (the Teams chat, or the peer) and the question, and where sending your
+  answer posts it (the chat, or the watched channel's thread), or why it can't be sent.
+  **Done** marks it done,
   as `queue done` does: it leaves the queue and the count, and stays in the log.
   **Answer…** opens a dialog, as `queue answer` does, that quotes the question: write your
-  answer, then tick **Send to asker** (posted in their Teams chat as you, quoting the
-  question, with no AI label; it can't be ticked for a question asked by a peer, and its hint
-  says why), **Save to topic** (pick the topic: it adds an FAQ entry to the topic's
+  answer, then tick **Send to asker** (posted as you where they asked: in their Teams chat,
+  quoting the question, or in the watched channel's thread, with no AI label; it can't be
+  ticked for a question asked by a peer, or from a channel and logged before Proofkin kept its
+  thread, and its hint says why), **Save to topic** (pick the topic: it adds an FAQ entry to the topic's
   knowledge), or both. The button says what it does (**Send to asker**, **Save to topic** or
   **Send and save**) and that it is busy. Either marks the question done; focus goes to the
   next question's **Answer…**. A refusal shows next to the field it is about, in the agent's
@@ -5821,7 +6074,9 @@ A worker decides exactly what each peer can see:
   threads started by a repository writer (write, maintain or admin) or Copilot's code reviewer
   count. Review text and diff hunks go to the model as external content, not authority to
   change the task or grant more access. Review fixes use the step's existing folder access
-  and checks, and are not covered by earlier sign-offs.
+  and checks, and are not covered by earlier sign-offs. `--checks fmt,clippy,claims` names
+  more of the folder's checks every round on its pull requests runs (`--checks ""` clears
+  them; see [checks of a maintenance round](#pull-request-steps-opening-the-pull-request-from-the-plan)).
 - `proofkin github copilot-review on|off --profile P` (GitHub card: **Ask Copilot to
   review each pull request**) is a separate, off-by-default opt-in for the profile that
   opens the pull request step. It asks GitHub's Copilot code review service to review
@@ -6513,7 +6768,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
@@ -6522,7 +6777,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))
 - [scripts/p2p.ps1](scripts/p2p.ps1): doctor / build / test / demo / live-test helper
 - [scripts/live_test.py](scripts/live_test.py): live internet test: 4 agents found by key, allowlist, 2 accounts, real Copilot
-- [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit
+- [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit; with `PROOFKIN_LIVE_WORKIQ_WRITES=1`, also a mail to your own address, a message in a Teams chat you name and your Teams status message, each read back and cleaned up (`--writes-only` for just those)
 - [tests/](tests/): multi-agent (iroh on localhost), allowlist, delegation-rights, bridge and credential-isolation tests; [tests/fixtures/echo_mcp.py](tests/fixtures/echo_mcp.py) is a tiny MCP server and [tests/fixtures/plugin/](tests/fixtures/plugin) a Claude Code style plugin (a skill, an MCP server, a hook that must never run), [tests/fixtures/speckit/](tests/fixtures/speckit) and [tests/fixtures/openspec/](tests/fixtures/openspec) a Spec Kit feature and an OpenSpec change for the tests; [tests/connect.rs](tests/connect.rs) drives the MCP and A2A endpoints like other agents do
 - [vendor/iroh/](vendor/iroh/): iroh 1.4.1 without its `cdylib` crate type (Windows GNU link fix)
 

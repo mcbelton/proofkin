@@ -40,6 +40,9 @@
 //! `about: <summary>` (with the lines indented under it) describes it in Markdown: the
 //! issues its tracked run makes get the kind's type and label, and the run's issue the
 //! description.
+//!
+//! `checks: local|ci|auto` says where steps whose work goes to a pull request step run the
+//! checks their folder's pull request CI also runs (see [`crate::profile::PlanChecks`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -773,6 +776,10 @@ pub struct Plan {
     /// Its description in Markdown (`about:`), whose first line is its summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    /// Where its steps run the checks their folder's pull request CI also runs (`checks:`);
+    /// by default, as the profile says (`proofkin plan checks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<crate::profile::PlanChecks>,
 }
 
 impl Plan {
@@ -795,6 +802,7 @@ impl Plan {
         let mut effort = None;
         let mut kind = None;
         let mut about = None;
+        let mut checks = None;
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut n = 0;
@@ -869,6 +877,21 @@ impl Plan {
                 } else {
                     parse_kind(rest).map(|k| kind = Some(k))
                 }
+            } else if let Some(rest) = line.strip_prefix("checks:") {
+                let mode = rest.trim().to_ascii_lowercase();
+                if checks.is_some() {
+                    Err(anyhow!("checks: is given twice; a plan has one"))
+                } else {
+                    crate::profile::PlanChecks::parse(&mode)
+                        .map(|mode| checks = Some(mode))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "checks: takes local, ci or auto (where checks its folders' pull \
+                                 request CI also runs go), got {:?}",
+                                rest.trim()
+                            )
+                        })
+                }
             } else if let Some(rest) = line.strip_prefix("about:") {
                 let (continuation, next) = continuation_after(&lines, at);
                 n = next;
@@ -902,6 +925,7 @@ impl Plan {
             effort,
             kind,
             about,
+            checks,
         };
         (plan.validate().map(|()| plan), untracked)
     }
@@ -1622,6 +1646,10 @@ tracking repository gets a new issue. A step's `issue=` can't be the run's own `
 or `track: owner/repo#N`: name the same issue one way, not both.
 - `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
+- `checks: local|ci|auto`: where steps whose work goes to a `pr` step run the checks their \
+folder's pull request CI also runs, at most one: `local` on the worker, `ci` left to the pull \
+request's CI, `auto` wherever they finished faster in recent runs (CI while either time is \
+unknown). Without it, the profile's setting decides (`local` by default).
 - A step: `id [after a,b] [approve|team|pr] who [using provider] [options] what to do`.
 
 A step's id is letters, digits, '-', '_' or '.', and unique in the plan. `after a,b` runs it \
@@ -3339,6 +3367,9 @@ pub fn preflight(
         if let Some(why) = checks_own_work(plan, step, &able, peers, squads, skills) {
             report(Some(step), false, why);
         }
+        if let Some(why) = toolchain_warning(step, &able) {
+            report(Some(step), false, why);
+        }
         // A squad can run the step if any eligible member allows the settings together.
         let model_peers = if able.is_empty() { &candidates } else { &able };
         if !step.runs_model() || model_peers.iter().any(|p| admits_step(p, step)) {
@@ -3596,6 +3627,54 @@ fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> {
     Some(made)
 }
 
+/// The Rust toolchain `peer` measured for the folder `step` runs in, if it told one.
+fn step_toolchain<'a>(
+    step: &Step,
+    peer: &'a PeerInfo,
+) -> Option<&'a crate::protocol::ShareToolchain> {
+    let share = step.share.as_deref()?;
+    peer.shares
+        .iter()
+        .find(|s| s.name == share)?
+        .toolchain
+        .as_ref()
+}
+
+/// The plan check's warning for a step whose `verify=` names a Cargo check that will fail
+/// wherever it can run (`able`): the Rust toolchain of the folder on each of those peers is
+/// too old, doesn't answer or lacks a component the check uses.
+fn toolchain_warning(step: &Step, able: &[&PeerInfo]) -> Option<String> {
+    let share = step.share.as_deref()?;
+    if step.checks.is_empty() || able.is_empty() {
+        return None;
+    }
+    let failing = able
+        .iter()
+        .map(|peer| {
+            let toolchain = step_toolchain(step, peer)?;
+            if !toolchain.failing.iter().any(|c| step.checks.contains(c)) {
+                return None;
+            }
+            Some(format!(
+                "{}'s '{share}': {}",
+                peer.name,
+                toolchain.warning()?
+            ))
+        })
+        .collect::<Option<Vec<String>>>()?;
+    let (on, machines) = if failing.len() == 1 {
+        ("on", "its machine")
+    } else {
+        ("on every peer that can run it:", "their machines")
+    };
+    Some(format!(
+        "verify={} will fail {on} {}; on {machines}, proofkin doctor --profile <its profile> \
+         names the fix",
+        step.checks.join(","),
+        failing.join("; ")
+    ))
+}
+
 /// The plan check's warning for a step that checks the work of the step it applies
 /// (`apply=`) on the peer that made it: both name the same peer, or only one member of its
 /// squad can run it (of those in `able`, the ones it would go to), and that member can run
@@ -3788,6 +3867,26 @@ fn choose_peer_with(
                     .into_iter()
                     .map(|(name, why)| format!("{name} skipped: {why}"))
                     .collect();
+            }
+            // Not where the folder's Rust fails its checks, if another member's can pass them.
+            let behind: Vec<(String, String)> = pool
+                .iter()
+                .filter_map(|p| {
+                    let toolchain = step_toolchain(step, p)?;
+                    if !toolchain.holds_back(&step.checks) {
+                        return None;
+                    }
+                    Some((p.name.clone(), toolchain.warning()?))
+                })
+                .collect();
+            if !behind.is_empty() && behind.len() < pool.len() {
+                let share = step.share.as_deref().unwrap_or_default();
+                pool.retain(|p| !behind.iter().any(|(name, _)| name == &p.name));
+                skipped.extend(
+                    behind
+                        .into_iter()
+                        .map(|(name, why)| format!("{name} skipped in '{share}': {why}")),
+                );
             }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
             let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
@@ -4208,6 +4307,45 @@ fn same_pr_folder(left: &Step, right: &Step) -> bool {
         && (left.target == right.target
             || matches!(left.target, Target::Squad(_))
             || matches!(right.target, Target::Squad(_)))
+}
+
+/// Where a run's checks that a folder's pull request CI also runs go: as the plan's
+/// `checks:` says, else as its owner's profile does (`proofkin plan checks`), else on the
+/// worker.
+fn plan_checks(plan: &Plan, ctx: &RunContext) -> crate::profile::PlanChecks {
+    plan.checks.unwrap_or_else(|| {
+        ctx.owner_profile
+            .as_ref()
+            .and_then(|profile| profile.reload().ok())
+            .map(|profile| profile.config.plan_checks)
+            .unwrap_or_default()
+    })
+}
+
+/// The checks of `step`, whose work goes to a pull request, that the boss leaves to that
+/// pull request's CI in `mode`: those `peer`'s folder says its pull requests' CI also runs,
+/// where the mode (for `auto`, the checks' recorded times) puts them (see
+/// [`crate::check_history::place`]).
+fn left_to_ci(
+    mode: crate::profile::PlanChecks,
+    peer: &PeerInfo,
+    step: &Step,
+    history: &CheckHistory,
+) -> Vec<String> {
+    let Some(folder) = step.share.as_deref() else {
+        return Vec::new();
+    };
+    let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
+        return Vec::new();
+    };
+    step.checks
+        .iter()
+        .filter(|name| share.ci_checks.contains(name))
+        .filter(|name| {
+            history.place(mode, &peer.name, folder, name).0 == crate::check_history::Place::Ci
+        })
+        .cloned()
+        .collect()
 }
 
 fn previous_prs<'a>(
@@ -4647,6 +4785,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         effort: None,
         kind: None,
         about: None,
+        checks: None,
     }
 }
 
@@ -4851,8 +4990,15 @@ impl ReadyRun {
         let _awake = agent.plan_in_progress();
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
+        let info = crate::tracker::PlanInfo {
+            text: Some(self.text.clone()),
+            started: Some(started),
+            ..crate::tracker::PlanInfo::default()
+        };
         let tracking =
-            match crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name()).await {
+            match crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name(), &info)
+                .await
+            {
                 Ok(tracking) => tracking,
                 Err(e) => {
                     eprintln!("the run isn't tracked on GitHub: {e:#}");
@@ -4978,6 +5124,9 @@ impl RunCancellation {
 pub struct RunContext {
     /// Sent with each step, so its peer can tell (and show) whose work it is.
     pub run_id: Option<String>,
+    /// The plan's ID (see [`crate::runs::RunRecord::plan`]), sent with each step as well:
+    /// a pull request step's description names it.
+    pub plan: Option<u64>,
     /// The agents the work came down from, top first: no step runs on one of them, and
     /// team steps pass the chain on (with this agent added), so work never loops.
     pub chain: Vec<EndpointId>,
@@ -6250,12 +6399,17 @@ pub(crate) async fn run_plan_reporting(
     for step in &plan.steps {
         on_update(&step.id, &states[&step.id], None);
     }
-    // What the boss's evidence runs say about squad members' checks (see [`choose_peer`]):
-    // read once here, and again when a step ends.
+    // What the boss's evidence runs say about squad members' checks (see [`choose_peer`]),
+    // and, for `checks: auto`, how long the checks a pull request's CI also runs take there
+    // and on the workers: read once here, and again when a step ends.
+    let checks_mode = || plan_checks(plan, ctx);
     let learns = plan
         .steps
         .iter()
-        .any(|s| matches!(s.target, Target::Squad(_)) && !s.checks.is_empty());
+        .any(|s| matches!(s.target, Target::Squad(_)) && !s.checks.is_empty())
+        || (plan.steps.iter().any(|s| s.pr)
+            && plan.steps.iter().any(|s| !s.checks.is_empty())
+            && checks_mode() == crate::profile::PlanChecks::Auto);
     let history_dir = ctx.recipients.runs_dir.as_deref().filter(|_| learns);
     let mut history = history_dir
         .map(|dir| CheckHistory::load(dir, crate::runs::unix_now()))
@@ -6839,6 +6993,21 @@ pub(crate) async fn run_plan_reporting(
                             (applies || opens()).then(|| later.id.clone())
                         });
                     }
+                    // The checks the folder's pull request CI also runs: left to that CI, or
+                    // run on the worker, as the plan or the profile says.
+                    if task.for_pull_request {
+                        let left = left_to_ci(checks_mode(), &peer, step, &history);
+                        if !left.is_empty() {
+                            task.checks.retain(|name| !left.contains(name));
+                            let said =
+                                format!("{} {}", left.join(", "), crate::evidence::LEFT_TO_CI);
+                            note = Some(match note.take() {
+                                Some(note) => format!("{note}; {said}"),
+                                None => said,
+                            });
+                            task.left_to_ci = left;
+                        }
+                    }
                     task.context = context.into_iter().collect();
                     // What it holds, so its worker marks what it learns from it.
                     task.m365 =
@@ -6967,6 +7136,8 @@ pub(crate) async fn run_plan_reporting(
                                 task.pull_request = Some(Box::new(ask));
                                 task.record_pull_request_checks =
                                     record_pull_request_checks && plan.claims.is_empty();
+                                // How long its CI took, for `checks: auto` to compare.
+                                task.record_ci_times = ctx.chain.is_empty();
                             }
                             Err(e) => {
                                 let state = StepState::failed(Some(peer.name), format!("{e:#}"));
@@ -6979,6 +7150,7 @@ pub(crate) async fn run_plan_reporting(
                     }
                     let origin = Origin {
                         run: ctx.run_id.clone(),
+                        plan: ctx.plan,
                         step: Some(step.id.clone()),
                         task: None,
                     };
@@ -8832,6 +9004,8 @@ send after ok @workiq apply=work",
             pull_requests: false,
             pull_request_takeover: false,
             pull_request_approval: false,
+            toolchain: None,
+            ci_checks: Vec::new(),
         };
         let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
             name: name.into(),
@@ -10198,6 +10372,67 @@ p after a pr @bob:app {option}"
         }
     }
 
+    /// Issue #1049: a plan's `checks:` line says where the checks a folder's pull request CI
+    /// also runs go, once, as local, ci or auto. A step whose work goes to a pull request
+    /// leaves to that CI those of its checks the peer's folder names (`share checks --ci`):
+    /// none in `local`, all in `ci`, and in `auto` those its recorded times put there, all
+    /// while a time is unknown.
+    #[test]
+    fn the_checks_mode_leaves_a_folders_ci_checks_to_ci_or_runs_them_on_the_worker() {
+        use crate::check_history::testing::{merged, run, step as ran};
+        use crate::profile::PlanChecks;
+        assert_eq!(Plan::parse("a @x Do it").unwrap().checks, None);
+        assert_eq!(
+            Plan::parse("checks: Auto\na @x Do it").unwrap().checks,
+            Some(PlanChecks::Auto)
+        );
+        for bad in [
+            "checks: sometimes\na @x Do it",
+            "checks: ci\nchecks: local\na @x Do it",
+        ] {
+            assert!(Plan::parse(bad).is_err(), "{bad}");
+        }
+
+        let step = Plan::parse("a @w1:app verify=fmt,claims Do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let mut peer = any_peer("w1", vec![Provider::Copilot], &["app"]);
+        let unknown = CheckHistory::default();
+        assert!(left_to_ci(PlanChecks::Ci, &peer, &step, &unknown).is_empty());
+        peer.shares[0].ci_checks = vec!["claims".into(), "test".into()];
+        assert!(left_to_ci(PlanChecks::Local, &peer, &step, &unknown).is_empty());
+        assert_eq!(
+            left_to_ci(PlanChecks::Ci, &peer, &step, &unknown),
+            ["claims"]
+        );
+        assert_eq!(
+            left_to_ci(PlanChecks::Auto, &peer, &step, &unknown),
+            ["claims"]
+        );
+        let elsewhere = Plan::parse("a @w1:web verify=claims Do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert!(left_to_ci(PlanChecks::Ci, &peer, &elsewhere, &unknown).is_empty());
+
+        let now = crate::runs::unix_now();
+        let times = |worker: u64| {
+            CheckHistory::of_runs(
+                &[run(vec![
+                    ran("w1", "app", now - 60, &[("claims", worker, Some(0))]),
+                    merged("w1", "app", now - 60, &[("test", 600)]),
+                ])],
+                now,
+            )
+        };
+        assert!(left_to_ci(PlanChecks::Auto, &peer, &step, &times(300)).is_empty());
+        assert_eq!(
+            left_to_ci(PlanChecks::Auto, &peer, &step, &times(1200)),
+            ["claims"]
+        );
+    }
+
     #[test]
     fn squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why() {
         let peer = |name| any_peer(name, vec![Provider::Copilot], &["data"]);
@@ -10714,6 +10949,138 @@ p after a pr @bob:app {option}"
             learned(&short, &peers, &squads, &history, &[]),
             ("w2".into(), None),
             "the only member runs it, and waits there"
+        );
+    }
+
+    /// The Rust toolchain a peer reports for a folder: `rustc` 1.93.1 where the folder needs
+    /// 1.94 (`meets` false, all its Cargo checks `failing`), or without `missing`.
+    fn rust_toolchain(
+        meets: Option<bool>,
+        missing: &[&str],
+        failing: &[&str],
+    ) -> crate::protocol::ShareToolchain {
+        crate::protocol::ShareToolchain {
+            rustc: Some("1.93.1".into()),
+            source: crate::protocol::ToolchainOrigin::Default,
+            rust_version: meets.map(|_| "1.94".into()),
+            meets,
+            missing: missing.iter().map(|m| m.to_string()).collect(),
+            failing: failing.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// A squad or `#any` step goes to a member whose Rust in the step's folder can pass its
+    /// checks while one can, and its progress says which member it skipped and why; a
+    /// missing component only counts for the step's own checks, and when no member's
+    /// toolchain can pass, one still runs it.
+    #[test]
+    fn squad_steps_prefer_members_whose_rust_meets_the_folders_rust_version() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        peers[1].shares[0].toolchain = Some(crate::protocol::ShareToolchain {
+            rustc: Some("1.95.0".into()),
+            meets: Some(true),
+            ..Default::default()
+        });
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let pick =
+            |peers: &[PeerInfo], text: &str| learned(&parse(text), peers, &squads, &history, &[]);
+
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1, needs 1.94: its lint and test \
+                     checks will fail"
+                        .into()
+                )
+            )
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app check it").0,
+            "w2",
+            "a model in the folder may build it too"
+        );
+        assert_eq!(
+            pick(&peers, "work #any:web verify=test check it"),
+            ("w1".into(), None),
+            "web's toolchain isn't known"
+        );
+
+        // A missing clippy holds a member back only from steps that run the checks it fails.
+        peers[0].shares[0].toolchain = Some(rust_toolchain(None, &["clippy"], &["lint"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            ("w1".into(), None)
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint,test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1 without clippy: its lint check \
+                     will fail"
+                        .into()
+                )
+            )
+        );
+
+        // With no member that can pass, the usual order decides (the plan check warned).
+        peers[1].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint check it"),
+            ("w1".into(), None)
+        );
+    }
+
+    /// The plan check warns on a step whose `verify=` names a Cargo check that will fail on
+    /// every peer that can run it, with what each reports and where the fix is; not when a
+    /// member can pass it, the step's checks aren't the failing ones, or it checks nothing.
+    #[test]
+    fn the_plan_check_warns_when_a_steps_cargo_checks_will_fail_wherever_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |peers: &[PeerInfo], text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("will fail"))
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            warned(&peers, "work @w1:app verify=test check it"),
+            [
+                "W work: verify=test will fail on w1's 'app': Rust 1.93.1, needs 1.94: its lint \
+                 and test checks will fail; on its machine, proofkin doctor --profile \
+                 <its profile> names the fix"
+            ]
+        );
+        let any = "work #any:app verify=test check it";
+        assert!(warned(&peers, any).is_empty(), "w2 can pass it");
+        assert!(warned(&peers, "work @w1:app check it").is_empty());
+        assert!(warned(&peers, "work @w1:web verify=test check it").is_empty());
+
+        peers[1].shares[0].toolchain = Some(rust_toolchain(None, &["clippy"], &["lint"]));
+        assert!(warned(&peers, any).is_empty(), "w2's test passes");
+        assert_eq!(
+            warned(&peers, "work #any:app verify=lint check it"),
+            [
+                "W work: verify=lint will fail on every peer that can run it: w1's 'app': Rust \
+                 1.93.1, needs 1.94: its lint and test checks will fail; w2's 'app': Rust 1.93.1 \
+                 without clippy: its lint check will fail; on their machines, proofkin doctor \
+                 --profile <its profile> names the fix"
+            ]
         );
     }
 
@@ -11502,6 +11869,8 @@ p after a pr @bob:app {option}"
                 pull_requests: false,
                 pull_request_takeover: false,
                 pull_request_approval: false,
+                toolchain: None,
+                ci_checks: Vec::new(),
             }],
             owner: None,
             role: None,
@@ -11742,6 +12111,8 @@ p after a pr @bob:app {option}"
                 pull_requests: false,
                 pull_request_takeover: false,
                 pull_request_approval: false,
+                toolchain: None,
+                ci_checks: Vec::new(),
             }],
             owner: None,
             role: None,
@@ -11881,6 +12252,8 @@ p after a pr @bob:app {option}"
                 pull_requests: false,
                 pull_request_takeover: false,
                 pull_request_approval: false,
+                toolchain: None,
+                ci_checks: Vec::new(),
             }],
             owner: None,
             role: None,

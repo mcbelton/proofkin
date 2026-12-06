@@ -749,13 +749,19 @@ pub(super) async fn try_question(
 }
 
 /// `entry` as the page shows it: as `proofkin standin log --json` gives it, with when it was
-/// asked (`at_ms`) and marked done (`done_ms`) in milliseconds, and whether it waits in the
-/// queue at `now` (`waits`); each of the owner's answers with when it was written (`at_ms`).
+/// asked (`at_ms`) and marked done (`done_ms`) in milliseconds, whether it waits in the queue
+/// at `now` (`waits`), and where sending the owner's answer posts it (`send_to`: its `place`,
+/// `chat` or `thread`, and in words, `shown`; or no place, and why it can't be sent); each of
+/// the owner's answers with when it was written (`at_ms`).
 fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
     value["at_ms"] = json!(entry.at.saturating_mul(1000));
     value["done_ms"] = json!(entry.done.map(|done| done.saturating_mul(1000)));
     value["waits"] = json!(entry.waits(now));
+    value["send_to"] = match answers::send_to(entry) {
+        Ok(to) => json!({ "place": to.place(), "shown": to.describe() }),
+        Err(why) => json!({ "place": null, "shown": why }),
+    };
     if let Some(answers) = value.get_mut("answers").and_then(Value::as_array_mut) {
         for (shown, answer) in answers.iter_mut().zip(&entry.answers) {
             shown["at_ms"] = json!(answer.at.saturating_mul(1000));
@@ -796,8 +802,9 @@ pub(super) async fn queue_done(
 }
 
 /// Answers the question `id` waiting in the queue with `{"text", "send", "topic"}`, as
-/// `proofkin standin queue answer <id>` does: `send` posts the answer in the asker's Teams
-/// chat as the owner, quoting the question, and `topic` (a stand-in topic's name, or null)
+/// `proofkin standin queue answer <id>` does: `send` posts the answer as the owner where the
+/// question was asked (its entry's `send_to`: the Teams chat, quoting it, or the watched
+/// channel's thread), and `topic` (a stand-in topic's name, or null)
 /// saves it there as an FAQ entry; either marks the question done. Refuses what can't be done
 /// as asked, in its words, naming the field (`id`, `text`, `send` or `topic`), changing
 /// nothing; a send that fails is logged and answered 502, naming `send`. Answers the entry as

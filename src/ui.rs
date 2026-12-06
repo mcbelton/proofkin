@@ -67,6 +67,8 @@ const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
 const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
 const PLAN_SUGGEST_JS: &str = include_str!("../ui/plan-suggest.js");
 const PLAN_TREE_JS: &str = include_str!("../ui/plan-tree.js");
+const PLAN_GRAPH_JS: &str = include_str!("../ui/plan-graph.js");
+const PLAN_DESIGNER_JS: &str = include_str!("../ui/plan-designer.js");
 const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MD_PREVIEW_JS: &str = include_str!("../ui/md-preview.js");
@@ -79,6 +81,7 @@ const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const MENU_JS: &str = include_str!("../ui/menu.js");
 const AVATARS_JS: &str = include_str!("../ui/avatars.js");
+const LAYOUT_JS: &str = include_str!("../ui/layout.js");
 const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
@@ -88,7 +91,8 @@ const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const FEED_LIMIT: usize = 500;
 /// Most tasks kept for the page (and for other agents' lookups), besides running ones:
-/// the oldest finished ones go first, a plan's steps together once the plan has ended.
+/// the oldest finished ones go first, failed ones last, a plan's steps together once the
+/// plan has ended (see [`prune_tasks`]).
 const TASK_LIMIT: usize = 500;
 /// The latest tasks kept in `tasks.json` across restarts, and how much of each output.
 const KEPT_TASKS: usize = 200;
@@ -204,6 +208,40 @@ struct TaskView {
     /// For a step of a run that resumes a stopped one: that run (see [`crate::resume`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+    /// For a plan step: what its node in the plan's graph shows beyond its card.
+    #[serde(skip_serializing_if = "StepShape::is_empty")]
+    shape: StepShape,
+}
+
+/// What a plan step's node in the page's graph (ui/plan-graph.js) shows beyond its card:
+/// the step whose work it applies, the checks it asks for and the model it asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StepShape {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apply: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
+
+impl StepShape {
+    /// Plan step `step`'s; `plan_model` is the model its plan asks for (`model:`), which a
+    /// step that runs a model and names none of its own uses.
+    fn of(step: &crate::plan::Step, plan_model: Option<&str>) -> Self {
+        Self {
+            apply: step.apply.clone(),
+            checks: step.checks.clone(),
+            model: step
+                .model
+                .clone()
+                .or_else(|| plan_model.filter(|_| step.runs_model()).map(str::to_owned)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The review that sent a step's earlier result back, independent of its live progress.
@@ -317,12 +355,17 @@ struct StoredTask {
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+    #[serde(default, skip_serializing_if = "StepShape::is_empty")]
+    shape: StepShape,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct TaskFile {
     #[serde(default)]
     tasks: Vec<StoredTask>,
+    /// The next task and plan ID, so none is used again once its tasks are cleared.
+    #[serde(default)]
+    next_id: u64,
 }
 
 impl From<&TaskView> for StoredTask {
@@ -364,6 +407,7 @@ impl From<&TaskView> for StoredTask {
             squad: t.squad.clone(),
             note: t.note.clone(),
             resumes: t.resumes.clone(),
+            shape: t.shape.clone(),
         }
     }
 }
@@ -422,13 +466,14 @@ impl StoredTask {
             squad: self.squad,
             note: self.note,
             resumes: self.resumes,
+            shape: self.shape,
         }
     }
 }
 
 /// The tasks kept from before the agent last stopped (none if there are none or the
-/// file can't be read), and how many of them it stopped.
-fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
+/// file can't be read), how many of them it stopped, and the next ID it kept.
+fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize, u64) {
     let file = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<TaskFile>(&bytes)
             .with_context(|| format!("parsing {}", path.display())),
@@ -443,13 +488,41 @@ fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
                 .filter(|t| matches!(t.status.as_str(), "running" | "waiting"))
                 .count();
             let tasks = file.tasks.into_iter().map(StoredTask::into_view).collect();
-            (tasks, stopped)
+            (tasks, stopped, file.next_id)
         }
         Err(e) => {
             eprintln!("the tasks from before are not shown: {e:#}");
-            (Vec::new(), 0)
+            (Vec::new(), 0, 0)
         }
     }
+}
+
+/// The first task and plan ID the web UI of `profile` gives: after every one it gave before,
+/// as `tasks` (the kept tasks) and `kept` (the next ID kept with them) say, and the plan runs
+/// in progress and saved, so no plan ID is used again, even after its tasks were cleared.
+fn first_task_id(profile: &Profile, tasks: &[TaskView], kept: u64) -> u64 {
+    let in_progress = std::fs::read_dir(profile.runs_in_progress_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let kept: PlanProgress =
+                serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            kept.steps.values().copied().chain([kept.plan]).max()
+        })
+        .max();
+    tasks
+        .iter()
+        .flat_map(|t| [Some(t.id), t.plan])
+        .chain([
+            in_progress,
+            RunRecord::highest_plan(&profile.runs_dir()),
+            kept.checked_sub(1),
+        ])
+        .flatten()
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -733,6 +806,15 @@ impl Shared {
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
+                // Its folders whose Rust toolchain will fail their Cargo checks, and why.
+                let toolchain_warnings: Vec<Value> = p
+                    .shares
+                    .iter()
+                    .filter_map(|s| {
+                        let text = s.toolchain.as_ref()?.warning()?;
+                        Some(json!({ "share": s.name, "text": text }))
+                    })
+                    .collect();
                 json!({
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
@@ -753,6 +835,7 @@ impl Shared {
                     // For a deployed factory agent: the release it runs (name@version).
                     "agent": p.agent,
                     "shares": p.shares,
+                    "toolchain_warnings": toolchain_warnings,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
                     "paused": p.paused,
@@ -1063,41 +1146,105 @@ impl Shared {
 }
 
 /// Lets the oldest finished tasks go until at most `limit` are left (running ones always
-/// stay); a plan's steps go together, once every one of them has finished.
+/// stay): first done and cancelled work, oldest first, then, only while that isn't enough,
+/// failed work (see [`failed_work`]), oldest first. A plan's steps go together, once every
+/// one of them has finished.
 fn prune_tasks(tasks: &mut Vec<TaskView>, limit: usize) {
     if tasks.len() <= limit {
         return;
     }
-    let running: std::collections::HashSet<u64> = tasks
+    let running: HashSet<u64> = tasks
         .iter()
         .filter(|t| !t.finished())
         .filter_map(|t| t.plan)
         .collect();
-    let mut gone = std::collections::HashSet::new();
+    let failed = failed_work(tasks);
+    let mut gone = HashSet::new();
     let mut left = tasks.len();
-    for t in tasks.iter() {
-        if left <= limit {
-            break;
-        }
-        if !t.finished() || gone.contains(&t.id) {
-            continue;
-        }
-        match t.plan {
-            None => {
-                gone.insert(t.id);
-                left -= 1;
+    for failed_too in [false, true] {
+        for t in tasks.iter() {
+            if left <= limit {
+                break;
             }
-            Some(plan) if running.contains(&plan) => {}
-            Some(plan) => {
-                for step in tasks.iter().filter(|s| s.plan == Some(plan)) {
-                    if gone.insert(step.id) {
-                        left -= 1;
+            let held = !failed_too && failed.contains(&t.id);
+            if held || !t.finished() || gone.contains(&t.id) {
+                continue;
+            }
+            match t.plan {
+                None => {
+                    gone.insert(t.id);
+                    left -= 1;
+                }
+                Some(plan) if running.contains(&plan) => {}
+                Some(plan) => {
+                    for step in tasks.iter().filter(|s| s.plan == Some(plan)) {
+                        if gone.insert(step.id) {
+                            left -= 1;
+                        }
                     }
                 }
             }
         }
     }
     tasks.retain(|t| !gone.contains(&t.id));
+}
+
+/// Each plan in `tasks` with the first run of its family: a plan and the runs that resume
+/// it, directly or through other resumes, as Tasks shows them (`planFamilies` in
+/// ui/plan-family.js).
+fn plan_families(tasks: &[TaskView]) -> HashMap<u64, u64> {
+    let plan_of_run: HashMap<&str, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.run.as_deref()?, t.plan?)))
+        .collect();
+    let parent: HashMap<u64, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.plan?, *plan_of_run.get(t.resumes.as_deref()?)?)))
+        .filter(|(plan, parent)| plan != parent)
+        .collect();
+    let mut roots = HashMap::new();
+    for plan in tasks.iter().filter_map(|t| t.plan) {
+        if roots.contains_key(&plan) {
+            continue;
+        }
+        let mut seen = HashSet::from([plan]);
+        let mut root = plan;
+        while let Some(&up) = parent.get(&root) {
+            // Runs can't resume each other in a ring; should the links say so, this one starts.
+            if !seen.insert(up) {
+                root = plan;
+                break;
+            }
+            root = up;
+        }
+        roots.insert(plan, root);
+    }
+    roots
+}
+
+/// The IDs of the failed work in `tasks`: each task on its own that failed, and the steps of
+/// each plan family (see [`plan_families`]) whose newest run has a failed step. A family whose
+/// newest run didn't fail isn't, its earlier failed runs included.
+fn failed_work(tasks: &[TaskView]) -> HashSet<u64> {
+    let roots = plan_families(tasks);
+    let mut newest: HashMap<u64, u64> = HashMap::new();
+    for (&plan, &root) in &roots {
+        let run = newest.entry(root).or_insert(plan);
+        *run = (*run).max(plan);
+    }
+    let failed_plans: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| t.status == "failed")
+        .filter_map(|t| t.plan)
+        .collect();
+    tasks
+        .iter()
+        .filter(|t| match t.plan {
+            None => t.status == "failed",
+            Some(plan) => failed_plans.contains(&newest[&roots[&plan]]),
+        })
+        .map(|t| t.id)
+        .collect()
 }
 
 /// Saves the latest tasks whenever they change (at most once a second), so the list
@@ -1113,6 +1260,7 @@ fn keep_tasks(shared: &AppState) {
                 prune_tasks(&mut kept, KEPT_TASKS);
                 TaskFile {
                     tasks: kept.iter().map(StoredTask::from).collect(),
+                    next_id: s.next_task_id.load(Ordering::Relaxed),
                 }
             };
             let path = path.clone();
@@ -1289,15 +1437,9 @@ async fn start_inner(
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
-    let (tasks, stopped) = load_tasks(&info.profile.tasks_path());
-    // Ids go on from the kept tasks' (a plan's id is one too).
-    let next_task_id = tasks
-        .iter()
-        .flat_map(|t| [Some(t.id), t.plan])
-        .flatten()
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let (tasks, stopped, kept_id) = load_tasks(&info.profile.tasks_path());
+    // Ids go on from the kept tasks' (a plan's id is one too), and from cleared ones'.
+    let next_task_id = first_task_id(&info.profile, &tasks, kept_id);
     let ui_hosts = hosts::Settings::of(
         &info
             .profile
@@ -1455,7 +1597,9 @@ async fn start_inner(
                 Event::PrivateChat(message) => {
                     pump.private_chat.lock().unwrap().push(message);
                 }
-                Event::PeerBusy { .. } | Event::PeerModels { .. } => pump.broadcast_peers(),
+                Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::PeerShares { .. } => {
+                    pump.broadcast_peers()
+                }
                 Event::PauseChanged { paused } => {
                     pump.broadcast_me();
                     pump.system("info", if paused {
@@ -1670,6 +1814,10 @@ async fn start_inner(
         .route(
             "/api/plans/merge",
             get(merge_setting).put(change_merge_setting),
+        )
+        .route(
+            "/api/plans/checks",
+            get(checks_setting).put(change_checks_setting),
         )
         .route("/api/schedules", get(list_schedules).post(add_schedule))
         .route(
@@ -1970,6 +2118,14 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
         )
         .route(
+            "/plan-graph.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
+        )
+        .route(
+            "/plan-designer.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_DESIGNER_JS) }),
+        )
+        .route(
             "/chat-audience.js",
             get(|| async { asset("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
         )
@@ -1996,6 +2152,10 @@ async fn start_inner(
         .route(
             "/task-clear.js",
             get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
+        )
+        .route(
+            "/layout.js",
+            get(|| async { asset("text/javascript; charset=utf-8", LAYOUT_JS) }),
         )
         .route(
             "/plan-family.js",
@@ -2813,6 +2973,7 @@ fn standalone_task(
         squad: None,
         note: None,
         resumes: None,
+        shape: StepShape::default(),
     }
 }
 
@@ -3091,10 +3252,11 @@ struct ClearTasksBody {
     tasks: Vec<u64>,
 }
 
-/// Lets finished tasks go: without a body, every finished task (a plan's steps once the
-/// whole plan has ended), while running ones stay; with a list of plans and tasks, only
-/// those (see [`chosen_tasks`]). Other agents can no longer look up work of theirs that
-/// is let go. Evidence runs stay.
+/// Lets finished tasks go: without a body, every done, cancelled or skipped task (a plan's
+/// steps once the whole plan has ended) but failed work (see [`finished_tasks`]), while
+/// running ones stay; with a list of plans and tasks, only those, failed ones included (see
+/// [`chosen_tasks`]). Other agents can no longer look up work of theirs that is let go.
+/// Evidence runs stay.
 async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let chosen = if body.trim_ascii().is_empty() {
         None
@@ -3118,9 +3280,13 @@ async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Valu
     Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
 }
 
-/// The IDs of every finished task but the steps of a plan that goes on, or that a plan going
-/// on resumes, directly or through other resumes: a plan and its resumes go together.
+/// The IDs of every finished task but failed work (see [`failed_work`]: a failed task on its
+/// own, and a plan family whose newest run failed, which stay until the owner clears them by
+/// name) and the steps of a plan that goes on, or that a plan going on resumes, directly or
+/// through other resumes: a plan and its resumes go together. A family whose newest run is
+/// done or cancelled goes whole, its earlier failed runs with it.
 fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
+    let failed = failed_work(tasks);
     let mut going: HashSet<u64> = tasks
         .iter()
         .filter(|t| !t.finished())
@@ -3144,7 +3310,8 @@ fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
     }
     tasks
         .iter()
-        .filter(|t| t.finished() && !t.plan.is_some_and(|p| going.contains(&p)))
+        .filter(|t| t.finished() && !failed.contains(&t.id))
+        .filter(|t| !t.plan.is_some_and(|p| going.contains(&p)))
         .map(|t| t.id)
         .collect()
 }
@@ -3537,6 +3704,7 @@ fn step_view(
         squad: None,
         note: None,
         resumes: None,
+        shape: StepShape::of(step, None),
     }
 }
 
@@ -3593,7 +3761,8 @@ fn start_plan_for(
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
-        let view = step_view(id, plan_id, step, via);
+        let mut view = step_view(id, plan_id, step, via);
+        view.shape = StepShape::of(step, plan.model.as_deref());
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
@@ -3890,6 +4059,31 @@ async fn change_merge_setting(
     Ok(Json(json!({ "mode": setting.mode })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanChecksSetting {
+    mode: crate::profile::PlanChecks,
+}
+
+/// Where the checks a folder's pull request CI also runs go (`proofkin plan checks`).
+async fn checks_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "mode": profile.config.plan_checks })))
+}
+
+async fn change_checks_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanChecksSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_checks(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "mode": setting.mode })))
+}
+
 fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
     let (launch, warn) = (Arc::downgrade(shared), Arc::downgrade(shared));
     let changed = Arc::downgrade(shared);
@@ -4014,6 +4208,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         ..
     } = ready;
     let earlier = resumed.earlier.id.clone();
+    let earlier_plan = resumed.earlier.plan;
     let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let ids: HashMap<String, u64> = resumed
         .plan
@@ -4084,6 +4279,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     }
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
+        view.shape = StepShape::of(step, resumed.plan.model.as_deref());
         view.resumes = Some(earlier.clone());
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
@@ -4111,10 +4307,14 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     if let Some(automatic) = automatic {
         s.system("task", automatic.message);
     } else {
+        let plans = match earlier_plan {
+            Some(earlier_plan) => format!(" (plan {earlier_plan}) in plan {plan_id}"),
+            None => format!(" in plan {plan_id}"),
+        };
         s.system(
             "task",
             format!(
-                "Resuming run {earlier}: {reused} step{} reused, {runs} to run",
+                "Resuming run {earlier}{plans}: {reused} step{} reused, {runs} to run",
                 if reused == 1 { "" } else { "s" },
             ),
         );
@@ -4323,12 +4523,35 @@ async fn run_plan_here(
     // restart takes up the issues it had, and one that resumes a stopped run takes up
     // that run's (an untracked one resumes untracked).
     let profile = shared.profile_now();
+    let runs_dir = shared.info.profile.runs_dir();
+    let earlier = resuming
+        .as_ref()
+        .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
+    // What its plan record on GitHub says beyond the plan's steps.
+    let info = crate::tracker::PlanInfo {
+        plan: Some(plan_id),
+        text: Some(text.clone()),
+        started: Some(started),
+        resumes: resuming.as_ref().map(|r| crate::tracker::Resumed {
+            run: r.run.clone(),
+            plan: earlier.as_ref().and_then(|e| e.plan),
+            reused: r.reused.clone(),
+        }),
+        ended: progress.finished.clone(),
+    };
     let mut tracking_problem = None;
     let tracking = if restarted {
         match &progress.tracked {
             Some(tracked) => {
-                match crate::tracker::resume(&profile, &plan, &run_id, shared.agent.name(), tracked)
-                    .await
+                match crate::tracker::resume(
+                    &profile,
+                    &plan,
+                    &run_id,
+                    shared.agent.name(),
+                    tracked,
+                    &info,
+                )
+                .await
                 {
                     Ok(tracking) => tracking,
                     Err(err) => {
@@ -4342,7 +4565,7 @@ async fn run_plan_here(
             }
             None => None,
         }
-    } else if let Some(resuming) = &resuming {
+    } else if resuming.is_some() {
         match &progress.tracked {
             Some(tracked) => {
                 let labelled = crate::plan::with_result_labels(&plan, &progress.resume().finished);
@@ -4352,7 +4575,7 @@ async fn run_plan_here(
                     &run_id,
                     shared.agent.name(),
                     tracked,
-                    &resuming.run,
+                    &info,
                 )
                 .await
                 {
@@ -4369,7 +4592,7 @@ async fn run_plan_here(
             None => None,
         }
     } else {
-        match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name()).await {
+        match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name(), &info).await {
             Ok(tracking) => tracking,
             Err(e) => {
                 shared.system("warn", format!("The run isn't tracked on GitHub: {e:#}"));
@@ -4393,10 +4616,6 @@ async fn run_plan_here(
         }
     }
     let resume = progress.resume();
-    let runs_dir = shared.info.profile.runs_dir();
-    let earlier = resuming
-        .as_ref()
-        .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
     let work_log = match (&resuming, &earlier) {
         (Some(r), Some(earlier)) => {
             crate::plan::WorkLog::with(crate::resume::reused_workiq(&runs_dir, earlier, &r.reused))
@@ -4421,6 +4640,7 @@ async fn run_plan_here(
     };
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
+        plan: Some(plan_id),
         chain: Vec::new(),
         record_pull_request_checks: true,
         issues: tracking
@@ -4514,6 +4734,7 @@ async fn run_plan_here(
         started,
     );
     run.id = run_id;
+    run.plan = Some(plan_id);
     run.peer_ids = crate::runs::peer_ids(&shared.agent);
     run.workiq = ctx.work_log.records();
     match (&resuming, &earlier) {
@@ -5689,7 +5910,7 @@ async fn link_tracker(
     }
     for (slot, tracker) in [(Slot::Main, &mut main), (Slot::Tasks, &mut tasks)] {
         if let Some(tracker) = tracker {
-            tracker.save_link(&profile, slot).map_err(internal)?;
+            tracker.save_link(&profile, slot, None).map_err(internal)?;
             let work = if slot == Slot::Tasks {
                 "Task plans"
             } else {
@@ -6172,6 +6393,10 @@ async fn skill_text(
 }
 
 async fn list_playbooks() -> Result<Json<Value>, ApiError> {
+    let texts: HashMap<&str, &str> = crate::playbooks::templates()
+        .into_iter()
+        .map(|(name, _, text)| (name, text))
+        .collect();
     let mut list = Vec::new();
     for (name, description) in crate::playbooks::list() {
         let vars: Vec<Value> = crate::playbooks::variables(name)
@@ -6184,6 +6409,8 @@ async fn list_playbooks() -> Result<Json<Value>, ApiError> {
             "description": description,
             "vars": vars,
             "outline": crate::playbooks::outline(name).map_err(internal)?,
+            // Its plan with {{var}} where a value goes: the page draws its graph from it.
+            "text": texts.get(name).copied().unwrap_or_default(),
         }));
     }
     Ok(Json(json!({ "playbooks": list })))
@@ -6570,6 +6797,7 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "summary": summary,
         "verdict": run.verdict_line(),
         "report": run.render_markdown(),
+        "graph": run.graph(),
         "signatures": checks,
         "previews": previews,
         "tracked": run.tracked,
@@ -6774,6 +7002,7 @@ async fn open_run_pull_request(
         squad: None,
         note: None,
         resumes: None,
+        shape: StepShape::default(),
     };
     s.add_task(&view);
     s.system(
@@ -6792,6 +7021,7 @@ async fn open_run_pull_request(
     );
     let origin = crate::protocol::Origin {
         run: Some(run.id.clone()),
+        plan: run.plan,
         step: None,
         task: Some(task_id),
     };
@@ -7594,7 +7824,50 @@ mod tests {
             squad: None,
             note: None,
             resumes: None,
+            shape: StepShape::default(),
         }
+    }
+
+    #[test]
+    fn a_plan_steps_card_carries_what_its_graph_node_shows_and_keeps_it_saved() {
+        let plan = Plan::parse(
+            "model: gpt-5.1\n\
+             impl @worker:app verify=test,lint Fix it\n\
+             review after impl #qa:app apply=impl model=claude-sonnet-5.5 Check it\n\
+             ok after review approve @me Sign it off",
+        )
+        .unwrap();
+        let cards: Vec<TaskView> = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let mut card = step_view(1, 1, step, None);
+                card.shape = StepShape::of(step, plan.model.as_deref());
+                card.status = "done";
+                card
+            })
+            .collect();
+        for card in &cards {
+            let saved = serde_json::to_value(StoredTask::from(card)).unwrap();
+            let restored = serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view();
+            assert_eq!(restored.shape, card.shape);
+        }
+        let views: Vec<Value> = cards
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap())
+            .collect();
+        assert_eq!(
+            views[0]["shape"],
+            json!({ "checks": ["test", "lint"], "model": "gpt-5.1" })
+        );
+        assert_eq!(
+            views[1]["shape"],
+            json!({ "apply": "impl", "model": "claude-sonnet-5.5" })
+        );
+        // A sign-off runs no model: its card has nothing more for the graph.
+        assert!(views[2].get("shape").is_none(), "{}", views[2]);
     }
 
     #[test]
@@ -7627,23 +7900,94 @@ mod tests {
             task(5, "done", Some(20)),
             task(6, "running", Some(20)),
             task(7, "cancelled", None),
+            task(8, "done", Some(30)),
+            task(9, "skipped", Some(30)),
         ];
-        prune_tasks(&mut tasks, 4);
+        prune_tasks(&mut tasks, 5);
         let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
-        // Plan 10 has ended (both its steps go), then task 4; plan 20 still runs.
-        assert_eq!(ids, [1, 5, 6, 7]);
+        // Task 4, task 7 and plan 30 (both its steps) go; failed plan 10 waits, though older,
+        // and plan 20 still runs.
+        assert_eq!(ids, [1, 2, 3, 5, 6]);
         prune_tasks(&mut tasks, 1);
         let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 5, 6], "running tasks and running plans stay");
     }
 
-    #[test]
-    fn clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on() {
-        let step = |id, status, plan, run: Option<&str>, resumes: Option<&str>| TaskView {
+    fn resume_step(
+        id: u64,
+        status: &'static str,
+        plan: u64,
+        run: Option<&str>,
+        resumes: Option<&str>,
+    ) -> TaskView {
+        TaskView {
             run: run.map(str::to_owned),
             resumes: resumes.map(str::to_owned),
             ..task(id, status, Some(plan))
+        }
+    }
+
+    #[test]
+    fn prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work() {
+        let mut tasks = vec![
+            // Plan 10, the oldest, failed.
+            task(1, "done", Some(10)),
+            task(2, "failed", Some(10)),
+            task(3, "failed", None),
+            // Plan 40 failed, but plan 50 resumed it and is done: the family ended done.
+            resume_step(4, "failed", 40, Some("r4"), None),
+            task(5, "done", None),
+            resume_step(6, "done", 50, Some("r5"), Some("r4")),
+            task(7, "cancelled", None),
+            task(8, "running", None),
+        ];
+        prune_tasks(&mut tasks, 4);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [1, 2, 3, 8], "done and cancelled work goes first");
+        prune_tasks(&mut tasks, 3);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [3, 8], "then the oldest failed plan");
+    }
+
+    #[test]
+    fn clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go() {
+        let tasks = vec![
+            // Failed plan 10 and failed task 3 stay.
+            task(1, "done", Some(10)),
+            task(2, "failed", Some(10)),
+            task(3, "failed", None),
+            // Plan 30 resumed plan 20 and failed too: the family stays whole.
+            resume_step(4, "failed", 20, Some("r2"), None),
+            resume_step(5, "done", 30, Some("r3"), Some("r2")),
+            resume_step(6, "failed", 30, Some("r3"), Some("r2")),
+            // A done plan with a skipped step, a cancelled task and a cancelled plan go.
+            task(7, "done", Some(40)),
+            task(8, "skipped", Some(40)),
+            task(9, "cancelled", None),
+            task(10, "cancelled", Some(70)),
+            // Plan 60 resumed failed plan 50 and is done: the family goes whole.
+            resume_step(11, "failed", 50, Some("r5"), None),
+            resume_step(12, "done", 60, Some("r6"), Some("r5")),
+            task(13, "done", None),
+            task(14, "running", None),
+        ];
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [7, 8, 9, 10, 11, 12, 13]);
+
+        // Chosen by name, failed ones go.
+        let chosen = ClearTasksBody {
+            plans: vec![10, 20, 30],
+            tasks: vec![3],
         };
+        let mut gone: Vec<u64> = chosen_tasks(&tasks, &chosen).unwrap().into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on() {
+        let step = resume_step;
         let tasks = vec![
             // Plan 10 stopped; plan 20 resumed it and stopped; plan 30 resumes that and goes on.
             step(1, "done", 10, Some("r1"), None),
