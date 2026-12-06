@@ -126,7 +126,21 @@ function ideaWhere() {
 function ideaSyncWhere() {
   const fresh = ideaWhere() === "new";
   $("#idea-folder-field").hidden = fresh;
-  $("#idea-repo-field").hidden = !fresh;
+  for (const id of ["#idea-repo-field", "#idea-repo-starter-field", "#idea-repo-visibility-field", "#idea-repo-owner-field"]) {
+    $(id).hidden = !fresh;
+  }
+}
+
+/** The new repository as the owner asked for it, for the flow and for its check first. */
+function ideaNewRepo(name) {
+  const visibility = document.querySelector('input[name="idea-repo-visibility"]:checked')?.value ?? "private";
+  return {
+    starter: $("#idea-repo-starter").value,
+    private: visibility !== "public",
+    owner: $("#idea-repo-owner").value.trim() || null,
+    name,
+    folder: name,
+  };
 }
 
 function openIdeaNew() {
@@ -170,8 +184,27 @@ async function submitIdeaNew(e) {
   const submit = $("#idea-new-submit");
   ideaState.creating = true;
   submit.disabled = true;
-  submit.textContent = "Starting…";
   try {
+    const fields = fresh ? ideaNewRepo(repo) : null;
+    if (fresh) {
+      // Nothing is made before the owner confirms the name, the visibility and the owner.
+      submit.textContent = "Checking…";
+      const { plan } = await api("/api/new-repo", {
+        method: "POST",
+        body: JSON.stringify({ ...fields, peer, confirm: false }),
+      });
+      const ok = await confirmDialog({
+        title: `Create ${plan.visibility} ${plan.slug}?`,
+        body: `${plan.summary} Then the flow starts there.`,
+        confirm: "Create and start",
+        focusFallback: () => $("#idea-new-submit"),
+      });
+      if (!ok) {
+        error.textContent = "Nothing was created.";
+        return;
+      }
+    }
+    submit.textContent = "Starting…";
     const answer = await api("/api/ideas", {
       method: "POST",
       body: JSON.stringify({
@@ -181,6 +214,10 @@ async function submitIdeaNew(e) {
         peer,
         folder,
         new_repo: repo,
+        starter: fields?.starter,
+        private: fields ? fields.private : undefined,
+        owner: fields?.owner,
+        confirmed: fresh,
         reviewers: $("#idea-reviewers").value.trim() || null,
         test: $("#idea-test").value.trim() || null,
         lint: $("#idea-lint").value.trim() || null,

@@ -1328,6 +1328,10 @@ pub struct Progress {
     /// Open human threads whose latest comment is this worker's decline, when waiting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declined_reviews: Vec<DeclinedReview>,
+    /// For a pull request step waiting for a person: open review threads with comments from
+    /// collaborators its rounds don't act on (#1213), for a person to act on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_reviews: Vec<HeldReview>,
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
@@ -1399,6 +1403,17 @@ pub struct UsualTime {
 pub struct DeclinedReview {
     pub thread_id: String,
     pub comment_id: String,
+}
+
+/// An open review thread a pull request step's rounds don't act on: some of its comments
+/// are from collaborators other than the pull request's requester, its reviewers and the
+/// people the folder's owner names (see [`Progress::held_reviews`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldReview {
+    /// Where it is: a file, and its line if it has one.
+    pub location: String,
+    /// The GitHub accounts of its comments the rounds don't act on.
+    pub authors: Vec<String>,
 }
 
 /// What a step waits for outside the agent running it (see [`Progress::waiting`]).

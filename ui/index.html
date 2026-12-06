@@ -286,7 +286,7 @@
             <legend>Changes</legend>
             <label class="check"><input type="radio" name="develop-mode" value="ask_first" checked aria-describedby="develop-mode-hint"> Ask me first</label>
             <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
-            <p class="muted small" id="develop-mode-hint">Filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once; each change is in the activity and the audit log.</p>
+            <p class="muted small" id="develop-mode-hint">Filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once, except a plan that runs on another person's peer, which still waits for you; each change is in the activity and the audit log.</p>
             <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
           </fieldset>
           <fieldset class="develop-group develop-follow" id="develop-follow" hidden>
@@ -824,9 +824,12 @@
           <section class="card" aria-labelledby="github-h" data-setting="github">
             <div class="card-head">
               <h3 id="github-h">GitHub</h3>
-              <button type="button" class="btn small" id="link-repo-btn" hidden>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Link repo
-              </button>
+              <span class="head-actions">
+                <button type="button" class="btn small" id="new-repo-btn" hidden>New repository</button>
+                <button type="button" class="btn small" id="link-repo-btn" hidden>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Link repo
+                </button>
+              </span>
             </div>
             <div class="setting-about"></div>
             <div id="github"></div>
@@ -2256,6 +2259,85 @@
     </form>
   </dialog>
 
+  <dialog id="repo-new-dialog" aria-labelledby="repo-new-h">
+    <form method="dialog" id="repo-new-form" novalidate>
+      <h2 id="repo-new-h">New repository</h2>
+      <p class="muted small">Made on GitHub with your account, with a starter as its first commit, and linked as a folder with the starter's checks. You confirm its name, visibility and owner before anything is made.</p>
+      <label class="field">
+        <span>Name</span>
+        <input id="repo-new-name" type="text" maxlength="100" spellcheck="false" autocomplete="off" aria-describedby="repo-new-name-hint">
+        <span class="muted small" id="repo-new-name-hint">Letters, digits, '-', '_' and '.'</span>
+      </label>
+      <label class="field">
+        <span>Owner <span class="muted">(optional)</span></span>
+        <input id="repo-new-owner" type="text" maxlength="39" spellcheck="false" autocomplete="off" aria-describedby="repo-new-owner-hint">
+        <span class="muted small" id="repo-new-owner-hint">An organization you may create repositories in. Empty: your account.</span>
+      </label>
+      <fieldset class="field repo-new-choices">
+        <legend>Visibility</legend>
+        <label class="check"><input type="radio" name="repo-new-visibility" value="private" checked> Private: only you and those you invite see it</label>
+        <label class="check"><input type="radio" name="repo-new-visibility" value="public"> Public: anyone can see it</label>
+      </fieldset>
+      <label class="field">
+        <span>Starter</span>
+        <select id="repo-new-starter" aria-describedby="repo-new-starter-hint">
+          <option value="empty" selected>Empty: a README, a .gitignore and a license if you pick one</option>
+          <option value="node">Node and TypeScript service</option>
+          <option value="python">Python service</option>
+          <option value="go">Go service</option>
+          <option value="dotnet">.NET API</option>
+          <option value="static">Static web app</option>
+        </select>
+        <span class="muted small" id="repo-new-starter-hint"></span>
+      </label>
+      <label class="field">
+        <span>License</span>
+        <select id="repo-new-license">
+          <option value="" selected>None</option>
+          <option value="mit">MIT</option>
+          <option value="apache-2.0">Apache 2.0</option>
+          <option value="gpl-3.0">GNU GPL v3</option>
+          <option value="bsd-3-clause">BSD 3-clause</option>
+          <option value="mpl-2.0">Mozilla Public License 2.0</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="repo-new-spec"><span>Add the spec and design starters (a spec, a prototype, and the design, review and readiness packages)</span></label>
+      <label class="field">
+        <span>Link it on</span>
+        <select id="repo-new-peer" aria-describedby="repo-new-peer-hint"></select>
+        <span class="muted small" id="repo-new-peer-hint">This agent shares it with the peers you allow. A digital worker of yours takes pull request steps there and gives you full access, ready for New from an idea.</span>
+      </label>
+      <label class="field">
+        <span>Folder name <span class="muted">(optional)</span></span>
+        <input id="repo-new-folder" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="repo-new-folder-hint">
+        <span class="muted small" id="repo-new-folder-hint">Empty: the repository's name.</span>
+      </label>
+      <label class="field" id="repo-new-access-field">
+        <span>Most peers' tasks may do</span>
+        <select id="repo-new-access">
+          <option value="read-only">Read only</option>
+          <option value="workspace-write" selected>Edit files</option>
+          <option value="full">Full: also run commands and checks (trusted peers)</option>
+        </select>
+      </label>
+      <p class="form-error" id="repo-new-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-new-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-new-submit">Review and create…</button>
+      </div>
+    </form>
+    <div class="dialog-body" id="repo-new-done" hidden>
+      <h2 id="repo-new-done-h" tabindex="-1">Repository created</h2>
+      <p class="small" id="repo-new-made"></p>
+      <p><a id="repo-new-link" href="https://github.com" target="_blank" rel="noopener noreferrer">Open it on GitHub</a></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-new-close">Close</button>
+        <button type="button" class="btn" id="repo-new-idea">New from an idea…</button>
+        <button type="button" class="btn primary" id="repo-new-develop">Open Develop</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">
     <form method="dialog" id="tracker-form" novalidate>
       <h2 id="tracker-dialog-h">Track plan runs on GitHub</h2>
@@ -2377,7 +2459,29 @@
       <label class="field" id="idea-repo-field" hidden>
         <span>Repository name</span>
         <input id="idea-repo" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-hint">
-        <span class="muted small" id="idea-repo-hint">A private GitHub repository made with your account and linked as a folder of the peer, one of your digital workers, taking pull requests. Letters, digits, '-', '_' and '.'</span>
+        <span class="muted small" id="idea-repo-hint">A GitHub repository made with your account and linked as a folder of the peer, one of your digital workers, taking pull requests. Letters, digits, '-', '_' and '.' You confirm its name, visibility and owner before it is made.</span>
+      </label>
+      <label class="field" id="idea-repo-starter-field" hidden>
+        <span>Starter</span>
+        <select id="idea-repo-starter" aria-describedby="idea-repo-starter-hint">
+          <option value="empty">Empty: a README and a .gitignore</option>
+          <option value="node">Node and TypeScript service</option>
+          <option value="python">Python service</option>
+          <option value="go">Go service</option>
+          <option value="dotnet">.NET API</option>
+          <option value="static" selected>Static web app</option>
+        </select>
+        <span class="muted small" id="idea-repo-starter-hint">Each stack comes with the checks test and lint the implementation runs, and a CI workflow. Empty has none yet.</span>
+      </label>
+      <fieldset class="field repo-new-choices" id="idea-repo-visibility-field" hidden>
+        <legend>Visibility</legend>
+        <label class="check"><input type="radio" name="idea-repo-visibility" value="private" checked> Private</label>
+        <label class="check"><input type="radio" name="idea-repo-visibility" value="public"> Public</label>
+      </fieldset>
+      <label class="field" id="idea-repo-owner-field" hidden>
+        <span>Owner <span class="muted">(optional)</span></span>
+        <input id="idea-repo-owner" type="text" maxlength="39" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-owner-hint">
+        <span class="muted small" id="idea-repo-owner-hint">An organization you may create repositories in. Empty: your account.</span>
       </label>
       <details class="idea-more">
         <summary>Reviewers and checks</summary>

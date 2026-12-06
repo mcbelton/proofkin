@@ -1297,6 +1297,10 @@ mod tests {
         let asked = prompt(&goal("Fix the parser"), &f.available);
         let capacity = asked.find("## Capacity").expect("a capacity section");
         assert!(asked.find("## What you may use").unwrap() < capacity);
+        // What peers report of themselves is external content (#1213).
+        let wrapped = "<external_content source=\"capacity\">\n- @alice: 2 of 2 slots busy";
+        assert!(asked.contains(wrapped), "{asked}");
+        assert!(asked.starts_with(crate::boundary::DIRECTIVE));
         for said in [
             "prefer a squad (`#squad:folder`) to a pinned peer unless the plan needs one machine",
             "stagger heavy steps",

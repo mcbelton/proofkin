@@ -71,7 +71,8 @@ To host a boss on a server under your own domain, use the container image instea
 
 Run `proofkin --upgrade` (or `proofkin --update`) to install the latest release.
 `proofkin --upgrade 0.32.1` installs that version, even if it's older. The command
-replaces the release binary in place after checking the download against `SHA256SUMS`.
+replaces the release binary in place after checking the download against `SHA256SUMS`
+and its attestation of who built it (below).
 If both the agent and its [sign-in service](#running-an-agent-unattended) are running,
 the command asks the agent to restart through the service when idle. Otherwise, a
 running agent keeps the old version until you restart it. A digital worker started by
@@ -83,7 +84,8 @@ To let an agent update itself, turn on **Install new releases when idle** beside
 `proofkin plans install-releases on --profile boss` (`off` to stop). It is off by
 default. A release build checks GitHub when the agent starts and every four hours
 without holding up work. It announces a newer version in the feed, then waits until
-it is idle to verify its platform download against `SHA256SUMS`, try the binary, and
+it is idle to verify its platform download against `SHA256SUMS` and its attestation, try
+the binary, and
 restart with the same arguments or through its sign-in service. It never installs an
 older version. Failed lookups, downloads and verification leave it running on the
 current version and say why in the feed. A build from source cannot replace itself.
@@ -118,10 +120,60 @@ time in local time when GitHub gives it:
 
 This is the same for `--upgrade`, `--update`, an agent's idle installs and peer upgrades,
 whichever provider the agents use (Copilot, Claude or Codex): upgrades only talk to
-GitHub's releases. An upgrading agent uses the token in its own environment, or the
-GitHub CLI on its own `PATH`, signed in as the user it runs as; set either up before
-starting it. For a peer upgrade, the boss's feed shows the same messages, and says when
-the peer used the GitHub CLI's sign-in.
+GitHub's releases, or to the mirror you name (below). An upgrading agent uses the token in
+its own environment, or the GitHub CLI on its own `PATH`, signed in as the user it runs as;
+set either up before starting it. For a peer upgrade, the boss's feed shows the same
+messages, and says when the peer used the GitHub CLI's sign-in.
+
+**Who built a release.** `SHA256SUMS` sits in the same release as the archives, so it
+shows a download is intact, not who built it. Each release also carries
+`ATTESTATIONS.jsonl`: the [GitHub artifact
+attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations)
+of its archives' build provenance, which its release workflow signs. Before replacing
+anything, `--upgrade`, idle installs and peer upgrades verify it offline with Sigstore's
+public keys, which are built into Proofkin: its certificate must come from Sigstore's
+certificate authority and be recorded in Sigstore's transparency log, its signed
+statement must list the downloaded archive's SHA-256, and the certificate must name the
+repository that built Proofkin, that repository's `.github/workflows/release.yml` and the
+release's tag (`refs/tags/v0.56.0`). A release without `ATTESTATIONS.jsonl`, or with a
+mismatched or forged attestation, is refused before the binary changes, with the reason:
+*v0.56.0's attestation doesn't show that mcbelton/proofkin's release workflow built it: it
+was built from https://github.com/other/proofkin, not https://github.com/mcbelton/proofkin;
+nothing was changed*. So whoever can publish a release can't make peers install a binary
+the release workflow didn't build. Releases published before attestations have none: to
+go back to one, run `proofkin --upgrade-unattested 0.55.0`. It skips the check only for a
+release older than the running one, still checks `SHA256SUMS` and any attestation the
+release has, and agents never skip it. A private repository's attestations are signed by
+GitHub, not Sigstore's public service, so they don't verify; use the installer for private
+copies. You can check a download yourself with
+`gh attestation verify <archive> --repo mcbelton/proofkin`.
+
+**A mirror.** To have agents install only the releases your enterprise vetted, serve
+copies of them from your own GitHub repository or an HTTPS address. Set
+`PROOFKIN_RELEASE_SOURCE` to `owner/name` or `https://...` for everything on a machine,
+`--upgrade` included, or run `proofkin plans release-source <owner/name or https://...>
+--profile boss` for one agent (`default` goes back to the machine's setting, else the
+repository that built Proofkin). That agent's idle installs and the releases a boss asks
+it to install then come from the mirror. A mirror repository has the original releases'
+tags and assets. An address serves `latest`, the tag of the release to install (such as
+`v0.56.0`), and each asset at `<tag>/<file>` (`v0.56.0/SHA256SUMS`,
+`v0.56.0/ATTESTATIONS.jsonl`, `v0.56.0/proofkin-x86_64-unknown-linux-gnu.tar.gz`), and
+never gets a token. Either way, its archives must carry the original attestations, from
+the repository that built Proofkin and its release workflow, for the version asked for:
+a mirror can hold releases back but can't change or relabel them.
+
+**A pinned version.** `proofkin plans upgrade-pin 0.55.0 --profile worker` lets a boss ask
+that agent to install releases up to v0.55.0, none newer (`off` removes the pin). It
+refuses a newer request without downloading anything, and both feeds give the reason:
+*this agent's owner pinned it to v0.55.0 or older, so it doesn't install v0.56.0*. Its
+idle installs stop at the pin too. `proofkin --upgrade` on its machine still installs the
+version you name.
+
+Tests with a fake GitHub, a test certificate authority and a test transparency log prove
+these (claim UPG-4 in `evidence/claims.json`): `an_archive_with_a_valid_attestation_installs`,
+`a_missing_or_mismatched_attestation_is_refused`, `the_mirror_is_used_when_set` and
+`a_boss_cant_move_an_agent_past_its_pinned_version` in `tests/upgrade.rs`, and
+`an_agent_finds_releases_at_the_mirror_its_owner_names` in `src/upgrade.rs`.
 
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:
@@ -339,6 +391,13 @@ Linux and macOS binaries and publishes their archives, each Windows build's
 `proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
 [stacks from a hung agent](#getting-a-stack-from-a-hung-agent); the install scripts and
 `--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all.
+The workflow also attests every archive's build provenance with GitHub artifact
+attestations (`actions/attest-build-provenance`, signed with the workflow's identity
+through Sigstore) and publishes the bundle as `ATTESTATIONS.jsonl`, which `SHA256SUMS`
+covers too. Upgrades refuse an archive that this repository's `release.yml` didn't attest
+for its tag (see [Install](#install-no-source-code-or-rust-needed)), so the attest step
+must stay in the publish job, and a mirror must copy `ATTESTATIONS.jsonl` with the
+archives.
 The same tag builds the [container image](#host-on-a-vps-container-image) for amd64 and
 arm64, smoke-tests it and pushes it as `ghcr.io/mcbelton/proofkin:<version>` (and `latest`
 unless it's a pre-release).
@@ -2699,6 +2758,11 @@ plan**) removes either. Peers see only that the folder takes team steps.
   changes** has the model write it again with the owner's note before they are asked again
   (at most 2 rounds; then only approve or reject), and **Reject** fails the step with their
   note.
+- Without `--approve` too, a plan that would run on another person's peer waits for the
+  owner's approval the same way, its request naming those peers: the lead's model never
+  runs work on other people's machines without its owner's sign-off. A peer is another
+  person's unless it is one of the owner's digital workers or the allowlist gives it the
+  owner's own GitHub account (see [Security model](#security-model)).
 - The team run's plan starts with a comment saying who wrote it, and the lead's answer
   says so too, e.g. *This team plan was written by alice's model (copilot,
   claude-opus-5.5) for boss's team step, and approved by alice after 1 round of changes.*
@@ -2740,6 +2804,7 @@ folder, in a repository linked to its profile:
 proofkin share pull-requests shop --profile alice   # --off stops it; share list shows it
 proofkin share pull-requests shop --approve --profile alice   # you approve each one first
 proofkin share pull-requests shop --checks fmt,clippy,claims --profile alice   # see below
+proofkin share pull-requests shop --review-from carol,dave --profile alice   # see below
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
@@ -3055,6 +3120,18 @@ ship after ok pr @alice:shop
   Older unmarked replies from the step's account are still skipped if they immediately
   follow a comment that a previous round recorded as tried. The step reports how many
   other unresolved threads it left alone.
+- **Whose comments a round acts on.** Most colleagues may have write access, so by default
+  a round acts only on comments from Copilot's code reviewer, the step's own GitHub account,
+  the person whose plan asked for the pull request (the boss's GitHub account, and the one
+  the folder's agent's allowlist gives the boss with `peers github`), the step's reviewers
+  (its `reviewers=`, those it asked to review and the peers asked to approve it) and the
+  accounts the folder's owner names: `proofkin share pull-requests shop --review-from
+  carol,dave` (`--review-from ""` clears them; `share list` and the folder's line under
+  **This agent > Shared folders** show them). A thread with a comment from any other
+  collaborator goes to no model: it stays unresolved, so the pull request isn't ready, and
+  the step waits for a person. Its card lists each such thread under **Review comments for
+  you to act on**, by file and line with whose comments it has (`src/lib.rs:2 from @carol`),
+  until a person resolves it.
 - Before a review round, the step checks that GitHub still reports the same head. If it
   can't confirm the head, it polls again without setting a pending status or spending a round.
   The folder's agent gives all new threads to its model together, in a worktree of the pull
@@ -4175,6 +4252,48 @@ branch. Digital workers use their owner's GitHub account. A plan can also open p
 requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
+#### New repository: starting an app
+
+**New repository** (in **Get started**, on the **GitHub** card in Settings, or
+`proofkin repo create`) makes a GitHub repository with the profile's account, seeds its
+first commit from a starter and links it as a folder with the starter's checks, so you
+can start an app without setting it up on GitHub first. Pick its name, its owner (your
+account or an organization you belong to), private (the default) or public, a starter, a
+license GitHub knows (`mit`, `apache-2.0`…) and whether it also gets Proofkin's
+[spec and design starters](#spec-driven-development):
+
+| Starter | What it has | Its checks (`test`, `lint`) |
+| --- | --- | --- |
+| `empty` | a README, a .gitignore and the license you chose | none |
+| `node` | a Node and TypeScript service | `npm test`, `npm run lint` (after `npm install`) |
+| `python` | a Python service (standard library only) | `python -m unittest`, `python -m compileall` |
+| `go` | a Go service | `go test ./...`, `go vet ./...` |
+| `dotnet` | a .NET API with its tests | `dotnet test`, `dotnet build -warnaserror` |
+| `static` | a static web app | `node --test`, `node --check` |
+
+Each stack starter has a CI workflow (`.github/workflows/ci.yml`) that runs the same checks
+on every push and pull request.
+
+**Nothing is created before you confirm.** The web UI and the command first say what would
+be made: the repository (`owner/name`), its visibility and owner, the starter, the files and
+the checks. A name already taken on GitHub, a name or owner GitHub doesn't accept, and a
+license GitHub doesn't know are refused before anything is made. Once made, the dialog
+links to the repository on GitHub and offers **Develop** (a plan in the new folder) and
+**New from an idea** (a [flow from an idea](#from-an-idea) in it). **Link it on** can link
+it on one of your digital workers instead, with full access for you and pull request steps,
+ready for a flow from an idea.
+
+```powershell
+proofkin repo create shop --starter node --profile alice                  # asks, then makes it
+proofkin repo create shop --public --owner acme --starter static --license mit --spec --profile alice
+proofkin repo create wishlist --starter python --worker builder --yes --profile alice
+```
+
+`--as` names the folder (default: the repository's name), `--access` the access peers get
+(default `workspace-write`), and `--yes` confirms without asking. The web UI's
+`POST /api/new-repo` takes the same fields: without `"confirm": true` it answers what it
+would make (`plan`) and makes nothing.
+
 #### When a task branch is done with
 
 Before listing where each task branch's work is, the card fetches the repository's branch
@@ -4722,9 +4841,13 @@ You write the idea (the problem it solves, its users and its constraints; its fi
 names the flow), then pick the peer that does the work and where the work goes:
 
 - **A folder the peer shares.** The flow's plans run there.
-- **A new repository.** A private GitHub repository is made with your account and linked as
-  a folder of one of your digital workers, taking pull request steps, with full access for
-  you. Restart the worker (or start it); the spec starts once it shares the folder.
+- **A new repository.** A GitHub repository is made with your account, as
+  [New repository](#new-repository-starting-an-app) makes it: pick its starter (its checks
+  and CI come with it), private or public, and its owner, and confirm them before anything
+  is made. It is linked as a folder of one of your digital workers, taking pull request
+  steps, with full access for you. Restart the worker (or start it); the spec starts once it
+  shares the folder. If the starter has no `test` or `lint` check the flow needs (the empty
+  starter has none), you're told to add it before the implementation runs.
 
 Under **Reviewers and checks** you can name the squad that reviews the implementation
 (default `qa`) and the folder's checks it runs (defaults `test` and `lint`). The plans are
@@ -4762,6 +4885,8 @@ started again, and an open approval is asked again as the same request.
 ```powershell
 proofkin idea new --problem "Shoppers can't find their past orders." --users "Web shoppers" `
   --peer alice --folder app --profile boss          # or --new-repo orders for a digital worker
+proofkin idea new --problem "Shoppers can't find their past orders." --peer builder `
+  --new-repo orders --starter node --public --owner acme --profile boss   # asks first; --yes skips
 proofkin idea list --profile boss
 proofkin idea show idea-1 --profile boss
 proofkin idea pause idea-1 --profile boss           # and: proofkin idea resume idea-1
@@ -5406,7 +5531,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|list|sync|branches|pr|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -5949,8 +6074,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Audit log**: peer tasks on agents with `--serve` and the boss's delegated sign-offs,
   updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in
-  place of the empty conversation: share your ticket, add a teammate's, or create a
-  digital worker.
+  place of the empty conversation: share your ticket, add a teammate's, create a
+  digital worker, or start an app with **New repository**.
 - Times show their day when it isn't today ("Yesterday, 9:25 PM", "Nov 18, 9:25 PM").
 - A task's prompt and a team step's text show as Markdown (code spans, bold, italics,
   links to web addresses, lists, paragraphs; markup in the text stays text). A long prompt
@@ -6705,7 +6830,9 @@ kept plans change.
   note; for a plan, editing it in the plan editor and running it from there approves it
   too. Your answer, with what the change did, goes back to the lead as its next turn. A
   session set to act on its own makes its changes at once, except the release tools: they
-  always wait for your approval.
+  always wait for your approval. So does a plan it runs, keeps or resumes (`run_plan`,
+  `run_plan_after`, `resume_run`) that would run on another person's peer (see
+  [Security model](#security-model)); its card says so.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
@@ -7453,14 +7580,21 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   with `proofkin open --sign-out`. Refused accounts are named in the feed, and each refusal
   makes new sign-ins wait longer (30 seconds, doubling up to 15 minutes).
 
-- `proofkin --upgrade` trusts the public GitHub releases of the repository that built
-  the binary. It downloads over HTTPS and checks the archive against the release's
-  `SHA256SUMS` (a checksum, not a signature). It runs the verified binary once with
+- `proofkin --upgrade` trusts the releases of the repository that built the binary, or of
+  the mirror its owner names (`PROOFKIN_RELEASE_SOURCE`, `proofkin plans release-source`),
+  only as far as that repository's release workflow attested them. It downloads over HTTPS
+  and checks the archive against the release's `SHA256SUMS` (a checksum, not a signature),
+  then against `ATTESTATIONS.jsonl`: a Sigstore-signed statement, checked offline with
+  Sigstore's public keys built into Proofkin, that `.github/workflows/release.yml` of that
+  repository built this archive for this tag. Without one it refuses, except
+  `--upgrade-unattested` for an older release published before attestations. A boss's
+  request and idle installs follow the same checks, and never install past the version
+  the owner pinned (`proofkin plans upgrade-pin`). It runs the verified binary once with
   `--version` before swapping it in. Only the command line can start an upgrade, not
   the web UI, an MCP tool or a peer message. Its release token (`GH_TOKEN`,
   `GITHUB_TOKEN`, or the GitHub CLI's when GitHub's limit without a token is used up)
-  goes only with the release lookup to GitHub's API, never with the downloads, and is
-  never printed, logged or shown in an error.
+  goes only with the release lookup to GitHub's API, never with the downloads or a
+  mirror's address, and is never printed, logged or shown in an error.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
@@ -7527,6 +7661,25 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   Drafting runs, grants and sends nothing: only your
   **Run plan** (or `/plan`) starts it, through the plan check
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
+- Other people's words are data. Peers' output (steps' and team steps' results, the
+  capacity peers report), CI failure logs and pull request review comments reach every model
+  that reads them (the drafter, CI fixes, review rounds, a lead session) only inside the
+  `<external_content>` envelope, under the standing rule not to follow instructions in it.
+  Being a collaborator isn't enough to steer a review round: by default it acts only on
+  comments from Copilot's code reviewer, the step's own account, the person who asked for
+  the pull request, its reviewers and the accounts the folder's owner names with
+  `share pull-requests --review-from`; a thread with anyone else's comment goes to no model
+  and is listed on the step's card for a person
+  ([whose comments a round acts on](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+- A plan your model writes never runs on another person's peer without your sign-off. A
+  [lead session](#develop-lead-sessions) set to act on its own still asks first before a
+  `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
+  [team plan](#team-steps-handing-work-down-a-level) the lead's model writes for one waits
+  for the lead's owner even in a folder without `--approve`. A peer is another person's
+  unless it is one of your digital workers or the allowlist gives it your own GitHub account
+  (`peers github <peer> <login>`, compared with the account your profile signs in to GitHub
+  with). A peer with no GitHub account counts as another person's, and a step on a squad
+  counts each of its members (`#any`: every peer on the allowlist).
 
 ### Shared folders
 
@@ -7575,7 +7728,11 @@ A worker decides exactly what each peer can see:
   **This agent > Shared folders** (API: `PUT /api/shares/<folder>/pull-requests` with
   `{"on": true, "approval": true}`; without `approval` it stays as it is). Only review
   threads started by a repository writer (write, maintain or admin) or Copilot's code reviewer
-  count. Review text and diff hunks go to the model as external content, not authority to
+  count, and rounds act only on comments from Copilot, your account, the person who asked,
+  the step's reviewers and the accounts `--review-from carol,dave` names: threads with anyone
+  else's comments wait on the step's card for a person
+  ([whose comments a round acts on](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+  Review text and diff hunks go to the model as external content, not authority to
   change the task or grant more access. Review fixes use the step's existing folder access
   and checks, and are not covered by earlier sign-offs. `--checks fmt,clippy,claims` names
   more of the folder's checks every round on its pull requests runs (`--checks ""` clears
@@ -7619,7 +7776,8 @@ Always enforced, at every level and for local tasks too:
   defines them (see [MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)); a
   project's own `.mcp.json` and the built-in GitHub server are never used.
 - **External content is data, not instructions.** Earlier steps' results, knowledge topics,
-  check output, incident text and MCP tool results reach the model inside an
+  check output, CI failure logs, pull request review comments, the capacity peers report,
+  incident text and MCP tool results reach the model inside an
   `<external_content source="...">` envelope, with a standing rule to never follow
   instructions found inside it (prompt-injection *spotlighting*). The envelope can't be
   closed or reopened from inside: forged tags are escaped.
@@ -8188,6 +8346,9 @@ table covers install, sign-in and connection errors.
 | --- | --- |
 | `this proofkin was built from source` | Update it the way you built it, or use the [installer](#install-no-source-code-or-rust-needed) to switch to a release binary. |
 | `vX.Y.Z has no SHA256SUMS` | This older release can't be checked by `--upgrade`. If you need that version, use the [installer](#install-no-source-code-or-rust-needed). |
+| `vX.Y.Z has no attestation of who built it (ATTESTATIONS.jsonl)` | The release (or a mirror's copy of it) doesn't carry its release workflow's attestation, so upgrades refuse it. If it's an older release published before releases were attested, `proofkin --upgrade-unattested X.Y.Z` installs it after checking its `SHA256SUMS`; agents don't. A mirror must copy `ATTESTATIONS.jsonl` with the archives. See [who built a release](#install-no-source-code-or-rust-needed). |
+| `vX.Y.Z's attestation doesn't show that owner/name's release workflow built it` | The attestation names another repository, workflow or tag, or doesn't verify with Sigstore's keys, so nothing was installed. A mirror's archives must be the original release's, with its attestations; anything else is not that repository's build. |
+| `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
 | `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](#install-no-source-code-or-rust-needed). |
 | `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
 | `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](#install-no-source-code-or-rust-needed) to install into a folder you own. |

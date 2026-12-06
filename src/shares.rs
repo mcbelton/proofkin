@@ -71,6 +71,11 @@ pub struct Share {
     /// rounds run the folder's other checks and the failing tests CI's log names instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_checks: Vec<String>,
+    /// With `pull_requests`: GitHub accounts whose review comments its pull requests'
+    /// review rounds act on, besides the pull request's requester and its reviewers
+    /// (#1213). Other collaborators' threads wait for a person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_from: Vec<String>,
 }
 
 impl Share {
@@ -278,6 +283,7 @@ impl ShareStore {
                 pull_request_approval: false,
                 pull_request_checks: Vec::new(),
                 ci_checks: Vec::new(),
+                review_from: Vec::new(),
             }],
             reviews: Vec::new(),
             mcp_per_peer: false,
@@ -390,6 +396,11 @@ impl ShareStore {
         };
         let pull_request_checks = kept(self.get(name).map(|s| &s.pull_request_checks));
         let ci_checks = kept(self.get(name).map(|s| &s.ci_checks));
+        let review_from = self
+            .get(name)
+            .filter(|_| pull_requests)
+            .map(|s| s.review_from.clone())
+            .unwrap_or_default();
         self.shares.retain(|s| s.name != name);
         self.shares.push(Share {
             name: name.to_owned(),
@@ -406,6 +417,7 @@ impl ShareStore {
             pull_request_approval,
             pull_request_checks,
             ci_checks,
+            review_from,
         });
         Ok(self.shares.last().expect("just pushed"))
     }
@@ -448,7 +460,34 @@ impl ShareStore {
         if !on {
             share.pull_request_checks.clear();
             share.ci_checks.clear();
+            share.review_from.clear();
         }
+        Ok(())
+    }
+
+    /// Sets the GitHub accounts whose review comments the review rounds on share `share`'s
+    /// pull requests act on, besides each pull request's requester and reviewers (see
+    /// [`Share::review_from`]). None clears them.
+    pub fn set_review_from(&mut self, share: &str, logins: &[String]) -> Result<()> {
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        if !share.pull_requests && !logins.is_empty() {
+            bail!("'{}' doesn't take pull request steps", share.name);
+        }
+        let mut kept: Vec<String> = Vec::new();
+        for login in logins {
+            let login = login.trim().trim_start_matches('@');
+            if !crate::github::login_ok(login) {
+                bail!("'{login}' isn't a GitHub login");
+            }
+            if !kept.iter().any(|k| k.eq_ignore_ascii_case(login)) {
+                kept.push(login.to_owned());
+            }
+        }
+        share.review_from = kept;
         Ok(())
     }
 
@@ -1064,6 +1103,37 @@ mod tests {
         assert_eq!(store.get("repo").unwrap().ci_checks, ["claims"]);
         store.set_pull_requests("repo", false, false).unwrap();
         assert!(store.get("repo").unwrap().ci_checks.is_empty());
+    }
+
+    #[test]
+    fn a_folders_owner_names_whose_review_comments_its_rounds_act_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store
+            .add_with("repo", &repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        // Only a folder taking pull request steps has review rounds.
+        assert!(store.set_review_from("repo", &names(&["alice"])).is_err());
+        store.set_pull_requests("repo", true, false).unwrap();
+        store
+            .set_review_from("repo", &names(&["alice", " @bob", "Alice"]))
+            .unwrap();
+        assert_eq!(store.get("repo").unwrap().review_from, ["alice", "bob"]);
+        let refused = store
+            .set_review_from("repo", &names(&["carol", "not a login"]))
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "'not a login' isn't a GitHub login");
+        assert_eq!(store.get("repo").unwrap().review_from, ["alice", "bob"]);
+        // Sharing it again keeps them; no longer taking pull request steps clears them.
+        store
+            .add_with("repo", &repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        assert_eq!(store.get("repo").unwrap().review_from, ["alice", "bob"]);
+        store.set_pull_requests("repo", false, false).unwrap();
+        assert!(store.get("repo").unwrap().review_from.is_empty());
     }
 
     #[test]

@@ -5439,6 +5439,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         takeover: None,
         boss_merges: false,
         people: Default::default(),
+        requester_github: None,
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await
@@ -12943,6 +12944,156 @@ async fn a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_appr
         "{:?}",
         states["build"]
     );
+}
+
+/// A lead whose folder leaves team plans to its model without asking still asks its owner
+/// before it runs one on another person's peer (#1213): here the member, which the lead's
+/// allowlist gives a GitHub account other than the owner's. Rejected, the step fails
+/// without a team run; approved, it runs, and the run says the owner approved it. Once the
+/// allowlist gives the member the owner's own account, the lead runs its model's plan
+/// without asking.
+#[tokio::test]
+async fn a_team_plan_the_model_writes_for_another_persons_peer_waits_for_the_owners_sign_off() {
+    use proofkin::agent::Answer;
+    use proofkin::profile::GithubAuth;
+    let home = tempfile::tempdir().unwrap();
+    let mut lead_profile = proofkin::Profile::open_in(home.path(), "lead").unwrap();
+    lead_profile.config.github = Some(GithubAuth::Gh {
+        user: "lead-owner".into(),
+        host: "github.com".into(),
+    });
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(app.path().join("notes.txt"), "the member builds it").unwrap();
+    let code = tempfile::tempdir().unwrap();
+    std::fs::write(code.path().join("ok.txt"), "ok").unwrap();
+    let mut boss = Node::new("boss").serving(vec![Provider::Copilot]);
+    let mut lead = Node::new("lead").serving(vec![Provider::Copilot]);
+    let mut member = Node::new("member").serving(vec![Provider::Copilot]);
+    lead.team = Some(Arc::new(proofkin::team::TeamRunner::new(
+        lead_profile.clone(),
+    )));
+    lead.shares.add("app", app.path(), Access::Full).unwrap();
+    lead.shares.set_team_model("app", false).unwrap();
+    lead.trusts(&boss, Some(100));
+    boss.trusts(&lead, Some(100));
+    lead.grant("boss", Access::WorkspaceWrite, &["data", "app"]);
+    member
+        .shares
+        .add_with(
+            "code",
+            code.path(),
+            Access::Full,
+            parse_checks(&[format!("ok={}", exists_check("ok.txt"))]).unwrap(),
+            false,
+        )
+        .unwrap();
+    mutual(&mut lead, &mut member);
+    member.grant("lead", Access::Full, &["data", "code"]);
+    // The member is carol's.
+    let entry = lead.trust.peers.iter_mut().find(|p| p.name == "member");
+    entry.unwrap().github = Some("carol".into());
+    let (member, _me) = member.start().await;
+    let (lead, _le) = lead.start().await;
+    let (boss, _be) = boss.start().await;
+    lead.connect(member.addr()).await.unwrap();
+    boss.connect(lead.addr()).await.unwrap();
+    wait_for_peers(&lead, 2).await;
+    wait_for_peers(&boss, 1).await;
+    wait_until(|| {
+        boss.peers()
+            .iter()
+            .any(|p| p.shares.iter().any(|s| s.name == "app" && s.team))
+    })
+    .await;
+    // The lead's owner answers the next request to approve a team plan.
+    let answer = |how: Answer, note: &'static str| {
+        let lead = lead.clone();
+        tokio::spawn(async move {
+            let request = timeout(wait(), async {
+                loop {
+                    if let Some(a) = lead.approvals().pop() {
+                        return a;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the lead's owner is asked");
+            lead.answer(request.id, how, note).await.unwrap();
+            request
+        })
+    };
+    let plan = Plan::parse("build team @lead:app make the thing").unwrap();
+
+    // Rejected, the step fails without a team run.
+    let no = answer(Answer::Reject, "not on carol's machine");
+    let states = run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await;
+    let request = no.await.unwrap();
+    assert_eq!(request.title, "Run this team plan for boss?");
+    assert!(
+        request
+            .text
+            .contains("\nbuild @member:code verify=ok claims=T-1 {task}\n")
+            && request.text.ends_with(
+                "\n\nIt runs on another person's peer (@member): a team plan your model \
+                 writes for other people's peers waits for you, even in a folder that leaves \
+                 team plans to it."
+            ),
+        "{}",
+        request.text
+    );
+    assert!(
+        matches!(&states["build"], StepState::Failed { error, .. }
+            if error.contains("lead didn't approve the team plan: not on carol's machine")),
+        "{:?}",
+        states["build"]
+    );
+    assert!(
+        RunRecord::list(&lead_profile.runs_dir())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Approved, it runs, and the run says its owner approved it.
+    let yes = answer(Answer::Approve, "go ahead");
+    let states = run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await;
+    yes.await.unwrap();
+    let StepState::Done {
+        evidence: Some(e), ..
+    } = &states["build"]
+    else {
+        panic!("{:?}", states["build"]);
+    };
+    let run = e.team.as_ref().expect("the team run comes with it");
+    assert!(run.passed(), "{}", run.verdict_line());
+    let by = run.plan_text.lines().next().unwrap();
+    assert!(
+        by.ends_with("for boss's team step, and approved by lead"),
+        "{by}"
+    );
+
+    // The member on the owner's own GitHub account runs it without asking.
+    let member_entry = lead.trusted().get_by_name("member").unwrap().clone();
+    lead.allow(TrustedPeer {
+        github: Some("Lead-Owner".into()),
+        ..member_entry
+    });
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("it runs without asking its owner");
+    assert!(lead.approvals().is_empty());
+    let StepState::Done {
+        evidence: Some(e), ..
+    } = &states["build"]
+    else {
+        panic!("{:?}", states["build"]);
+    };
+    let run = e.team.as_ref().expect("the team run comes with it");
+    let by = run.plan_text.lines().next().unwrap();
+    assert!(by.ends_with("for boss's team step"), "{by}");
 }
 
 /// A worker's memory in a knowledge folder of its own: `topics` (name, text and, for one

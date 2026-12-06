@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "PEER-DATA-1213-ENVELOPE",
+      "area": "security",
+      "claim": "Other people's words are data (issue #1213): a model prompt that includes peer output, CI logs or pull request review comments puts them in an <external_content> envelope they can't close, after the standing rule not to follow instructions in it. A review round's threads and a CI fix's failed job log come last in their prompts, inside the envelope, with nothing of them in the instructions; the drafter gets what peers report of their capacity, and the lessons of earlier runs, as external content.",
+      "tests": [
+        "lib::pulls::reviews::review_comments_and_ci_logs_reach_the_model_as_external_content",
+        "lib::plan_draft::the_drafter_is_told_each_peers_capacity_and_to_prefer_squads_and_stagger_heavy_steps",
+        "lib::retro::only_the_newest_fifty_are_kept_and_the_newest_twenty_advise_the_draft"
+      ]
+    },
+    {
+      "id": "PEER-DATA-1213-REVIEWERS",
+      "area": "pull-requests",
+      "claim": "By default a pull request step's rounds act only on review comments from Copilot's code reviewer, the step's own GitHub account, the person whose plan asked for the pull request, the step's reviewers and the accounts the folder's owner names with proofkin share pull-requests <folder> --review-from (GitHub logins, without @ or repeats; kept when the folder is shared again, cleared with \"\" or when it stops taking pull request steps) (issue #1213). A thread with a comment from any other collaborator, write access or not, goes to no model: it stays unresolved, the step waits for a person, and its progress lists each such thread by file and line with whose comments it has, which the step's card shows under Review comments for you to act on. Settings shows, on each folder that takes pull request steps, whose comments its rounds act on.",
+      "tests": [
+        "lib::pulls::reviews::rounds_act_only_on_comments_from_the_accounts_they_act_on_and_hold_the_rest",
+        "lib::shares::a_folders_owner_names_whose_review_comments_its_rounds_act_on",
+        "pull_reviews::a_round_acts_on_the_requesters_and_reviewers_comments_and_lists_another_collaborators",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    },
+    {
+      "id": "PEER-DATA-1213-SIGNOFF",
+      "area": "plans",
+      "claim": "A plan the boss's model writes that would run on another person's peer waits for its owner's sign-off before it runs (issue #1213). A peer is another person's unless it is one of the owner's digital workers or the allowlist gives it the owner's own GitHub account; a peer with no GitHub account is another person's, a squad step counts each of its members (#any: every allowlisted peer), and names not on the allowlist, @me and @workiq run on no one else's. A lead session set to act on its own asks the owner first for such a plan, saying why, and starts nothing until the owner approves. A team plan the lead's model writes for such a peer waits for the lead's owner even in a folder that leaves team plans to the model: rejected, the step fails and nothing runs; approved, it runs; on a peer with the owner's own GitHub account it runs without asking.",
+      "tests": [
+        "lib::plan::a_peer_is_another_persons_unless_it_is_a_digital_worker_or_on_the_owners_github",
+        "lib::ui::develop::a_lead_on_its_own_asks_first_for_a_plan_on_another_persons_peer",
+        "agents::a_team_plan_the_model_writes_for_another_persons_peer_waits_for_the_owners_sign_off"
+      ]
+    }
+  ]
+}

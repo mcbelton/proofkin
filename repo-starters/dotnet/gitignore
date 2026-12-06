@@ -1,0 +1,10 @@
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+.DS_Store
+Thumbs.db
+.env
+.env.*
+appsettings.*.local.json

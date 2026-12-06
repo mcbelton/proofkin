@@ -56,7 +56,9 @@ pub struct TrustedPeer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m365: Option<M365Grant>,
     /// The peer's GitHub account, as this agent's owner knows it: pull request steps ask it
-    /// to review (see [`crate::pulls`]). Absent: not known.
+    /// to review (see [`crate::pulls`]), and a peer on another account than the owner's, or
+    /// on none known, is another person's: a plan this agent's model makes for it waits for
+    /// the owner (see [`crate::plan::Recipients::others_peers`]). Absent: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
     /// The factory agents this peer may see in its catalog and import, as their owner

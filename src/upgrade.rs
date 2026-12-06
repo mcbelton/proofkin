@@ -18,11 +18,17 @@ use crate::Profile;
 use crate::evidence::sha256_hex;
 use crate::workiq::client::http_client_builder;
 
+pub mod attestation;
+
 const MAX_RELEASE: usize = 1024 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const MAX_SUMS: usize = 64 * 1024;
+const MAX_ATTESTATIONS: usize = 4 * 1024 * 1024;
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const SUMS: &str = "SHA256SUMS";
+/// The release asset with the Sigstore bundles that attest its archives' build provenance
+/// (`release.yml`), as JSON lines.
+pub const ATTESTATIONS: &str = "ATTESTATIONS.jsonl";
 const BINARY: &str = if cfg!(windows) {
     "proofkin.exe"
 } else {
@@ -58,6 +64,89 @@ impl Display for Version {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [major, minor, patch] = self.0;
         write!(formatter, "{major}.{minor}.{patch}")
+    }
+}
+
+/// Where upgrades find releases instead of the GitHub releases of the repository that built
+/// this binary: a mirror. Its archives must still carry the attestations of that
+/// repository's release workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseSource {
+    /// Another GitHub repository's releases (`owner/name`).
+    GitHub(String),
+    /// An address that serves `latest` (the latest release's tag, such as `v0.56.0`) and
+    /// each release's files under its tag (`v0.56.0/SHA256SUMS`). It never gets a token.
+    Address(Url),
+}
+
+impl ReleaseSource {
+    /// The release source an owner named: `profile`'s (`proofkin plans release-source`), else
+    /// the machine's or the enterprise's default, `PROOFKIN_RELEASE_SOURCE`. None for the
+    /// GitHub releases of the repository that built this binary.
+    pub fn configured(profile: Option<&str>) -> Result<Option<Self>> {
+        if let Some(source) = profile {
+            return source
+                .parse::<Self>()
+                .map(Some)
+                .context("this agent's release source isn't valid; nothing was changed");
+        }
+        crate::profile::env_setting("RELEASE_SOURCE")
+            .map(|source| {
+                source
+                    .parse::<Self>()
+                    .context("PROOFKIN_RELEASE_SOURCE isn't valid; nothing was changed")
+            })
+            .transpose()
+    }
+}
+
+impl FromStr for ReleaseSource {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text.contains("://") {
+            let mut url = Url::parse(text).with_context(|| format!("{text} isn't an address"))?;
+            ensure!(
+                url.scheme() == "https",
+                "a release source's address must start with https://"
+            );
+            ensure!(
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "a release source's address can't hold a user name, password, query or fragment"
+            );
+            if !url.path().ends_with('/') {
+                let path = format!("{}/", url.path());
+                url.set_path(&path);
+            }
+            return Ok(Self::Address(url));
+        }
+        let part = |part: &str| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        };
+        ensure!(
+            text.split_once('/')
+                .is_some_and(|(owner, name)| part(owner) && part(name)),
+            "{text:?} isn't a GitHub repository (owner/name) or an https:// address"
+        );
+        Ok(Self::GitHub(text.to_owned()))
+    }
+}
+
+impl Display for ReleaseSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GitHub(repo) => formatter.write_str(repo),
+            Self::Address(url) => formatter.write_str(url.as_str()),
+        }
     }
 }
 
@@ -197,6 +286,9 @@ pub struct ReleaseUpdater {
     token: Option<String>,
     token_env: &'static str,
     command: RestartCommand,
+    /// Whose release source the upgrades use, read again for each.
+    profile: Profile,
+    trust: attestation::TrustRoot,
 }
 
 /// Why this Proofkin doesn't replace itself, when it runs from the container image (its
@@ -211,7 +303,7 @@ pub fn image_refusal() -> Option<String> {
 }
 
 impl ReleaseUpdater {
-    pub fn current(profile: String, api_base: Url) -> Result<Option<Self>> {
+    pub fn current(profile: &Profile, api_base: Url) -> Result<Option<Self>> {
         let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
             return Ok(None);
         };
@@ -224,12 +316,20 @@ impl ReleaseUpdater {
             command: RestartCommand {
                 exe: std::env::current_exe().context("could not find the running executable")?,
                 args: std::env::args_os().skip(1).collect(),
-                profile,
+                profile: profile.name.clone(),
             },
+            profile: profile.clone(),
+            trust: attestation::TrustRoot::sigstore(),
         }))
     }
 
-    fn upgrade(&self) -> Upgrade<'_> {
+    /// The release source the profile's owner names now, else the machine's.
+    fn source(&self) -> Result<Option<ReleaseSource>> {
+        let config = self.profile.reload()?.config;
+        ReleaseSource::configured(config.release_source.as_deref())
+    }
+
+    fn upgrade<'a>(&'a self, source: Option<&'a ReleaseSource>) -> Upgrade<'a> {
         Upgrade {
             repo: self.repo,
             target: env!("PROOFKIN_TARGET"),
@@ -240,6 +340,9 @@ impl ReleaseUpdater {
             token_env: self.token_env,
             github_cli: &GhOnPath,
             profiles_root: None,
+            source,
+            trust: &self.trust,
+            allow_unattested: false,
         }
     }
 }
@@ -247,14 +350,19 @@ impl ReleaseUpdater {
 #[async_trait::async_trait]
 impl PeerUpdater for ReleaseUpdater {
     async fn latest_release(&self) -> Result<Version> {
-        self.upgrade().latest_release().await
+        let source = self.source()?;
+        self.upgrade(source.as_ref()).latest_release().await
     }
 
     async fn install(&self, version: Version) -> Result<Installed> {
         if let Some(refusal) = image_refusal() {
             bail!("{refusal}");
         }
-        let (note, lock) = self.upgrade().install(version, try_binary).await?;
+        let source = self.source()?;
+        let (note, lock) = self
+            .upgrade(source.as_ref())
+            .install(version, try_binary)
+            .await?;
         let command = self.command.clone();
         let service = crate::service::running_under_service();
         let restart: Restart = Box::new(move || {
@@ -281,6 +389,14 @@ pub struct Upgrade<'a> {
     /// Asked for its sign-in only when GitHub's limit without a token is used up.
     pub github_cli: &'a dyn GitHubCli,
     pub profiles_root: Option<&'a Path>,
+    /// Where to find releases: `None` for `repo`'s GitHub releases. Wherever they come from,
+    /// an archive must carry the attestation of `repo`'s release workflow.
+    pub source: Option<&'a ReleaseSource>,
+    /// The certificate authorities and transparency logs attestations must chain to.
+    pub trust: &'a attestation::TrustRoot,
+    /// Install an older release than this one without an attestation, as releases published
+    /// before `release.yml` attested them are (`proofkin --upgrade-unattested`).
+    pub allow_unattested: bool,
 }
 
 #[derive(Deserialize)]
@@ -404,14 +520,18 @@ impl Upgrade<'_> {
             });
         }
 
-        let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-        let name = format!("proofkin-{}.{extension}", self.target);
+        let name = self.archive_name();
         let find = |name| assets.iter().find(|asset| asset.name == name);
         let archive = find(name.as_str())
             .with_context(|| format!("{tag} has no build for {}", self.target))?;
         let sums = find(SUMS).with_context(|| {
             format!("{tag} has no SHA256SUMS, so its download can't be checked: install it with the installer")
         })?;
+        let attestations = find(ATTESTATIONS);
+        let unattested_allowed = self.allow_unattested && version < current;
+        if attestations.is_none() && !unattested_allowed {
+            return Err(self.unattested(&tag, version, current));
+        }
         let archive = download(&http, archive, MAX_ARCHIVE).await?;
         let sums = download(&http, sums, MAX_SUMS).await?;
         ensure!(
@@ -419,6 +539,17 @@ impl Upgrade<'_> {
             "the download doesn't match {tag}'s SHA256SUMS; nothing was changed"
         );
         println!("{name} matches {tag}'s SHA256SUMS.");
+        let bundles = match attestations {
+            Some(asset) => download_if_any(&http, asset, MAX_ATTESTATIONS).await?,
+            None => None,
+        };
+        match bundles {
+            Some(bundles) => self.check_provenance(&bundles, &tag, version, &name, &archive)?,
+            None if unattested_allowed => println!(
+                "{tag} has no attestation; installing it as asked, without checking who built it."
+            ),
+            None => return Err(self.unattested(&tag, version, current)),
+        }
 
         let lock = lock_installation(&exe)?;
         #[cfg(windows)]
@@ -499,6 +630,109 @@ impl Upgrade<'_> {
             .context("could not build the HTTP client; nothing was changed")
     }
 
+    /// The release archive for this platform.
+    fn archive_name(&self) -> String {
+        let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+        format!("proofkin-{}.{extension}", self.target)
+    }
+
+    /// Why a release without an attestation isn't installed.
+    fn unattested(&self, tag: &str, version: Version, current: Version) -> anyhow::Error {
+        let older = if version < current {
+            format!(
+                " (to install an older release published before releases were attested, run \
+                 proofkin --upgrade-unattested {version})"
+            )
+        } else {
+            String::new()
+        };
+        anyhow!(
+            "{tag} has no attestation of who built it ({ATTESTATIONS}), and only archives that \
+             {}'s release workflow attests are installed{older}; nothing was changed",
+            self.repo
+        )
+    }
+
+    /// Checks that `repo`'s release workflow built `archive` for `tag`, as `bundles` attest.
+    fn check_provenance(
+        &self,
+        bundles: &[u8],
+        tag: &str,
+        version: Version,
+        name: &str,
+        archive: &[u8],
+    ) -> Result<()> {
+        let repo = self.repo;
+        let attested = attestation::verify(bundles, self.trust, repo).map_err(|why| {
+            anyhow!(
+                "{tag}'s attestation doesn't show that {repo}'s release workflow built it: \
+                 {why:#}; nothing was changed"
+            )
+        })?;
+        ensure!(
+            attested.version == version,
+            "{tag}'s attestation is for v{}, not {tag}; nothing was changed",
+            attested.version
+        );
+        ensure!(
+            attested.covers(archive),
+            "{tag}'s attestation doesn't cover the {name} downloaded; nothing was changed"
+        );
+        println!("{name} was built by {repo}'s release workflow for {tag}.");
+        Ok(())
+    }
+
+    /// The GitHub repository whose releases are looked up: a mirror's, else `repo`.
+    fn releases_repo(&self) -> &str {
+        match self.source {
+            Some(ReleaseSource::GitHub(mirror)) => mirror.as_str(),
+            _ => self.repo,
+        }
+    }
+
+    /// The release at a mirror's address: `latest` holds the latest release's tag, and
+    /// `<tag>/<file>` each of its files. No token goes there.
+    async fn release_at(
+        &self,
+        http: &Client,
+        address: &Url,
+        requested: Option<Version>,
+    ) -> Result<Release> {
+        let version = match requested {
+            Some(version) => version,
+            None => async {
+                let response = http.get(address.join("latest")?).send().await?;
+                let status = response.status();
+                ensure!(status.is_success(), "HTTP {status}");
+                let tag = String::from_utf8(read_bounded(response, 256).await?)?;
+                tag.trim().parse::<Version>()
+            }
+            .await
+            .with_context(|| {
+                format!("could not look up the latest release at {address}; nothing was changed")
+            })?,
+        };
+        let tag = format!("v{version}");
+        let assets = [
+            self.archive_name(),
+            SUMS.to_owned(),
+            ATTESTATIONS.to_owned(),
+        ]
+        .into_iter()
+        .map(|name| -> Result<Asset> {
+            let url = address.join(&format!("{tag}/{name}"))?;
+            Ok(Asset {
+                name,
+                browser_download_url: url.to_string(),
+            })
+        })
+        .collect::<Result<_>>()?;
+        Ok(Release {
+            tag_name: tag,
+            assets,
+        })
+    }
+
     /// Looks the release up with `self.token`. When GitHub's limit without a token is used
     /// up, asks the GitHub CLI for its sign-in and looks it up once more; says whether it did.
     async fn find_release(
@@ -506,6 +740,9 @@ impl Upgrade<'_> {
         http: &Client,
         requested: Option<Version>,
     ) -> Result<(Release, bool)> {
+        if let Some(ReleaseSource::Address(address)) = self.source {
+            return Ok((self.release_at(http, address, requested).await?, false));
+        }
         let tag = requested.map_or_else(|| "latest".to_owned(), |version| format!("v{version}"));
         let lookup = if requested.is_some() {
             format!("tags/{tag}")
@@ -514,7 +751,7 @@ impl Upgrade<'_> {
         };
         let url = self
             .api_base
-            .join(&format!("repos/{}/releases/{lookup}", self.repo))?;
+            .join(&format!("repos/{}/releases/{lookup}", self.releases_repo()))?;
         let token_env = self.token_env;
         let until = match self
             .look_up(http, &url, &tag, self.token)
@@ -560,7 +797,7 @@ impl Upgrade<'_> {
         tag: &str,
         token: Option<&str>,
     ) -> Result<Lookup> {
-        let repo = self.repo;
+        let repo = self.releases_repo();
         let mut request = http.get(url.clone());
         if let Some(token) = token {
             request = request.bearer_auth(token);
@@ -631,6 +868,23 @@ async fn download(http: &Client, asset: &Asset, limit: usize) -> Result<Vec<u8>>
         let status = response.status();
         ensure!(status.is_success(), "HTTP {status}");
         read_bounded(response, limit).await
+    }
+    .await
+    .with_context(|| format!("could not download {}; nothing was changed", asset.name))
+}
+
+/// [`download`], or none when the server has no such file (HTTP 404), as a mirror's address
+/// answers for a release published before attestations.
+async fn download_if_any(http: &Client, asset: &Asset, limit: usize) -> Result<Option<Vec<u8>>> {
+    println!("Downloading {}...", asset.name);
+    async {
+        let response = http.get(&asset.browser_download_url).send().await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure!(status.is_success(), "HTTP {status}");
+        read_bounded(response, limit).await.map(Some)
     }
     .await
     .with_context(|| format!("could not download {}; nothing was changed", asset.name))
@@ -1013,5 +1267,46 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(run_gh(&slow, Duration::from_millis(300)).await, None);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// The updater an agent installs releases with, idle or at a boss's request, looks them
+    /// up where its owner says now.
+    #[tokio::test]
+    async fn an_agent_finds_releases_at_the_mirror_its_owner_names() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let mirror = axum::Router::new().route(
+            "/repos/mirror/proofkin/releases/latest",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"tag_name": "v9.0.0", "assets": []}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, mirror).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        let updater = ReleaseUpdater {
+            repo: "test/proofkin",
+            api_base,
+            token: None,
+            token_env: "GH_TOKEN",
+            command: RestartCommand {
+                exe: home.path().join(BINARY),
+                args: Vec::new(),
+                profile: profile.name.clone(),
+            },
+            profile: profile.clone(),
+            trust: attestation::TrustRoot::sigstore(),
+        };
+        let error = updater.latest_release().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no release latest in test/proofkin"),
+            "{error:#}"
+        );
+        let source: ReleaseSource = "mirror/proofkin".parse().unwrap();
+        profile.set_release_source(Some(&source)).unwrap();
+        assert_eq!(
+            updater.latest_release().await.unwrap(),
+            "9.0.0".parse::<Version>().unwrap()
+        );
     }
 }

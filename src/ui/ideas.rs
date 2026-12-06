@@ -3,10 +3,9 @@
 //! they show on the Tasks page, pause and resume, and resume after a restart; its approvals
 //! are the owner's approval requests.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::Result;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
@@ -17,6 +16,7 @@ use super::{
 };
 use crate::agent::{ApprovalAsk, Delivered};
 use crate::idea::{Flow, Host, Idea, NewFlow, RunEnd};
+use crate::repo_new::{NewRepo, Starter};
 use crate::runs::RunRecord;
 
 /// The web UI's agent, as a flow sees it.
@@ -158,9 +158,25 @@ pub(super) struct NewBody {
     /// A folder the peer shares.
     #[serde(default)]
     folder: Option<String>,
-    /// Or a new private GitHub repository by that name, for a digital worker's folder.
+    /// Or a new GitHub repository by that name, for a digital worker's folder.
     #[serde(default)]
     new_repo: Option<String>,
+    /// The new repository's starter, owner, visibility (private unless `false`), license
+    /// and whether it has the spec and design starters.
+    #[serde(default)]
+    starter: Starter,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default = "super::yes")]
+    private: bool,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    spec: bool,
+    /// The owner confirmed the new repository's name, visibility and owner: nothing is
+    /// made without it.
+    #[serde(default)]
+    confirmed: bool,
     #[serde(default)]
     reviewers: Option<String>,
     #[serde(default)]
@@ -202,9 +218,22 @@ pub(super) async fn create(
     let checked = Flow::new("idea-0".to_owned(), new.clone()).map_err(refused)?;
     let mut said = String::new();
     if new_repo {
-        said = new_repository(&s, &checked.peer, &checked.folder)
-            .await
-            .map_err(refused)?;
+        if !body.confirmed {
+            return Err(bad_request(
+                "confirm the new repository's name, visibility and owner first: nothing was \
+                 created",
+            ));
+        }
+        let repo = NewRepo {
+            name: checked.folder.clone(),
+            owner: body.owner,
+            private: body.private,
+            starter: body.starter,
+            license: body.license,
+            spec: body.spec,
+            folder: Some(checked.folder.clone()),
+        };
+        said = new_repository(&s, &checked, &repo).await.map_err(refused)?;
     }
     let flow = s.ideas.create(new).map_err(refused)?;
     if !new_repo
@@ -236,65 +265,36 @@ pub(super) async fn create(
     ))
 }
 
-/// Makes a new private GitHub repository `name` with the owner's account and links it as
-/// folder `name` of their digital worker `peer`, taking pull request steps, with full
-/// access for the owner: what to tell them.
-async fn new_repository(s: &Shared, peer: &str, name: &str) -> Result<String> {
+/// Makes the new GitHub repository `repo` with the owner's account and links it on their
+/// digital worker, the peer of `flow`, taking pull request steps, with full access for the
+/// owner: what to tell them.
+async fn new_repository(s: &Shared, flow: &Flow, repo: &NewRepo) -> Result<String> {
     let me = s.info.profile.reload()?;
-    let worker = crate::workers::worker_of(&me, peer).map_err(|_| {
-        anyhow!(
-            "a new repository is made for a digital worker of yours, and '{peer}' isn't one: \
-             link the repository on its agent and pick its folder"
+    let peer = flow.peer.as_str();
+    let (worker, made) = crate::repo_new::create_for_worker(&me, s.agent.id(), peer, repo).await?;
+    let (slug, name) = (&made.slug, &made.folder);
+    s.system("info", crate::repo_new::made_text(&made, peer));
+    let missing: Vec<&str> = [flow.test.as_str(), flow.lint.as_str()]
+        .into_iter()
+        .filter(|check| !made.checks.contains_key(*check))
+        .collect();
+    let checks = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " It has no check {} yet: add it to folder {name} before the implementation runs.",
+            missing.join(" or ")
         )
-    })?;
-    if crate::workers::folders(&worker).iter().any(|f| f == name) {
-        bail!("{peer} already shares a folder '{name}': pick it, or name another repository");
-    }
-    let api = crate::tracker::GhApi::new(me.github()?);
-    let made = api
-        .rest(
-            "POST",
-            "user/repos",
-            Some(&json!({ "name": name, "private": true, "auto_init": true })),
-        )
-        .await
-        .context("creating the repository on GitHub")?;
-    let slug = made["full_name"]
-        .as_str()
-        .context("GitHub didn't say the new repository's name")?;
-    crate::github::link(
-        &worker,
-        slug,
-        Some(name),
-        crate::Access::Full,
-        BTreeMap::new(),
-    )
-    .await
-    .with_context(|| format!("linking {slug} on {peer}"))?;
-    worker.update_shares(|shares| shares.set_pull_requests(name, true, false))?;
-    let owner = s.agent.id();
-    worker.update_trust(|trust| {
-        if let Some(entry) = trust.peers.iter_mut().find(|p| p.id == owner) {
-            if !entry.shares.iter().any(|f| f == name) {
-                entry.shares.push(name.to_owned());
-            }
-            entry.access = crate::Access::Full;
-        }
-        Ok(())
-    })?;
-    s.system(
-        "info",
-        format!("Made the private repository {slug}, linked as folder {name} on {peer}"),
-    );
+    };
     Ok(if worker.is_running() {
         format!(
             " Made {slug} as folder {name} on {peer}: restart {peer} so it lets you use the \
-             folder; the spec starts once it does."
+             folder; the spec starts once it does.{checks}"
         )
     } else {
         format!(
             " Made {slug} as folder {name} on {peer}: start {peer}; the spec starts once it \
-             runs."
+             runs.{checks}"
         )
     })
 }

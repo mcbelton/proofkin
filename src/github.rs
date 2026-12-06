@@ -321,6 +321,37 @@ impl GithubCredentials {
         self.clone_into_empty(url, dir).await
     }
 
+    /// Commits every file in `dir` (not a repository yet) as the first commit of branch
+    /// `main`, by this account, and pushes it to `url`: a new, empty repository.
+    pub async fn push_first_commit(&self, dir: &Path, url: &str, message: &str) -> Result<()> {
+        let name = format!("user.name={}", self.user);
+        let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
+        self.git(Some(dir), &["init", "-q"]).await?;
+        self.git(Some(dir), &["symbolic-ref", "HEAD", "refs/heads/main"])
+            .await?;
+        self.git(Some(dir), &["add", "-A"]).await?;
+        self.git(
+            Some(dir),
+            &[
+                "-c",
+                &name,
+                "-c",
+                &email,
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                message,
+            ],
+        )
+        .await?;
+        self.push_refs(dir, &["push", "-q", url, "HEAD:refs/heads/main"])
+            .await
+            .with_context(|| format!("pushing the first commit to {url}"))
+    }
+
     /// Clones into a directory the caller reserved and will clean up on failure.
     pub(crate) async fn clone_into_empty(&self, url: &str, dir: &Path) -> Result<String> {
         let target = dir.to_string_lossy().into_owned();
