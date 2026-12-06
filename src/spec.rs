@@ -15,9 +15,9 @@
 //!   `evidence/claims/` (`<issue>-<name>.json`, with the same `claims` list).
 //!
 //! Plan steps run them as checks named `spec:spec`, `spec:api`, `spec:ux` and
-//! `spec:trace`; the design package and the review pack have their own (see
-//! [`crate::design`]). They only read files, so peers may ask for them at any access
-//! level.
+//! `spec:trace`; the design package, the review pack and the readiness package have their
+//! own (see [`crate::design`] and [`crate::ready`]). They only read files, so peers may ask
+//! for them at any access level.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -49,6 +49,9 @@ pub const BUILT_IN_CHECKS: &[&str] = &[
     "agent:blueprint",
     "agent:evals",
     "agent:report",
+    crate::ready::REQUIREMENTS,
+    crate::ready::CHECKLIST,
+    crate::ready::GAPS,
 ];
 
 pub fn is_built_in(check: &str) -> bool {
@@ -112,6 +115,13 @@ pub fn about(check: &str) -> &'static str {
         "agent:report" => {
             "agent/reports/ has a passed, verified evaluation of the folder's agent as built"
         }
+        crate::ready::REQUIREMENTS => {
+            "ready/requirements.md: requirements traced to the spec's stories, each measurable"
+        }
+        crate::ready::CHECKLIST => {
+            "ready/report.md backs each readiness checklist item with evidence or an issue"
+        }
+        crate::ready::GAPS => "lists the readiness gaps without an issue, for the tracker to file",
         _ => "",
     }
 }
@@ -156,6 +166,7 @@ pub fn run(name: &str, dir: &Path) -> Report {
             crate::design::run(name, dir)
         }
         _ if name.starts_with("agent:") => crate::factory::code::run(name, dir),
+        _ if name.starts_with("ready:") => crate::ready::run(name, dir),
         _ => Report {
             problems: vec![format!("unknown built-in check {name}")],
             notes: vec![],

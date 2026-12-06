@@ -166,6 +166,8 @@ answer("GET /api/plans/merge", { mode: "owner" });
 answer("PUT /api/plans/merge", (body) => body);
 answer("GET /api/plans/merge-queue", { mode: "strict" });
 answer("PUT /api/plans/merge-queue", (body) => body);
+answer("GET /api/plans/cancel-ci-on-conflict", { enabled: true });
+answer("PUT /api/plans/cancel-ci-on-conflict", (body) => body);
 answer("GET /api/plans/checks", { mode: "local" });
 answer("PUT /api/plans/checks", (body) => body);
 answer("GET /api/plans/upgrade-peers", { enabled: true });
@@ -263,7 +265,7 @@ run(slice("let taskLimitFolder = null;", "/// Runs a team plan request"), "app.j
 run(slice("function limitSize(", "/** The limits form's fields"), "app.js");
 run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
-run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-upgrade-peers", "plan-install-releases",
+run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
@@ -271,7 +273,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -296,7 +298,7 @@ function confirmWith(yes) {
 
 async function loadAll() {
   S.renderMe();
-  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
+  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
     S.loadKeepAwake(), S.loadAgentLimits(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
   S.settingsRefresh();
 }
@@ -343,7 +345,7 @@ async function sectionsCases() {
     "install-releases": "Off",
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", delegate: "Off", allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
-    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict",
+    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",
   };
@@ -439,6 +441,13 @@ async function sectionsCases() {
     [{ method: "PUT", path: "/api/plans/merge-queue", body: { mode: "off" } }]);
   S.settingsRefresh();
   assert.equal(nowValue("merge-queue"), "Off");
+  // Cancelling CI on conflicts (#1145) saves through /api/plans/cancel-ci-on-conflict.
+  assert.equal($("#plan-cancel-ci").textContent, "Leave CI running on conflicts");
+  assert.deepEqual(await writes(() => fire($("#plan-cancel-ci"), "click")),
+    [{ method: "PUT", path: "/api/plans/cancel-ci-on-conflict", body: { enabled: false } }]);
+  S.settingsRefresh();
+  assert.equal(nowValue("cancel-ci"), "Off");
+  assert.equal($("#plan-cancel-ci").textContent, "Cancel CI on conflicts");
 
   // Work IQ and notices: Budget… opens the same dialog, which saves through /api/workiq/budget,
   // and focus goes back to Budget….
@@ -631,7 +640,7 @@ async function mainCases() {
   const moved = ["facts", "ticket", "copy-ticket", "trust-list", "add-peer-btn", "squad-list", "github", "link-repo-btn",
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
-    "plan-merge", "plan-merge-queue", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
+    "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
     "plan-checks-control"];
   for (const id of moved) {
     const node = document.getElementById(id);

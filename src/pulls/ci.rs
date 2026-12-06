@@ -157,6 +157,53 @@ pub(super) async fn failed_check(
     }
 }
 
+/// Cancels the queued and running `pull_request` workflow runs on `head`, answering how many
+/// it cancelled. A run that finished meanwhile (GitHub answers 409) isn't counted.
+pub(super) async fn cancel_runs(
+    repo: &Repo,
+    creds: GithubCredentials,
+    head: &str,
+) -> Result<usize> {
+    const UNFINISHED: [&str; 5] = ["queued", "in_progress", "waiting", "requested", "pending"];
+    let api = GhApi::new(creds);
+    let slug = &repo.slug;
+    let runs = api
+        .rest(
+            "GET",
+            &format!("repos/{slug}/actions/runs?head_sha={head}&event=pull_request&per_page=100"),
+            None,
+        )
+        .await?;
+    let mut cancelled = 0;
+    for run in runs["workflow_runs"].as_array().into_iter().flatten() {
+        let unfinished = run["status"]
+            .as_str()
+            .is_some_and(|status| UNFINISHED.contains(&status));
+        if !unfinished
+            || run["head_sha"].as_str() != Some(head)
+            || run["event"].as_str() != Some("pull_request")
+        {
+            continue;
+        }
+        let Some(id) = run["id"].as_u64() else {
+            continue;
+        };
+        match api
+            .rest(
+                "POST",
+                &format!("repos/{slug}/actions/runs/{id}/cancel"),
+                None,
+            )
+            .await
+        {
+            Ok(_) => cancelled += 1,
+            Err(error) if format!("{error:#}").contains("409") => {}
+            Err(error) => return Err(error.context(format!("cancelling workflow run {id}"))),
+        }
+    }
+    Ok(cancelled)
+}
+
 /// The verdict on the checks GitHub reports for `head`, the ready head of pull request
 /// `number`.
 pub(crate) async fn ready_checks(

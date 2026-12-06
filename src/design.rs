@@ -20,7 +20,8 @@
 //! customer feedback document (`review:decks`); and the rehearsal of the reviews,
 //! `rehearsal.md`, with each audience's likely verdict, the actions their concerns
 //! lead to and prepared answers (`review:rehearsal`); and a model's review of the
-//! documents, `ai-review.md` (`review:findings`, see [`crate::docs_review`]).
+//! documents, `ai-review.md` (`review:findings`, see [`crate::docs_review`]). The
+//! readiness package, in `ready/`, has its own checks (see [`crate::ready`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -51,7 +52,7 @@ pub fn run(name: &str, dir: &Path) -> Report {
 // ---------- Markdown structure ----------
 
 #[derive(Debug, Default)]
-struct Doc {
+pub(crate) struct Doc {
     /// (level, lowercased title, body text outside tables and code).
     sections: Vec<(usize, String, String)>,
     tables: Vec<Table>,
@@ -59,9 +60,9 @@ struct Doc {
 }
 
 #[derive(Debug, Default, Clone)]
-struct Table {
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
+pub(crate) struct Table {
+    pub(crate) headers: Vec<String>,
+    pub(crate) rows: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +85,7 @@ fn is_separator(line: &str) -> bool {
     t.starts_with('|') && t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
-fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     text.to_lowercase().replace(['’', '‘'], "'")
 }
 
@@ -137,7 +138,7 @@ fn diagram_kind(body: &[String]) -> String {
     .to_owned()
 }
 
-fn parse_doc(text: &str) -> Doc {
+pub(crate) fn parse_doc(text: &str) -> Doc {
     let mut doc = Doc::default();
     doc.sections.push((0, String::new(), String::new()));
     let lines: Vec<&str> = text.lines().collect();
@@ -201,7 +202,7 @@ impl Doc {
     }
 
     /// The body of the first section whose title contains `word`.
-    fn section(&self, word: &str) -> Option<&str> {
+    pub(crate) fn section(&self, word: &str) -> Option<&str> {
         self.sections
             .iter()
             .find(|(level, title, _)| *level >= 1 && title.contains(word))
@@ -219,7 +220,10 @@ impl Doc {
 
     /// The table with the most of `columns` ((name, header words)), with the index of
     /// each column; or the names of the columns missing from the best one.
-    fn table(&self, columns: &[(&str, &[&str])]) -> Result<(&Table, Vec<usize>), Vec<String>> {
+    pub(crate) fn table(
+        &self,
+        columns: &[(&str, &[&str])],
+    ) -> Result<(&Table, Vec<usize>), Vec<String>> {
         let matches = |t: &Table| -> Vec<Option<usize>> {
             columns
                 .iter()
@@ -257,11 +261,11 @@ fn header_is(header: &str, words: &[&str]) -> bool {
     })
 }
 
-fn cell(row: &[String], col: usize) -> &str {
+pub(crate) fn cell(row: &[String], col: usize) -> &str {
     row.get(col).map(|c| c.trim()).unwrap_or("")
 }
 
-fn blank(value: &str) -> bool {
+pub(crate) fn blank(value: &str) -> bool {
     let v = normalize(value.trim().trim_matches('*').trim());
     matches!(
         v.as_str(),
@@ -269,7 +273,7 @@ fn blank(value: &str) -> bool {
     )
 }
 
-fn first_word(value: &str) -> String {
+pub(crate) fn first_word(value: &str) -> String {
     normalize(value)
         .split(|c: char| !c.is_alphanumeric() && c != '-')
         .find(|w| !w.is_empty())
@@ -858,17 +862,17 @@ fn stride_of(value: &str) -> BTreeSet<char> {
 }
 
 #[derive(Debug, Clone)]
-struct Threat {
-    id: String,
+pub(crate) struct Threat {
+    pub(crate) id: String,
     element: String,
     stride: String,
     threat: String,
     mitigation: String,
     risk: String,
-    status: String,
+    pub(crate) status: String,
 }
 
-fn threats(doc: &Doc) -> Result<Vec<Threat>, Vec<String>> {
+pub(crate) fn threats(doc: &Doc) -> Result<Vec<Threat>, Vec<String>> {
     let columns: &[(&str, &[&str])] = &[
         ("ID", &["id"]),
         ("Element", &["element", "component", "flow", "target"]),
@@ -1717,11 +1721,23 @@ const STARTER: &[(&str, &str)] = &[
         "review/ai-review.md",
         include_str!("../design-starter/review/ai-review.md"),
     ),
+    (
+        "ready/requirements.md",
+        include_str!("../design-starter/ready/requirements.md"),
+    ),
+    (
+        "ready/checklist.md",
+        include_str!("../design-starter/ready/checklist.md"),
+    ),
+    (
+        "ready/report.md",
+        include_str!("../design-starter/ready/report.md"),
+    ),
 ];
 
-/// Writes a starter design package and review pack titled `title` into `dir` (an
-/// example that, with the spec starter, passes every check). Refuses to overwrite
-/// files unless `force`. Returns what it wrote.
+/// Writes a starter design package, review pack and readiness package (see
+/// [`crate::ready`]) titled `title` into `dir` (an example that, with the spec starter,
+/// passes every check). Refuses to overwrite files unless `force`. Returns what it wrote.
 pub fn init(dir: &Path, title: &str, force: bool) -> anyhow::Result<Vec<String>> {
     use anyhow::{Context, bail};
     let title = title.trim();

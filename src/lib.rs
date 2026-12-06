@@ -41,6 +41,7 @@ pub mod preview;
 pub mod profile;
 pub mod protocol;
 pub mod pulls;
+pub mod ready;
 pub mod redact;
 pub mod release_notes;
 pub mod release_publish;

@@ -3907,6 +3907,45 @@ async function changeMergeFreezeSetting() {
   }
 }
 
+// Whether pull request steps cancel CI on a head that conflicts with its base (#1145).
+let cancelCiEnabled;
+let savingCancelCi = false;
+
+function renderCancelCiSetting() {
+  const button = $("#plan-cancel-ci");
+  button.disabled = savingCancelCi || cancelCiEnabled === undefined;
+  button.textContent = savingCancelCi ? "Saving…" : cancelCiEnabled === undefined ? "Loading…"
+    : cancelCiEnabled ? "Leave CI running on conflicts" : "Cancel CI on conflicts";
+}
+
+async function loadCancelCiSetting() {
+  try {
+    const { enabled } = await api("/api/plans/cancel-ci-on-conflict");
+    if (!savingCancelCi) cancelCiEnabled = enabled;
+    $("#plan-cancel-ci-error").textContent = "";
+  } catch (err) {
+    $("#plan-cancel-ci-error").textContent = err.message;
+  }
+  renderCancelCiSetting();
+}
+
+async function changeCancelCiSetting() {
+  savingCancelCi = true;
+  $("#plan-cancel-ci-error").textContent = "";
+  renderCancelCiSetting();
+  try {
+    const { enabled } = await api("/api/plans/cancel-ci-on-conflict", {
+      method: "PUT", body: JSON.stringify({ enabled: !cancelCiEnabled }),
+    });
+    cancelCiEnabled = enabled;
+  } catch (err) {
+    $("#plan-cancel-ci-error").textContent = err.message;
+  } finally {
+    savingCancelCi = false;
+    renderCancelCiSetting();
+  }
+}
+
 // Where the checks a folder's pull request CI also runs go (proofkin plan checks).
 const CHECKS_PLACES = [
   { mode: "local", text: "On the worker", short: "on the worker",
@@ -4906,6 +4945,11 @@ const PLAYBOOK_VAR_HELP = {
     findings: "The findings to apply, as the Documents view filled them in",
     checks: "The checks that must pass after the change (design:arch, spec:spec…)",
     approver: "Who approves applying the findings: nothing changes before",
+  },
+  readiness: {
+    folder: "The peer's folder (shared with worktrees) with spec/, design/ and the code: ready/ is written there",
+    change: "The feature to judge for production, in a sentence",
+    approver: "Who accepts the readiness package: then each gap is filed as an issue",
   },
 };
 
@@ -8454,7 +8498,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -8619,6 +8663,7 @@ function applyEvent(msg) {
     loadMergeSetting();
     loadMergeQueueSetting();
     loadMergeFreezeSetting();
+    loadCancelCiSetting();
     loadChecksSetting();
     loadUpgradeSettings();
   }
@@ -8906,6 +8951,7 @@ function init() {
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
   $("#plan-merge-freeze").addEventListener("click", changeMergeFreezeSetting);
+  $("#plan-cancel-ci").addEventListener("click", changeCancelCiSetting);
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);

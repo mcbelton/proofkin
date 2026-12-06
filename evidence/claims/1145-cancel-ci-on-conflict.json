@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "PR-CANCEL-CI-ON-CONFLICT-1145",
+      "area": "pull-requests",
+      "claim": "When a pull request step sees its pull request conflicting (mergeable CONFLICTING) on the head it follows, its folder's agent cancels that head's queued and running GitHub Actions runs of the pull_request event with the step's own GitHub credentials, once per head, leaving finished runs and other heads alone. The step's progress and the pull request's proofkin status say so (\"CI on `177bed4` cancelled: the pull request conflicts with main\"). The cancelled runs aren't failures: the step starts no CI-fix round for them, resolves the conflict and waits for CI on the round's merge commit.",
+      "tests": [
+        "pull_reviews::a_conflicting_pull_request_has_its_running_ci_cancelled_once_then_waits_for_ci_on_the_merge"
+      ]
+    },
+    {
+      "id": "PR-CONFLICT-BEFORE-CI-FIX-1145",
+      "area": "pull-requests",
+      "claim": "While the pull request conflicts on its current head, the step starts no CI-fix round for a failed check on that head, even when it leaves the conflict to a person (update=off), and still cancels that head's running CI once; once the conflict is resolved, the failure gets its CI-fix round as before. A check run a person or GitHub cancelled on a head that doesn't conflict is handled as before: no CI-fix round, nothing cancelled, and the step waits for the failed checks to be fixed.",
+      "tests": [
+        "pull_reviews::a_failure_on_a_conflicting_head_starts_no_ci_fix_until_the_conflict_is_resolved",
+        "pull_reviews::a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing"
+      ]
+    },
+    {
+      "id": "PR-CANCEL-CI-SETTING-1145",
+      "area": "pull-requests",
+      "claim": "Cancelling a conflicting pull request's CI is the boss profile's switch, on by default: `proofkin plans cancel-ci-on-conflict on|off`, GET and PUT /api/plans/cancel-ci-on-conflict with {\"enabled\": bool} (a bad body refused in the server's words), and a Cancel CI on conflicts setting in Settings under GitHub whose button says what it does and saves through that API. With it off, a plan's pull request step lists and cancels nothing on a conflicting head, and the pull request still merges once the conflict is resolved.",
+      "tests": [
+        "pull_reviews::with_cancel_ci_on_conflict_off_a_conflicting_pull_requests_ci_is_not_cancelled",
+        "ui::the_cancel_ci_on_conflict_setting_defaults_to_on_and_persists_both_values",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    }
+  ]
+}

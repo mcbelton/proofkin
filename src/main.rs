@@ -2086,7 +2086,7 @@ examples:
 #[derive(Subcommand)]
 enum SpecCommand {
     /// Run built-in checks on a folder: a check (api, threats, review:decks, ...), a
-    /// group (spec, design, review, agent) or all.
+    /// group (spec, design, review, agent, ready) or all.
     #[command(after_help = "\
 checks:
   spec:spec spec:api spec:ux spec:trace              the spec package (spec/, prototype/, evidence/claims.json)
@@ -2095,9 +2095,11 @@ checks:
   review:decks review:rehearsal                      the review pack (review/) and its rehearsal
   review:findings                                    a model's review of the documents (review/ai-review.md)
   agent:blueprint agent:evals agent:report           an agent kept as code (agent/, proofkin factory init)
-'all' (the default) runs the spec checks, and the design, review and agent checks when
-design/, review/ and agent/ exist; name a check or a group (spec, design, review, agent)
-to run it anyway. Short names work too: api, threats, decks.
+  ready:requirements ready:checklist ready:gaps      the readiness package (ready/): requirements,
+                                                     checklist, report, and its gaps without an issue
+'all' (the default) runs the spec checks, and the design, review, agent and ready checks
+when design/, review/, agent/ and ready/ exist; name a check or a group (spec, design,
+review, agent, ready) to run it anyway. Short names work too: api, threats, decks.
 A spec package is:
   spec/SPEC.md          user stories (US-1: ...) and acceptance criteria (AC-1 (US-1): Given/When/Then)
   spec/openapi.json     the REST API contract; operations list their criteria in x-acceptance
@@ -2108,7 +2110,7 @@ examples:
   proofkin spec check api --dir D:\\src\\shop
   proofkin spec check design")]
     Check {
-        /// A check, a group (spec, design, review, agent) or all.
+        /// A check, a group (spec, design, review, agent, ready) or all.
         #[arg(default_value = "all")]
         part: String,
         /// The folder holding the package.
@@ -2169,8 +2171,8 @@ examples:
 
 #[derive(Subcommand)]
 enum DesignCommand {
-    /// Create a starter design package and review pack (an example that, with the
-    /// spec starter, passes every check) to edit.
+    /// Create a starter design package, review pack and readiness package (an example
+    /// that, with the spec starter, passes every check) to edit.
     #[command(after_help = "\
 It writes:
   design/architecture.md      context, components, domain model, deployment, quality attributes, decisions
@@ -2185,7 +2187,10 @@ It writes:
   review/product.md           product review deck (Marp)
   review/leadership.md        leadership review deck (Marp)
   review/customer-feedback.md customer feedback document
-Check them with: proofkin spec check design (and review)")]
+  ready/requirements.md       functional requirements traced to the stories, measurable non-functional ones
+  ready/checklist.md          the production readiness checklist (RC-1), each item with its proof
+  ready/report.md             each item Met (with evidence), Partial or Missing, and the verdict
+Check them with: proofkin spec check design (and review, ready)")]
     Init {
         /// The feature's title.
         title: String,
@@ -2241,6 +2246,15 @@ enum PlanCommand {
     MergeQueue {
         #[arg(value_enum)]
         setting: proofkin::profile::PlanMergeQueue,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Cancel a pull request's queued and running CI while it conflicts with its base (on,
+    /// the default): the conflict round's merge replaces that head. Off leaves it running,
+    /// for a repository whose required checks come from elsewhere.
+    CancelCiOnConflict {
+        #[arg(value_enum)]
+        setting: Switch,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -6209,7 +6223,11 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
     Ok(match part {
         "all" => {
             let mut names = group("spec:");
-            for (folder, prefix) in [("design", "design:"), ("review", "review:")] {
+            for (folder, prefix) in [
+                ("design", "design:"),
+                ("review", "review:"),
+                ("ready", "ready:"),
+            ] {
                 if dir.join(folder).is_dir() {
                     names.extend(group(prefix));
                 } else {
@@ -6240,7 +6258,7 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
             }
             names
         }
-        "design" | "review" | "agent" => group(&format!("{part}:")),
+        "design" | "review" | "agent" | "ready" => group(&format!("{part}:")),
         name if read_only().any(|n| n == name) => {
             vec![read_only().find(|n| *n == name).expect("listed")]
         }
@@ -6251,7 +6269,7 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
                 .collect();
             if found.len() != 1 {
                 bail!(
-                    "there is no check '{short}' (checks: {}; groups: spec, design, review, agent, all)",
+                    "there is no check '{short}' (checks: {}; groups: spec, design, review, agent, ready, all)",
                     read_only().collect::<Vec<_>>().join(", ")
                 );
             }
@@ -6444,6 +6462,24 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 "The boss's automatic merges for '{}' go {how}.",
                 profile.name
             );
+        }
+        PlanCommand::CancelCiOnConflict { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_plan_cancel_ci_on_conflict(enabled)?;
+            if enabled {
+                println!(
+                    "Pull request steps for '{}' cancel their pull request's CI while it \
+                     conflicts with its base.",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "Pull request steps for '{}' leave their pull request's CI running while it \
+                     conflicts with its base.",
+                    profile.name
+                );
+            }
         }
         PlanCommand::Checks { setting, profile } => {
             let profile = Profile::open(&profile.name)?;

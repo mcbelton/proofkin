@@ -5344,6 +5344,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         update_off: false,
         comments_off: false,
         ci_off: false,
+        ci_cancel_off: false,
         draft: false,
         retry_profile: None,
         takeover: None,
