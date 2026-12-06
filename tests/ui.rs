@@ -7305,9 +7305,9 @@ async fn the_feed_reports_an_offline_drain_without_an_owner_pause() {
 
 /// Machine limits… in the web UI asks a peer that lets this agent control it to keep its
 /// floors, ceiling and budget, sizes read as `proofkin agent limits` reads them: the peer
-/// saves them in its own profile and the answer is what it applied. A size that can't be
-/// read, a ceiling over 100% and a peer off the allowlist are refused, saying why, and the
-/// peer's limits stay as they were.
+/// saves them separately from its owner's limits and answers with what it applied. A size
+/// that can't be read, a ceiling over 100% and a peer off the allowlist are refused, saying
+/// why, and the peer's limits stay as they were.
 #[tokio::test]
 async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
     use proofkin::protocol::ResourceLimits;
@@ -7345,7 +7345,12 @@ async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
         serde_json::from_value::<ResourceLimits>(answer.json()).unwrap(),
         applied
     );
-    assert_eq!(worker_profile.reload().unwrap().config.limits, applied);
+    let saved = worker_profile.reload().unwrap().config;
+    assert_eq!(saved.effective_limits(), applied);
+    assert!(
+        saved.limits.is_empty(),
+        "the owner's own limits stay as they were"
+    );
 
     for (body, error) in [
         (json!({ "disk_floor": "lots" }), "disk floor: "),
@@ -7362,7 +7367,9 @@ async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
             .to_owned();
         assert!(said.starts_with(error), "{said}");
     }
-    assert_eq!(worker_profile.reload().unwrap().config.limits, applied);
+    let after = worker_profile.reload().unwrap().config;
+    assert_eq!(after.limits, saved.limits);
+    assert_eq!(after.boss_limits, saved.boss_limits);
     let stranger = SecretKey::generate().public();
     let answer = page
         .call(
