@@ -28,13 +28,13 @@ const planText = (() => {
   const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "move-after"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
   // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort or search.
   const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base"]);
   // A team step is done and proven by the lead's team plan.
   const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base"]);
-  const IN_PR = new Set(["timeout", "issue", "reviewers", "update", "comments", "ci", "draft", "merge", "delegate"]);
+  const IN_PR = new Set(["timeout", "issue", "reviewers", "approvers", "update", "comments", "ci", "draft", "merge", "delegate"]);
   // A @workiq step asks Microsoft 365 for an answer: context, never proof. Its agent= is a Work IQ
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
@@ -43,7 +43,7 @@ const planText = (() => {
   /// Whether `target` is Microsoft 365 Copilot (@workiq; with a folder, which it can't have).
   const isWorkiq = (target) => target === WORKIQ || Boolean(target?.startsWith(`${WORKIQ}:`));
   // The options only a pull request step takes.
-  const PR_ONLY = new Set(["reviewers", "update", "comments", "ci", "draft", "merge"]);
+  const PR_ONLY = new Set(["reviewers", "approvers", "update", "comments", "ci", "draft", "merge"]);
   // What each word of the lists above means, in one line (src/plan.rs FORMAT says it in
   // full): the suggestions show it beside each choice, and the plan's colors where a part
   // is pointed at or the caret is. The test that keeps the lists equal to the parser's
@@ -74,6 +74,7 @@ const planText = (() => {
       workiq: "searches Microsoft 365 with Work IQ first and puts what it finds before the task",
       reviewers: "who is asked to review the pull request (none: no one)",
       reviewer: "the same as reviewers=: who is asked to review the pull request",
+      approvers: "who approves it: auto or ask (peers first), people, or none",
       attempts: "how many times the model tries when checks fail; needs verify=",
       save: "saves the step's verified result as that knowledge topic",
       apply: "starts from the work of an earlier step it runs after (@workiq: makes its changes)",
@@ -145,7 +146,7 @@ const planText = (() => {
     workiqOption: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it has no checks, claims, retries, skills, MCP servers, model, reasoning effort or search of its own.",
     workiqKind: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it can't be a sign-off or a team step.",
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
-    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on, merge=owner or merge=hold, and delegate=off.",
+    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews and approves it, update=off, comments=off, ci=off, draft=on, merge=owner or merge=hold, and delegate=off.",
     prTarget: "A pull request step needs the folder of a peer or squad (@peer:folder or #squad:folder).",
     availabilityTarget: "Choose a peer (@peer), not a folder, a squad, @me or @workiq.",
     availabilityText: "An availability step takes no options or task text.",
@@ -161,6 +162,8 @@ const planText = (() => {
     draftValue: "Use draft=on to open a draft pull request.",
     mergeOption: "Only a pull request step can leave merging to the owner (merge=owner) or hold its merge (merge=hold).",
     mergeValue: "Use merge=owner to leave the merge to the owner, or merge=hold to hold it until you release it.",
+    approversOption: "Only a pull request step says who approves it (approvers=).",
+    approversValue: "Use approvers=auto, ask, people or none.",
     changesOption: "Only a sign-off says how often its approver may ask for changes (changes=).",
     moveAfterOption: "move-after= is for a step with a fallback squad (@peer:folder or #squad move-after=N).",
     fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
@@ -362,7 +365,7 @@ const planText = (() => {
       if (step.team && NOT_IN_TEAM.has(optionOf(part))) return { error: ERRORS.teamOption };
       if (step.pr && !IN_PR.has(optionOf(part))) return { error: ERRORS.prOption };
       if (!step.pr && optionOf(part) === "reviewers") return { error: ERRORS.reviewersOption };
-      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", ["owner", "hold"]]]) {
+      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", ["owner", "hold"]], ["approvers", ["auto", "ask", "people", "none"]]]) {
         if (optionOf(part) !== option) continue;
         if (!step.pr) return { error: ERRORS[`${option}Option`] };
         if (![value].flat().includes(valueOf(part))) return { error: ERRORS[`${option}Value`] };
@@ -719,7 +722,7 @@ const planText = (() => {
       if (s.pr && s.target && !isPrTarget(s.target)) need("step", i, "target", ERRORS.prTarget);
       if (s.pr && s.options.some((o) => !IN_PR.has(optionOf(o)))) need("step", i, "target", ERRORS.prOption);
       if (!s.pr && valuesOf(s, "reviewers").length) need("step", i, "target", ERRORS.reviewersOption);
-      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", ["owner", "hold"]]]) {
+      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", ["owner", "hold"]], ["approvers", ["auto", "ask", "people", "none"]]]) {
         const values = s.options.filter((o) => optionOf(o) === option).map(valueOf);
         if (!values.length) continue;
         if (!s.pr) need("step", i, "target", ERRORS[`${option}Option`]);

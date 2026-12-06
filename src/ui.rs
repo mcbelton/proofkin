@@ -908,6 +908,7 @@ impl Shared {
         let chat_context = self.agent.chat_context_peers();
         let chat_workiq = self.agent.chat_workiq_peers();
         let check_runs = self.agent.check_run_peers();
+        let upgrade_waits = self.agent.upgrade_waits();
         let reviewing = self.agent.review_peers();
         let mut peers_json: Vec<Value> = peers
             .iter()
@@ -926,6 +927,8 @@ impl Shared {
                             "login": info.login,
                             "label": info.label(),
                             "checks": info.checks,
+                            // Whether it approves them for this agent too (#1128).
+                            "approve": info.approve_mode().as_str(),
                         })
                     })
                     .collect();
@@ -938,6 +941,18 @@ impl Shared {
                         Some(json!({ "share": s.name, "text": text }))
                     })
                     .collect();
+                // The upgrade request it accepted and hasn't finished: since when, and
+                // whether it drains (no new squad or #any steps) with this boss's steps left.
+                let upgrade_wait = upgrade_waits.get(&p.id).map(|wait| {
+                    json!({
+                        "version": wait.version,
+                        "since_ms": wait.since.saturating_mul(1000),
+                        "draining": wait.draining,
+                        "now": wait.now,
+                        "installing": wait.installing,
+                        "steps_left": self.agent.pending_steps_to(p.id),
+                    })
+                });
                 json!({
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
@@ -948,6 +963,7 @@ impl Shared {
                     "upgrade_requests": p.takes_upgrade_requests(),
                     "upgrade_to": self.agent.version(),
                     "upgrade_status": self.agent.peer_upgrade_status(p.id),
+                    "upgrade_wait": upgrade_wait,
                     "private_chat": listing.private_chat.contains(&p.id),
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
@@ -4474,15 +4490,21 @@ struct PlanSetting {
 #[serde(deny_unknown_fields)]
 struct PeerUpgradeBody {
     peer: String,
+    /// Upgrade now: the peer stops its tasks and installs without waiting to be idle.
+    #[serde(default)]
+    now: bool,
 }
 
 async fn request_peer_upgrade(
     State(s): State<AppState>,
     Json(body): Json<PeerUpgradeBody>,
 ) -> Result<StatusCode, ApiError> {
-    s.agent
-        .request_peer_upgrade(&body.peer)
-        .map_err(bad_request)?;
+    if body.now {
+        s.agent.request_peer_upgrade_now(&body.peer)
+    } else {
+        s.agent.request_peer_upgrade(&body.peer)
+    }
+    .map_err(bad_request)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -9315,7 +9337,10 @@ async fn answer_approval(
         (false, true) => Answer::Changes,
         (false, false) => Answer::Reject,
     };
-    if answer != Answer::Approve && body.note.trim().is_empty() {
+    if answer != Answer::Approve
+        && body.note.trim().is_empty()
+        && !(answer == Answer::Reject && s.agent.is_pull_approval(id))
+    {
         return Err(bad_request(if answer == Answer::Changes {
             "say what to change"
         } else {
@@ -9366,6 +9391,9 @@ async fn audit(
                 }
                 crate::audit::AuditRecord::PeerReview(review) => {
                     Some(("peer_review_text", review.describe()))
+                }
+                crate::audit::AuditRecord::PeerApproval(approval) => {
+                    Some(("peer_approval_text", approval.describe()))
                 }
                 _ => None,
             };

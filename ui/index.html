@@ -720,6 +720,32 @@
                 <input id="peer-reviews-model" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-reviews-model-hint">
                 <span class="muted small" id="peer-reviews-model-hint">Empty: this agent's default model.</span>
               </label>
+              <label class="field">
+                <span>Approve</span>
+                <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint">
+                  <option value="off" selected>Don't approve</option>
+                  <option value="ask">Ask me to approve each pull request</option>
+                  <option value="auto">Approve automatically when every condition holds</option>
+                </select>
+                <span class="muted small" id="peer-reviews-approve-hint">Approving posts an approving review with this agent's GitHub account. Automatically, only when the peer may ask, the required checks passed, no review thread is open, its own review found nothing blocking, no never-approve path is touched, the change and the hourly count are within the limits, and the work's Proofkin evidence verifies. Some organizations forbid automated approvals.</span>
+              </label>
+              <div id="peer-reviews-approve-limits" class="peer-reviews-approve-limits" hidden>
+                <label class="field">
+                  <span>Never approve paths</span>
+                  <input id="peer-reviews-never" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-reviews-never-hint">
+                  <span class="muted small" id="peer-reviews-never-hint"></span>
+                </label>
+                <label class="field">
+                  <span>Most changed lines</span>
+                  <input id="peer-reviews-max-lines" type="number" min="1" step="1" inputmode="numeric" aria-describedby="peer-reviews-max-lines-hint">
+                  <span class="muted small" id="peer-reviews-max-lines-hint"></span>
+                </label>
+                <label class="field">
+                  <span>Approvals per hour</span>
+                  <input id="peer-reviews-per-hour" type="number" min="1" step="1" inputmode="numeric" aria-describedby="peer-reviews-per-hour-hint">
+                  <span class="muted small" id="peer-reviews-per-hour-hint"></span>
+                </label>
+              </div>
               <p class="form-error" id="peer-reviews-error" role="alert"></p>
               <div class="form-actions">
                 <button type="button" class="btn small" id="peer-reviews-cancel">Cancel</button>

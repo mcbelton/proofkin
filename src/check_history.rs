@@ -46,6 +46,18 @@ pub struct TypicalCost {
     pub cpu_millis: Option<u64>,
 }
 
+/// What a step's checks typically need on a member in its folder (see
+/// [`CheckHistory::need`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Need {
+    /// Their typical time in all, in milliseconds.
+    pub millis: u64,
+    /// Bytes of memory the hungriest of them typically took at its peak.
+    pub peak_memory: Option<u64>,
+    /// Milliseconds of processor time they typically took in all.
+    pub cpu_millis: Option<u64>,
+}
+
 /// The checks a member ran for a step.
 #[derive(Debug, Clone)]
 struct Ran {
@@ -307,6 +319,31 @@ impl CheckHistory {
             .take(TYPICAL_OF)
             .collect();
         median(&totals)
+    }
+
+    /// What `step`'s checks typically need on `peer` in the step's folder, for the placement
+    /// forecast (issue #1113): their time in all ([`Self::typical`]), the most memory one of
+    /// them took at its peak, where one measured it, and the processor time they took in
+    /// all, where each measured it ([`Self::costs`]). None as for [`Self::typical`].
+    pub fn need(&self, peer: &str, step: &Step) -> Option<Need> {
+        let millis = self.typical(peer, step)?;
+        let folder = folder_of(step);
+        let names = names(step);
+        let costs: Vec<TypicalCost> = self
+            .costs(peer)
+            .into_iter()
+            .filter(|cost| cost.folder == folder && names.contains(&cost.check.as_str()))
+            .collect();
+        let cpu_millis: Option<u64> = if costs.len() == names.len() {
+            costs.iter().map(|cost| cost.cpu_millis).sum()
+        } else {
+            None
+        };
+        Some(Need {
+            millis,
+            peak_memory: costs.iter().filter_map(|cost| cost.peak_memory).max(),
+            cpu_millis,
+        })
     }
 
     /// How long check `name` typically takes `peer` in `folder`, in milliseconds: the median
@@ -617,6 +654,11 @@ fn and_list(items: &[&str]) -> String {
     }
 }
 
+/// The checks `step` asks for in words: `test`, `lint and test`.
+pub(crate) fn checks_text(step: &Step) -> String {
+    and_list(&names(step))
+}
+
 /// Why a squad step didn't go to `peer`, the member it would have gone to: its last runs of
 /// `checks` timed out, as in `w1's last test check timed out`.
 pub(crate) fn timed_out_text(peer: &str, checks: &[&str]) -> String {
@@ -731,6 +773,33 @@ pub(crate) mod testing {
                     })
                     .collect(),
             });
+        }
+        record
+    }
+
+    /// `record` with what its check `name` took, as measured: `peak_memory` bytes at its peak
+    /// and `cpu_millis` of processor time.
+    pub(crate) fn costed(
+        mut record: StepRecord,
+        name: &str,
+        peak_memory: u64,
+        cpu_millis: u64,
+    ) -> StepRecord {
+        if let StepState::Done {
+            evidence: Some(evidence),
+            ..
+        }
+        | StepState::Failed {
+            evidence: Some(evidence),
+            ..
+        } = &mut record.state
+        {
+            for check in evidence.checks.iter_mut().filter(|c| c.name == name) {
+                check.cost = Some(crate::evidence::CheckCost {
+                    peak_memory: Some(peak_memory),
+                    cpu_millis: Some(cpu_millis),
+                });
+            }
         }
         record
     }

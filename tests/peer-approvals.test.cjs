@@ -1,0 +1,305 @@
+// Cases for peers that approve pull requests (#1128), run by tests/ui.rs on ui/app.js's own
+// functions:
+//
+//   node tests/peer-approvals.test.cjs <card|badge|approvals|audit>
+//
+// card:      a running pull request step's card has a line per approval asked of a peer:
+//   "src/: belton-devbox approves automatically: reviewing, 2 min", then how it ended, with a
+//   link to the approval or the reason it declined.
+// badge:     the Peers card badges a peer that approves pull requests for this agent,
+//   automatically ("approves PRs") or by asking its owner ("approves if asked").
+// approvals: a peer's request to approve a pull request waits in the owner's Approvals with
+//   what code checked and a link to it, and is answered with Approve or Decline (a note
+//   optional), while other requests still need a note to reject.
+// audit:     the approving peer's audit log shows each approval and decline, in words.
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const PARTS = ["card", "badge", "approvals", "audit"];
+const [part] = process.argv.slice(2);
+assert.ok(PARTS.includes(part), `usage: peer-approvals.test.cjs <${PARTS.join("|")}>`);
+
+const ui = path.join(path.dirname(__dirname), "ui");
+const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
+const eol = String.fromCharCode(10);
+const declaration = (name) => {
+  const start = app.includes(`async function ${name}(`) ? `async function ${name}(` : `function ${name}(`;
+  const body = app.split(start)[1];
+  assert.ok(body, `app.js defines ${name}`);
+  return start + body.split(eol + "}")[0] + eol + "}";
+};
+const constant = (name) => {
+  const start = `const ${name} = `;
+  assert.ok(app.includes(start), `app.js defines ${name}`);
+  return start + app.split(start)[1].split(eol + "};")[0] + eol + "};";
+};
+
+class Node {
+  constructor(tag, text = "") {
+    this.tag = tag;
+    this.text = text;
+    this.children = [];
+    this.attrs = {};
+    this.style = {};
+    this.listeners = {};
+    this.value = "";
+  }
+  set textContent(text) { this.text = text; this.children = []; }
+  get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; this.text = ""; }
+  setAttribute(name, value) { this.attrs[name] = value; }
+  hasAttribute(name) { return name in this.attrs; }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  focus() {}
+  async click() {
+    for (const fn of this.listeners.click ?? []) await fn({ currentTarget: this });
+  }
+}
+const document = {
+  createElement: (tag) => new Node(tag),
+  createTextNode: (text) => new Node(null, text),
+};
+const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
+const findAll = (node, test) => [...(test(node) ? [node] : []), ...node.children.flatMap((c) => findAll(c, test))];
+const classes = (node) => node.className?.split(" ") ?? [];
+const NOW = Date.UTC(2026, 2, 3, 10, 0);
+const MIN = 60000;
+const PR = "https://github.com/ada/app/pull/7";
+
+function cardCases() {
+  const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "taskActivityNode",
+    "shownStatus", "waitKind", "taskWait", "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode",
+    "approvalsNode", "reviewMinutes", "peerReviewNode", "peerApprovalNode", "stepRetryChoice", "stepRetryNode",
+    "taskNode"];
+  class FixedDate extends Date {
+    static now() { return NOW; }
+  }
+  const links = [];
+  const card = vm.runInNewContext(
+    [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();",
+      ...cardFunctions.map(declaration), "taskNode"].join(eol), {
+      Node, Date: FixedDate, document,
+      state: { tasks: [], runs: [] }, openPlans: new Map(),
+      stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
+      fromNow: () => "a while ago",
+      promptNode: () => null, reviewText: () => "",
+      resumeOffer: () => ({}), resumeCardLine: () => null, ICONS: {}, icon: () => null,
+      planResumeParts: () => ({ actions: [], line: null }),
+      externalLink: (href, text, label) => {
+        links.push({ href, text, label });
+        const a = new Node("a", text);
+        a.attrs.href = href;
+        return a;
+      },
+      renderMarkdown: (text) => new Node("markdown", text),
+    });
+  const step = (peer_approvals, more = {}) => ({
+    id: 7, step: "ship", plan: 3, provider: "copilot", target: "belton-devbox:app",
+    pull_request: true, started_ms: 1, status: "running", progress: {
+      phase: "pull_request", waiting: "github", text: "pull request #7: waiting for approvals", peer_approvals,
+    }, ...more,
+  });
+  const lines = (t) => findAll(card(t), (n) => classes(n).includes("peer-approval"));
+
+  // Asked now: what it approves, who, how, for how long; when it was asked in its title.
+  const reviewing = { what: "src/", peer: "belton-devbox", mode: "auto", state: "reviewing", since_ms: NOW - 2 * MIN - 5000 };
+  const [line] = lines(step([reviewing]));
+  assert.ok(line, "the card shows the approval asked");
+  assert.equal(line.tag, "p");
+  assert.ok(classes(line).includes("task-progress"));
+  assert.equal(line.textContent, "src/: belton-devbox approves automatically: reviewing, 2 min");
+  assert.equal(line.attrs.title, `Since at ${reviewing.since_ms}`, "its time, through stamp()");
+
+  // A peer that asks its owner; any approval or the last push; then how each ended.
+  const url = `${PR}#pullrequestreview-21`;
+  const [waiting, approved, declined, timedOut] = lines(step([
+    { what: "approvals", peer: "carol-agent", mode: "ask", state: "waiting_owner", since_ms: NOW - 30000 },
+    { what: "last push", peer: "belton-devbox", mode: "auto", state: "approved", since_ms: NOW, url },
+    { what: "src/", peer: "dave-agent", mode: "auto", state: "declined", since_ms: NOW,
+      reason: "required checks (condition 2): ci failed on this head" },
+    { what: "src/", peer: "erin-agent", mode: "ask", state: "timed_out", since_ms: NOW,
+      reason: "no answer within 15 min" },
+  ]));
+  assert.equal(waiting.textContent, "an approval: carol-agent approves if its owner agrees: waiting for its owner, under a minute");
+  assert.equal(approved.textContent, "the last push: belton-devbox approves automatically: approved · approval");
+  assert.equal(find(approved, (n) => n.tag === "a").attrs.href, url);
+  assert.deepEqual(links.map((l) => l.label), ["belton-devbox's approval on GitHub"]);
+  assert.ok(!classes(approved).includes("warn-text"));
+  assert.equal(declined.textContent,
+    "src/: dave-agent approves automatically: declined: required checks (condition 2): ci failed on this head");
+  assert.equal(timedOut.textContent, "src/: erin-agent approves if its owner agrees: no answer: no answer within 15 min");
+  for (const n of [declined, timedOut]) assert.ok(classes(n).includes("warn-text"), "a decline or timeout warns");
+
+  // None asked, or the step no longer runs: no line.
+  assert.equal(lines(step(undefined)).length, 0);
+  assert.equal(lines(step([])).length, 0);
+  assert.equal(lines(step([reviewing], { status: "done" })).length, 0);
+  console.log("ok: a pull request step's card says who approves what, how, and how it stands");
+}
+
+async function badgeCases() {
+  const fake = require("./fake-page.cjs");
+  const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+  const start = app.indexOf("const peerUpgradePending =");
+  const end = app.indexOf("function resolvedRefusal(", start);
+  assert.ok(start >= 0 && end > start, "app.js draws the connected peer cards");
+  const el = /^function el\([\s\S]*?\r?\n\}\r?\n/m.exec(app);
+  const dollar = /^const \$ = .*$/m.exec(app);
+  fake.mount(index, "section", 'class="card" aria-labelledby="peers-h"');
+  fake.mount(index, "section", 'class="card" aria-labelledby="trust-h"');
+  const state = { me: { name: "release-boss" }, peers: [], trusted: [] };
+  const sandbox = {
+    document: fake.document, Node: fake.Node, state,
+    avatar: () => null,
+    loadBadge: () => null,
+    machineLine: () => null,
+    providerLabel: (c) => c,
+    peerReportsPause: () => false,
+    deferWhileMenuOpen: () => false,
+    hideResolvedRefusals() {},
+    renderTaskOptions() {},
+    syncEditorModels() {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`"use strict";${eol}${dollar[0]}${eol}${el[0]}${eol}${app.slice(start, end)}`, sandbox, { filename: "app.js" });
+  const hex = (c) => c.repeat(64);
+  const review = (repo, approve) => ({ host: "github.com", repo, engine: "code-review", model: null, login: "belton",
+    label: "code-review", checks: false, approve });
+  state.peers = [
+    { id: hex("a"), short: "aaaa…aaaa", name: "belton-devbox", version: "0.40.0", capabilities: ["copilot"],
+      reviews: [review("ada/app", "auto"), review("ada/site", "ask")] },
+    { id: hex("b"), short: "bbbb…bbbb", name: "carol-agent", version: "0.40.0", capabilities: ["copilot"],
+      reviews: [review("ada/app", "ask")] },
+    { id: hex("c"), short: "cccc…cccc", name: "dave-agent", version: "0.40.0", capabilities: ["copilot"],
+      reviews: [review("ada/app", "off")] },
+    { id: hex("d"), short: "dddd…dddd", name: "builder", version: "0.40.0", capabilities: ["copilot"] },
+  ];
+  vm.runInContext("renderPeers()", sandbox);
+  const card = (name) => fake.document.querySelectorAll("#peer-list li.peer")
+    .find((c) => c.querySelector(".name").textContent === name);
+  const auto = card("belton-devbox").querySelector(".peer-approves");
+  assert.ok(auto, "a peer that approves automatically has its badge");
+  assert.ok(card("belton-devbox").querySelector(".peer-head").contains(auto), "on its compact card, by its name");
+  assert.deepEqual(auto.getAttribute("class").split(" "), ["badge", "peer-approves", "auto"]);
+  assert.equal(auto.textContent, "approves PRs");
+  assert.equal(auto.getAttribute("title"), "Approves pull requests for this agent: ada/app automatically, on its " +
+    "owner's conditions; ada/site when its owner approves");
+  const ask = card("carol-agent").querySelector(".peer-approves");
+  assert.equal(ask.textContent, "approves if asked");
+  assert.deepEqual(ask.getAttribute("class").split(" "), ["badge", "peer-approves", "ask"]);
+  assert.ok(card("dave-agent").querySelector(".peer-reviews"), "a peer that only reviews keeps its review badge");
+  assert.equal(card("dave-agent").querySelector(".peer-approves"), null, "but has no approve badge");
+  assert.equal(card("builder").querySelector(".peer-approves"), null);
+  console.log("ok: the Peers card badges peers that approve pull requests automatically or by asking");
+}
+
+async function approvalsCases() {
+  const nodes = {
+    "#approvals-list": new Node("ul"), "#approvals-panel": new Node("section"), "#approvals-count": new Node("span"),
+  };
+  const sent = [];
+  const toasts = [];
+  const state = {
+    approvals: [{
+      id: 41, from: "boss", title: "Approve ada/app#7 for boss?", text: "What code checked on that head:\n\n- checks: ci passed",
+      preview: null, plan_signoff: false, changes: false, pull_request: PR,
+    }, {
+      id: 42, from: "boss", title: "Run the migration?", text: "It changes the database.",
+      preview: null, plan_signoff: false, changes: false,
+    }],
+  };
+  const render = vm.runInNewContext([declaration("el"), declaration("delegationErrorText"), declaration("renderApprovals"),
+    "renderApprovals"].join(eol), {
+    Node, document, state,
+    $: (sel) => nodes[sel],
+    api: async (url, options) => sent.push({ url, body: JSON.parse(options.body) }),
+    toast: (text) => toasts.push(text),
+    renderMarkdown: (text) => new Node("markdown", text),
+    mdPreview: { attach: (note) => ({ box: note }) },
+    externalLink: (href, text, label) => {
+      const a = new Node("a", text);
+      Object.assign(a.attrs, { href, "aria-label": label });
+      return a;
+    },
+    approvalChanges: () => null, openPreview() {}, previewText: () => "",
+  });
+  render();
+  const [pull, other] = nodes["#approvals-list"].children;
+  const button = (item, text) => find(item, (n) => n.tag === "button" && n.textContent === text);
+
+  // The peer's request: its title and asker, what code checked shown open, a link to the pull
+  // request, and Approve or Decline (no Ask for changes).
+  assert.ok(classes(pull).includes("pull-approval"));
+  assert.equal(find(pull, (n) => classes(n).includes("task-title")).textContent, "Approve ada/app#7 for boss? · from boss");
+  const details = find(pull, (n) => n.tag === "details");
+  assert.ok("open" in details.attrs, "what code checked shows without a click");
+  assert.equal(find(details, (n) => n.tag === "markdown").text, state.approvals[0].text);
+  const link = find(pull, (n) => n.tag === "a");
+  assert.deepEqual([link.attrs.href, link.attrs["aria-label"]], [PR, "The pull request boss asks you to approve"]);
+  assert.ok(button(pull, "Approve") && button(pull, "Decline"));
+  assert.equal(button(pull, "Reject"), undefined);
+  assert.equal(button(pull, "Ask for changes"), undefined);
+  assert.equal(find(pull, (n) => n.tag === "textarea").attrs.placeholder, "Note (optional, sent with a decline)");
+
+  // Decline needs no note; Approve says what it posts.
+  await button(pull, "Decline").click();
+  assert.deepEqual(sent, [{ url: "/api/approvals/41", body: { approved: false, changes: false, note: "" } }]);
+  assert.deepEqual(toasts, ["Declined: the boss asks someone else"]);
+  await button(pull, "Approve").click();
+  assert.deepEqual(sent[1], { url: "/api/approvals/41", body: { approved: true, changes: false, note: "" } });
+  assert.equal(toasts[1], "Approved: it posts an approving review with its GitHub account");
+
+  // Other requests keep their rule: no link, Reject, and a note to reject.
+  assert.ok(!classes(other).includes("pull-approval"));
+  assert.equal(find(other, (n) => n.tag === "a"), undefined);
+  assert.ok(!("open" in find(other, (n) => n.tag === "details").attrs));
+  await button(other, "Reject").click();
+  assert.equal(sent.length, 2, "nothing is sent without a note");
+  assert.equal(find(other, (n) => classes(n).includes("form-error")).textContent, "Say why you reject it.");
+  console.log("ok: a peer's approval request waits in Approvals, answered with Approve or Decline");
+}
+
+async function auditCases() {
+  const nodes = { "#audit-panel": new Node("section"), "#audit-list": new Node("ul"), "#audit-count": new Node("span") };
+  const entries = [{
+    ts_ms: NOW, peer_approval: "approved", requester: "boss", pull: PR, mode: "auto", head: "abc123",
+    url: `${PR}#pullrequestreview-21`, login: "belton",
+    peer_approval_text: `Approved ${PR} for boss automatically, as belton`,
+  }, {
+    ts_ms: NOW, peer_approval: "declined", requester: "boss", pull: PR, mode: "auto", head: "abc123",
+    condition: 5, reason: ".github/workflows/ci.yml is never approved",
+    peer_approval_text: `Declined approving ${PR} for boss: paths and size (condition 5): .github/workflows/ci.yml is never approved`,
+  }];
+  const loadAudit = vm.runInNewContext([declaration("el"), declaration("loadAudit"), "loadAudit"].join(eol), {
+    Node, document,
+    api: async () => ({ enabled: true, entries }),
+    $: (sel) => nodes[sel],
+    stamp: (ms) => `at ${ms}`,
+    externalLink: (href, text, label) => {
+      const a = new Node("a", text);
+      Object.assign(a.attrs, { href, "aria-label": label });
+      return a;
+    },
+  });
+  await loadAudit();
+  const items = nodes["#audit-list"].children;
+  assert.equal(items.length, 2);
+  assert.ok(items.every((i) => classes(i).includes("audit-item")));
+  assert.equal(items[0].textContent, `${entries[0].peer_approval_text}at ${NOW} · approval`);
+  const link = find(items[0], (n) => n.tag === "a");
+  assert.equal(link.attrs.href, entries[0].url);
+  assert.equal(link.attrs["aria-label"], "The approving review on GitHub");
+  assert.equal(items[1].textContent, `${entries[1].peer_approval_text}at ${NOW}`, "a decline has no link");
+  assert.ok(classes(items[1]).includes("declined"));
+  console.log("ok: the audit log records each approval and decline this agent did for a peer");
+}
+
+const cases = { card: cardCases, badge: badgeCases, approvals: approvalsCases, audit: auditCases };
+Promise.resolve(cases[part]()).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

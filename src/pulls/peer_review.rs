@@ -155,6 +155,9 @@ pub struct ReviewOffer {
     /// The model it reviews with (default: the agent's, or the agent role's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Per requester (lowercase): whether and on what conditions it also approves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approve: BTreeMap<String, super::peer_approve::ApprovePolicy>,
 }
 
 impl ReviewOffer {
@@ -199,9 +202,20 @@ pub struct ReviewerInfo {
     /// Its reviews run the folder's checks on the head.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks: bool,
+    /// Whether it also approves for this requester: `auto` or `ask` (none: it doesn't).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<String>,
 }
 
 impl ReviewerInfo {
+    /// How it approves for this requester (`Off` for an unknown mode).
+    pub fn approve_mode(&self) -> super::peer_approve::ApproveMode {
+        self.approve
+            .as_deref()
+            .and_then(|m| super::peer_approve::ApproveMode::parse(m).ok())
+            .unwrap_or_default()
+    }
+
     pub fn covers(&self, host: &str, slug: &str) -> bool {
         self.host.eq_ignore_ascii_case(host) && self.repo.eq_ignore_ascii_case(slug)
     }
@@ -230,6 +244,7 @@ impl ReviewerInfo {
             && plain(&self.engine, 120)
             && crate::github::login_ok(&self.login)
             && self.model.as_deref().is_none_or(|m| plain(m, 100))
+            && self.approve.as_deref().is_none_or(|m| plain(m, 20))
     }
 }
 
@@ -433,6 +448,7 @@ impl ShareStore {
                         requesters: Vec::new(),
                         engine: ReviewEngine::default(),
                         model: None,
+                        approve: BTreeMap::new(),
                     });
                     self.reviews.last_mut().expect("just added")
                 }
@@ -449,9 +465,9 @@ impl ShareStore {
                 offer.model = model;
             }
         } else if let Some(i) = at {
-            self.reviews[i]
-                .requesters
-                .retain(|r| !requesters.iter().any(|n| n.eq_ignore_ascii_case(r)));
+            let removed = |name: &String| requesters.iter().any(|n| n.eq_ignore_ascii_case(name));
+            self.reviews[i].requesters.retain(|r| !removed(r));
+            self.reviews[i].approve.retain(|r, _| !removed(r));
             if self.reviews[i].requesters.is_empty() {
                 self.reviews.remove(i);
             }
@@ -524,8 +540,13 @@ impl ShareStore {
             {
                 continue;
             }
+            let approve = resolved
+                .offer
+                .approve_for(requester)
+                .map(|p| p.mode.as_str().to_owned());
             infos.push(ReviewerInfo {
                 checks: !resolved.checks.is_empty(),
+                approve,
                 host: resolved.host,
                 repo: resolved.slug,
                 engine: resolved.offer.engine.to_string(),
@@ -601,13 +622,18 @@ pub fn choose_reviewers(
 
 /// The GitHub calls a review makes with the reviewer's account (a fake in tests).
 #[async_trait]
-pub(crate) trait ReviewHub: Send + Sync {
+pub trait ReviewHub: Send + Sync {
     /// REST `endpoint`'s JSON answer; an HTTP error fails with GitHub's message.
     async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value>;
     /// Pull request `number`'s diff.
     async fn diff(&self, slug: &str, number: u64) -> Result<String>;
     /// Asks Copilot code review; GitHub's HTTP status.
     async fn copilot(&self, slug: &str, number: u64) -> Result<u16>;
+    /// A GraphQL query's `data`; an error fails with GitHub's message.
+    async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        let _ = (query, variables);
+        bail!("this account can't query GitHub's GraphQL API")
+    }
 }
 
 /// [`ReviewHub`] with an account's token, through the GitHub CLI.
@@ -637,6 +663,11 @@ impl ReviewHub for AccountHub {
 
     async fn copilot(&self, slug: &str, number: u64) -> Result<u16> {
         super::copilot::request(&self.creds, slug, number).await
+    }
+
+    async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        let reply = crate::tracker::Api::graphql(&self.api, query, variables).await?;
+        super::reviews::confirmed(reply)
     }
 }
 
@@ -1018,6 +1049,10 @@ pub trait PeerReviewer: Send + Sync {
     fn account(&self) -> Option<(String, String)>;
     /// Reviews `ask`'s pull request under `offer` and posts the review.
     async fn review(&self, offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer;
+    /// GitHub as its account on `host` sees it, for approving.
+    fn hub(&self, host: &str) -> Result<Arc<dyn ReviewHub>> {
+        bail!("this agent can't use a GitHub account on {host}")
+    }
 }
 
 /// Reviews with a profile's GitHub account, skills and agents, and its model.
@@ -1128,6 +1163,16 @@ impl PeerReviewer for ProfileReviewer {
                 format!("{error:#}"),
             ),
         }
+    }
+
+    fn hub(&self, host: &str) -> Result<Arc<dyn ReviewHub>> {
+        let creds = self.profile.reload()?.github()?;
+        ensure!(
+            creds.host.eq_ignore_ascii_case(host),
+            "this agent's GitHub account is on {}, not {host}",
+            creds.host,
+        );
+        Ok(Arc::new(AccountHub::new(creds)))
     }
 }
 
@@ -1577,6 +1622,7 @@ mod tests {
             requesters: names(&["boss"]),
             engine: ReviewEngine::default(),
             model: Some("claude-opus-5.5".into()),
+            approve: BTreeMap::new(),
         };
         let pull = check_pull(&hub, &ask()).await.unwrap();
         let answer = reviewing.review_head(&offer, &ask(), &pull).await;
@@ -1641,6 +1687,7 @@ mod tests {
             requesters: names(&["boss"]),
             engine: ReviewEngine::parse("agent:security").unwrap(),
             model: None,
+            approve: BTreeMap::new(),
         };
         let answer = reviewing.review_head(&offer, &ask(), &pull()).await;
         assert_eq!(answer.outcome, ReviewOutcome::Commented, "{answer:?}");
@@ -1677,6 +1724,7 @@ mod tests {
             requesters: names(&["boss"]),
             engine: ReviewEngine::CopilotReview,
             model: None,
+            approve: BTreeMap::new(),
         };
         let answer = reviewing.review_head(&offer, &ask(), &pull()).await;
         assert_eq!(

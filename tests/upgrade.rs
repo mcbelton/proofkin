@@ -537,6 +537,35 @@ async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
         assert!(saved.upgrade_peers, "these settings are independent");
         assert!(!worker_profile.reload().unwrap().config.install_releases);
     }
+    let hour = Duration::from_secs(3600);
+    assert_eq!(
+        boss_profile.reload().unwrap().config.upgrade_drain(),
+        Some(hour)
+    );
+    for (setting, drain) in [
+        ("90", Some(hour + hour / 2)),
+        ("off", None),
+        ("1", Some(Duration::from_secs(60))),
+    ] {
+        stdout(
+            cli(&["plans", "upgrade-drain", setting, "--profile", "boss"])
+                .output()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(boss_profile.reload().unwrap().config.upgrade_drain(), drain);
+    }
+    for wrong in ["0", "soon"] {
+        let output = cli(&["plans", "upgrade-drain", wrong, "--profile", "boss"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success(), "{wrong}");
+    }
+    assert_eq!(
+        boss_profile.reload().unwrap().config.upgrade_drain(),
+        Some(Duration::from_secs(60))
+    );
     worker.shutdown().await;
     boss.shutdown().await;
 }
@@ -936,6 +965,226 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
     }
     peer_report(&replacement, "This agent is restarting on v0.40.0").await;
     replacement.shutdown().await;
+    boss.shutdown().await;
+}
+
+/// A busy worker waits on a request for v0.39.5 when a boss on v0.40.0 asks it to upgrade:
+/// the newer request replaces the pending one (the first boss hears so), both feeds say
+/// which release it now waits for, and once idle it installs v0.40.0.
+#[tokio::test]
+async fn a_newer_upgrade_request_replaces_a_pending_one_and_installs_the_newer_release() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let updater = release_updater(
+        GitHub::start(Release::for_peer()).await,
+        &profile,
+        &exe,
+        Vec::new(),
+    );
+    let mut worker = peer_config("worker", PEER_CURRENT);
+    worker.secret_key = profile.identity().unwrap();
+    let mut older = peer_config("older-boss", "0.39.5");
+    let mut newer = peer_config("newer-boss", PEER_UPGRADE);
+    for boss in [&mut older, &mut newer] {
+        worker
+            .trust
+            .allow(allow(&boss.name, boss.secret_key.public(), true));
+        boss.trust
+            .allow(allow("worker", worker.secret_key.public(), false));
+    }
+    worker.trust.save(&profile.trust_path()).unwrap();
+    worker.upgrade_profile = Some(profile.clone());
+    worker.updater = Some(updater.clone());
+    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
+    let (older, _older_events) = Agent::bind(older).await.unwrap();
+    let (newer, _newer_events) = Agent::bind(newer).await.unwrap();
+    for boss in [&older, &newer] {
+        boss.connect(worker.addr()).await.unwrap();
+        tokio::time::timeout(PEER_WAIT, async {
+            while boss.peers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let busy = worker.try_work_in_progress().unwrap();
+    older.request_peer_upgrade("worker").unwrap();
+    peer_report(&older, "worker will upgrade to v0.39.5 when idle").await;
+    let refused = "this agent already has an upgrade request";
+    newer.request_peer_upgrade("worker").unwrap();
+    peer_report(
+        &newer,
+        "worker will upgrade to v0.40.0 when idle (instead of v0.39.5)",
+    )
+    .await;
+    peer_report(
+        &older,
+        "worker refused the upgrade to v0.39.5: newer-boss asked for v0.40.0, which replaced this request",
+    )
+    .await;
+    peer_report(
+        &worker,
+        "This agent will upgrade to v0.40.0 when idle (instead of v0.39.5)",
+    )
+    .await;
+    assert!(
+        newer
+            .upgrade_activity()
+            .iter()
+            .all(|note| !note.text.contains(refused)),
+        "{:?}",
+        newer.upgrade_activity()
+    );
+    let waits = newer.upgrade_waits();
+    assert_eq!(waits[&worker.id()].version, PEER_UPGRADE);
+    assert!(!waits[&worker.id()].draining);
+    // The same or an older release does not replace it.
+    older.request_peer_upgrade("worker").unwrap();
+    peer_report(
+        &older,
+        &format!("worker refused the upgrade to v0.39.5: {refused}"),
+    )
+    .await;
+    assert_eq!(newer.upgrade_waits()[&worker.id()].version, PEER_UPGRADE);
+
+    drop(busy);
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    assert_only_binary(&exe, PEER_NEW);
+    assert_eq!(updater.spawned.lock().unwrap().len(), 1);
+    peer_report(&worker, "This agent upgraded to v0.40.0").await;
+    peer_report(&newer, "worker upgraded to v0.40.0").await;
+    assert!(
+        updater
+            .github
+            .paths()
+            .iter()
+            .all(|path| !path.contains("v0.39.5")),
+        "{:?}",
+        updater.github.paths()
+    );
+    worker.shutdown().await;
+    older.shutdown().await;
+    newer.shutdown().await;
+}
+
+/// A worker whose upgrade request waited past the boss's drain time drains: the boss names
+/// it in the drains that keep new squad, `#any` and fallback steps off it, and its feed says
+/// so once; the drain ends when the worker upgrades.
+#[tokio::test]
+async fn a_peer_drains_after_its_upgrade_request_waited_and_stops_draining_when_it_upgrades() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let updater = release_updater(
+        GitHub::start(Release::for_peer()).await,
+        &profile,
+        &exe,
+        Vec::new(),
+    );
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    let busy = worker.try_work_in_progress().unwrap();
+    boss.request_peer_upgrade("worker").unwrap();
+    peer_report(&boss, "worker will upgrade to v0.40.0 when idle").await;
+    // An hour by default: it has not waited that long.
+    assert!(boss.upgrade_drains().is_empty());
+    let wait = boss.upgrade_waits()[&worker.id()].clone();
+    assert!(!wait.draining && !wait.installing && !wait.now);
+    assert!(wait.since <= proofkin::runs::unix_now());
+
+    boss.set_upgrade_drain(Some(Duration::ZERO));
+    assert_eq!(
+        boss.upgrade_drains(),
+        std::collections::HashMap::from([(
+            "worker".to_owned(),
+            "draining to upgrade to v0.40.0".to_owned()
+        )])
+    );
+    assert!(boss.upgrade_waits()[&worker.id()].draining);
+    let drains = "worker has waited less than a minute to upgrade to v0.40.0 when idle, so it drains: no new squad, #any or fallback steps go to it until it upgrades";
+    peer_report(&boss, drains).await;
+    boss.upgrade_drains();
+    assert_eq!(
+        boss.upgrade_activity()
+            .iter()
+            .filter(|note| note.text == drains)
+            .count(),
+        1,
+        "the feed says it once"
+    );
+    // With drains off, it takes new steps again.
+    boss.set_upgrade_drain(None);
+    assert!(boss.upgrade_drains().is_empty());
+    boss.set_upgrade_drain(Some(Duration::ZERO));
+
+    drop(busy);
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    assert_only_binary(&exe, PEER_NEW);
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    assert!(
+        boss.upgrade_drains().is_empty(),
+        "the drain ends with the upgrade"
+    );
+    assert!(boss.upgrade_waits().is_empty());
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+/// Upgrade now: a worker that lets the boss control it stops waiting for an idle moment
+/// only at that boss's request; one that doesn't refuses, and the boss can't ask without
+/// control permission.
+#[tokio::test]
+async fn upgrade_now_needs_control_permission_and_installs_at_once() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let updater = release_updater(
+        GitHub::start(Release::for_peer()).await,
+        &profile,
+        &exe,
+        Vec::new(),
+    );
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    let error = boss.request_peer_upgrade_now("worker").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not let this boss control it"),
+        "{error:#}"
+    );
+    let mut controlled = allow("boss", boss.id(), true);
+    controlled.can_control = true;
+    worker.allow(controlled.clone());
+    let mut saved = profile.trust().unwrap();
+    saved.allow(controlled);
+    saved.save(&profile.trust_path()).unwrap();
+    tokio::time::timeout(PEER_WAIT, async {
+        while !boss.peers().iter().any(|p| p.can_control) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    boss.request_peer_upgrade_now("worker").unwrap();
+    peer_report(
+        &boss,
+        "Asked worker to stop its tasks and upgrade to v0.40.0 now",
+    )
+    .await;
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    assert_only_binary(&exe, PEER_NEW);
+    peer_report(&worker, "boss asked this agent to upgrade to v0.40.0 now").await;
+    peer_report(&boss, "worker upgraded to v0.40.0").await;
+    worker.shutdown().await;
     boss.shutdown().await;
 }
 

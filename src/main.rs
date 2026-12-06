@@ -2367,6 +2367,14 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// After how many minutes a peer's upgrade request drains it (no new squad, `#any` or
+    /// fallback steps go to it until it upgrades), or `off` (60 by default).
+    UpgradeDrain {
+        /// Minutes (1 or more), or `off`.
+        setting: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Install new Proofkin releases when idle (off by default).
     InstallReleases {
         #[arg(value_enum)]
@@ -2926,14 +2934,26 @@ examples:
         profile: ProfileArg,
     },
     /// Review a repository's pull requests for peers that ask (their plans' pull request
-    /// steps), with your GitHub account, or stop. Off until you turn it on.
+    /// steps), with your GitHub account, and approve them if you allow it; or stop. Off
+    /// until you turn it on.
     #[command(after_help = "\
 REPO is a shared folder linked to the repository (repo link): its reviews look at the
 pull request's head in a worktree of the folder and may run the folder's checks there.
 Or it is owner/repo: its reviews read the diff through your GitHub account.
 Only the peers --for names are told you review it, with your GitHub login (never a token).
 A review is posted from your account: a comment per finding on its line, as a review that
-comments or requests changes, never one that approves.
+comments or requests changes. It approves only with --approve:
+  off   never approves (the default)
+  ask   each approval request waits in your Approvals until you approve or decline it
+  auto  approves only when every condition holds on the exact head asked about: the
+        requester is allowed and GitHub reports that head; the required checks passed,
+        with at least one check run; no review thread that counts is unresolved; its own
+        review of that head found nothing blocking; no never-approve path is touched and
+        the change is within --max-lines (default 1000); --per-hour isn't reached
+        (default 10); and the Proofkin evidence the request carries verifies.
+Never-approve paths are always .github/**, CODEOWNERS, **/CODEOWNERS and Proofkin's policy
+files; --never-approve adds more (comma-separated globs). Some organizations forbid
+automated approvals: check yours before you turn on auto.
 --engine says what reviews:
   skill:code-review   this agent's model with the code-review skill (the default)
   skill:<name>        this agent's model with another of its skills
@@ -2943,6 +2963,7 @@ comments or requests changes, never one that approves.
 examples:
   proofkin share reviews app on --for boss --profile alice
   proofkin share reviews acme/app on --for boss,carol --engine agent:security --model claude-opus-5.5 --profile alice
+  proofkin share reviews app on --for boss --approve auto --never-approve 'migrations/**' --max-lines 400 --profile alice
   proofkin share reviews app off --for carol --profile alice")]
     Reviews {
         /// A shared folder linked to the repository, or owner/repo.
@@ -2964,6 +2985,20 @@ examples:
         /// The model that reviews (default: the profile's).
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
+        /// Whether it approves their pull requests: off, ask or auto (default: as it was,
+        /// off at first).
+        #[arg(long, value_parser = ["off", "ask", "auto"])]
+        approve: Option<String>,
+        /// Paths it never approves automatically, comma-separated globs, added to the
+        /// defaults.
+        #[arg(long, value_name = "GLOBS", value_delimiter = ',')]
+        never_approve: Vec<String>,
+        /// The most changed lines it approves automatically (default 1000).
+        #[arg(long, value_name = "N")]
+        max_lines: Option<u32>,
+        /// The most pull requests it approves automatically per hour (default 10).
+        #[arg(long, value_name = "N")]
+        per_hour: Option<u32>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -4113,6 +4148,10 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                 continue;
             }
             AuditRecord::PeerReview(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::PeerApproval(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }
@@ -6805,6 +6844,29 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
+        PlanCommand::UpgradeDrain { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let minutes = match setting.trim() {
+                "off" => None,
+                minutes => Some(
+                    minutes
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|m| *m > 0)
+                        .with_context(|| {
+                            format!("expected minutes (1 or more) or off, not {minutes:?}")
+                        })?,
+                ),
+            };
+            profile.set_upgrade_drain(minutes)?;
+            match minutes {
+                Some(minutes) => println!(
+                    "Peers whose upgrade request waited {minutes} minutes drain for '{}': no new squad, #any or fallback steps go to them until they upgrade.",
+                    profile.name
+                ),
+                None => println!("Upgrade drains are off for '{}'.", profile.name),
+            }
+        }
         PlanCommand::InstallReleases { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
@@ -8165,23 +8227,51 @@ fn run_share(command: ShareCommand) -> Result<()> {
             requesters,
             engine,
             model,
+            approve,
+            never_approve,
+            max_lines,
+            per_hour,
             profile,
         } => {
+            use proofkin::pulls::peer_approve::{ApproveMode, ApprovePolicy};
             use proofkin::pulls::peer_review::{PeerReviewer as _, ProfileReviewer, ReviewEngine};
             let profile = Profile::open(&profile.name)?;
             let on = state == "on";
             let engine = engine.as_deref().map(ReviewEngine::parse).transpose()?;
+            let limits = !never_approve.is_empty() || max_lines.is_some() || per_hour.is_some();
+            let approve = approve.as_deref().map(ApproveMode::parse).transpose()?;
+            if !on && (approve.is_some() || limits) {
+                bail!(
+                    "turning reviews off stops approving too: leave out --approve and its limits"
+                );
+            }
+            if limits && approve.is_none_or(|mode| mode == ApproveMode::Off) {
+                bail!("--never-approve, --max-lines and --per-hour go with --approve ask or auto");
+            }
             let data = profile.data_folder();
             let (offer, _) =
                 proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
                     shares.set_reviews(&repo, on, &requesters, engine, model)?;
+                    if let Some(mode) = approve {
+                        let policy = ApprovePolicy {
+                            mode,
+                            never: never_approve
+                                .iter()
+                                .map(|g| g.trim().to_owned())
+                                .filter(|g| !g.is_empty())
+                                .collect(),
+                            max_lines,
+                            per_hour,
+                        };
+                        shares.set_approve(&repo, &requesters, policy)?;
+                    }
                     Ok(shares
                         .reviews
                         .iter()
                         .find(|o| o.repo.eq_ignore_ascii_case(repo.trim()))
                         .cloned())
                 })?;
-            match offer {
+            match &offer {
                 Some(offer) => println!(
                     "profile '{}': reviews {}'s pull requests for {} ({}{})",
                     profile.name,
@@ -8199,6 +8289,20 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     profile.name,
                     repo.trim()
                 ),
+            }
+            if let Some(offer) = &offer {
+                for name in &offer.requesters {
+                    let Some(policy) = offer.approve_for(name) else {
+                        continue;
+                    };
+                    println!(
+                        "  for {name}, it {} (never: {}; at most {} changed lines, {} an hour)",
+                        policy.mode.describe(),
+                        policy.never_approve().join(", "),
+                        policy.max_lines(),
+                        policy.per_hour()
+                    );
+                }
             }
             if on
                 && ProfileReviewer::new(profile.clone(), None)

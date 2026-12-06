@@ -1006,7 +1006,10 @@ async fn an_unanswered_upgrade_request_warns_once_in_the_feed_after_ten_seconds(
     answering
         .send(proofkin::Message::UpgradeStatus {
             request_id,
-            status: proofkin::protocol::UpgradeStatus::Waiting,
+            status: proofkin::protocol::UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
         })
         .await;
     wait_until("answering accepted the request", || {
@@ -1162,7 +1165,10 @@ async fn plans_ask_allowed_older_peers_once_per_version() {
     allowed
         .send(proofkin::Message::UpgradeStatus {
             request_id,
-            status: UpgradeStatus::Waiting,
+            status: UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
         })
         .await;
     tokio::time::timeout(wait(), async {
@@ -14989,6 +14995,25 @@ fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A peer card says how long its upgrade request waited and, while the peer drains, how many
+/// of this boss's steps it has left; Upgrade now, offered only with control permission, asks
+/// first and then asks the peer to upgrade now (tests/peer-upgrade-drain.test.cjs).
+#[test]
+fn peer_cards_say_how_long_an_upgrade_waited_and_offer_upgrade_now_with_control() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-upgrade-drain.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer upgrade card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A connected peer's card is compact: its name, how busy it is and its version. Details (a
 /// button with aria-expanded and aria-controls) shows its endpoint id, providers, machine,
 /// upgrade hints and buttons, keeps focus as the list redraws, and leaves the other cards
@@ -15148,6 +15173,62 @@ fn the_peers_card_badges_peers_that_review_pull_requests() {
 #[test]
 fn the_audit_log_shows_each_review_done_for_a_peer() {
     peer_review_ui_cases("audit");
+}
+
+/// This agent › Pull request reviews (#1128) adds approving per repository and peer, off by
+/// default: ask or auto, with never-approve paths and limits shown only then and wrong limits
+/// named inline; the list says how it approves for whom, and Stop approving asks first, then
+/// turns approving off while it goes on reviewing.
+#[test]
+fn the_pull_request_reviews_setting_sets_approving_per_repository_and_peer() {
+    settings_cases("approve");
+}
+
+/// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on
+/// ui/app.js's own functions.
+fn peer_approval_ui_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-approvals.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the peer approval tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A running pull request step's card has a line per approval asked of a peer (#1128):
+/// "src/: belton-devbox approves automatically: reviewing, 2 min", then approved with a link,
+/// or declined or timed out with the reason, as a warning.
+#[test]
+fn the_pull_request_card_says_who_approves_what_and_the_state() {
+    peer_approval_ui_cases("card");
+}
+
+/// The Peers card badges a peer that approves pull requests for this agent (#1128):
+/// "approves PRs" automatically, "approves if asked" when its owner decides; a peer that only
+/// reviews has none.
+#[test]
+fn the_peers_card_badges_peers_that_approve_automatically_or_by_asking() {
+    peer_approval_ui_cases("badge");
+}
+
+/// A peer's request to approve a pull request waits in the owner's Approvals (#1128) with
+/// what code checked and a link to it, answered with Approve or Decline, a note optional.
+#[test]
+fn approval_requests_from_peers_wait_in_approvals_for_approve_or_decline() {
+    peer_approval_ui_cases("approvals");
+}
+
+/// The approving peer's audit log shows each approval and decline (#1128), in words, with a
+/// link to the approving review.
+#[test]
+fn the_audit_log_shows_each_approval_and_decline_for_a_peer() {
+    peer_approval_ui_cases("audit");
 }
 
 /// Runs one part of the capacity limits' cases (tests/capacity-limits.test.cjs) in node.

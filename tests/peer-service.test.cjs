@@ -35,6 +35,7 @@ const { renderPeers, renderMe } = vm.runInNewContext(
     deferWhileMenuOpen: () => false, renderMeAvatar() {}, providerLabel: (p) => p,
     hideResolvedRefusals() {}, renderTaskOptions() {}, syncEditorModels() {},
     peerUpgradeErrors: new Map(), savingPause: false, changeAgentPause() {},
+    peerUpgradeWaitText: () => null,
   },
 );
 const text = (node) => typeof node === "string" ? node

@@ -42,7 +42,7 @@ fn branch_ok(base: &str) -> bool {
 }
 
 impl Inner {
-    fn linked_repos(&self) -> Vec<Repo> {
+    pub(super) fn linked_repos(&self) -> Vec<Repo> {
         self.repos_path
             .as_deref()
             .map(crate::github::RepoStore::load)
@@ -55,7 +55,7 @@ impl Inner {
             .repos
     }
 
-    fn peer_name(&self, peer: &EndpointId) -> Option<String> {
+    pub(super) fn peer_name(&self, peer: &EndpointId) -> Option<String> {
         self.trust.lock().unwrap().get(peer).map(|p| p.name.clone())
     }
 

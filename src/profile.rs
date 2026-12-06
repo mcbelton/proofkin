@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -446,6 +446,10 @@ pub struct ProfileConfig {
     /// Install newer Proofkin releases when idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub install_releases: bool,
+    /// Minutes a peer's upgrade request waits for an idle moment before this boss drains
+    /// the peer (`proofkin plans upgrade-drain`, #1163): unset is an hour, 0 is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_drain_minutes: Option<u32>,
     /// Finish accepted work, but do not take new work from peers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
@@ -591,6 +595,21 @@ pub struct BossLimits {
     pub name: String,
     pub id: String,
     pub limits: crate::protocol::ResourceLimits,
+}
+
+/// How long a peer's upgrade request waits for an idle moment when nothing says otherwise.
+pub const DEFAULT_UPGRADE_DRAIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
+impl ProfileConfig {
+    /// How long a peer's upgrade request waits for an idle moment before this boss stops
+    /// placing new squad, `#any` and fallback steps on it; `None` when it never does.
+    pub fn upgrade_drain(&self) -> Option<std::time::Duration> {
+        match self.upgrade_drain_minutes {
+            None => Some(DEFAULT_UPGRADE_DRAIN),
+            Some(0) => None,
+            Some(minutes) => Some(std::time::Duration::from_secs(u64::from(minutes) * 60)),
+        }
+    }
 }
 
 /// A private Dev Tunnel to the web UI (see [`crate::ui::tunnel`]): its ID, the host name it
@@ -827,6 +846,19 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.install_releases = enabled;
+        profile.write_config()
+    }
+
+    /// Drains a peer whose upgrade request waited `minutes` (see
+    /// [`ProfileConfig::upgrade_drain`]); `None` never drains one.
+    pub fn set_upgrade_drain(&self, minutes: Option<u32>) -> Result<()> {
+        ensure!(
+            minutes != Some(0),
+            "the upgrade drain time is at least 1 minute; use off to never drain a peer"
+        );
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.upgrade_drain_minutes = Some(minutes.unwrap_or(0));
         profile.write_config()
     }
 

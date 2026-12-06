@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "PEER-UPGRADE-REPLACE-1163",
+      "area": "peer upgrades",
+      "claim": "A request for a newer release replaces an upgrade a peer is still waiting to install (issue #1163): the peer then waits for the newer release, both feeds say \"will upgrade to vNEW when idle (instead of vOLD)\", the boss whose request was replaced hears so, a request for the same or an older release is still refused (\"this agent already has an upgrade request\"), and once idle the peer installs only the newer release. Bosses and peers from before this change still read the waiting status.",
+      "tests": [
+        "upgrade::a_newer_upgrade_request_replaces_a_pending_one_and_installs_the_newer_release",
+        "lib::protocol::a_replaced_or_immediate_upgrade_keeps_older_bosses_working",
+        "lib::agent::peer_upgrade::a_busy_agent_waits_six_hours_then_refuses_the_upgrade"
+      ]
+    },
+    {
+      "id": "PEER-UPGRADE-DRAIN-1163",
+      "area": "peer upgrades",
+      "claim": "A peer whose upgrade request waited past the boss's drain time (an hour by default; `proofkin plans upgrade-drain <minutes>|off --profile boss`) drains: no new squad, #any or fallback step goes to it, and the choice says why, while steps pinned to it still go to it and a squad of only draining members waits saying why. The feed says once that it drains, and the drain ends when it upgrades or draining is turned off.",
+      "tests": [
+        "upgrade::a_peer_drains_after_its_upgrade_request_waited_and_stops_draining_when_it_upgrades",
+        "lib::plan::a_draining_peer_gets_no_squad_or_any_steps_but_keeps_pinned_ones",
+        "upgrade::cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss"
+      ]
+    },
+    {
+      "id": "PEER-UPGRADE-NOW-1163",
+      "area": "peer upgrades",
+      "claim": "A peer card says how long an upgrade request has waited and, while the peer drains, \"draining to upgrade to vX · N steps left\". Upgrade now, offered only for a peer that lets the boss control it, asks first, then asks the peer to stop its tasks for peers and install the boss's release at once; the boss can't ask without control permission, and the peer installs without waiting for an idle moment.",
+      "tests": [
+        "ui::peer_cards_say_how_long_an_upgrade_waited_and_offer_upgrade_now_with_control",
+        "upgrade::upgrade_now_needs_control_permission_and_installs_at_once"
+      ]
+    }
+  ]
+}

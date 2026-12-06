@@ -448,6 +448,67 @@ pub enum AuditRecord {
     MergeHold(MergeHoldRecord),
     Limits(LimitsRecord),
     PeerReview(Box<PeerReviewRecord>),
+    PeerApproval(Box<PeerApprovalRecord>),
+}
+
+/// A pull request this agent approved, or was asked to approve, for a peer with its own
+/// GitHub account (see [`crate::pulls::peer_approve`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerApprovalRecord {
+    pub ts_ms: u64,
+    /// How it ended.
+    pub peer_approval: crate::pulls::peer_approve::ApproveOutcome,
+    /// The peer that asked for it.
+    pub requester: String,
+    /// The pull request's URL.
+    pub pull: String,
+    /// How this agent approves for the requester: `auto` or `ask`.
+    pub mode: crate::pulls::peer_approve::ApproveMode,
+    /// The head it was asked to approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The approving review posted, if one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The GitHub login it approved as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// The condition that failed (1 to 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<u8>,
+    /// Why it declined or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PeerApprovalRecord {
+    /// In words: "Approved https://…/pull/7 for boss automatically, as ada-bot" or
+    /// "Declined approving https://…/pull/7 for boss: required checks (condition 2): …".
+    pub fn describe(&self) -> String {
+        use crate::pulls::peer_approve::{ApproveMode, ApproveOutcome};
+        let how = match self.mode {
+            ApproveMode::Auto => "automatically",
+            _ => "with its owner's agreement",
+        };
+        let mut text = match self.peer_approval {
+            ApproveOutcome::Approved => {
+                format!("Approved {} for {} {how}", self.pull, self.requester)
+            }
+            ApproveOutcome::Declined => {
+                format!("Declined approving {} for {}", self.pull, self.requester)
+            }
+            ApproveOutcome::Failed => {
+                format!("Couldn't approve {} for {}", self.pull, self.requester)
+            }
+        };
+        if let Some(login) = &self.login {
+            text.push_str(&format!(", as {login}"));
+        }
+        if let Some(reason) = &self.reason {
+            text.push_str(&format!(": {reason}"));
+        }
+        text
+    }
 }
 
 /// A pull request this agent reviewed, or was asked to review, for a peer with its own
@@ -587,6 +648,15 @@ impl AuditLog {
     /// Notes a pull request review this agent made, or was asked for, for a peer (see
     /// [`PeerReviewRecord`]).
     pub fn record_peer_review(&self, mut record: PeerReviewRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a pull request approval this agent made, declined or was asked for, for a peer
+    /// (see [`PeerApprovalRecord`]).
+    pub fn record_peer_approval(&self, mut record: PeerApprovalRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

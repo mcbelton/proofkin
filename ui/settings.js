@@ -85,8 +85,8 @@ const SETTINGS = [
   },
   {
     id: "pull-request-reviews", section: "agent", name: "Pull request reviews",
-    what: "The repositories whose pull requests this agent reviews for the peers you choose, with a skill and model, an agent role or Copilot code review, posting with its own GitHub account. Off by default.",
-    words: "review reviewer pull request pr peer code-review skill agent role copilot github opt in 1127",
+    what: "The repositories whose pull requests this agent reviews for the peers you choose, with a skill and model, an agent role or Copilot code review, posting with its own GitHub account; and whether it approves them, by asking you or automatically on your conditions. Off by default.",
+    words: "review reviewer pull request pr peer code-review skill agent role copilot github opt in 1127 approve approval approver automatic 1128",
     value: ({ peerReviews }) => peerReviewsValue(peerReviews),
   },
   {

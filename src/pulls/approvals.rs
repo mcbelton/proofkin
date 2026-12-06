@@ -413,6 +413,25 @@ pub fn to_ask(
     asking
 }
 
+/// When a pull request step asks people for the approvals it lacks (#1128).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeopleAsk {
+    /// Right away (no peer approves for the boss).
+    #[default]
+    Now,
+    /// Once peers had [`super::peer_approve::APPROVE_WAIT`] on a head to approve it.
+    AfterPeers,
+    /// Never (`approvers=none`).
+    Never,
+}
+
+impl PeopleAsk {
+    pub fn is_now(&self) -> bool {
+        *self == Self::Now
+    }
+}
+
 /// A pull request step's view of its approvals, kept across its polls: the policy of the
 /// head it read it for, whom it asked on which head, and the heads it pushed itself.
 #[derive(Debug, Default)]
@@ -426,6 +445,10 @@ pub(crate) struct Watch {
     not_asked: BTreeMap<String, String>,
     /// Heads this step's agent pushed: its own account is their pusher.
     own_heads: std::collections::HashSet<String>,
+    /// When it asks people.
+    people: PeopleAsk,
+    /// The head it last saw, and since when (Unix milliseconds).
+    seen: Option<(String, u64)>,
 }
 
 impl Watch {
@@ -439,6 +462,28 @@ impl Watch {
                 .collect(),
             own_heads: [head.to_owned()].into(),
             ..Self::default()
+        }
+    }
+
+    /// Sets when it asks people (see [`PeopleAsk`]).
+    pub(crate) fn ask_people(&mut self, people: PeopleAsk) {
+        self.people = people;
+    }
+
+    /// Whether people may be asked now that the head is `head` at `now_ms`: peers get
+    /// their turn on each new head first.
+    pub(crate) fn people_now(&mut self, head: &str, now_ms: u64) -> bool {
+        if self.seen.as_ref().is_none_or(|(at, _)| at != head) {
+            self.seen = Some((head.to_owned(), now_ms));
+        }
+        match self.people {
+            PeopleAsk::Now => true,
+            PeopleAsk::Never => false,
+            PeopleAsk::AfterPeers => {
+                let since = self.seen.as_ref().map_or(now_ms, |(_, since)| *since);
+                let wait = super::peer_approve::APPROVE_WAIT.as_millis() as u64;
+                now_ms >= since.saturating_add(wait)
+            }
         }
     }
 
@@ -493,7 +538,11 @@ impl Watch {
             reviews.head_committer.as_deref()
         };
         let mut approvals = work_out(&policy, &reviews, head, pusher, &self.asked_ms());
-        let asking = to_ask(&policy, &reviews, &approvals, reviewers, pusher);
+        let asking = if self.people_now(head, crate::check_history::now_ms()) {
+            to_ask(&policy, &reviews, &approvals, reviewers, pusher)
+        } else {
+            Vec::new()
+        };
         let mut asked_now = false;
         for reviewer in asking {
             let key = reviewer.name().to_ascii_lowercase();
@@ -803,7 +852,7 @@ pub(crate) async fn changed_paths_and_owners(
     Ok((paths, owners))
 }
 
-async fn team_members(hub: &dyn Hub, org: &str, slug: &str) -> Result<Vec<String>> {
+pub(crate) async fn team_members(hub: &dyn Hub, org: &str, slug: &str) -> Result<Vec<String>> {
     if !name_ok(org) || !name_ok(slug) {
         bail!("@{org}/{slug} isn't a GitHub team");
     }
@@ -986,6 +1035,15 @@ impl Rule {
             })
         })
     }
+}
+
+/// Whether CODEOWNERS-style `pattern` matches changed file `path` (see [`Rule::matches`]).
+pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
+    Rule {
+        pattern: pattern.to_owned(),
+        owners: Vec::new(),
+    }
+    .matches(path)
 }
 
 /// Whether path components `parts` match pattern components `pattern`, where `**` matches

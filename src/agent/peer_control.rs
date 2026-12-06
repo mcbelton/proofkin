@@ -47,6 +47,10 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
         Message::UpgradeRequest {
             request_id,
             version: _,
+        }
+        | Message::UpgradeNow {
+            request_id,
+            version: _,
         } => {
             let _ = tx.send(Message::UpgradeStatus {
                 request_id: *request_id,

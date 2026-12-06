@@ -887,6 +887,29 @@ it prints its new process ID. You'll see **Upgrading when idle** on its card and
 result and restart in both feeds. If the peer doesn't answer within 10 seconds, the boss's
 feed says so and tells you to run `proofkin --upgrade` on the peer. Source builds can't
 replace themselves. Peers that don't report a version are treated as up to date for routing.
+
+A newer release replaces a request the peer is still waiting on: when a boss on v0.53.0
+asks a peer waiting to install v0.52.0, the peer waits for v0.53.0 instead, so it installs
+one release, not two, and the feeds say **worker will upgrade to v0.53.0 when idle (instead
+of v0.52.0)**. If another boss had asked for v0.52.0, its feed says its request was
+replaced. A request for the same or an older release is refused as before (**this agent
+already has an upgrade request**). The boss's request keeps the time of the first one, and
+the peer's card says how long it has waited (**upgrading to v0.53.0 when idle · waited
+1 h 5 min**).
+
+A busy peer may never be idle. Once its request has waited an hour, the boss **drains**
+it: no new squad, `#any` or fallback steps go to it, so its accepted work ends and it
+can upgrade. Steps named for it (`@worker`) and the work it already has go on. The card
+says **draining to upgrade to v0.53.0 · 2 steps left** (this boss's steps it still has),
+the feed says so once, and a squad whose only members drain waits, saying why. The drain
+ends when the peer upgrades or its request ends. Change the time with
+`proofkin plans upgrade-drain <minutes> --profile boss`, or turn draining off with
+`proofkin plans upgrade-drain off --profile boss`.
+
+**Upgrade now** on the card, offered when the peer lets this boss control it, does what
+`proofkin --upgrade` does on the peer, after asking: the peer stops the tasks it runs for
+peers, installs the boss's release and restarts, without waiting for an idle moment (work
+of its own still ends first). A peer that doesn't let the boss control it refuses.
 What to check after an upgrade or a restart is in
 [After a deploy or upgrade](docs/troubleshooting.md#after-a-deploy-or-upgrade).
 
@@ -1014,7 +1037,7 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
-| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
+| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
@@ -1533,6 +1556,31 @@ report after api,tests @helper Write a one-paragraph status report
   member's typical check times by folder, as in `w1  in app: lint 3.1 s, test 4 min (last
   run timed out)`, and the web UI's **Squads** card shows the same under each member
   (*Typical check times in app: …*).
+- **Steps go where they should finish soonest.** When every member a squad step (`#any`
+  included) could go to, after the rules above that leave members out (a timed-out check,
+  a machine under a floor, a Rust toolchain that will fail, a full queue, the boss's own
+  machine), reports its machine's resources and has a recent passing run of the step's
+  checks in its folder, the boss forecasts each one from what it already knows, with no
+  model call: a 5-minute allowance for the model for each round of tasks ahead of the step
+  there (and its machine's task budget) and one for its own, then its checks' typical time
+  there, stretched while they want more of its processors than are idle (as their measured
+  processor time says). Its checks start no sooner than the heavy steps of the plan already
+  running on that machine should end (a step whose checks typically take 5 minutes or more:
+  what is left of its running check's usual time, else all of its checks' time). The step
+  goes where it should finish soonest, and:
+  - not where its checks' typical peak memory would leave less available than the
+    machine's memory floor, or whose processors are past its CPU ceiling (90%, or the
+    limit set with `proofkin agent limits --cpu-ceiling`, see **Limits per agent**), while
+    another member has room;
+  - for a heavy step, not on a machine already running one of the plan's heavy steps while
+    another machine has room.
+
+  Its progress says why when that isn't the least busy member first by name: *on
+  belton-devbox-ai: 70% CPU free, claims usually 9 min there, expected to finish in 14 min,
+  belton-devbox's in 20 min; belton-devbox skipped: 2 builds running on its machine*. The
+  forecast only orders the members those rules and the owner's limits leave, and the
+  worker's own admission still decides when the step starts. When one member has no
+  telemetry (an older agent, or no run in that folder yet), members are ordered as above.
 - `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that takes longer, on
   every peer working on it; it fails with the reason. Time the machine sleeps doesn't count.
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
@@ -1922,7 +1970,9 @@ queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queu
 **Automatic peer upgrades** are off by default. Turn them on in the **Plans** card or
 with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss asks
 each older peer that allows it once per announced version. The peer waits until it's idle
-to install exactly the boss's version and restart.
+to install exactly the boss's version and restart. A newer boss release replaces the one it
+waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
+fallback steps until it upgrades (see `proofkin plans upgrade-drain`).
 
 #### Keeping the machine awake
 
@@ -2732,6 +2782,72 @@ ship after ok pr @alice:shop
   `ui::the_peers_card_badges_peers_that_review_pull_requests`,
   `ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state` and
   `ui::the_audit_log_shows_each_review_done_for_a_peer`.
+- **Peers that approve.** Where a repository requires approving reviews (a count, code
+  owners per path, an approval of the last push), a teammate's agent can approve for you,
+  with its own GitHub account, on rules its owner sets. It is off by default and comes on
+  top of reviewing (above): it approves only where it reviews, per peer and repository.
+
+  ```
+  proofkin share reviews <folder|owner/repo> on --for boss[,carol] --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] --profile P
+  ```
+
+  or, in its web UI, **Approve** in **Settings › This agent › Pull request reviews**, with
+  **Stop approving** on each repository that approves. Turning approving off (or reviews)
+  declines the requests waiting for its owner at once.
+  - `ask`: each request waits in the owner's **Approvals**, with what code checked on the
+    head, its review and a link to the pull request, until **Approve** or **Decline** (a
+    note optional).
+  - `auto`: the peer approves only when every condition holds, each checked by code on
+    the exact head the request names:
+    1. **requester and head**: the boss is allowed for that repository, and GitHub reports
+       that head;
+    2. **required checks**: they passed there, with at least one check run;
+    3. **review threads**: none that counts is unresolved;
+    4. **its review**: its own review of that head (above) found nothing blocking;
+    5. **paths and size**: no never-approve path is touched (always `.github/**`,
+       `CODEOWNERS`, `**/CODEOWNERS`, `.proofkin/**`, `evidence/claims.json` and
+       `evidence/claims/**`, plus `--never-approve`), and the change is within
+       `--max-lines` (default 1,000 changed lines);
+    6. **hourly limit**: fewer than `--per-hour` approvals (default 10) in the last hour,
+       counted while the agent runs (a restart starts the count again);
+    7. **Proofkin evidence**: the request's signed work is in the head, and its sign-offs
+       are approved.
+
+    The model's review can only find problems; it never waives a condition. `ask` checks
+    the same and shows the owner what held and what didn't.
+
+  An approval is an `APPROVE` review with the peer's own account, saying it was automatic
+  (or its owner's) and on what: the checks, its review, the model and skill, and the
+  evidence run. A decline says which condition failed. Both go to the peer's audit log and
+  feed. The boss's Peers card badges peers that approve (**approves PRs** automatically,
+  **approves if asked** when their owner decides).
+
+  For each approval its pull request still needs (code-owned paths first, then the count
+  and the last push), the boss asks, once the head's checks are green:
+  1. code owners whose peers approve automatically;
+  2. other peers that approve automatically (only for the count and the last push);
+  3. code owners whose peers ask their owners;
+  4. people, as above, once peers had 15 minutes on that head.
+
+  It never asks the author or the last pusher, and leaves out the agents whose work it is
+  while another can approve. After a decline, or no answer within 15 minutes, it asks the
+  next. When new commits make approvals stale, it asks again once the new head is green.
+  The step's card says who approves what and how it stands, e.g. `src/: belton-devbox
+  approves automatically: reviewing, 2 min`, then `approved` with a link, or the reason.
+  `approvers=` on the `pr` step chooses: `auto` (the default where a peer offers
+  approving, else people), `ask` (only peers that ask their owners, then people),
+  `people` (people only) or `none` (no one is asked to approve).
+
+  Some organizations forbid automated approvals, or require a person's: check yours
+  before you turn `auto` on, and use `ask` or keep it off where they do.
+  Tests: `lib::pulls::peer_approve::*`, `lib::plan::peer_approvals::*`,
+  `lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them`,
+  `lib::plan::approvers_say_who_a_pull_request_step_asks_to_approve`,
+  `ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer`,
+  `ui::the_pull_request_card_says_who_approves_what_and_the_state`,
+  `ui::the_peers_card_badges_peers_that_approve_automatically_or_by_asking`,
+  `ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline` and
+  `ui::the_audit_log_shows_each_approval_and_decline_for_a_peer`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling
@@ -2991,7 +3107,7 @@ ship after ok pr @alice:shop
   attention and waits for a peer or a person. To move it to a peer that comes online later,
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
-- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`, `update=off`,
   `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. It needs edit access
   (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
@@ -3129,12 +3245,13 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `approvers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
+| `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
