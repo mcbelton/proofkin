@@ -3982,6 +3982,7 @@ pub fn choose_peer(
         None,
         false,
         &HashMap::new(),
+        None,
         |_| None,
     )
 }
@@ -4018,6 +4019,7 @@ fn choose_peer_with(
     own_machine: Option<&str>,
     work_off: bool,
     draining: &HashMap<String, String>,
+    holder: Option<&str>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
@@ -4066,9 +4068,26 @@ fn choose_peer_with(
                 .collect();
             let mut pool = allowing(step, able);
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
+            // A pull request step for the branch it holds (`holder`) follows that work: it still
+            // takes it when no other member can (#1249).
+            let follows = step.pr
+                && holder.is_some_and(|holder| {
+                    draining.contains_key(holder)
+                        && pool.iter().any(|p| p.name == holder)
+                        && pool
+                            .iter()
+                            .all(|p| p.name == holder || draining.contains_key(&p.name))
+                });
             let mut skipped: Vec<String> = Vec::new();
             let mut drained: Vec<String> = Vec::new();
             pool.retain(|p| match draining.get(&p.name) {
+                Some(why) if follows && holder == Some(p.name.as_str()) => {
+                    skipped.push(format!(
+                        "{} is {why}, but takes this step: only it holds its branch",
+                        p.name
+                    ));
+                    true
+                }
                 Some(why) => {
                     skipped.push(format!("{} skipped: {why}", p.name));
                     drained.push(p.name.clone());
@@ -5049,6 +5068,35 @@ impl<'a> PullRequestRoutes<'a> {
             }
         }
         None
+    }
+
+    /// The member that committed the work pull request step `step` opens its pull request
+    /// from, as `states` says.
+    fn holder<'s>(&self, step: &Step, states: &'s BTreeMap<String, StepState>) -> Option<&'s str> {
+        let (_, source) = self.sources.iter().find(|(pr, _)| pr.id == step.id)?;
+        let state = states.get(&source.id);
+        let Some(StepState::Done { peer, .. }) = state else {
+            return None;
+        };
+        pr_commit(state, peer).map(|_| peer.as_str())
+    }
+}
+
+/// The member that holds the branch of pull request step `step`, which takes the step even
+/// while it drains to upgrade (#1249): the one whose open pull request it follows again
+/// (`pull`), else the one that committed the work it opens one from.
+fn branch_holder<'a>(
+    routes: &PullRequestRoutes,
+    pull: Option<&'a crate::resume::ContinuedPull>,
+    step: &Step,
+    states: &'a BTreeMap<String, StepState>,
+) -> Option<&'a str> {
+    if !step.pr {
+        return None;
+    }
+    match pull {
+        Some(pull) => Some(&pull.request.from),
+        None => routes.holder(step, states),
     }
 }
 
@@ -7420,6 +7468,7 @@ fn pick_peer(
     maker: Option<&str>,
     history: &CheckHistory,
     heavy: &[HeavyWork],
+    holder: Option<&str>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let all = agent.peers();
@@ -7480,6 +7529,7 @@ fn pick_peer(
         agent.machine_id().as_deref(),
         agent.work_off(),
         &agent.upgrade_drains(),
+        holder,
         route_refusal,
     )
 }
@@ -7547,6 +7597,7 @@ pub fn squad_choice(
         None,
         &history,
         &[],
+        None,
         |_| None,
     )
 }
@@ -7730,6 +7781,7 @@ pub(crate) async fn run_plan_reporting(
             checked_work_maker(plan, step, states),
             history,
             &heavy,
+            branch_holder(&pr_routes, ctx.resume.pulls.get(&step.id), step, states),
             |peer| {
                 if let Some(pull) = ctx.resume.pulls.get(&step.id) {
                     (!pull.accepts_peer(step, peer)).then(|| {
@@ -12863,6 +12915,7 @@ p after a pr @bob:app {option}"
                 own,
                 false,
                 &HashMap::new(),
+                None,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .unwrap()
@@ -12902,6 +12955,7 @@ p after a pr @bob:app {option}"
                 Some("boss-machine"),
                 true,
                 &HashMap::new(),
+                None,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .map(|choice| choice.peer.name)
@@ -12946,6 +13000,7 @@ p after a pr @bob:app {option}"
                 None,
                 false,
                 draining,
+                None,
                 |_| None,
             )
         };
@@ -12992,6 +13047,7 @@ p after a pr @bob:app {option}"
             None,
             false,
             &draining,
+            None,
             |_| None,
         )
         .unwrap();
@@ -13009,6 +13065,169 @@ p after a pr @bob:app {option}"
             pause_wait(&error).as_deref(),
             Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
         );
+    }
+
+    /// Signed work `peer` committed to branch p2p/boss/1-1 in folder "app".
+    fn committed_work(peer: &str) -> Evidence {
+        let key = iroh::SecretKey::generate();
+        let mut evidence = Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            peer,
+            key.public(),
+            key.public(),
+            1,
+        );
+        evidence.git = Some(crate::evidence::GitCommit {
+            branch: "p2p/boss/1-1".into(),
+            base: "base".into(),
+            commit: Some("c1".into()),
+            files: vec!["parser.rs".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        evidence
+    }
+
+    /// Where a step of #devboxes (w1 and w2) or #solo (w1) goes while w1 drains to upgrade,
+    /// with `holder` holding its branch and `route` refusing members as a run's routes do.
+    fn place_while_w1_drains(
+        peers: &[PeerInfo],
+        step: &Step,
+        holder: Option<&str>,
+        route: &dyn Fn(&PeerInfo) -> Option<String>,
+    ) -> Result<Choice> {
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w1".into(), "w2".into()])
+            .unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let draining =
+            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.54.0".to_owned())]);
+        choose_peer_with(
+            step,
+            peers,
+            &squads,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            &CheckHistory::default(),
+            None,
+            false,
+            &draining,
+            holder,
+            route,
+        )
+    }
+
+    /// A draining member that holds a branch still takes that branch's pull request step,
+    /// and the step's card says why (#1249); a new squad step still skips it, and waits,
+    /// saying why, when no other member can run it.
+    #[test]
+    fn a_draining_member_takes_the_pull_request_for_the_branch_it_holds() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+        }
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let squads = SquadStore::default();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::from([
+            (
+                "build".to_owned(),
+                StepState::Done {
+                    peer: "w1".into(),
+                    output: "built".into(),
+                    evidence: Some(committed_work("w1")),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                },
+            ),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let holder = branch_holder(&routes, None, ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| routes.refusal(ship, peer, Some(&states));
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w1");
+        assert_eq!(
+            choice.why.as_deref(),
+            Some(
+                "on w1: w1 is draining to upgrade to v0.54.0, but takes this step: only it holds its branch"
+            )
+        );
+
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let anyone = |_: &PeerInfo| None::<String>;
+        let work = step("work #devboxes:app check it");
+        let choice = place_while_w1_drains(&peers, &work, None, &anyone).unwrap();
+        assert_eq!(choice.peer.name, "w2");
+        assert!(
+            choice
+                .why
+                .as_deref()
+                .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.54.0")),
+            "{:?}",
+            choice.why
+        );
+        let solo = step("work #solo:app check it");
+        let error = place_while_w1_drains(&peers, &solo, None, &anyone).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
+        );
+    }
+
+    /// A draining member still runs a round on its own pull request (#1249): the pull request
+    /// step following it again goes back to the member that opened it, saying why, while no
+    /// other member can take it over; once one can, the drain keeps it off the draining one.
+    #[test]
+    fn a_draining_member_still_runs_a_round_on_its_own_pull_request() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+            share.worktrees = true;
+            share.repo = Some("octo/app".into());
+        }
+        peers[0].shares[0].pull_request_takeover = true;
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let pull: crate::resume::ContinuedPull = serde_json::from_value(serde_json::json!({
+            "request": {
+                "pull": {"number": 7, "url": "https://github.com/octo/app/pull/7"},
+                "signed": committed_work("w1"),
+                "from": "w1",
+                "why": "the step was cancelled by you",
+            },
+            "repo": {"host": "github.com", "slug": "octo/app"},
+        }))
+        .unwrap();
+        let squads = SquadStore::default();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::new();
+        let holder = branch_holder(&routes, Some(&pull), ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| {
+            (!pull.accepts_peer(ship, peer)).then(|| format!("{} can't take it over", peer.name))
+        };
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w1");
+        assert_eq!(
+            choice.why.as_deref(),
+            Some(
+                "on w1: w1 is draining to upgrade to v0.54.0, but takes this step: only it holds its branch"
+            )
+        );
+
+        peers[1].shares[0].pull_request_takeover = true;
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w2");
     }
 
     /// `@peer:folder or #squad move-after=N` gives a step pinned to a peer a fallback squad
@@ -13622,6 +13841,7 @@ p after a pr @bob:app {option}"
                 None,
                 false,
                 &HashMap::new(),
+                None,
                 |_| None,
             )
             .unwrap();
@@ -13725,6 +13945,7 @@ p after a pr @bob:app {option}"
             Some("m1"),
             false,
             &HashMap::new(),
+            None,
             |_| None,
         )
         .unwrap();
