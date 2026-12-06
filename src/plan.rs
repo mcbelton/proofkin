@@ -7063,15 +7063,10 @@ pub(crate) async fn run_plan_reporting(
     }
     // What the boss's evidence runs say about squad members' checks (see [`choose_peer`]),
     // and, for `checks: auto`, how long the checks a pull request's CI also runs take there
-    // and on the workers: read once here, and again when a step ends.
+    // and on the workers: read once here, and again when a step ends. A step's progress line
+    // says how long its check usually takes its member, for any step with checks (#1109).
     let checks_mode = || plan_checks(plan, ctx);
-    let learns = plan
-        .steps
-        .iter()
-        .any(|s| matches!(s.target, Target::Squad(_)) && !s.checks.is_empty())
-        || (plan.steps.iter().any(|s| s.pr)
-            && plan.steps.iter().any(|s| !s.checks.is_empty())
-            && checks_mode() == crate::profile::PlanChecks::Auto);
+    let learns = plan.steps.iter().any(|s| !s.checks.is_empty());
     let history_dir = ctx.recipients.runs_dir.as_deref().filter(|_| learns);
     let mut history = history_dir
         .map(|dir| CheckHistory::load(dir, crate::runs::unix_now()))
@@ -8304,6 +8299,16 @@ pub(crate) async fn run_plan_reporting(
                     }
                     merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);
+                    if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
+                        let before = match states.get(&id) {
+                            Some(StepState::Running {
+                                progress: Some(before),
+                                ..
+                            }) => Some(before),
+                            _ => None,
+                        };
+                        history.time(&mut progress, before, peer, step, merge_queue::now_ms());
+                    }
                     let state = StepState::Running {
                         peer: peer.clone(),
                         progress: Some(progress),

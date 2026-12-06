@@ -2037,6 +2037,17 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   conflicts, addresses review comments, or fixes CI, and go back to plain progress when it
   finishes. If one of these Copilot runs stops, its next attempt is told what files changed,
   which checks the run reported and how they ended, and what the model last said.
+- **How long, and how long usually**: a plan step's progress line says how long its text
+  has stood (the boss times it from when it got the text, so peers on older versions show
+  it too) and, for a check, how long that check usually takes on the member running it:
+  the median of its last 5 passing runs there in the step's folder, from the boss's run
+  history. For example "running check claims (3 of 3) for 9 min · usually 14 min on w1", or
+  "checking whether claims fails without the change for 5 min · the whole check again,
+  usually 14 min on w1" while the step runs the check again on its starting commit. Past
+  twice the usual time, and at least 10 minutes over it, the line warns: "longer than
+  usual: 31 min, usually 14 min on w1" (in the warning color in the web UI). A check with no
+  history there shows only how long it has run. The CLI's live progress says the same, and
+  so does `proofkin runs show` for a running run's running steps.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.

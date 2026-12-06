@@ -2263,6 +2263,55 @@ function progressParts(text) {
   return parts.filter((p) => p !== "");
 }
 
+/** `ms` in words, as the CLI says it: "3.1 s", "12 s", "4 min 5 s", "12 min", "1 h 5 min". */
+function spanText(ms) {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)} s`;
+  const secs = Math.floor((ms + 500) / 1000);
+  if (secs < 60) return `${secs} s`;
+  if (secs < 600) return secs % 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs / 60} min`;
+  const mins = Math.floor((secs + 30) / 60);
+  const [h, m] = [Math.floor(mins / 60), mins % 60];
+  return h === 0 ? `${m} min` : m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+/** What a step's progress line says after its text, as of `now`: how long that has gone on
+ * (since the boss got the text) and, for a check, how long it usually takes on its member;
+ * past twice that and at least 10 min over it, a warning (#1109). Null without a time. */
+function progressTime(progress, now) {
+  if (progress?.since_ms == null) return null;
+  const elapsed = Math.max(0, now - progress.since_ms);
+  const usual = progress.usual;
+  if (!usual) return { text: ` for ${spanText(elapsed)}`, long: false };
+  const usually = `${usual.again ? "the whole check again, " : ""}usually ${spanText(usual.millis)} on ${usual.peer}`;
+  if (elapsed > 2 * usual.millis && elapsed - usual.millis >= 10 * 60_000) {
+    return { text: `longer than usual: ${spanText(elapsed)}, ${usually}`, long: true };
+  }
+  return { text: ` for ${spanText(elapsed)} · ${usually}`, long: false };
+}
+
+/** progressTime's words, kept up to date by the page's timer (see elapsedTicker). */
+function progressTimeNode(progress, now = Date.now()) {
+  const time = progressTime(progress, now);
+  if (!time) return null;
+  const usual = progress.usual;
+  const data = {
+    class: "progress-time", "data-since": progress.since_ms, "data-usual": usual?.millis,
+    "data-peer": usual?.peer, "data-again": usual?.again || null,
+  };
+  return time.long
+    ? el("span", data, " · ", el("span", { class: "long-run", text: time.text }))
+    : el("span", { ...data, text: time.text });
+}
+
+/** The progress a progressTimeNode shows, from its data. */
+function progressTimeOf(span) {
+  const { since, usual, peer, again } = span.dataset;
+  return {
+    since_ms: Number(since),
+    usual: usual === undefined ? null : { millis: Number(usual), peer, again: again !== undefined },
+  };
+}
+
 /** `node` with the pull requests a pull request step's result names as links: its words are
  * its agent's, not a model's (the Markdown of results never links). */
 function linkPullRequests(node) {
@@ -2387,7 +2436,8 @@ function taskNode(t, planGoing = false) {
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
-    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
+    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
+      progressTimeNode(t.progress)));
     // What the model is doing, only while one works: while the step waits, since when.
     if (status !== t.status) {
       if (t.waiting_since_ms) node.append(el("p", { class: "task-activity", text: `waiting since ${stamp(t.waiting_since_ms)}` }));
@@ -8488,6 +8538,9 @@ function init() {
     for (const span of document.querySelectorAll(".elapsed[data-start]")) {
       const so = duration(Date.now() - Number(span.dataset.start));
       span.textContent = span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`;
+    }
+    for (const span of document.querySelectorAll(".progress-time[data-since]")) {
+      span.replaceWith(progressTimeNode(progressTimeOf(span)));
     }
   }, 1000);
 

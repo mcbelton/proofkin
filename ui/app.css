@@ -1014,6 +1014,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-progress { margin: 4px 0 0; font-size: 12.5px; color: var(--accent); overflow-wrap: anywhere; }
 .task-progress.queued, .task-progress.reconnecting,
 .task-progress.peer_paused { color: var(--warn); }
+/* How long the step's check has run and usually takes; a warning past twice that (#1109). */
+.task-progress .progress-time { color: var(--muted); }
+.task-progress .long-run { color: var(--warn); font-weight: 600; }
 .task-activity { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 .task-activity.idle { color: var(--warn); }
 /* What the model said last, quoted on its own line. */

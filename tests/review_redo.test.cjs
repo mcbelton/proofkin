@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const declarations = ["el", "shownStatus", "waitKind", "taskWait", "waitingTitle", "statusNode", "taskStatusText",
-  "reviewText", "teamResult", "progressParts", "usageText", "taskActivityNode",
+  "reviewText", "teamResult", "progressParts", "spanText", "progressTime", "progressTimeNode", "usageText", "taskActivityNode",
   "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent", "planTitle", "planNode", "pausedLine", "pauseButton"].map((name) => {
   const start = `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";

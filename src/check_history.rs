@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::plan::{Step, StepState};
 use crate::profile::PlanChecks;
+use crate::protocol::{Progress, UsualTime};
 use crate::runs::RunRecord;
 use crate::shares::DATA_SHARE;
 
@@ -375,6 +376,105 @@ impl CheckHistory {
             .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
     }
+
+    /// Times `progress`, which `peer` just sent for `step`, as of `now_ms` (Unix ms), with
+    /// `before` the step's last progress from it: its text has gone on since `before`'s if it
+    /// says the same, else since now; and, for a check it says runs (see [`running_check`]),
+    /// how long that check usually takes `peer` in the step's folder (issue #1109).
+    pub fn time(
+        &self,
+        progress: &mut Progress,
+        before: Option<&Progress>,
+        peer: &str,
+        step: &Step,
+        now_ms: u64,
+    ) {
+        progress.since_ms = before
+            .filter(|before| before.text == progress.text)
+            .and_then(|before| before.since_ms)
+            .or(Some(now_ms));
+        progress.usual = running_check(&progress.text).and_then(|(check, again)| {
+            Some(Box::new(UsualTime {
+                millis: self.check_typical(peer, folder_of(step), check)?,
+                check: check.to_owned(),
+                peer: peer.to_owned(),
+                again,
+            }))
+        });
+    }
+}
+
+/// A check runs long past twice its usual time, when that is at least this much over it.
+pub const LONG_MARGIN_MS: u64 = 10 * 60_000;
+
+/// Whether a check that has run `elapsed` ms runs long, against its `usual` ms: past twice
+/// that, and at least [`LONG_MARGIN_MS`] over it.
+pub fn runs_long(elapsed: u64, usual: u64) -> bool {
+    elapsed > usual.saturating_mul(2) && elapsed.saturating_sub(usual) >= LONG_MARGIN_MS
+}
+
+/// The check a step's progress text says runs now, and whether it runs again to see whether
+/// it fails without the change: `running check NAME (2 of 3)` or `checking whether NAME
+/// fails without the change` (not while that waits for a check slot or the machine).
+pub fn running_check(text: &str) -> Option<(&str, bool)> {
+    let mut parts = text.split("; ");
+    while let Some(part) = parts.next() {
+        if let Some((_, rest)) = part.split_once("running check ") {
+            let name = rest.split_once(" (").map_or(rest, |(name, _)| name);
+            return (!name.is_empty()).then_some((name, false));
+        }
+        if let Some(name) = part
+            .split_once("checking whether ")
+            .and_then(|(_, rest)| rest.strip_suffix(" fails without the change"))
+        {
+            let waits = parts
+                .next()
+                .is_some_and(|next| next.starts_with("waiting") || crate::resources::is_wait(next));
+            return (!name.is_empty() && !waits).then_some((name, true));
+        }
+    }
+    None
+}
+
+/// What a step's progress line says after its text about how long that has gone on, as of
+/// `now_ms` (Unix ms), and whether it runs long (the warning): ` for 9 min · usually 14 min
+/// on w1`, ` for 5 min · the whole check again, usually 14 min on w1`, ` for 9 min` without
+/// history, or ` · longer than usual: 31 min, usually 14 min on w1`. None for progress the
+/// boss didn't time.
+pub fn progress_time(progress: &Progress, now_ms: u64) -> Option<(String, bool)> {
+    let elapsed = now_ms.saturating_sub(progress.since_ms?);
+    let Some(usual) = &progress.usual else {
+        return Some((format!(" for {}", span(elapsed)), false));
+    };
+    let again = if usual.again {
+        "the whole check again, "
+    } else {
+        ""
+    };
+    let usually = format!("{again}usually {} on {}", span(usual.millis), usual.peer);
+    Some(if runs_long(elapsed, usual.millis) {
+        (
+            format!(" · longer than usual: {}, {usually}", span(elapsed)),
+            true,
+        )
+    } else {
+        (format!(" for {} · {usually}", span(elapsed)), false)
+    })
+}
+
+/// A step's progress text with [`progress_time`], for the CLI.
+pub fn progress_line(progress: &Progress, now_ms: u64) -> String {
+    let time = progress_time(progress, now_ms)
+        .map(|(time, _)| time)
+        .unwrap_or_default();
+    format!("{}{time}", progress.text)
+}
+
+/// Now, in Unix milliseconds.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// Where a check that a folder's pull request CI also runs goes.
@@ -826,5 +926,162 @@ mod tests {
             Place::Ci,
             "a tie"
         );
+    }
+
+    const MIN: u64 = 60_000;
+
+    /// A history where w1's claims check usually takes 14 min in app.
+    fn claims_history() -> CheckHistory {
+        let now = crate::runs::unix_now();
+        let steps = [12, 14, 15]
+            .into_iter()
+            .enumerate()
+            .map(|(i, mins)| {
+                let at = now - HOUR * (1 + i as u64);
+                step("w1", "app", at, &[("claims", mins * 60, Some(0))])
+            })
+            .collect();
+        CheckHistory::of_runs(&[run(steps)], now)
+    }
+
+    fn checking(text: &str) -> Progress {
+        Progress::new(crate::protocol::Phase::Checking, text)
+    }
+
+    /// A step's progress has gone on since the boss first got its text: the same text again
+    /// (a reconnect, the model's activity) keeps that time, a new text starts it again.
+    #[test]
+    fn a_progress_line_times_its_text_from_when_it_last_changed() {
+        let history = CheckHistory::default();
+        let step = verify("claims");
+        let mut first = checking("running check claims (3 of 3)");
+        history.time(&mut first, None, "w1", &step, 1_000);
+        assert_eq!(first.since_ms, Some(1_000));
+        let mut same = checking("running check claims (3 of 3)");
+        history.time(&mut same, Some(&first), "w1", &step, 9 * MIN);
+        assert_eq!(
+            same.since_ms,
+            Some(1_000),
+            "the same text: still since then"
+        );
+        let mut next = checking("checking whether claims fails without the change");
+        history.time(&mut next, Some(&same), "w1", &step, 10 * MIN);
+        assert_eq!(next.since_ms, Some(10 * MIN), "a new text starts again");
+        assert_eq!(
+            progress_line(&same, 1_000 + 9 * MIN),
+            "running check claims (3 of 3) for 9 min"
+        );
+    }
+
+    /// The usual time is the member's median for the check the text says runs, in the
+    /// step's folder: none for another member, folder or check, or text naming no check.
+    #[test]
+    fn the_usual_time_is_the_members_history_for_the_running_check() {
+        let history = claims_history();
+        let usual = |text: &str, peer: &str, step: &Step| {
+            let mut progress = checking(text);
+            history.time(&mut progress, None, peer, step, 0);
+            progress.usual.map(|usual| *usual)
+        };
+        let text = "lint passed; attempt 2 of 2: running check claims (3 of 3); fmt passed";
+        assert_eq!(
+            usual(text, "w1", &verify("claims")),
+            Some(UsualTime {
+                check: "claims".into(),
+                peer: "w1".into(),
+                millis: 14 * MIN,
+                again: false,
+            })
+        );
+        assert_eq!(usual("running check claims", "w2", &verify("claims")), None);
+        let web = Plan::parse("s #dev:web verify=claims do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(usual("running check claims", "w1", &web), None);
+        assert_eq!(usual("running check fmt", "w1", &verify("fmt")), None);
+        assert_eq!(usual("the model is working", "w1", &verify("claims")), None);
+        let mut long = checking("running check claims (3 of 3)");
+        history.time(&mut long, None, "w1", &verify("claims"), 0);
+        assert_eq!(
+            progress_line(&long, 9 * MIN),
+            "running check claims (3 of 3) for 9 min · usually 14 min on w1"
+        );
+    }
+
+    /// Past twice its usual time and at least 10 minutes over it, a check's line warns that it
+    /// runs longer than usual; not a moment before.
+    #[test]
+    fn a_check_warns_it_runs_longer_than_usual_at_its_threshold_and_not_before() {
+        let history = claims_history();
+        let mut progress = checking("running check claims");
+        history.time(&mut progress, None, "w1", &verify("claims"), 0);
+        assert_eq!(
+            progress_time(&progress, 28 * MIN),
+            Some((" for 28 min · usually 14 min on w1".into(), false)),
+            "twice its usual time is not past it"
+        );
+        assert_eq!(
+            progress_time(&progress, 31 * MIN),
+            Some((
+                " · longer than usual: 31 min, usually 14 min on w1".into(),
+                true
+            ))
+        );
+        assert!(!runs_long(28 * MIN, 14 * MIN));
+        assert!(runs_long(28 * MIN + 1, 14 * MIN));
+        // A short check must also run 10 minutes over.
+        assert!(!runs_long(5 * MIN, 2 * MIN));
+        assert!(!runs_long(12 * MIN - 1, 2 * MIN));
+        assert!(runs_long(12 * MIN, 2 * MIN));
+    }
+
+    /// A check with no history on its member shows only how long it has run, however long.
+    #[test]
+    fn without_history_only_the_elapsed_time_shows() {
+        let mut progress = checking("running check claims");
+        CheckHistory::default().time(&mut progress, None, "w1", &verify("claims"), 0);
+        assert_eq!(progress.usual, None);
+        assert_eq!(
+            progress_time(&progress, 300 * MIN),
+            Some((" for 5 h".into(), false))
+        );
+        assert_eq!(progress_time(&checking("running check claims"), 1), None);
+    }
+
+    /// Checking whether a check fails without the change runs the whole check again: its line
+    /// says the same check's usual time on the member, and warns past it as a check does;
+    /// while it waits for a check slot, it says no usual time.
+    #[test]
+    fn the_fails_without_the_change_phase_uses_the_same_checks_usual_time() {
+        let history = claims_history();
+        let mut progress = checking("checking whether claims fails without the change");
+        history.time(&mut progress, None, "w1", &verify("claims"), 0);
+        assert_eq!(
+            progress.usual.as_deref(),
+            Some(&UsualTime {
+                check: "claims".into(),
+                peer: "w1".into(),
+                millis: 14 * MIN,
+                again: true,
+            })
+        );
+        assert_eq!(
+            progress_line(&progress, 5 * MIN),
+            "checking whether claims fails without the change for 5 min · the whole check \
+             again, usually 14 min on w1"
+        );
+        assert_eq!(
+            progress_time(&progress, 40 * MIN),
+            Some((
+                " · longer than usual: 40 min, the whole check again, usually 14 min on w1".into(),
+                true
+            ))
+        );
+        let waits = format!(
+            "checking whether claims fails without the change; {}",
+            crate::check_slots::waiting_text(2)
+        );
+        assert_eq!(running_check(&waits), None);
     }
 }

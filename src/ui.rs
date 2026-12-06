@@ -5109,6 +5109,31 @@ struct PlanProgress {
     /// Where its steps were moved before they started (#1050): they stay moved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     moves: crate::plan::Moves,
+    /// Its running steps, each with its peer and what that last said it does (without the
+    /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
+}
+
+/// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see
+/// [`crate::profile::Profile::runs_in_progress_dir`]): each step with its peer and what that
+/// last said it does, as of when its text last changed.
+pub fn running_steps(
+    dir: &std::path::Path,
+    run_id: &str,
+) -> Option<Vec<(String, String, crate::protocol::Progress)>> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
+        .find(|kept| kept.run_id == run_id)
+        .map(|kept| {
+            kept.running
+                .into_iter()
+                .map(|(step, (peer, progress))| (step, peer, progress))
+                .collect()
+        })
 }
 
 impl PlanProgress {
@@ -5124,6 +5149,31 @@ impl PlanProgress {
     fn save(&self, dir: &std::path::Path) {
         if let Err(e) = self.keep(dir) {
             eprintln!("  plan run {} isn't kept for a restart: {e:#}", self.run_id);
+        }
+    }
+
+    /// Keeps what step `step` does while `state` runs, and forgets it once it doesn't; true
+    /// when that changed: its peer, or its progress apart from the model's activity.
+    fn running(&mut self, step: &str, state: &StepState) -> bool {
+        match state {
+            StepState::Running {
+                peer,
+                progress: Some(progress),
+            } => {
+                let now = (
+                    peer.clone(),
+                    crate::protocol::Progress {
+                        activity: None,
+                        ..progress.clone()
+                    },
+                );
+                let changed = self.running.get(step) != Some(&now);
+                if changed {
+                    self.running.insert(step.to_owned(), now);
+                }
+                changed
+            }
+            _ => self.running.remove(step).is_some(),
         }
     }
 
@@ -5326,6 +5376,7 @@ async fn run_plan_here(
             .as_ref()
             .map(|t| t.tracked.clone())
             .or(progress.tracked.clone().filter(|_| restarted)),
+        running: Default::default(),
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
@@ -5476,6 +5527,12 @@ async fn run_plan_here(
             }
             if let Some(t) = &tracking {
                 t.update(step, state);
+            }
+            {
+                let mut kept = progress.lock().unwrap();
+                if kept.running(step, state) && !state.finished() {
+                    kept.save(&dir);
+                }
             }
             if state.finished() {
                 let mut kept = progress.lock().unwrap();
@@ -8418,6 +8475,50 @@ async fn remove_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running run's checkpoint keeps each running step's peer and what it last said it
+    /// does, written when that changes (not for the model's activity alone) and dropped once
+    /// the step ends, so `proofkin runs show` can say how long its check has run (#1109).
+    #[test]
+    fn a_running_runs_checkpoint_keeps_its_running_steps_for_runs_show() {
+        use crate::protocol::{Activity, Phase, Progress};
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = PlanProgress {
+            run_id: "run-1".into(),
+            plan: 4,
+            ..PlanProgress::default()
+        };
+        let running = |text: &str, idle_secs| StepState::Running {
+            peer: "w1".into(),
+            progress: Some(Progress {
+                since_ms: Some(1_000),
+                activity: Some(Activity {
+                    idle_secs,
+                    ..Activity::default()
+                }),
+                ..Progress::new(Phase::Checking, text)
+            }),
+        };
+        assert!(kept.running("check", &running("running check claims", 1)));
+        assert!(
+            !kept.running("check", &running("running check claims", 9)),
+            "the model's activity alone isn't kept"
+        );
+        kept.save(dir.path());
+        let steps = running_steps(dir.path(), "run-1").unwrap();
+        let [(step, peer, progress)] = &steps[..] else {
+            panic!("one running step: {steps:?}");
+        };
+        assert_eq!((step.as_str(), peer.as_str()), ("check", "w1"));
+        assert_eq!(progress.text, "running check claims");
+        assert_eq!(progress.since_ms, Some(1_000));
+        assert_eq!(progress.activity, None);
+        assert_eq!(running_steps(dir.path(), "run-2"), None, "not going");
+
+        assert!(kept.running("check", &StepState::Waiting));
+        kept.save(dir.path());
+        assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
 
     #[test]
     fn a_web_ui_listening_beyond_loopback_takes_only_loopback_peers_as_this_computer() {
