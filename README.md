@@ -6221,7 +6221,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
   Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
   room; the same button expands it. **Maximize** makes a pane fill the page (the conversation
-  has one too, above the feed); press it again to show every pane. Drag the border between
+  has one too, above the feed); press it again to show every pane. Maximized, the peers pane
+  uses the page's width: its machines stand side by side, each a column with its agents, and
+  their last hour's charts are as wide as their column. Drag the border between
   two panes to resize them, or focus it (Tab) and use the arrow keys (Shift for bigger
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
   heading with the chevron beside it. Under the feed, **Message box** hides the message box

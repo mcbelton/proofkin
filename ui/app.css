@@ -641,9 +641,12 @@ textarea { resize: vertical; }
 .peer-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
 .peer-details { display: flex; flex-direction: column; margin-top: 4px; }
 .peer-details[hidden] { display: none; }
-/* The connected peers list groups peers under a row for their machine. */
-.list li.machine-group { display: block; padding: 8px 8px 2px; border-top: 1px solid var(--border); border-radius: 0; }
-.list li.machine-group:first-child { border-top: none; }
+/* The connected peers list groups peers under a row for their machine: each machine is a
+   column holding its row and its peers (#1240), one under another in the sidebar. */
+.list li.machine-column { display: block; padding: 0; border-top: 1px solid var(--border); border-radius: 0; }
+.list li.machine-column:first-child { border-top: none; }
+.list li.machine-column:hover { background: none; }
+.list li.machine-group { display: block; padding: 8px 8px 2px; border-radius: 0; }
 .list li.machine-group:hover { background: none; }
 .machine-name { margin: 0; font-size: 12.5px; font-weight: 600; }
 .machine-stats { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
@@ -1543,7 +1546,15 @@ dialog form > .dialog-footer {
   .layout[data-maximized="main"] :is(.sidebar, .tasks-panel),
   .layout[data-maximized="right"] .layout-top { display: none; }
   .layout[data-maximized] :is(.sidebar, .main, .tasks-panel) { grid-column: 1 / -1; }
-  .layout[data-maximized="left"] .sidebar .card { max-width: 960px; }
+  /* The peers pane's full view (#1240): its cards take the page's width, the machines stand
+     side by side, each a column with its peers, and a chart's bars take their column's width
+     (the label beside them, the range in words below). */
+  .layout[data-maximized="left"] #peer-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); gap: 12px 16px; align-items: start; }
+  .layout[data-maximized="left"] #peer-list li.machine-column { border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .layout[data-maximized="left"] #peer-list li.empty { grid-column: 1 / -1; }
+  .layout[data-maximized="left"] .machine-chart { display: grid; grid-template-columns: 52px minmax(0, 1fr); column-gap: 6px; align-items: end; }
+  .layout[data-maximized="left"] .chart-said { grid-column: 2; }
+  .layout[data-maximized="left"] .chart-bar { flex: 1 1 0; }
 }
 @media (max-width: 760px) {
   .topbar { flex-wrap: wrap; padding: 10px 12px; gap: 10px; }

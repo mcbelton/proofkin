@@ -15625,6 +15625,35 @@ fn text_in_an_inline_svg_never_inherits_the_icon_outline() {
     action_rows_cases("svgtext");
 }
 
+/// Runs one section of tests/peers_full_view.test.cjs in node on ui/app.css (#1240).
+fn peers_full_view_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peers_full_view.test.cjs"))
+        .arg(root.join("ui").join("app.css"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the peers full view tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// With the Peers pane maximized on a wide page, the machines stand side by side in a grid of
+/// more than one column, each a column with its agents; in the sidebar, one column (#1240).
+#[test]
+fn a_maximized_peers_pane_lays_the_machines_side_by_side_and_the_sidebar_in_one_column() {
+    peers_full_view_cases("grid");
+}
+
+/// The maximized peers pane's cards have no 960 px cap, and a machine's history charts are as
+/// wide as its column there; the sidebar keeps its charts as they were (#1240).
+#[test]
+fn a_maximized_peers_pane_has_no_width_cap_and_its_charts_follow_their_column() {
+    peers_full_view_cases("width");
+}
+
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
 /// github.com/login/device, what happens next, Cancel, the agent's refusals in its words, and
 /// focus where the next step is (tests/github_sign_in.test.cjs, run in node).
