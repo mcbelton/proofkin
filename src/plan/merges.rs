@@ -96,6 +96,10 @@ impl Merges {
         }
         let approved = all_approved(plan, states);
         for step in &plan.steps {
+            // A paused pull request step isn't reviewed or merged until resumed (#1035).
+            if ctx.pauses.holds(&step.id) {
+                continue;
+            }
             let Some(pull) = self.pulls.get_mut(&step.id).filter(|p| !p.checking) else {
                 continue;
             };
@@ -702,6 +706,7 @@ pub(super) async fn watch_without_peer(
             last = text;
         }
     };
+    let mut pause_changes = ctx.pauses.subscribe();
     let (merged, by_boss, creds) = loop {
         let started = SystemTime::now();
         let checked = async {
@@ -719,7 +724,12 @@ pub(super) async fn watch_without_peer(
             Ok((_, UnattendedPull::Waiting(why), _)) => waiting(why.into(), Waiting::Github),
             Ok((creds, UnattendedPull::Ready { id, ready }, mode)) => {
                 let approved = *approved.borrow();
-                if step.merge_owner || mode == PlanMerge::Owner {
+                if ctx.pauses.holds(&step.id) {
+                    waiting(
+                        "ready to merge; paused by the plan's owner until it is resumed".into(),
+                        Waiting::Person,
+                    );
+                } else if step.merge_owner || mode == PlanMerge::Owner {
                     waiting("ready for you to merge".into(), Waiting::Merge);
                 } else if !approved {
                     waiting(
@@ -770,7 +780,10 @@ pub(super) async fn watch_without_peer(
                 Waiting::Person,
             ),
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            Ok(()) = pause_changes.changed() => {}
+        }
     };
     let mut output = if by_boss {
         format!(

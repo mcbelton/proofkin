@@ -9,7 +9,8 @@ const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitKind", "taskWait", "waitingTitle",
-  "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode", "planTitle", "planNode"].map((name) => {
+  "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode",
+  "planTitle", "planNode", "pausedLine", "pauseButton"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
   assert.ok(body, `app.js defines ${name}`);
@@ -39,7 +40,7 @@ const { taskNode: card, planNode } = vm.runInNewContext(
   [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();", ...declarations,
     "({ taskNode, planNode })"].join(eol), {
     Node,
-    state: { tasks: [], runs: [] }, openPlans: new Map(),
+    state: { tasks: [], runs: [] }, openPlans: new Map(), pauseRequests: new Map(),
     document: {
       createElement: (tag) => new Node(tag),
       createTextNode: (text) => new Node(null, text),

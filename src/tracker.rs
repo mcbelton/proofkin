@@ -3879,6 +3879,8 @@ pub struct PlanInfo {
     pub started: Option<u64>,
     pub resumes: Option<Resumed>,
     pub ended: BTreeMap<String, StepState>,
+    /// What its owner paused of it (#1035): the record says so while it runs.
+    pub paused: crate::plan::Paused,
 }
 
 /// The stopped run a run resumes: its ID, its plan's ID, and the steps it reuses.
@@ -4465,11 +4467,30 @@ impl Run {
             }
             None => {
                 let ended = r.steps.values().filter(|s| s.ended.is_some()).count();
-                format!(
-                    "🏗 running: {ended} of {} step{} ended",
+                let steps = format!(
+                    "{ended} of {} step{} ended",
                     plan.steps.len(),
                     plural(plan.steps.len())
-                )
+                );
+                let held: Vec<String> = info
+                    .paused
+                    .steps
+                    .keys()
+                    .map(|step| format!("`{}`", safe(step, 100)))
+                    .collect();
+                let held = if held.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · paused steps: {}", held.join(", "))
+                };
+                match &info.paused.plan {
+                    Some(pause) => format!(
+                        "⏸️ paused by **{}** since {} UTC: {steps}{held}",
+                        safe(&pause.by, 100),
+                        crate::runs::utc(pause.at)
+                    ),
+                    None => format!("🏗 running: {steps}{held}"),
+                }
             }
         };
         let mut head = format!(
@@ -5798,7 +5819,21 @@ fn issue_refs(plan: &Plan, run: &Run) -> HashMap<String, Vec<String>> {
 
 enum Msg {
     Step(String, Box<StepState>),
+    Paused(Box<crate::plan::Paused>),
     Finish(Box<RunRecord>),
+}
+
+/// Tells a tracked run's plan record what its owner paused (see [`Tracking::pauses`]); it
+/// doesn't keep the tracking going.
+#[derive(Clone)]
+pub struct PauseNotice(tokio::sync::mpsc::WeakUnboundedSender<Msg>);
+
+impl PauseNotice {
+    pub fn paused(&self, paused: &crate::plan::Paused) {
+        if let Some(tx) = self.0.upgrade() {
+            let _ = tx.send(Msg::Paused(Box::new(paused.clone())));
+        }
+    }
 }
 
 /// A run being tracked: set up by [`start`], told about each step's state with
@@ -5823,6 +5858,11 @@ impl Tracking {
                 .tx
                 .send(Msg::Step(step.to_owned(), Box::new(state.clone())));
         }
+    }
+
+    /// Where to tell the plan record what its owner paused, while it is tracked.
+    pub fn pauses(&self) -> PauseNotice {
+        PauseNotice(self.tx.downgrade())
     }
 
     /// Ends the run on its issues (waiting for the updates before it) and returns
@@ -6169,6 +6209,12 @@ fn follow(mut run: Run, plan: &Plan) -> Tracking {
                             held.insert(id);
                         }
                         run.update(step, &state, m365).await;
+                    }
+                }
+                Msg::Paused(paused) => {
+                    if run.record.info.paused != *paused {
+                        run.record.info.paused = *paused;
+                        run.record.changed = true;
                     }
                 }
                 Msg::Finish(record) => run.finish(&record).await,

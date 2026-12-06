@@ -218,6 +218,47 @@ struct TaskView {
     /// For a plan step: what its node in the plan's graph shows beyond its card.
     #[serde(skip_serializing_if = "StepShape::is_empty")]
     shape: StepShape,
+    /// For a step of a running plan: whether its owner paused the plan or the step (#1035).
+    #[serde(skip_serializing_if = "StepPauses::is_empty")]
+    paused: StepPauses,
+}
+
+/// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
+/// and when (see [`crate::plan::Paused`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct StepPauses {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<PauseView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<PauseView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PauseView {
+    by: String,
+    at_ms: u128,
+}
+
+impl From<&crate::plan::Pause> for PauseView {
+    fn from(pause: &crate::plan::Pause) -> Self {
+        Self {
+            by: pause.by.clone(),
+            at_ms: u128::from(pause.at) * 1000,
+        }
+    }
+}
+
+impl StepPauses {
+    fn of(paused: &crate::plan::Paused, step: &str) -> Self {
+        Self {
+            plan: paused.plan.as_ref().map(PauseView::from),
+            step: paused.steps.get(step).map(PauseView::from),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What a plan step's node in the page's graph (ui/plan-graph.js) shows beyond its card:
@@ -474,6 +515,7 @@ impl StoredTask {
             note: self.note,
             resumes: self.resumes,
             shape: self.shape,
+            paused: StepPauses::default(),
         }
     }
 }
@@ -569,6 +611,8 @@ struct Shared {
     tasks: Mutex<Vec<TaskView>>,
     /// How to cancel each running task, for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, TaskControl>>,
+    /// How to pause and resume each running plan and its steps, by plan ID (#1035).
+    plans: Mutex<HashMap<u64, PlanControl>>,
     next_task_id: AtomicU64,
     squads: Mutex<SquadStore>,
     tx: broadcast::Sender<String>,
@@ -632,6 +676,13 @@ enum TaskControl {
 enum PlanEnd {
     Finished,
     Cancelled,
+}
+
+/// A plan running here: its pauses and its steps' task IDs (see [`pause_plan`]).
+#[derive(Clone)]
+struct PlanControl {
+    pauses: crate::plan::RunPauses,
+    steps: HashMap<String, u64>,
 }
 
 type AppState = Arc<Shared>;
@@ -1394,6 +1445,64 @@ pub async fn retry_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Opt
     ))
 }
 
+/// Pauses (or with `resume`, resumes) plan `plan`, or its step `step`, in the profile's
+/// running web UI (#1035): what it says, or `None` if no web UI is running.
+pub async fn pause_plan_in_running_ui(
+    profile: &Profile,
+    plan: u64,
+    step: Option<&str>,
+    resume: bool,
+) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let action = if resume { "resume" } else { "pause" };
+    let path = match step {
+        Some(step) => format!(
+            "/api/plans/{plan}/steps/{}/{action}",
+            urlencoding_path(step)
+        ),
+        None => format!("/api/plans/{plan}/{action}"),
+    };
+    let reply = client
+        .post(format!("{base}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value = serde_json::from_slice(&reply.bytes().await?)
+        .with_context(|| format!("reading the web UI's answer to {action}"))?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
+/// `text` as one URL path segment.
+fn urlencoding_path(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Starts the UI on `bind` (use 127.0.0.1). Consumes the agent's event stream.
 pub async fn start(
     agent: Agent,
@@ -1470,6 +1579,7 @@ async fn start_inner(
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
+        plans: Mutex::default(),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
         event_seq: Mutex::new(0),
@@ -1567,6 +1677,8 @@ async fn start_inner(
                 Event::PeerConnected { name, .. } => {
                     pump.system("join", format!("{name} connected"));
                     pump.broadcast_peers();
+                    // Live checks may wait for this peer to run a new release.
+                    develop::after::soon(&pump);
                 }
                 Event::PeerDisconnected { name, .. } => {
                     pump.system("leave", format!("{name} disconnected"));
@@ -1840,6 +1952,13 @@ async fn start_inner(
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
+        .route("/api/plans/{id}/pause", post(pause_plan_route))
+        .route("/api/plans/{id}/resume", post(resume_plan_route))
+        .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/resume",
+            post(resume_step_route),
+        )
         .route("/api/pr/retry", post(retry_pull_request))
         .route("/api/previews", post(create_preview))
         .route("/api/documents", post(open_documents))
@@ -3185,6 +3304,7 @@ fn standalone_task(
         note: None,
         resumes: None,
         shape: StepShape::default(),
+        paused: StepPauses::default(),
     }
 }
 
@@ -3682,7 +3802,16 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
         t.clear_review();
     }
     match state {
-        StepState::Waiting => {}
+        // A step its owner stopped, or held while it waited for its peer, waits again (#1035).
+        StepState::Waiting => {
+            t.status = "waiting";
+            t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
+            if matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })) {
+                t.approval_wait = None;
+            }
+        }
         StepState::WaitingForPeer { progress } => {
             t.status = "waiting";
             t.progress = Some(progress.clone());
@@ -3916,6 +4045,7 @@ fn step_view(
         note: None,
         resumes: None,
         shape: StepShape::of(step, None),
+        paused: StepPauses::default(),
     }
 }
 
@@ -4321,6 +4451,121 @@ fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
     })
 }
 
+/// Shows what is paused of a plan on its steps' cards (see [`StepPauses`]).
+fn show_pauses(shared: &Shared, steps: &HashMap<String, u64>, paused: &crate::plan::Paused) {
+    for (step, id) in steps {
+        let shown = StepPauses::of(paused, step);
+        let unchanged = shared
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == *id)
+            .is_none_or(|t| t.paused == shown);
+        if !unchanged {
+            shared.update_task(*id, |t| t.paused = shown);
+        }
+    }
+}
+
+/// Pauses (or with `resume`, resumes) running plan `plan`, or its step `step` (#1035), for
+/// `by`: what to tell its owner, or a 404 for a plan that isn't running here or an unknown
+/// step, and a 409 for one that already is so or a step that ended.
+fn pause_plan(
+    shared: &Shared,
+    plan: u64,
+    step: Option<&str>,
+    resume: bool,
+    by: &str,
+) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let pauses = &control.pauses;
+    let Some(step) = step else {
+        return if resume {
+            if pauses.resume_plan() {
+                Ok(format!("Resumed plan {plan}."))
+            } else {
+                Err(conflict(format!("plan {plan} isn't paused")))
+            }
+        } else if pauses.pause_plan(by) {
+            Ok(format!(
+                "Paused plan {plan}: no step starts until you resume it; steps already \
+                 running finish."
+            ))
+        } else {
+            Err(conflict(format!("plan {plan} is already paused")))
+        };
+    };
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    if resume {
+        return if pauses.resume_step(step) {
+            Ok(format!("Resumed step {step} of plan {plan}."))
+        } else {
+            Err(conflict(format!("step {step} isn't paused")))
+        };
+    }
+    let ended = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task)
+        .is_some_and(|t| t.finished_ms.is_some());
+    if ended {
+        return Err(conflict(format!("step {step} has already ended")));
+    }
+    if pauses.pause_step(step, by) {
+        Ok(format!(
+            "Paused step {step} of plan {plan} until you resume it."
+        ))
+    } else {
+        Err(conflict(format!("step {step} is already paused")))
+    }
+}
+
+async fn pause_plan_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let message = pause_plan(&s, id, None, false, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn resume_plan_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let message = pause_plan(&s, id, None, true, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn pause_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let message = pause_plan(&s, id, Some(&step), false, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn resume_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let message = pause_plan(&s, id, Some(&step), true, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryPullRequest {
@@ -4545,6 +4790,7 @@ enum PlanStart {
 
 struct PlanLaunch {
     cancellation: RunCancellation,
+    pauses: crate::plan::RunPauses,
     saved: watch::Sender<Option<Result<PlanEnd, String>>>,
     start: PlanStart,
 }
@@ -4569,6 +4815,15 @@ fn spawn_plan(
         cancellation.request(by);
     }
     let (saved, wait_for_save) = watch::channel(None);
+    // It stays paused as it was before a restart (#1035).
+    let pauses = crate::plan::RunPauses::new(progress.paused.clone());
+    shared.plans.lock().unwrap().insert(
+        progress.plan,
+        PlanControl {
+            pauses: pauses.clone(),
+            steps: progress.steps.clone(),
+        },
+    );
     {
         let mut running = shared.running.lock().unwrap();
         for (step, id) in &progress.steps {
@@ -4592,6 +4847,7 @@ fn spawn_plan(
         progress,
         PlanLaunch {
             cancellation,
+            pauses,
             saved,
             start,
         },
@@ -4624,6 +4880,9 @@ struct PlanProgress {
     /// For a run that resumes a stopped one: that run, and what it reuses and does again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<crate::resume::Resuming>,
+    /// What its owner paused of it (#1035): it stays paused across restarts.
+    #[serde(default, skip_serializing_if = "crate::plan::Paused::is_empty")]
+    paused: crate::plan::Paused,
 }
 
 impl PlanProgress {
@@ -4712,6 +4971,7 @@ async fn run_plan_here(
 ) -> crate::schedule::Outcome {
     let PlanLaunch {
         cancellation,
+        pauses,
         saved,
         start,
     } = launch;
@@ -4749,6 +5009,7 @@ async fn run_plan_here(
             reused: r.reused.clone(),
         }),
         ended: progress.finished.clone(),
+        paused: pauses.now(),
     };
     let mut tracking_problem = None;
     let tracking = if restarted {
@@ -4841,6 +5102,27 @@ async fn run_plan_here(
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
+    // Each pause and resume is kept with the run, shown on its steps' cards and told to
+    // its plan record (#1035).
+    {
+        let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
+        let notice = tracking.as_ref().map(crate::tracker::Tracking::pauses);
+        let weak = Arc::downgrade(&shared);
+        let keep = move |paused: &crate::plan::Paused| {
+            {
+                let mut kept = kept.lock().unwrap();
+                kept.paused = paused.clone();
+                kept.save(&dir);
+            }
+            if let Some(shared) = weak.upgrade() {
+                show_pauses(&shared, &steps, paused);
+            }
+            if let Some(notice) = &notice {
+                notice.paused(paused);
+            }
+        };
+        pauses.set_keep(keep);
+    }
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -4868,6 +5150,7 @@ async fn run_plan_here(
         resume,
         journal: Some(journal),
         cancellation,
+        pauses: pauses.clone(),
         notices: crate::plan::notices(
             &shared.info.profile,
             &match &resuming {
@@ -4880,6 +5163,9 @@ async fn run_plan_here(
         merge_checks: Default::default(),
     };
     let agent = shared.agent.clone();
+    // Steps sent since the run (re)started: one its owner stops waits again, and isn't
+    // waited for after a restart.
+    let mut sent_steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     let states = crate::plan::run_plan_reporting(
         &agent,
         &squads,
@@ -4890,6 +5176,17 @@ async fn run_plan_here(
             let id = step_ids[step];
             if state.finished() {
                 shared.running.lock().unwrap().remove(&id);
+            }
+            if matches!(state, StepState::Running { .. }) {
+                sent_steps.insert(step.to_owned());
+            } else if review.is_none()
+                && matches!(state, StepState::Waiting)
+                && sent_steps.remove(step)
+            {
+                let mut kept = progress.lock().unwrap();
+                if kept.sent.remove(step).is_some() {
+                    kept.save(&dir);
+                }
             }
             if ended_before.contains(step) {
                 if state.finished() {
@@ -4936,6 +5233,10 @@ async fn run_plan_here(
         },
     )
     .await;
+    // An ended plan has nothing left to pause or resume.
+    pauses.set_keep(|_| {});
+    shared.plans.lock().unwrap().remove(&plan_id);
+    show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
     let mut run = RunRecord::new(
         shared.agent.name(),
         &shared.agent.id().to_string(),
@@ -7386,6 +7687,7 @@ async fn open_run_pull_request(
         note: None,
         resumes: None,
         shape: StepShape::default(),
+        paused: StepPauses::default(),
     };
     s.add_task(&view);
     s.system(
@@ -8209,6 +8511,7 @@ mod tests {
             note: None,
             resumes: None,
             shape: StepShape::default(),
+            paused: StepPauses::default(),
         }
     }
 
