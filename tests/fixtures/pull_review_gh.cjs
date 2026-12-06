@@ -173,6 +173,42 @@ if (args.at(-1) === "repos/acme/app/pulls/7") {
   if (state.diffSuffix) fs.writeSync(1, state.diffSuffix);
   process.exit(0);
 }
+// The boss merges main into the branch through GitHub (#1164), with a merge commit, while the
+// head is the one it expects. A merge that conflicts, or `state.updateBranchConflict`, is
+// refused for a conflict, and GitHub then reports the pull request conflicting on that head.
+if (args.includes("repos/acme/app/pulls/7/update-branch")) {
+  assert.ok(boss, "only the boss merges main in through GitHub");
+  assert.equal(args[args.indexOf("--method") + 1], "PUT");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const { expected_head_sha: expected, ...rest } = JSON.parse(fs.readFileSync(0, "utf8"));
+  assert.deepEqual(rest, {});
+  const refuse = (message) => {
+    console.log(JSON.stringify({ message }));
+    fs.writeSync(2, `gh: ${message} (HTTP 422)`);
+    process.exit(1);
+  };
+  const main = execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"], { encoding: "utf8" }).trim();
+  if (expected !== head()) {
+    record({ op: "BossUpdateBranch", variables: { head: expected, base: main, moved: true } });
+    refuse("expected head sha didn't match current head ref.");
+  }
+  const work = fs.mkdtempSync(path.join(__dirname, "update-branch-"));
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", state.branch, state.origin, work]);
+  const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=GitHub",
+    "-c", "user.email=noreply@github.com", ...more], { encoding: "utf8" });
+  const merged = !state.updateBranchConflict
+    && git("merge", "-q", "--no-edit", "-m", `Merge branch 'main' into ${state.branch}`, "origin/main").status === 0;
+  if (!merged) {
+    record({ op: "BossUpdateBranch", variables: { head: expected, base: main, conflict: true } });
+    refuse("merge conflict between base and head");
+  }
+  assert.equal(git("push", "-q", "origin", `HEAD:refs/heads/${state.branch}`).status, 0);
+  const updated = git("rev-parse", "HEAD").stdout.trim();
+  record({ op: "BossUpdateBranch", variables: { head: expected, base: main, updated } });
+  console.log(JSON.stringify({ message: "Updating pull request branch.",
+    url: "https://github.com/acme/app/pull/7" }));
+  process.exit(0);
+}
 if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   assert.ok(boss, "only the boss compares a ready head with its base");
   assert.deepEqual(args.slice(0, 3), ["api", "--hostname", "github.com"]);
@@ -267,7 +303,9 @@ switch (op) {
     const current = head();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
-    const conflict = state.conflict && state.conflict.head === current;
+    const updateConflict = prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.conflict
+      && c.variables.head === current);
+    const conflict = (state.conflict && state.conflict.head === current) || Boolean(updateConflict);
     const status = statusFor(current);
     const proofkin = status && { state: status.state.toUpperCase(), description: status.description };
     const checks = checksFor(current);
@@ -283,7 +321,7 @@ switch (op) {
       mergedBy: prior.some((call) => call.op === "Merged") ? user("boss") : null,
       mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
       mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : mergeState,
-      isDraft, baseRefName: "main", baseRefOid: state.conflict?.base,
+      isDraft, baseRefName: "main", baseRefOid: state.conflict?.base ?? updateConflict?.variables.base,
       commits: { nodes: [{ commit: { oid,
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,

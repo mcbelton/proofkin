@@ -1070,6 +1070,46 @@ impl GithubCredentials {
         Ok(Some(by_boss))
     }
 
+    /// Merges the base branch into the branch of the pull request `ready` names through
+    /// GitHub's update-branch API, as the boss, with a merge commit as the step's agent would
+    /// make, and only while its head is still the ready head (#1164). Any refusal other than
+    /// a conflict or a moved head fails with GitHub's message.
+    pub(crate) async fn update_plan_pull_branch(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<BranchUpdate> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        let url = format!("https://{host}/{slug}/pull/{}", ready.number);
+        if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
+            bail!("the ready pull request isn't in the folder's linked repository");
+        }
+        if !full_commit_id(&ready.head) {
+            bail!("the folder's agent didn't report a full head commit ID");
+        }
+        let endpoint = format!("repos/{slug}/pulls/{}/update-branch", ready.number);
+        let body = serde_json::json!({ "expected_head_sha": ready.head });
+        match GhApi::new(self.clone())
+            .rest("PUT", &endpoint, Some(&body))
+            .await
+        {
+            Ok(_) => Ok(BranchUpdate::Updated),
+            Err(error) => {
+                let said = format!("{error:#}").to_ascii_lowercase();
+                if said.contains("merge conflict") {
+                    Ok(BranchUpdate::Conflict)
+                } else if said.contains("expected head sha") {
+                    Ok(BranchUpdate::HeadMoved)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     /// Asks GitHub to merge the pull request at its ready head, as the boss. A refusal, or
     /// no answer, is a [`MergeRefusal`].
     pub(crate) async fn merge_plan_pull(
@@ -1464,6 +1504,18 @@ pub(crate) enum PlanMergeCheck {
     Ready(String),
     /// Its CI passed, but the head doesn't contain the base branch's current commit.
     Behind { base: String },
+}
+
+/// What GitHub did when the boss asked it to merge a pull request's base branch into its
+/// branch (see [`GithubCredentials::update_plan_pull_branch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchUpdate {
+    /// It merges the base in, with a merge commit.
+    Updated,
+    /// The base conflicts with the branch: the step's conflict round resolves it.
+    Conflict,
+    /// The branch's head isn't the ready head any more: someone else changed it.
+    HeadMoved,
 }
 
 /// What [`GithubCredentials::merge_plan_pull`] says when GitHub didn't answer in time.
