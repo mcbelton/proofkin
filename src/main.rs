@@ -15,7 +15,7 @@ use proofkin::plan::{
 };
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::protocol::ControlState;
-use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
+use proofkin::trust::{DefaultGrant, SHELL_CONSENT, needs_shell_consent};
 use proofkin::upgrade::{GhOnPath, Upgrade, Version, release_token_from_env, try_binary};
 use proofkin::workiq::catalog::CatalogType;
 use proofkin::{
@@ -3457,9 +3457,12 @@ examples:
   proofkin peers allow p2pa1eyJuYW1lIjoi... --profile alice --delegate
   proofkin peers allow p2pa1eyJuYW1lIjoi... --profile alice --delegate --access workspace-write
   proofkin peers allow 5f2c...e9 --profile alice --name bob --tasks-per-hour 5
+  proofkin peers allow p2pa1eyJuYW1lIjoi... --profile alice --delegate --other-person
 Both sides must allowlist each other. Only peers allowed with --delegate can make this
 agent run LLM tasks (on this profile's accounts), with at most their --access and the
-agent's own --access.")]
+agent's own --access. Another person's peer (--other-person) gets least privilege by
+default: workspace-write access, 5 tasks an hour, no upgrades and no control; full access
+for it needs --allow-shell, since it runs shell commands.")]
     Allow {
         /// Peer's ticket (`p2pa1...`, from `peers id` or `/ticket`) or endpoint id.
         target: String,
@@ -3471,13 +3474,25 @@ agent's own --access.")]
         /// Allow this peer to delegate LLM tasks to this profile's agents.
         #[arg(long)]
         delegate: bool,
-        /// Maximum tasks this peer may delegate per hour.
-        #[arg(long, default_value_t = DEFAULT_TASKS_PER_HOUR)]
-        tasks_per_hour: u32,
+        /// Maximum tasks this peer may delegate per hour (default: 20, or 5 for another
+        /// person's peer).
+        #[arg(long)]
+        tasks_per_hour: Option<u32>,
         /// What this peer's tasks may do: read-only, workspace-write (edit files) or
-        /// full (also shell commands). Capped by each shared folder's maximum.
-        #[arg(long, value_enum, default_value_t = Access::ReadOnly, requires = "delegate")]
-        access: Access,
+        /// full (also shell commands). Capped by each shared folder's maximum. Default:
+        /// read-only, or workspace-write for another person's peer.
+        #[arg(long, value_enum, requires = "delegate")]
+        access: Option<Access>,
+        /// The peer is another person's machine, not one of yours: it gets least privilege
+        /// by default. Without it or --no-other-person, what was saved is kept.
+        #[arg(long, conflicts_with = "no_other_person")]
+        other_person: bool,
+        /// The peer is one of your own machines.
+        #[arg(long)]
+        no_other_person: bool,
+        /// Let another person's peer run shell commands here: its --access full needs it.
+        #[arg(long, requires = "access")]
+        allow_shell: bool,
         /// Shared folders this peer's tasks may use (see `proofkin share`).
         #[arg(
             long,
@@ -3609,6 +3624,67 @@ examples:
         peer: String,
         #[command(flatten)]
         profile: ProfileArg,
+    },
+    /// Drop an allowlisted peer at once and tell it: its key is ignored from now on, its
+    /// connections close, and its owner sees that you dropped it.
+    Revoke {
+        /// Peer name or endpoint id.
+        peer: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Replace this profile's identity key with a new one. Each allowlisted peer gets a
+    /// successor statement the old key signs, and moves its trust, with its grants, to the
+    /// new key; the old key works there until the grace period ends.
+    #[command(after_help = "\
+examples:
+  proofkin peers rotate-key --profile boss
+  proofkin peers rotate-key --profile boss --grace 7d
+Restart the profile's agent to connect with the new key. Peers that can't be reached now
+get the statement when the agent next dials them. The old key works as the new one on each
+peer that moved its trust until the grace period ends, and is refused there from then on.")]
+    RotateKey {
+        /// How long the old key keeps working on the peers that moved their trust (e.g.
+        /// 30m, 24h, 7d; at most 30d).
+        #[arg(long, value_parser = proofkin::keys::parse_grace, default_value = "24h")]
+        grace: Duration,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Make this profile's recovery key, once: with it, you can revoke this profile's key
+    /// on your peers (proofkin peers revoke-key), for example after losing this machine.
+    /// Keep the file offline; peers learn only its public half, from the agent.
+    #[command(after_help = "\
+examples:
+  proofkin peers recovery-key --profile boss --out boss-recovery.key
+Make it when you set up the profile and move the file to offline storage: peers learn the
+recovery key from the profile's agent once that (re)starts.")]
+    RecoveryKey {
+        /// Where to write the recovery key (a new file, readable only by you; move it to
+        /// offline storage).
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Revoke a profile's key with its recovery key: each peer you name drops every key
+    /// that recovery key recovers, at once. Run it on any machine that has the file.
+    #[command(after_help = "\
+examples:
+  proofkin peers revoke-key --recovery-key boss-recovery.key p2pa1eyJuYW1lIjoi... 5f2c...e9
+  proofkin peers revoke-key --recovery-key boss-recovery.key --profile laptop 5f2c...e9
+Name each peer by its ticket or endpoint id (proofkin peers id on that peer shows both).")]
+    RevokeKey {
+        /// The recovery key file proofkin peers recovery-key wrote.
+        #[arg(long, value_name = "FILE")]
+        recovery_key: PathBuf,
+        /// The peers to tell: tickets or endpoint ids.
+        #[arg(required = true)]
+        peers: Vec<String>,
+        /// Reach the peers through this profile's own relays and lookup (proofkin network
+        /// set); without it, n0's public ones. Its key isn't the one revoked.
+        #[arg(long)]
+        profile: Option<String>,
     },
 }
 
@@ -9314,6 +9390,9 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             delegate,
             tasks_per_hour,
             access,
+            other_person,
+            no_other_person,
+            allow_shell,
             share,
             m365,
             m365_tools,
@@ -9360,55 +9439,79 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 );
             }
-            let ((m365_note, github_note, agents_note), _) = profile.update_trust(|trust| {
-                let m365 = match grant {
-                    Some(grant) => grant,
-                    None => trust.m365_of(&ticket.addr.id, &name),
-                };
-                let m365_note = m365
-                    .as_ref()
-                    .map(|g| format!("; Microsoft 365 {}", g.describe()))
-                    .unwrap_or_default();
-                let github = match github {
-                    Some(login) => Some(login),
-                    None if no_github => None,
-                    None => trust.github_of(&ticket.addr.id, &name),
-                };
-                let github_note = github
-                    .as_deref()
-                    .map(|g| format!("; GitHub account {g}"))
-                    .unwrap_or_default();
-                let agents = match agents {
-                    Some(mut list) => {
-                        list.sort();
-                        list.dedup();
-                        list
+            let ((m365_note, github_note, agents_note, chosen), _) =
+                profile.update_trust(|trust| {
+                    let other = if other_person || no_other_person {
+                        other_person
+                    } else {
+                        trust.other_person_of(&ticket.addr.id, &name)
+                    };
+                    // Another person's peer gets least privilege unless chosen otherwise.
+                    let defaults = DefaultGrant::for_peer(other);
+                    let access = if delegate {
+                        access.unwrap_or(defaults.access)
+                    } else {
+                        Access::ReadOnly
+                    };
+                    let tasks_per_hour = tasks_per_hour.unwrap_or(defaults.tasks_per_hour);
+                    if needs_shell_consent(access, other) && !allow_shell {
+                        bail!("{SHELL_CONSENT} (--allow-shell)");
                     }
-                    None if no_agents => Vec::new(),
-                    None => trust.agents_of(&ticket.addr.id, &name),
-                };
-                let agents_note = if agents.is_empty() {
-                    String::new()
-                } else {
-                    format!("; factory agents {}", agents.join(","))
-                };
-                trust.allow(TrustedPeer {
-                    name: name.clone(),
-                    id: ticket.addr.id,
-                    addrs: ticket.addr.addrs,
-                    can_delegate: delegate,
-                    can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
-                    can_control: trust.get(&ticket.addr.id).is_some_and(|p| p.can_control),
-                    paused: false,
-                    tasks_per_hour,
-                    access,
-                    shares: share.clone(),
-                    m365,
-                    github,
-                    agents,
-                });
-                Ok((m365_note, github_note, agents_note))
-            })?;
+                    let m365 = match grant {
+                        Some(grant) => grant,
+                        None => trust.m365_of(&ticket.addr.id, &name),
+                    };
+                    let m365_note = m365
+                        .as_ref()
+                        .map(|g| format!("; Microsoft 365 {}", g.describe()))
+                        .unwrap_or_default();
+                    let github = match github {
+                        Some(login) => Some(login),
+                        None if no_github => None,
+                        None => trust.github_of(&ticket.addr.id, &name),
+                    };
+                    let github_note = github
+                        .as_deref()
+                        .map(|g| format!("; GitHub account {g}"))
+                        .unwrap_or_default();
+                    let agents = match agents {
+                        Some(mut list) => {
+                            list.sort();
+                            list.dedup();
+                            list
+                        }
+                        None if no_agents => Vec::new(),
+                        None => trust.agents_of(&ticket.addr.id, &name),
+                    };
+                    let agents_note = if agents.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; factory agents {}", agents.join(","))
+                    };
+                    trust.allow(TrustedPeer {
+                        name: name.clone(),
+                        id: ticket.addr.id,
+                        addrs: ticket.addr.addrs,
+                        can_delegate: delegate,
+                        can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
+                        can_control: trust.get(&ticket.addr.id).is_some_and(|p| p.can_control),
+                        paused: false,
+                        tasks_per_hour,
+                        access,
+                        shares: share.clone(),
+                        m365,
+                        github,
+                        agents,
+                    });
+                    trust.set_other_person(ticket.addr.id, other);
+                    Ok((
+                        m365_note,
+                        github_note,
+                        agents_note,
+                        (other, access, tasks_per_hour),
+                    ))
+                })?;
+            let (other, access, tasks_per_hour) = chosen;
             let rights = if delegate {
                 format!(
                     "may delegate up to {tasks_per_hour} tasks/hour with {access} access in: {}",
@@ -9416,6 +9519,11 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 )
             } else {
                 "chat only, may not delegate".into()
+            };
+            let rights = if other {
+                format!("another person's peer, {rights}")
+            } else {
+                rights
             };
             println!(
                 "profile '{}': allowed {name} ({}), {rights}{m365_note}{github_note}{agents_note}",
@@ -9482,8 +9590,13 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, true) => "; paused by its owner",
                     (false, false) => "",
                 };
+                let person = if trust.others.contains(&p.id) {
+                    "; another person's peer"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{pause}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{pause}{person}",
                     p.name, p.id
                 );
             }
@@ -9629,8 +9742,137 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             })?;
             println!("profile '{}': removed {peer}", profile.name);
         }
+        PeersCommand::Revoke { peer, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let (entry, _) = profile.update_trust(|trust| {
+                let Some(entry) = trust
+                    .peers
+                    .iter()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                    .cloned()
+                else {
+                    bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
+                };
+                trust.ignore(entry.id);
+                Ok(entry)
+            })?;
+            println!(
+                "profile '{}': dropped {} ({}); its key is ignored from now on",
+                profile.name,
+                entry.name,
+                entry.id.fmt_short()
+            );
+            // A running agent closes its connections and tells it; otherwise this does.
+            let told = if profile.is_running() {
+                Agent::request_running_revoke(&profile, entry.id).await
+            } else {
+                tell_dropped(&profile, &entry).await
+            };
+            match told {
+                Ok(_) => println!("Told {} that you dropped it.", entry.name),
+                Err(error) => println!(
+                    "Couldn't tell {} that you dropped it ({error:#}); it's dropped anyway.",
+                    entry.name
+                ),
+            }
+        }
+        PeersCommand::RotateKey { grace, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let old = profile.identity()?.public();
+            let chain = proofkin::keys::rotate(&profile, grace)?;
+            let new = profile.identity()?;
+            println!(
+                "profile '{}': its new key is {} (it was {})",
+                profile.name,
+                new.public(),
+                old.fmt_short()
+            );
+            let peers = profile.trust()?.peers;
+            let addrs: Vec<iroh::EndpointAddr> = peers.iter().map(|p| p.addr()).collect();
+            let request = proofkin::keys::Request::Successors { chain };
+            let answers = if addrs.is_empty() {
+                Vec::new()
+            } else {
+                proofkin::keys::tell(new, addrs, &request, &profile.network_services()).await?
+            };
+            for (id, answer) in answers {
+                let name = peers
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map_or("?", |p| p.name.as_str());
+                match answer {
+                    Ok(message) => println!("  {name:<16} {message}"),
+                    Err(error) => println!("  {name:<16} not told yet: {error:#}"),
+                }
+            }
+            let hours = grace.as_secs().div_ceil(3600);
+            println!(
+                "Restart the profile's agent to connect with the new key. Peers not told yet get \
+                 the statement when it next dials them. On the peers that moved their trust, the \
+                 old key works for {hours} more hour{}.",
+                if hours == 1 { "" } else { "s" }
+            );
+        }
+        PeersCommand::RecoveryKey { out, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let recovery = proofkin::keys::make_recovery_key(&profile, &out)?;
+            println!(
+                "profile '{}': its recovery key {} is in {}",
+                profile.name,
+                recovery.fmt_short(),
+                out.display()
+            );
+            println!(
+                "Move that file to offline storage. With it, proofkin peers revoke-key drops this \
+                 profile's key on its peers; they learn the recovery key from its agent once that \
+                 (re)starts."
+            );
+        }
+        PeersCommand::RevokeKey {
+            recovery_key,
+            peers,
+            profile,
+        } => {
+            let key = proofkin::keys::read_recovery_key(&recovery_key)?;
+            let addrs = peers
+                .iter()
+                .map(|peer| Ticket::parse(peer).map(|t| t.addr))
+                .collect::<Result<Vec<_>>>()?;
+            let services = match &profile {
+                Some(name) => Profile::open(name)?.network_services(),
+                None => Default::default(),
+            };
+            let revocation = proofkin::keys::Revocation::sign(&key, proofkin::runs::unix_now());
+            let request = proofkin::keys::Request::Revoke { revocation };
+            // Any key may send it: its recovery key's signature is what counts.
+            let sender = iroh::SecretKey::generate();
+            let answers = proofkin::keys::tell(sender, addrs, &request, &services).await?;
+            let mut failed = 0;
+            for (id, answer) in answers {
+                match answer {
+                    Ok(message) => println!("  {}: {message}", id.fmt_short()),
+                    Err(error) => {
+                        failed += 1;
+                        println!("  {}: not revoked: {error:#}", id.fmt_short());
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} peer(s) didn't drop the key; try them again later");
+            }
+        }
     }
     Ok(())
+}
+
+/// Tells the peer `entry` that `profile` dropped it (`proofkin peers revoke` while the
+/// profile's agent isn't running), from a short-lived connection with the profile's key.
+async fn tell_dropped(profile: &Profile, entry: &TrustedPeer) -> Result<String> {
+    let (key, addrs) = (profile.identity()?, vec![entry.addr()]);
+    let request = proofkin::keys::Request::Dropped;
+    let answers = proofkin::keys::tell(key, addrs, &request, &profile.network_services()).await?;
+    let (_, answer) = answers.into_iter().next().context("no answer")?;
+    answer
 }
 
 async fn run_auth(command: AuthCommand) -> Result<()> {
@@ -9904,6 +10146,12 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.machine_home = Some(proofkin::profile::data_root()?);
         config.chat_context_profile = Some(profile.clone());
         config.keep_awake_profile = Some(profile.clone());
+        // Peers' successor statements and revocations change the saved allowlist too; its
+        // own earlier keys' statements, and its owner's recovery key, go to its peers.
+        config.key_profile = Some(profile.clone());
+        config.key_successors = proofkin::keys::successors(&profile)?;
+        config.recovery = proofkin::keys::recovery_id(&profile)?;
+        config.watch_delegation = true;
         config.owner = profile.config.owner.clone();
         // A digital worker knows its owner by key: names on its allowlist can change.
         if profile.config.owner.is_some() {
@@ -10386,6 +10634,10 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::NoticeFailed { title, error } => println!(
                     "! the Microsoft 365 notice of the sign-off \"{title}\" wasn't sent (it isn't sent again; the sign-off still waits): {error}"
                 ),
+                Event::UnusualDelegation { text, .. } => println!("! unusual delegation: {text}"),
+                Event::PeerKey { warn, text } => {
+                    println!("{}{text}", if warn { "! " } else { "" })
+                }
             }
         }
     });

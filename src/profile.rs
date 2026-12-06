@@ -1533,6 +1533,15 @@ impl Profile {
         self.secret_delete("identity")
     }
 
+    /// Replaces this profile's identity key with `key` (see [`crate::keys::rotate`]).
+    pub fn replace_identity(&self, key: &iroh::SecretKey) -> Result<()> {
+        if self.identity_file().is_some() {
+            bail!("this profile's identity comes from the file PROOFKIN_IDENTITY_FILE names");
+        }
+        self.secret_set("identity", &data_encoding::HEXLOWER.encode(&key.to_bytes()))
+            .context("saving the agent identity")
+    }
+
     /// Whether the profile exists: it has settings, an allowlist or an identity.
     pub fn exists(&self) -> Result<bool> {
         Ok(self.dir.join("profile.json").is_file()

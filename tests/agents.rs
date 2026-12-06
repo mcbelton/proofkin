@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
+use proofkin::keys::{self, KeySuccessor, Revocation};
 use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
 use proofkin::mcp::McpServer;
@@ -1569,6 +1570,262 @@ async fn delegation_needs_permission_and_respects_the_hourly_limit() {
     assert!(entries[0].error.as_deref().unwrap().contains("not allowed"));
     let raw = std::fs::read_to_string(&audit_path).unwrap();
     assert!(!raw.contains("\"one\"") && !raw.contains("\"two\""));
+}
+
+/// A peer warns its owner when a requester delegates well above its usual, before its
+/// `tasks_per_hour` stops it (#1211): here a requester that delegated nothing before uses
+/// up its limit of 3 tasks an hour, and the warning comes with the 3rd task, before the
+/// limit refuses the 4th.
+#[tokio::test]
+async fn unusual_delegation_warns_the_owner_before_the_hourly_limit() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    worker.trusts(&boss, Some(3));
+    boss.trusts(&worker, None);
+    let (worker, mut worker_events) = worker
+        .start_with(|config| config.watch_delegation = true)
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    for prompt in ["one", "two", "three"] {
+        boss.delegate(worker.id(), LlmTask::new(Provider::Copilot, prompt))
+            .await
+            .unwrap();
+    }
+    let warned = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::UnusualDelegation { .. })
+    })
+    .await;
+    let Event::UnusualDelegation { name, id, text } = warned else {
+        unreachable!()
+    };
+    assert_eq!((name.as_str(), id), ("boss", boss.id()));
+    assert_eq!(
+        text,
+        "boss delegated 3 tasks in the last hour; it delegated none in an earlier hour this \
+         week (its limit is 3 an hour)"
+    );
+    // The Health card shows it.
+    let shown = worker.unusual_delegations();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].text, text);
+
+    let err = boss
+        .delegate(worker.id(), LlmTask::new(Provider::Copilot, "four"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("limit of 3 tasks per hour"),
+        "{err}"
+    );
+}
+
+/// A boss that rotated its key shows each peer it dials the successor statement its old
+/// key signed (#1211): a peer that trusts the old key moves that trust, with its grants, to
+/// the new key, which then connects and delegates as the old one did, and the old key works
+/// as the new one until the grace period ends. A statement the old key didn't sign moves
+/// nothing.
+#[tokio::test]
+async fn a_successor_statement_moves_a_peers_trust_and_grants_to_the_new_key() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    worker.trusts(&boss, Some(7));
+    boss.trusts(&worker, None);
+    worker.grant("boss", Access::WorkspaceWrite, &[DATA_SHARE]);
+    let old = boss.key.clone();
+    let before = worker.trust.get(&old.public()).unwrap().clone();
+    let new = SecretKey::generate();
+    let now = proofkin::runs::unix_now();
+    let statement = KeySuccessor::sign(&old, new.public(), now, keys::DEFAULT_GRACE).unwrap();
+    boss.key = new.clone();
+    let (worker, mut worker_events) = worker.start().await;
+
+    let forger = SecretKey::generate();
+    let forged = KeySuccessor {
+        old: old.public(),
+        ..KeySuccessor::sign(&forger, new.public(), now, keys::DEFAULT_GRACE).unwrap()
+    };
+    let told = keys::tell(
+        forger,
+        vec![worker.addr()],
+        &keys::Request::Successors {
+            chain: vec![forged],
+        },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let refused = told[0].1.as_ref().unwrap_err().to_string();
+    assert!(refused.contains("isn't signed by that key"), "{refused}");
+    assert_eq!(worker.trusted().get(&new.public()), None);
+
+    let (boss, _be) = boss
+        .start_with(|config| config.key_successors = vec![statement])
+        .await;
+    assert_eq!(boss.id(), new.public());
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+    wait_for_peers(&boss, 1).await;
+
+    let trust = worker.trusted();
+    assert_eq!(
+        trust.get(&new.public()),
+        Some(&TrustedPeer {
+            id: new.public(),
+            ..before
+        })
+    );
+    assert!(trust.peers.iter().all(|peer| peer.id != old.public()));
+    assert_eq!(
+        trust.get(&old.public()).map(|peer| peer.id),
+        Some(new.public()),
+        "until its grace period ends, the old key works as the new one"
+    );
+    let rotated = next_matching(&mut worker_events, |e| matches!(e, Event::PeerKey { .. })).await;
+    let Event::PeerKey { warn, text } = rotated else {
+        unreachable!()
+    };
+    assert!(!warn && text.starts_with("boss rotated its key"), "{text}");
+    boss.delegate(worker.id(), LlmTask::new(Provider::Copilot, "hi"))
+        .await
+        .unwrap();
+}
+
+/// The old key stops working when its grace period ends (#1211): a boss still connected
+/// with its old key after a rotation keeps working as the new key until then; then its peer
+/// closes that connection, and refuses the old key from then on.
+#[tokio::test]
+async fn the_old_keys_connection_closes_when_its_grace_period_ends() {
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let old = boss.key.clone();
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+
+    // The boss rotates its key, giving the old one 2 seconds.
+    let new = SecretKey::generate();
+    let now = proofkin::runs::unix_now();
+    let statement = KeySuccessor::sign(&old, new.public(), now, Duration::from_secs(2)).unwrap();
+    let told = keys::tell(
+        new.clone(),
+        vec![worker.addr()],
+        &keys::Request::Successors {
+            chain: vec![statement],
+        },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(told[0].1.as_ref().unwrap(), "moved boss to the new key");
+    wait_for_peers(&worker, 0).await;
+    let trust = worker.trusted();
+    assert!(trust.get(&old.public()).is_none());
+    assert_eq!(trust.get(&new.public()).unwrap().name, "boss");
+}
+
+/// An owner who lost their boss's machine revokes its key with the recovery key they made at
+/// setup and kept offline (#1211): the boss's hello told its peers that recovery key, and a
+/// peer that receives the revocation it signs drops the boss's key and its connection. A
+/// revocation the recovery key didn't sign drops nothing.
+#[tokio::test]
+async fn a_revocation_signed_with_the_recovery_key_drops_the_key_on_the_peers_that_receive_it() {
+    let recovery = SecretKey::generate();
+    let recovery_id = recovery.public();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, mut worker_events) = worker.start().await;
+    let (boss, _be) = boss
+        .start_with(|config| config.recovery = Some(recovery_id))
+        .await;
+    let boss_id = boss.id();
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+    timeout(wait(), async {
+        while worker.trusted().recovery.get(&boss_id.to_string()) != Some(&recovery_id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker keeps the recovery key the boss's hello told");
+
+    let now = proofkin::runs::unix_now();
+    let forged = Revocation {
+        recovery: recovery_id,
+        ..Revocation::sign(&SecretKey::generate(), now)
+    };
+    let told = keys::tell(
+        SecretKey::generate(),
+        vec![worker.addr()],
+        &keys::Request::Revoke { revocation: forged },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let refused = told[0].1.as_ref().unwrap_err().to_string();
+    assert!(
+        refused.contains("isn't signed by its recovery key"),
+        "{refused}"
+    );
+    assert!(worker.trusted().get(&boss_id).is_some());
+
+    let revocation = Revocation::sign(&recovery, now);
+    let told = keys::tell(
+        SecretKey::generate(),
+        vec![worker.addr()],
+        &keys::Request::Revoke { revocation },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1.as_ref().unwrap(), "dropped boss");
+    let trust = worker.trusted();
+    assert!(trust.get(&boss_id).is_none());
+    assert!(trust.ignored.contains(&boss_id));
+    let dropped = next_matching(&mut worker_events, |e| matches!(e, Event::PeerKey { .. })).await;
+    let Event::PeerKey { warn, text } = dropped else {
+        unreachable!()
+    };
+    assert!(
+        warn && text.starts_with("boss: its owner revoked its key"),
+        "{text}"
+    );
+    // Its connection closes, and the worker refuses it from then on.
+    wait_for_peers(&worker, 0).await;
+}
+
+/// `proofkin peers revoke` drops a peer at once and tells it (#1211): the boss ignores the
+/// worker's key and closes its connection, and the worker's owner sees that the boss dropped
+/// it.
+#[tokio::test]
+async fn revoking_a_peer_drops_it_at_once_and_tells_it() {
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, mut worker_events) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    assert_eq!(boss.revoke_peer(worker.id()).await.unwrap(), "noted");
+    let trust = boss.trusted();
+    assert!(trust.get(&worker.id()).is_none());
+    assert!(trust.ignored.contains(&worker.id()));
+    let told = next_matching(&mut worker_events, |e| matches!(e, Event::PeerKey { .. })).await;
+    let Event::PeerKey { warn, text } = told else {
+        unreachable!()
+    };
+    assert!(
+        warn && text.starts_with("boss dropped this agent from its allowlist"),
+        "{text}"
+    );
+    wait_for_peers(&boss, 0).await;
 }
 
 #[tokio::test]

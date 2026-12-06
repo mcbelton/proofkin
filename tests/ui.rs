@@ -3119,6 +3119,83 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     agent.shutdown().await;
 }
 
+/// A new allowlist entry for another person's peer gets least privilege by default (#1211):
+/// edit-files access, 5 tasks an hour and no upgrades or control, where the owner's own peer
+/// keeps today's defaults. Full access for another person's peer needs the explicit choice
+/// that allows shell commands: without it, adding or changing the peer is refused with a
+/// 400 and changes nothing.
+#[tokio::test]
+async fn another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let carol = SecretKey::generate().public();
+    let laptop = SecretKey::generate().public();
+    let add = |id: iroh::EndpointId, name: &str| json!({ "ticket": id.to_string(), "name": name, "delegate": true, "shares": [] });
+    let mut other = add(carol, "carol");
+    other["other_person"] = json!(true);
+    for body in [other, add(laptop, "laptop")] {
+        let added = call("POST", "/api/trust", body).await;
+        assert_eq!(added.status, 200, "{}", added.body);
+    }
+    let grant = |id: &iroh::EndpointId| {
+        let peer = agent.trusted().get(id).cloned().unwrap();
+        (
+            peer.access,
+            peer.tasks_per_hour,
+            peer.can_upgrade,
+            peer.can_control,
+        )
+    };
+    assert_eq!(grant(&carol), (Access::WorkspaceWrite, 5, false, false));
+    assert_eq!(grant(&laptop), (Access::ReadOnly, 20, false, false));
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let saved = profile.trust().unwrap();
+    assert!(saved.is_other_person(&carol) && !saved.is_other_person(&laptop));
+    let state = call("GET", "/api/state", Value::Null).await.json();
+    let marked: Vec<&str> = state["trusted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["other_person"] == true)
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(marked, ["carol"]);
+
+    // Full access for carol needs the choice that allows shell commands, adding or changing.
+    let before = std::fs::read_to_string(profile.trust_path()).unwrap();
+    let mut full = add(carol, "carol");
+    full["access"] = json!("full");
+    let change = format!("/api/trust/{carol}");
+    let full_change = json!({ "delegate": true, "shares": [], "access": "full" });
+    for (method, path, body) in [
+        ("POST", "/api/trust", full),
+        ("PUT", change.as_str(), full_change.clone()),
+    ] {
+        let refused = call(method, path, body).await;
+        assert_eq!(refused.status, 400, "{method}: {}", refused.body);
+        assert_eq!(refused.json()["error"], proofkin::trust::SHELL_CONSENT);
+    }
+    assert_eq!(
+        std::fs::read_to_string(profile.trust_path()).unwrap(),
+        before
+    );
+    assert_eq!(grant(&carol), (Access::WorkspaceWrite, 5, false, false));
+    let mut chosen = full_change.clone();
+    chosen["allow_shell"] = json!(true);
+    let changed = call("PUT", &change, chosen).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(grant(&carol), (Access::Full, 5, false, false));
+    // The owner's own peer needs no such choice.
+    let mine = call("PUT", &format!("/api/trust/{laptop}"), full_change).await;
+    assert_eq!(mine.status, 200, "{}", mine.body);
+    assert_eq!(grant(&laptop).0, Access::Full);
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_now() {
     use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
