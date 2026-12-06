@@ -95,6 +95,19 @@
       ]
     },
     {
+      "id": "UPG-5",
+      "area": "install",
+      "claim": "Attested upgrades survive foreseeable Sigstore changes. Sigstore's trusted root is data (src/upgrade/attestation/trusted_root.json): its certificate authorities, transparency logs and timestamp authorities, each with the period it is trusted for, and every time an attestation gives must fall inside them. Besides Rekor v1 entries with a signed entry timestamp, upgrades accept Rekor v2 entries, as gh attestation verify does: the inclusion proof must lead from the entry to the root of a tree whose checkpoint the log's key signed, and the time comes from an RFC 3161 timestamp that a trusted timestamp authority signed over the attestation's signature; a bad inclusion proof, checkpoint or timestamp, or no trusted time, is refused. A newer trusted root is taken up only through TUF: each root version signed by the threshold of the previous version's root keys and its own, then timestamp, snapshot and targets metadata signed by the keys the newest root names, whose targets list the trusted root's length and SHA-256; an unsigned or wrongly signed root or metadata, or a trusted root other than the one listed, is ignored. An attestation that names the release repository's workflow but whose log, certificate authority, timestamp authority or bundle format this binary doesn't know is refused with how to recover: install that release with the installer, after which proofkin --upgrade works again. One naming another repository or workflow keeps the usual refusal.",
+      "tests": [
+        "upgrade::a_rekor_v2_attestation_installs",
+        "upgrade::a_rekor_v2_attestation_with_a_bad_inclusion_proof_or_timestamp_is_refused",
+        "upgrade::an_attestation_from_an_unknown_log_or_authority_says_how_to_recover",
+        "lib::upgrade::attestation::an_inclusion_proof_leads_to_its_trees_root_only_from_its_own_leaf",
+        "lib::upgrade::attestation::tuf::a_newer_trusted_root_through_tuf_signed_by_the_current_roots_keys_is_used",
+        "lib::upgrade::attestation::tuf::an_unsigned_or_wrongly_signed_trusted_root_is_ignored"
+      ]
+    },
+    {
       "id": "SERVICE-1",
       "area": "install",
       "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. On Windows the entry starts the supervisor through conhost --headless so no window opens. Ending the task stops the supervisor and agent, and status gives the command, with its saved start arguments, to reinstall an older entry. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",
