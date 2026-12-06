@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-PANE-LAYOUT-1036",
+      "area": "ui",
+      "claim": "The web UI's layout is the owner's (issue #1036): the peers and tasks panes collapse to a slim rail with their title and counts (peers online, tasks running) and expand again, and any pane, the conversation too, can fill the page; the borders between the panes, and between the feed and the message box, resize by dragging or with the arrow keys, within limits that leave the conversation its room; each card in a pane collapses to its heading and the message box collapses so the feed grows; the layout is kept per browser (localStorage) and Reset layout returns to the default; narrow screens show the panes as tabs. Every control is a button with aria-expanded, aria-controls and a name, the borders are separators with their size. A connected peer's card is compact by default (its name, how busy it is and its version) and Details shows its endpoint id, providers, machine, hints and buttons.",
+      "tests": [
+        "ui::the_side_panes_collapse_maximize_and_resize_and_the_layout_is_kept_until_reset",
+        "ui::the_layout_controls_are_buttons_that_change_show_and_save_the_layout",
+        "ui::a_compact_peer_card_shows_its_details_when_expanded"
+      ]
+    }
+  ]
+}

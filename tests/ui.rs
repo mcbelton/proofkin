@@ -11783,6 +11783,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/link.js",
         "/menu.js",
         "/avatars.js",
+        "/layout.js",
         "/tools.js",
         "/plan-text.js",
         "/plan-graph.js",
@@ -13012,6 +13013,59 @@ fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A connected peer's card is compact: its name, how busy it is and its version. Details (a
+/// button with aria-expanded and aria-controls) shows its endpoint id, providers, machine,
+/// upgrade hints and buttons, keeps focus as the list redraws, and leaves the other cards
+/// compact (tests/peer-compact.test.cjs, run in node on ui/index.html's peers card).
+#[test]
+fn a_compact_peer_card_shows_its_details_when_expanded() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-compact.test.cjs"))
+        .output()
+        .expect("node must be installed to run the compact peer card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the page layout's cases (tests/layout.test.cjs) in node, on ui/layout.js.
+fn layout_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("layout.test.cjs"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the page layout tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The side panes collapse to their rails and expand, any pane is maximized (one at a time, a
+/// collapsed one expanding to fill the page), and the borders resize within their limits and
+/// the room there is; the layout is kept in the browser's storage and read back, broken or
+/// out-of-range layouts take the defaults, and Reset forgets it.
+#[test]
+fn the_side_panes_collapse_maximize_and_resize_and_the_layout_is_kept_until_reset() {
+    layout_cases("state");
+}
+
+/// On ui/index.html's own layout: the kept layout comes back; each pane and card has a button
+/// with aria-expanded, aria-controls and a name, and the borders are separators with their
+/// size; clicks, arrow keys, drags and the narrow screen's tabs change, show and keep the
+/// layout; Skip to message box shows it; Reset layout clears what was kept.
+#[test]
+fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
+    layout_cases("page");
 }
 
 #[test]
