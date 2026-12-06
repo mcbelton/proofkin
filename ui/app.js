@@ -2398,6 +2398,21 @@ function taskNode(t, planGoing = false) {
       onclick: (event) => resumeWaitingStep(t, event.currentTarget),
     }, "Resume…"));
   }
+  // Its owner holds, stops or pauses a step of a running plan, and resumes it (#1035).
+  const stepPause = t.paused?.step;
+  const pullRounds = t.pull_request && t.status === "running";
+  if (stepPause) {
+    node.append(pausedLine(stepPause, pullRounds
+      ? "It makes no review, conflict or CI round and doesn't merge until you resume it."
+      : "It doesn't start until you resume it; the steps after it wait."));
+  }
+  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms ? null
+    : stepPause ? { pause: false, label: "Resume step", busy: "Resuming…", title: pullRounds ? "Go on with its rounds" : "Start it again, alone, once the steps before it are done" }
+    : pullRounds ? { pause: true, label: "Pause step", busy: "Pausing…", title: "No review, conflict or CI round and no merge until you resume it" }
+    : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
+    : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
+    : null;
+  if (pauseOffer) node.append(el("div", { class: "task-actions" }, pauseButton(t.plan, t.step, pauseOffer)));
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
@@ -2560,12 +2575,15 @@ function planNode(planId, steps, plans = null) {
         const resumedIn = statusOf(s) === "resumed" ? fam.children.at(-1) : null;
         const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
-        const chipText = s.approval_wait ? [status, review].filter(Boolean).join(" · ") : review;
+        const stepPause = s.paused?.step;
+        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, review]
+          .filter(Boolean).join(" · ");
         const target = s.approval_wait ? "" : ` on ${s.target}`;
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
-        const detail = [review, redo?.note, s.status === "running" ? s.progress?.text : null].filter(Boolean).join(" · ");
+        const detail = [stepPause ? `paused by ${stepPause.by}` : null, review, redo?.note, s.status === "running" ? s.progress?.text : null]
+          .filter(Boolean).join(" · ");
         return el("button", {
-          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}`,
+          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
           "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
@@ -2575,6 +2593,8 @@ function planNode(planId, steps, plans = null) {
         chipText ? el("span", { class: "chip-review", text: chipText }) : null);
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
+  // Its owner paused it (#1035): every step's card carries who and when.
+  const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
   const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
@@ -2594,6 +2614,9 @@ function planNode(planId, steps, plans = null) {
         onclick: (e) => openPlanGraph(planId, e.currentTarget),
       }, "View graph"),
       ...resumeParts.actions,
+      active && !lead ? pauseButton(planId, null, planPause
+        ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
+        : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
@@ -2611,7 +2634,61 @@ function planNode(planId, steps, plans = null) {
     tabindex: "-1",
   },
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+}
+
+/** Who paused a plan or a step and when, with what that means. */
+function pausedLine(pause, means) {
+  return el("p", { class: "task-meta plan-paused" },
+    el("span", { class: "badge paused", text: "Paused" }),
+    ` by ${pause.by} · ${stamp(pause.at_ms)}. ${means}`);
+}
+
+/** Pause and resume requests under way, by plan and step (`7:` for the plan itself): their
+ * button stays disabled and says so while the cards are drawn again. */
+const pauseRequests = new Map();
+
+/** The button that pauses or resumes plan `planId`, or its step `step`: `label` is what it
+ * says, `title` what it does. */
+function pauseButton(planId, step, { pause, label, busy, title, stop = false }) {
+  const key = `${planId}:${step ?? ""}`;
+  const going = pauseRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-pause": key, title,
+    "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
+    disabled: going ? true : undefined,
+    onclick: () => setPause(planId, step, { pause, busy, stop }),
+  }, stop ? icon(ICONS.stop) : null, going ?? label);
+}
+
+/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first). */
+async function setPause(planId, step, { pause, busy, stop }) {
+  const key = `${planId}:${step ?? ""}`;
+  if (pauseRequests.has(key)) return;
+  if (stop && !(await confirmDialog({
+    title: `Stop step ${step}?`,
+    body: `Its peer stops the step now; what it did so far is dropped. The rest of the plan goes on, and the steps after it wait. Resume step starts it again, reusing the plan's finished steps.`,
+    confirm: "Stop step",
+    danger: true,
+  }))) return;
+  const refocus = () => document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
+  pauseRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const path = step == null
+      ? `/api/plans/${planId}/${pause ? "pause" : "resume"}`
+      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${pause ? "pause" : "resume"}`;
+    const result = await api(path, { method: "POST" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    pauseRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 function renderTasks() {

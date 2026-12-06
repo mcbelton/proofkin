@@ -1034,6 +1034,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
+| `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
@@ -1442,6 +1443,42 @@ again. Task ids go on after a restart (`next-task-id`), so a peer never takes a 
 for one it is still running. An explicitly cancelled run isn't restarted automatically;
 resume it from its saved record instead. Leaving the terminal prompt cancels and saves
 any `/plan` run still going.
+
+<a id="plan-pause"></a>
+
+**A running plan, or one of its steps, can be paused.** In the web UI, **Pause plan** on
+its card in **Tasks**; on the terminal, with the agent's web UI running:
+
+```powershell
+proofkin plan pause 12 --profile boss                # the whole plan
+proofkin plan pause 12 --step review --profile boss  # one step
+proofkin plan resume 12 --profile boss               # or --step review
+```
+
+- **A paused plan** starts no step that hasn't started. Steps already running finish (stop
+  one with its own **Stop step**). A pull request step makes no review, conflict or CI
+  round and doesn't merge: it still follows the pull request, and goes on with its rounds
+  once resumed. Its card says **Paused**, who paused it and when, and offers **Resume
+  plan**, which goes on where the plan left off: the waiting steps start once their
+  dependencies allow.
+- **A paused step**: **Hold step** on a waiting step keeps it from starting; the rest of
+  the plan goes on, but the steps after it wait. **Stop step** stops a running step (its
+  peer is told to stop, as for **Cancel**); its chip and card say **Paused**. **Pause
+  step** on a running pull request step pauses its rounds, as for a paused plan.
+  **Resume step** starts a held or stopped step again, alone, reusing the plan's finished
+  work as resuming a stopped run does.
+- Pauses are kept with the run (`paused` in `runs-in-progress\<plan>.json`), so a paused
+  plan or step stays paused when the agent restarts. Paused time doesn't count toward a
+  step's `timeout=`, and nothing resumes a pause by itself: not the boss's
+  [automatic resumes](#what-the-boss-does-by-itself), which only resume ended runs. The
+  run's [plan record](#tracked-work) says *paused by* who and since when, and names the
+  paused steps.
+- The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
+  for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
+  (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
+  running here or an unknown step, and 409 when it is already so or the step has ended.
+  Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
+  with who paused it (`by`) and when (`at_ms`).
 
 <a id="run-resume"></a>
 
@@ -3521,7 +3558,9 @@ When a run is tracked:
   seconds (later changes go into the next edit; the end of the run edits it at once):
   each step's status, when it started and ended, its result (failed with why, or
   skipped), its pull request and merge commit, the runs it resumes (both plan and run
-  IDs) and the verdict. A record longer than GitHub's 65,536-character comment limit
+  IDs) and the verdict. While the run is [paused](#plan-pause), its status says
+  *⏸️ paused by **you** since … UTC* instead of *running*, and *paused steps:* names the
+  steps paused on their own. A record longer than GitHub's 65,536-character comment limit
   leaves out the steps' instructions, then the plan's text, then the description, and
   says what it left out; the run's record on the boss keeps it all. A step's own issue
   (`issue=#N`, or the sub-issue the run made) gets a short comment when the step starts:

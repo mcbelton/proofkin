@@ -4434,6 +4434,460 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+/// A worker running [`Gated`] tasks, and a boss with the web UI that sends it plans, for the
+/// pause tests (#1035). The boss can stop and start again on the same profile.
+struct PauseRig {
+    home: tempfile::TempDir,
+    boss_key: SecretKey,
+    worker_key: SecretKey,
+    worker: Agent,
+    _worker_events: tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>,
+    worked: Arc<Gated>,
+}
+
+/// A running boss of a [`PauseRig`].
+struct PauseBoss {
+    agent: Agent,
+    port: u16,
+    host: String,
+    token: String,
+}
+
+fn pause_trust(name: &str, key: &SecretKey, delegate: bool) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate: delegate,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 100,
+        access: Access::ReadOnly,
+        shares: vec!["data".into()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+impl PauseRig {
+    /// The worker holds the tasks whose prompt is one of `gated` until their gate opens.
+    async fn new(gated: &[&str]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+        let worked = Arc::new(Gated {
+            gates: gated
+                .iter()
+                .map(|prompt| ((*prompt).to_owned(), Arc::new(Semaphore::new(0))))
+                .collect(),
+            started: Default::default(),
+            ended: Default::default(),
+        });
+        let mut worker = AgentConfig::new("worker", worker_key.clone());
+        worker.network = Network::Local;
+        worker.bind = Some("127.0.0.1:0".parse().unwrap());
+        worker.trust.allow(pause_trust("boss", &boss_key, true));
+        worker.executor = Some(worked.clone());
+        worker.shares = ShareStore::with_data(home.path().join("data"));
+        let (worker, worker_events) = Agent::bind(worker).await.unwrap();
+        Self {
+            home,
+            boss_key,
+            worker_key,
+            worker,
+            _worker_events: worker_events,
+            worked,
+        }
+    }
+
+    /// Opens the gate of the tasks whose prompt is `prompt`, for `n` of them.
+    fn open(&self, prompt: &str, n: usize) {
+        self.worked.gates[prompt].add_permits(n);
+    }
+
+    /// How many times the worker started a task whose own one-line prompt is `prompt`.
+    /// Any context from earlier steps comes before that line.
+    fn started(&self, prompt: &str) -> usize {
+        let started = self.worked.started.lock().unwrap();
+        started
+            .iter()
+            .filter(|p| p.lines().last() == Some(prompt))
+            .count()
+    }
+
+    async fn until_started(&self, prompt: &str, times: usize) {
+        tokio::time::timeout(wait(), async {
+            while self.started(prompt) < times {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{prompt} didn't start {times} time(s)"));
+    }
+
+    /// Starts the boss (again), connected to the worker.
+    async fn boss(&self) -> PauseBoss {
+        let profile = Profile::open_in(self.home.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", self.boss_key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+            .trust
+            .allow(pause_trust("worker", &self.worker_key, false));
+        config.task_ids = Some(profile.task_ids_path());
+        config.task_grace = Duration::from_secs(3600);
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            workspace: self.home.path().to_owned(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let server = ui::start(
+            agent.clone(),
+            events,
+            info,
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        agent.connect(self.worker.addr()).await.unwrap();
+        while agent.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/#t=").unwrap();
+        PauseBoss {
+            agent,
+            port: port.parse().unwrap(),
+            host: format!("127.0.0.1:{port}"),
+            token: token.to_owned(),
+        }
+    }
+
+    /// The plan runs the boss keeps for a restart.
+    fn kept(&self) -> Vec<Value> {
+        let profile = Profile::open_in(self.home.path(), "boss").unwrap();
+        std::fs::read_dir(profile.runs_in_progress_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read(e.path()).ok())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .collect()
+    }
+}
+
+impl PauseBoss {
+    async fn call(&self, method: &str, path: &str) -> Response {
+        let body = (method == "POST").then_some("{}");
+        request(self.port, method, path, &self.host, Some(&self.token), body).await
+    }
+
+    /// Starts plan `text`: its id.
+    async fn plan(&self, text: &str) -> u64 {
+        let body = json!({ "text": text }).to_string();
+        let started = request(
+            self.port,
+            "POST",
+            "/api/plans",
+            &self.host,
+            Some(&self.token),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(started.status, 200, "{}", started.body);
+        started.json()["plan"].as_u64().unwrap()
+    }
+
+    async fn steps(&self) -> Vec<Value> {
+        let state = self.call("GET", "/api/state").await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["step"].is_string())
+            .cloned()
+            .collect()
+    }
+
+    /// Waits until the plan's steps are as `done` says: them then.
+    async fn until(&self, what: &str, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let waited = tokio::time::timeout(wait(), async {
+            loop {
+                let steps = self.steps().await;
+                if done(&steps) {
+                    return steps;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        match waited {
+            Ok(steps) => steps,
+            Err(_) => panic!("{what}: {:#?}", self.steps().await),
+        }
+    }
+}
+
+/// Step `step` of `steps`.
+fn step_of<'a>(steps: &'a [Value], step: &str) -> &'a Value {
+    steps
+        .iter()
+        .rfind(|t| t["step"] == step)
+        .unwrap_or_else(|| panic!("no step {step} in {steps:#?}"))
+}
+
+fn status_of(steps: &[Value], step: &str) -> String {
+    step_of(steps, step)["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Pausing a plan (#1035): no step that hasn't started starts, the step already running
+/// finishes, and each card says who paused it; resuming starts the next step.
+#[tokio::test]
+async fn a_paused_plan_starts_no_new_step_its_running_step_finishes_and_resume_starts_the_next() {
+    let rig = PauseRig::new(&["first"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan("first @worker first\nsecond after first @worker second")
+        .await;
+    rig.until_started("first", 1).await;
+
+    let pause = format!("/api/plans/{plan}/pause");
+    let paused = boss.call("POST", &pause).await;
+    assert_eq!(paused.status, 200, "{}", paused.body);
+    assert!(
+        paused.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("Paused plan")
+    );
+    let again = boss.call("POST", &pause).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("already paused")
+    );
+    let unknown = boss.call("POST", "/api/plans/999999/pause").await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    boss.until("each card says the plan is paused", |steps| {
+        steps.len() == 2 && steps.iter().all(|t| t["paused"]["plan"]["by"] == "you")
+    })
+    .await;
+
+    rig.open("first", 1);
+    boss.until("the running step finished", |steps| {
+        status_of(steps, "first") == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.started("second"), 0, "a paused plan started a step");
+    let steps = boss.steps().await;
+    assert!(
+        !["running", "done"].contains(&status_of(&steps, "second").as_str()),
+        "{steps:#?}"
+    );
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let again = boss
+        .call("POST", &format!("/api/plans/{plan}/resume"))
+        .await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let steps = boss
+        .until("the next step ran after resuming", |steps| {
+            steps.iter().all(|t| t["status"] == "done")
+        })
+        .await;
+    assert!(steps.iter().all(|t| t["paused"].is_null()), "{steps:#?}");
+    assert_eq!(rig.started("second"), 1);
+    boss.agent.shutdown().await;
+}
+
+/// Pausing a step (#1035): a waiting step is held, and only the steps after it wait while
+/// the rest of the plan goes on; a running step is stopped, and resuming it sends it again.
+#[tokio::test]
+async fn a_held_step_blocks_only_the_steps_after_it_and_a_stopped_step_resumes() {
+    let rig = PauseRig::new(&["gate", "long"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan(
+            "gate @worker gate\nheld after gate @worker held\nnext after held @worker next\n\
+             other after gate @worker other\nlong @worker long",
+        )
+        .await;
+    rig.until_started("gate", 1).await;
+    rig.until_started("long", 1).await;
+
+    let hold = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/held/pause"))
+        .await;
+    assert_eq!(hold.status, 200, "{}", hold.body);
+    let unknown = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/nope/pause"))
+        .await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    rig.open("gate", 1);
+    let steps = boss
+        .until("the step not after the held one ran", |steps| {
+            status_of(steps, "other") == "done"
+        })
+        .await;
+    assert_eq!(step_of(&steps, "held")["paused"]["step"]["by"], "you");
+    assert!(step_of(&steps, "other")["paused"].is_null());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.started("held"), 0, "a held step started");
+    assert_eq!(rig.started("next"), 0, "a step after a held one started");
+
+    // A running step is stopped: it waits again until resumed.
+    let stop = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/long/pause"))
+        .await;
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    boss.until("the stopped step waits", |steps| {
+        status_of(steps, "long") == "waiting"
+            && step_of(steps, "long")["paused"]["step"].is_object()
+    })
+    .await;
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/held/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    boss.until("the held step and the one after it ran", |steps| {
+        status_of(steps, "held") == "done" && status_of(steps, "next") == "done"
+    })
+    .await;
+    assert_eq!(status_of(&boss.steps().await, "long"), "waiting");
+    assert_eq!(
+        rig.started("long"),
+        1,
+        "a stopped step started again by itself"
+    );
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/long/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    rig.until_started("long", 2).await;
+    rig.open("long", 2);
+    let steps = boss
+        .until("the plan ended", |steps| {
+            steps.iter().all(|t| t["status"] == "done")
+        })
+        .await;
+    assert_eq!(steps.len(), 5, "{steps:#?}");
+    assert_eq!(rig.started("held"), 1);
+    assert_eq!(rig.started("next"), 1);
+    boss.agent.shutdown().await;
+}
+
+/// Pauses are kept with the run (#1035): after the agent restarts the plan is still
+/// paused and a held step still held, until each is resumed.
+#[tokio::test]
+async fn pauses_survive_a_restart() {
+    let rig = PauseRig::new(&["first"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan(
+            "first @worker first\nsecond after first @worker second\n\
+             third after second @worker third",
+        )
+        .await;
+    rig.until_started("first", 1).await;
+    for path in ["pause", "steps/third/pause"] {
+        let paused = boss
+            .call("POST", &format!("/api/plans/{plan}/{path}"))
+            .await;
+        assert_eq!(paused.status, 200, "{}", paused.body);
+    }
+    let file = rig.kept().pop().expect("the run is kept while it goes");
+    assert_eq!(file["paused"]["plan"]["by"], "you", "{file}");
+    assert_eq!(file["paused"]["steps"]["third"]["by"], "you", "{file}");
+
+    // The boss stops; `first` ends while it is away.
+    boss.agent.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    rig.open("first", 1);
+    tokio::time::timeout(wait(), async {
+        while !rig
+            .worked
+            .ended
+            .lock()
+            .unwrap()
+            .contains(&"first".to_owned())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first ended while the boss was away");
+
+    let boss = rig.boss().await;
+    let steps = boss
+        .until("the plan is still paused after the restart", |steps| {
+            steps.len() == 3
+                && status_of(steps, "first") == "done"
+                && steps.iter().all(|t| t["paused"]["plan"]["by"] == "you")
+        })
+        .await;
+    assert_eq!(step_of(&steps, "third")["paused"]["step"]["by"], "you");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        rig.started("second"),
+        0,
+        "a paused plan started a step after a restart"
+    );
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    boss.until("the plan went on", |steps| {
+        status_of(steps, "second") == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.started("third"),
+        0,
+        "a held step started after a restart"
+    );
+    let file = rig.kept().pop().expect("the run is kept while it goes");
+    assert!(file["paused"].get("plan").is_none(), "{file}");
+
+    let resumed = boss
+        .call("POST", &format!("/api/plans/{plan}/steps/third/resume"))
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    boss.until("the plan ended", |steps| {
+        steps.iter().all(|t| t["status"] == "done")
+    })
+    .await;
+    tokio::time::timeout(wait(), async {
+        while !rig.kept().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nothing kept once it ended");
+    assert_eq!(rig.started("first"), 1);
+    boss.agent.shutdown().await;
+}
+
 /// Runs git `args` in repository `dir`.
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
