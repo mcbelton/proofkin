@@ -536,8 +536,12 @@ impl PullStatuses<'_> {
     }
 }
 
-/// Maximum number of peer-delegated tasks an agent runs at once; more are queued.
+/// Peer-delegated tasks an agent runs at once unless its owner sets another number
+/// (`proofkin agent limits --tasks`); more are queued.
 pub const MAX_CONCURRENT_TASKS: usize = 2;
+/// Tasks that may wait for one of an agent's slots unless its owner sets another number
+/// (`proofkin agent limits --queue`); more are refused.
+pub const TASK_QUEUE: usize = 10;
 /// Check slots and other profiles' running tasks can change between our own tasks.
 const MACHINE_LOAD_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the agent looks whether its disk is short enough to remove build caches.
@@ -977,6 +981,39 @@ pub struct PeerLoad {
     pub waiting: WaitCounts,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// The most tasks that may wait for its slots; older peers don't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_limit: Option<u32>,
+}
+
+impl PeerLoad {
+    /// Whether it refuses a new task now: its slots are taken and its queue is full.
+    pub fn queue_full(&self) -> bool {
+        self.queue_limit
+            .is_some_and(|limit| self.running >= self.slots && self.queued >= limit)
+    }
+
+    /// "worker's queue is full, 10 of 10" when [`Self::queue_full`].
+    pub(crate) fn queue_full_text(&self, name: &str) -> Option<String> {
+        let limit = self.queue_limit.filter(|_| self.queue_full())?;
+        Some(format!(
+            "{name}'s queue is full, {} of {limit}",
+            self.queued
+        ))
+    }
+}
+
+/// What a worker answers a task past its full queue: "worker's queue is full: 10 of 10".
+fn queue_full_refusal(name: &str, queued: usize, limit: usize) -> String {
+    format!("{name}'s queue is full: {queued} of {limit}")
+}
+
+/// The queue a refusal's `output` says was full, as (queued, limit).
+pub(crate) fn queue_full_in(output: &str) -> Option<(u32, u32)> {
+    let (_, rest) = output.split_once("'s queue is full: ")?;
+    let (queued, rest) = rest.split_once(" of ")?;
+    let limit: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((queued.trim().parse().ok()?, limit.parse().ok()?))
 }
 
 /// An approval request waiting for this agent's user.
@@ -1138,6 +1175,8 @@ pub struct PeerInfo {
     pub paused: bool,
     /// Whether this peer lets us control its availability.
     pub can_control: bool,
+    /// What its control grant covers: its availability, its limits or both.
+    pub control_scope: crate::protocol::ControlScope,
     /// What it reports to controllers (as opposed to its normal peer load).
     pub availability: crate::protocol::PeerAvailability,
     /// The machine it shares with other profiles in its Proofkin home, if it says.
@@ -1184,6 +1223,9 @@ struct PeerHandle {
     advertised_upgrade: bool,
     can_control: bool,
     advertised_control: bool,
+    /// What its control grant covers, and what we last advertised ours covers.
+    control_scope: crate::protocol::ControlScope,
+    advertised_scope: crate::protocol::ControlScope,
     availability: Option<crate::protocol::PeerAvailability>,
     legacy_control: Option<crate::protocol::ControlState>,
     sent_availability: Option<crate::protocol::PeerAvailability>,
@@ -1611,9 +1653,29 @@ struct Slots {
     machine_load_failed: bool,
     /// Why the next task waits with a slot free: the machine is short of resources.
     held: Option<String>,
+    /// The tasks it runs at once and that may wait for a slot, as its limits set them
+    /// (`proofkin agent limits --tasks --queue`); none: the defaults.
+    tasks: Option<u32>,
+    queue_limit: Option<u32>,
 }
 
 impl Slots {
+    fn task_slots(&self) -> usize {
+        self.tasks.map_or(MAX_CONCURRENT_TASKS, |n| n as usize)
+    }
+
+    fn queue_limit(&self) -> usize {
+        self.queue_limit.map_or(TASK_QUEUE, |n| n as usize)
+    }
+
+    /// Takes the tasks and queue its `limits` set; whether they changed.
+    fn set_limits(&mut self, limits: &ResourceLimits) -> bool {
+        let changed = (self.tasks, self.queue_limit) != (limits.tasks, limits.queue);
+        self.tasks = limits.tasks;
+        self.queue_limit = limits.queue;
+        changed
+    }
+
     fn blocked_folder<'a>(&self, task: &'a WaitingTask, shares: &ShareStore) -> Option<&'a str> {
         let folder = task.folder.as_deref()?;
         let limit = shares.get(folder)?.task_limit?;
@@ -1627,7 +1689,7 @@ impl Slots {
 
     fn fill(&mut self, shares: &ShareStore, machine: Option<&Machine>) {
         self.held = None;
-        while self.holding.len() < MAX_CONCURRENT_TASKS {
+        while self.holding.len() < self.task_slots() {
             // Take the oldest runnable task without reserving a slot for a blocked folder.
             let Some(index) = self
                 .queue
@@ -1746,15 +1808,12 @@ impl Slots {
         Message::Load {
             running: self.holding.len() as u32,
             queued: self.queue.len() as u32,
-            slots: if serves {
-                MAX_CONCURRENT_TASKS as u32
-            } else {
-                0
-            },
+            slots: if serves { self.task_slots() as u32 } else { 0 },
             yours: yours as u32,
             waiting,
             paused,
             machine: self.machine.clone(),
+            queue_limit: serves.then(|| self.queue_limit() as u32),
         }
     }
 }
@@ -2170,6 +2229,28 @@ impl Agent {
         self.inner.capabilities()
     }
 
+    /// What its machine had left when it last read it, if it reads it.
+    pub fn machine_resources(&self) -> Option<crate::protocol::MachineResources> {
+        self.inner
+            .slots
+            .lock()
+            .unwrap()
+            .machine
+            .as_ref()
+            .and_then(|machine| machine.resources.clone())
+    }
+
+    /// How far a controlling boss may set each of this agent's limits, from its owner's
+    /// `limits` and `ranges`, the default floors from the machine's `resources`.
+    pub fn limit_bounds(
+        &self,
+        limits: &ResourceLimits,
+        ranges: &crate::protocol::LimitRanges,
+        resources: Option<&crate::protocol::MachineResources>,
+    ) -> crate::protocol::Bounds {
+        self.inner.limit_bounds(limits, ranges, resources)
+    }
+
     /// From now on its hello leaves out that it runs lead turns, as an older Proofkin's does.
     #[cfg(test)]
     pub(crate) fn hello_like_an_older_proofkin(&self) {
@@ -2285,6 +2366,7 @@ impl Agent {
                 load: p.load,
                 paused: trust.get(id).is_some_and(|entry| entry.paused),
                 can_control: p.can_control,
+                control_scope: p.control_scope,
                 availability: p.work_availability(),
                 machine: p.machine.clone(),
                 models: p.models.clone(),
@@ -5535,6 +5617,10 @@ impl Inner {
         if let Some(folder) = &question_folder {
             ctx = TaskContext::new(Access::ReadOnly, folder.path());
         }
+        // Past a full queue it is refused, before it counts as admitted.
+        let editing = ctx.access >= Access::WorkspaceWrite;
+        let (place, ready) =
+            self.queue_task(id, task_id, editing.then_some(share.name.as_str()), true)?;
         run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
@@ -5545,10 +5631,10 @@ impl Inner {
             team: false,
         });
         let work = async {
-            let editing = ctx.access >= Access::WorkspaceWrite;
-            let _slot = self
-                .take_slot(id, task_id, editing.then_some(share.name.as_str()))
-                .await;
+            let _slot = place;
+            ready
+                .await
+                .expect("a queued task stays until scheduled or cancelled");
             self.attempt_task(
                 executor.as_ref(),
                 id,
@@ -8733,19 +8819,50 @@ Try again: `proofkin pr retry {} --profile {boss}`",
 
     /// Waits for an agent slot and, for editing work, room in its folder.
     async fn take_slot(&self, peer: &EndpointId, task_id: u64, folder: Option<&str>) -> Place<'_> {
+        let (place, wait) = self
+            .queue_task(peer, task_id, folder, false)
+            .expect("unbounded");
+        wait.await
+            .expect("a queued task stays until scheduled or cancelled");
+        place
+    }
+
+    /// Queues a task for an agent slot and, for editing work, room in its folder; the
+    /// receiver fires when it has them. With `bounded`, refuses a task that would wait past
+    /// a full queue (`proofkin agent limits --queue`).
+    fn queue_task(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        folder: Option<&str>,
+        bounded: bool,
+    ) -> Result<(Place<'_>, oneshot::Receiver<()>)> {
         let id = (*peer, task_id);
-        let place = Place { inner: self, id };
         let (ready, wait) = oneshot::channel();
+        let mut full = None;
         self.update_slots(|slots| {
             slots.queue.push_back(WaitingTask {
                 id,
                 folder: folder.map(str::to_owned),
                 ready,
             });
+            if !bounded {
+                return;
+            }
+            slots.fill(&self.shares.lock().unwrap(), self.machine.as_ref());
+            let limit = slots.queue_limit();
+            if slots.queue.len() > limit && slots.queue.iter().any(|task| task.id == id) {
+                slots.queue.retain(|task| task.id != id);
+                full = Some((slots.queue.len(), limit));
+            }
         });
-        wait.await
-            .expect("a queued task stays until scheduled or cancelled");
-        place
+        if let Some((queued, limit)) = full {
+            return Err(anyhow::Error::new(crate::audit::Refusal {
+                by: "queue",
+                message: queue_full_refusal(&self.name, queued, limit),
+            }));
+        }
+        Ok((Place { inner: self, id }, wait))
     }
 
     fn update_slots(&self, change: impl FnOnce(&mut Slots)) {
@@ -8781,6 +8898,25 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // Checks wait for resources only in the program (see hold_work_for_resources).
         if crate::resources::admission().is_some() {
             crate::resources::set_check_limits(limits);
+        }
+    }
+
+    /// How far a controlling boss may set each limit, from the owner's own `limits` and
+    /// `ranges`, the default floors from the machine's `resources`.
+    fn limit_bounds(
+        &self,
+        owner: &ResourceLimits,
+        ranges: &crate::protocol::LimitRanges,
+        resources: Option<&crate::protocol::MachineResources>,
+    ) -> crate::protocol::Bounds {
+        match &self.machine {
+            Some(machine) => machine.bounds(owner, ranges, resources),
+            None => crate::protocol::Bounds::new(
+                owner,
+                ranges,
+                resources,
+                crate::check_slots::machine_tasks_env().and_then(|n| u32::try_from(n).ok()),
+            ),
         }
     }
 
@@ -10199,6 +10335,8 @@ async fn run_connection(
         advertised_upgrade,
         can_control,
         advertised_control,
+        control_scope: crate::protocol::ControlScope::default(),
+        advertised_scope: crate::protocol::ControlScope::default(),
         availability: None,
         legacy_control: None,
         sent_availability: None,
@@ -10366,11 +10504,14 @@ async fn run_connection(
                 Message::ControlStatus { request_id, status } => {
                     inner.control_status(peer_id, conn_id, request_id, status);
                 }
-                Message::ControlPermission { allowed } => {
+                Message::ControlPermission { allowed, scope } => {
+                    let scope = scope.unwrap_or_default();
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
-                        && handle.conn_id == conn_id && handle.can_control != allowed
+                        && handle.conn_id == conn_id
+                        && (handle.can_control != allowed || handle.control_scope != scope)
                     {
                         handle.can_control = allowed;
+                        handle.control_scope = scope;
                         if !allowed {
                             handle.availability = None;
                             handle.legacy_control = None;
@@ -10621,6 +10762,7 @@ async fn run_connection(
                     waiting,
                     paused,
                     machine,
+                    queue_limit,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -10632,9 +10774,16 @@ async fn run_connection(
                             yours,
                             waiting,
                             paused,
+                            queue_limit,
                         });
                         let machine = machine.and_then(|mut report| {
                             report.id = machine_id(&report.id)?;
+                            if let Some(owner) = &mut report.owner {
+                                owner.set_by = owner
+                                    .set_by
+                                    .take()
+                                    .filter(|name| crate::profile::name_ok(name));
+                            }
                             Some(report)
                         });
                         if handle.load != load || handle.machine != machine {
@@ -10968,6 +11117,55 @@ mod tests {
         started
     }
 
+    /// Issue #1107: an agent runs as many tasks at once as its owner's `--tasks` says, and
+    /// its load report carries them with its `--queue`, so the boss's card says "1/3 busy ·
+    /// 2 of 10 queued"; without them it keeps the defaults.
+    #[test]
+    fn slots_run_the_owners_tasks_at_once_and_report_its_queue_limit() {
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        assert_eq!((slots.task_slots(), slots.queue_limit()), (2, 10));
+        let limits = ResourceLimits {
+            tasks: Some(3),
+            queue: Some(4),
+            ..ResourceLimits::default()
+        };
+        assert!(slots.set_limits(&limits));
+        assert!(!slots.set_limits(&limits), "unchanged");
+        let mut started: Vec<_> = (1..=5).map(|n| queued(&mut slots, (peer, n))).collect();
+        slots.fill(&shares, None);
+        let ran: Vec<bool> = started.iter_mut().map(|t| t.try_recv().is_ok()).collect();
+        assert_eq!(ran, [true, true, true, false, false]);
+        let Message::Load {
+            running,
+            queued,
+            slots: reported,
+            queue_limit,
+            ..
+        } = slots.load_for(&peer, true, false)
+        else {
+            panic!("a load report");
+        };
+        assert_eq!((running, queued, reported, queue_limit), (3, 2, 3, Some(4)));
+        let Message::Load { queue_limit, .. } = slots.load_for(&peer, false, false) else {
+            panic!("a load report");
+        };
+        assert_eq!(
+            queue_limit, None,
+            "an agent that serves no tasks has no queue"
+        );
+
+        // Fewer at once: running tasks finish, and no more start until under the new number.
+        slots.set_limits(&ResourceLimits {
+            tasks: Some(1),
+            ..ResourceLimits::default()
+        });
+        slots.holding.remove(&(peer, 1));
+        slots.fill(&shares, None);
+        assert!(started[3].try_recv().is_err());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears() {
         let home = tempfile::tempdir().unwrap();
@@ -11292,6 +11490,7 @@ mod tests {
                     waiting: WaitCounts::default(),
                     paused: false,
                     machine: None,
+                    queue_limit: None,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {
@@ -11415,6 +11614,8 @@ mod tests {
                 advertised_upgrade: false,
                 can_control: false,
                 advertised_control: false,
+                control_scope: Default::default(),
+                advertised_scope: Default::default(),
                 availability: None,
                 legacy_control: None,
                 sent_availability: None,

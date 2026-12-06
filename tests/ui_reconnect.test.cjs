@@ -65,7 +65,7 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop,
-    loadKeepAwake: noop, loadTools: noop, loadWorkers: noop, loadConnect: noop, loadFactory: noop,
+    loadKeepAwake: noop, loadAgentLimits: noop, loadTools: noop, loadWorkers: noop, loadConnect: noop, loadFactory: noop,
     loadInvites: noop, toast: assert.fail,
   };
   vm.runInNewContext([liveUpdates, bindReload, "connectEvents();"].join(eol), context);

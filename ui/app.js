@@ -762,6 +762,9 @@ function peerState(peer, tasks) {
   if (control) return { kind: "paused", text: control, squad: control, title: control };
   const load = peer.load ?? {};
   const { running = 0, queued = 0, slots = 0, yours = 0, waiting } = load;
+  // A peer that reports its queue's limit (#1107): "2 of 10 queued"; an older one, "2 queued".
+  const limit = typeof load.queue_limit === "number" ? load.queue_limit : null;
+  const full = limit != null && queued >= limit;
   const own = tasks.filter((t) => t.status === "running" && !t.workiq && !t.availability
     && t.target.split(":", 1)[0] === peer.name);
   const waits = [
@@ -772,8 +775,9 @@ function peerState(peer, tasks) {
   const total = waits.reduce((sum, [n]) => sum + n, 0);
   const inferred = !running && !queued && !waiting && own.length > 0;
   const lines = peer.load ? [
-    `${running} running in ${slots} task slots; ${queued} queued for a slot${yours ? `; ${yours} of those are yours` : ""}`,
+    `${running} running in ${slots} task slots; ${queued} queued for a slot${limit != null ? `; at most ${limit} may wait` : ""}${yours ? `; ${yours} of those are yours` : ""}`,
   ] : [];
+  if (full) lines.push("Its queue is full: a task sent now is refused, and a plan's step waits here for room.");
   lines.push(...waits.map(([n, where]) => `${n} waiting ${where} (not using a slot)`));
   if (inferred) lines.push("This peer hasn't reported what your tasks are waiting for.");
   for (const t of own) {
@@ -792,7 +796,7 @@ function peerState(peer, tasks) {
   const title = lines.join(String.fromCharCode(10));
   if (running || queued) {
     const details = waits.map(([n, where]) => `${n} ${where}`);
-    if (queued) details.unshift(`${queued} queued`);
+    if (queued) details.unshift(limit != null ? `${queued} of ${limit} queued` : `${queued} queued`);
     return { kind: "busy", text: [`${running}/${slots} busy`, ...details].join(" · "),
       squad: [`${running} running`, ...details].join(" · "), title };
   }
@@ -985,7 +989,8 @@ async function setAvailability({ name, key, route, availability, render, refresh
 }
 
 function peerAvailabilityMenu(peer) {
-  if (!peer.can_control) {
+  // A grant for its limits only doesn't let this agent set its availability (#1107).
+  if (!peer.can_control || peer.control_scope?.availability === false) {
     // Sharing chat context isn't the same as offering a chat responder.
     const offersWork = peer.capabilities.length || peer.shares?.length || peer.chat_workiq;
     return peer.paused || offersWork ? peerPauseButton(peer, true) : null;
@@ -1046,7 +1051,7 @@ function renderPeers() {
     const actions = [
       peerAvailabilityMenu(p),
       p.can_control && p.paused ? peerPauseButton(p, true) : null,
-      p.can_control ? peerLimitsButton(p) : null,
+      p.can_control && p.control_scope?.limits !== false ? peerLimitsButton(p) : null,
       p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
       p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
@@ -1282,7 +1287,10 @@ function peerToolchainWarnings(p) {
 let peerLimitsPeer = null;
 
 function peerLimitsInputs() {
-  return { memory: "#peer-limits-memory", disk: "#peer-limits-disk", cpu: "#peer-limits-cpu", tasks: "#peer-limits-tasks" };
+  return {
+    slots: "#peer-limits-slots", queue: "#peer-limits-queue", memory: "#peer-limits-memory", disk: "#peer-limits-disk",
+    cpu: "#peer-limits-cpu", tasks: "#peer-limits-tasks",
+  };
 }
 
 /** A size in bytes as the limits form shows it, exactly: "4 GiB", "512 MiB" or bytes. */
@@ -1294,10 +1302,29 @@ function limitSize(bytes) {
   return String(bytes);
 }
 
+/** A typed size in bytes, read as `proofkin agent limits` reads it ("4GiB", "500 MB"); null
+ * when it isn't one (the server then says why). */
+function limitBytes(text) {
+  const found = /^(\d+(?:\.\d+)?)\s*([a-z]*)$/i.exec(String(text ?? "").trim());
+  if (!found) return null;
+  const scale = {
+    "": 1, b: 1, k: 2 ** 10, kib: 2 ** 10, m: 2 ** 20, mib: 2 ** 20, g: 2 ** 30, gib: 2 ** 30, t: 2 ** 40, tib: 2 ** 40,
+    kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12,
+  }[found[2].toLowerCase()];
+  return scale === undefined ? null : Math.round(Number(found[1]) * scale);
+}
+
+/** A size in words, as the peer says it: "2 GiB", "1.5 GiB". */
+function limitGib(bytes) {
+  return `${Number((bytes / 2 ** 30).toFixed(1))} GiB`;
+}
+
 /** The limits form's fields for the limits a peer reports; empty ones keep its defaults. */
 function peerLimitsFields(limits) {
   const whole = (value) => (typeof value === "number" ? String(value) : "");
   return {
+    slots: whole(limits?.tasks),
+    queue: whole(limits?.queue),
     memory: limitSize(limits?.memory_floor),
     disk: limitSize(limits?.disk_floor),
     cpu: whole(limits?.cpu_ceiling),
@@ -1305,24 +1332,74 @@ function peerLimitsFields(limits) {
   };
 }
 
+/** Each field's owner's value and the range a boss may set it within, in words, from what
+ * a peer reports (#1107); none for a peer that doesn't report them. */
+function peerLimitsRanges(owner) {
+  const b = owner?.bounds;
+  if (!b) return {};
+  const own = owner.limits ?? {};
+  const value = (set, fallback) => `Its owner's value: ${set ?? fallback}.`;
+  return {
+    slots: `${value(own.tasks, 2)} You may set 1 to ${b.tasks_max}.`,
+    queue: `${value(own.queue, 10)} You may set 0 to ${b.queue_max}.`,
+    memory: `${value(own.memory_floor == null ? null : limitGib(own.memory_floor), "the default")} You may set ${limitGib(b.memory_floor_min)} or more.`,
+    disk: `${value(own.disk_floor == null ? null : limitGib(own.disk_floor), "the default")} You may set ${limitGib(b.disk_floor_min)} or more.`,
+    cpu: `${value(own.cpu_ceiling == null ? null : `${own.cpu_ceiling}%`, "90%")} You may set 1% to ${b.cpu_ceiling_max}%.`,
+    tasks: `${value(own.machine_tasks, "the agents' own slots")} You may set ${b.machine_tasks_max == null ? "1 or more" : `1 to ${b.machine_tasks_max}`}.`,
+  };
+}
+
 /** The request for the limits as typed, each empty field back to its default (sizes are
  * read by the server, as `proofkin agent limits` reads them); or the field that is wrong
- * and why. */
-function peerLimitsBody(fields) {
+ * and why. With the `owner`'s limits and bounds a peer reports (#1107), a field left at the
+ * owner's value isn't sent, and each one must be within the range the owner allows. */
+function peerLimitsBody(fields, owner) {
   const body = { reset: true };
   const text = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, String(value ?? "").trim()]));
-  if (text.memory) body.memory_floor = text.memory;
-  if (text.disk) body.disk_floor = text.disk;
+  const b = owner?.bounds;
+  if (b) {
+    const own = peerLimitsFields(owner.limits);
+    for (const key of Object.keys(text)) if (text[key] === own[key]) text[key] = "";
+  }
   const whole = (value, min, max) => /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max;
+  const size = (key, name, min, field) => {
+    if (!text[key]) return null;
+    const bytes = limitBytes(text[key]);
+    if (b && bytes != null && bytes < min) {
+      return { field: key, problem: `${name}: enter at least ${limitGib(min)}, the least its owner allows.` };
+    }
+    body[field] = text[key];
+    return null;
+  };
+  if (text.slots) {
+    const max = b?.tasks_max ?? 4294967295;
+    if (!whole(text.slots, 1, max)) {
+      return { field: "slots", problem: b ? `Tasks at once: enter a whole number from 1 to ${max}.` : "Tasks at once: enter a whole number, at least 1." };
+    }
+    body.tasks = Number(text.slots);
+  }
+  if (text.queue) {
+    const max = b?.queue_max ?? 4294967295;
+    if (!whole(text.queue, 0, max)) {
+      return { field: "queue", problem: b ? `Queue: enter a whole number from 0 to ${max}.` : "Queue: enter a whole number." };
+    }
+    body.queue = Number(text.queue);
+  }
+  const wrong = size("memory", "Memory floor", b?.memory_floor_min, "memory_floor")
+    ?? size("disk", "Disk floor", b?.disk_floor_min, "disk_floor");
+  if (wrong) return wrong;
   if (text.cpu) {
-    if (!whole(text.cpu, 1, 100)) {
-      return { field: "cpu", problem: "Processor ceiling: enter a whole percentage from 1 to 100." };
+    const max = b?.cpu_ceiling_max ?? 100;
+    if (!whole(text.cpu, 1, max)) {
+      return { field: "cpu", problem: `Processor ceiling: enter a whole percentage from 1 to ${max}.` };
     }
     body.cpu_ceiling = Number(text.cpu);
   }
   if (text.tasks) {
-    if (!whole(text.tasks, 1, 4294967295)) {
-      return { field: "tasks", problem: "Tasks on its machine: enter a whole number, at least 1." };
+    const max = b?.machine_tasks_max;
+    if (!whole(text.tasks, 1, max ?? 4294967295)) {
+      return { field: "tasks", problem: max == null ? "Tasks on its machine: enter a whole number, at least 1."
+        : `Tasks on its machine: enter a whole number from 1 to ${max}.` };
     }
     body.machine_tasks = Number(text.tasks);
   }
@@ -1331,16 +1408,26 @@ function peerLimitsBody(fields) {
 
 /** Opens the machine limits of a peer that lets this agent control it, as it reports them. */
 function openPeerLimits(peer, opener) {
-  peerLimitsPeer = { id: peer.id, name: peer.name, opener };
+  const owner = peer.machine?.owner ?? null;
+  peerLimitsPeer = { id: peer.id, name: peer.name, opener, owner };
   $("#peer-limits-h").textContent = `Machine limits for ${peer.name}`;
   $("#peer-limits-error").textContent = "";
   const fields = peerLimitsFields(peer.machine?.limits);
+  const ranges = peerLimitsRanges(owner);
   for (const [key, id] of Object.entries(peerLimitsInputs())) {
     $(id).value = fields[key];
     $(id).removeAttribute("aria-invalid");
+    $(`${id}-range`).textContent = ranges[key] ?? "";
   }
+  // A peer that doesn't report its owner's limits keeps today's form (#1107).
+  for (const key of ["slots", "queue"]) $(`#peer-limits-${key}-field`).hidden = !owner;
+  const note = $("#peer-limits-owner");
+  note.hidden = !owner;
+  note.textContent = !owner ? ""
+    : owner.set_by ? `Some of these limits were set by ${owner.set_by}. A field left at its owner's value goes back to it; its owner's change replaces yours.`
+      : `${peer.name}'s owner allows the ranges below. A field left at its owner's value keeps it; its owner's change replaces yours.`;
   $("#peer-limits-dialog").showModal();
-  $("#peer-limits-memory").focus();
+  $(owner ? "#peer-limits-slots" : "#peer-limits-memory").focus();
 }
 
 /** Asks the peer to keep the limits as typed; it saves them in its own profile or refuses. */
@@ -1355,7 +1442,7 @@ async function submitPeerLimits(e) {
   error.textContent = "";
   for (const id of Object.values(inputs)) $(id).removeAttribute("aria-invalid");
   const typed = Object.fromEntries(Object.entries(inputs).map(([key, id]) => [key, $(id).value]));
-  const { body, field, problem } = peerLimitsBody(typed);
+  const { body, field, problem } = peerLimitsBody(typed, peer.owner);
   if (!body) {
     error.textContent = problem;
     $(inputs[field]).setAttribute("aria-invalid", "true");
@@ -4198,6 +4285,191 @@ async function saveKeepAwake(mode) {
   } finally {
     savingKeepAwake = false;
     renderKeepAwakeControls();
+  }
+}
+
+// This agent › Limits (#1107): the owner's own limits, the ranges a controlling boss may set
+// them within, and a boss's changes in effect, with Reset to my values.
+let agentLimits;
+let savingAgentLimits = false;
+
+/** Each field of the Limits form: its key in the owner's limits or ranges, and whether it is a
+ * size, a percentage or a whole number at least `min`. */
+const AGENT_LIMIT_FIELDS = [
+  { id: "tasks", key: "tasks", name: "Tasks at once", min: 1 },
+  { id: "queue", key: "queue", name: "Queue", min: 0 },
+  { id: "memory", key: "memory_floor", name: "Memory floor", size: true },
+  { id: "disk", key: "disk_floor", name: "Disk floor", size: true },
+  { id: "cpu", key: "cpu_ceiling", name: "Processor ceiling", min: 1, max: 100 },
+  { id: "machine-tasks", key: "machine_tasks", name: "Tasks on this machine", min: 1 },
+];
+const AGENT_LIMIT_RANGES = [
+  { id: "tasks-max", key: "tasks_max", name: "Most tasks at once", min: 1 },
+  { id: "queue-max", key: "queue_max", name: "Longest queue", min: 0 },
+  { id: "machine-tasks-max", key: "machine_tasks_max", name: "Most tasks on this machine", min: 1 },
+  { id: "cpu-ceiling-max", key: "cpu_ceiling_max", name: "Highest processor ceiling", min: 1, max: 100 },
+  { id: "memory-floor-min", key: "memory_floor_min", name: "Lowest memory floor", size: true },
+  { id: "disk-floor-min", key: "disk_floor_min", name: "Lowest disk floor", size: true },
+];
+
+/** The form's text for each field from `values` (the owner's limits or ranges). */
+function agentLimitsText(fields, values) {
+  return Object.fromEntries(fields.map((f) => [f.id,
+    f.size ? limitSize(values?.[f.key]) : typeof values?.[f.key] === "number" ? String(values[f.key]) : ""]));
+}
+
+/** The request body for what is typed in `fields`, or the field that is wrong and why: whole
+ * numbers are checked here, sizes by the agent (as `proofkin agent limits` reads them). */
+function agentLimitsValues(fields, typed) {
+  const out = {};
+  for (const f of fields) {
+    const text = String(typed[f.id] ?? "").trim();
+    if (!text) continue;
+    if (f.size) {
+      out[f.key] = text;
+      continue;
+    }
+    const max = f.max ?? 4294967295;
+    if (!/^\d+$/.test(text) || Number(text) < f.min || Number(text) > max) {
+      const range = f.max ? `from ${f.min} to ${f.max}` : `, at least ${f.min}`;
+      return { field: f.id, problem: `${f.name}: enter a whole number${f.max ? " " : ""}${range}.` };
+    }
+    out[f.key] = Number(text);
+  }
+  return { values: out };
+}
+
+/** The request for the Limits form as typed against what the agent said (`info`): only the
+ * part that changed goes, each as a whole (an empty field back to its default), so saving
+ * the ranges alone keeps a boss's changes; or the field that is wrong and why. */
+function agentLimitsBody(typed, info) {
+  const limits = agentLimitsValues(AGENT_LIMIT_FIELDS, typed);
+  if (!limits.values) return limits;
+  const ranges = agentLimitsValues(AGENT_LIMIT_RANGES, typed);
+  if (!ranges.values) return ranges;
+  const same = (fields, values) => {
+    const before = agentLimitsText(fields, values);
+    return fields.every((f) => String(typed[f.id] ?? "").trim() === before[f.id]);
+  };
+  const body = {};
+  if (!same(AGENT_LIMIT_FIELDS, info?.limits)) body.limits = { ...limits.values, reset: true };
+  if (!same(AGENT_LIMIT_RANGES, info?.ranges)) Object.assign(body, ranges.values, { reset_ranges: true });
+  return { body };
+}
+
+/** The lines the Limits card shows about a boss's changes: "Set by boss: tasks at once: 3
+ * (within your range 1 to 4)"; none when the owner's own are in effect. */
+function agentLimitsBossLines(info) {
+  const boss = info?.boss;
+  if (!boss) return [];
+  const described = boss.described?.length ? boss.described : ["its changes"];
+  return described.map((text) => `Set by ${boss.name}: ${text}`);
+}
+
+/** The Limits setting's value in words: "2 at once · queue of 10", with who set them. */
+function agentLimitsValue(info) {
+  if (!info) return null;
+  const tasks = info.effective?.tasks ?? 2;
+  const queue = info.effective?.queue ?? 10;
+  return `${tasks} at once · queue of ${queue}${info.boss ? ` · set by ${info.boss.name}` : ""}`;
+}
+
+function agentLimitsInput(id) {
+  return $(`#agent-limits-${id}`);
+}
+
+function renderAgentLimits(info, reset = false) {
+  const before = agentLimits;
+  agentLimits = info;
+  const typed = Object.fromEntries([...AGENT_LIMIT_FIELDS, ...AGENT_LIMIT_RANGES]
+    .map((f) => [f.id, agentLimitsInput(f.id).value]));
+  const was = { ...agentLimitsText(AGENT_LIMIT_FIELDS, before?.limits), ...agentLimitsText(AGENT_LIMIT_RANGES, before?.ranges) };
+  const now = { ...agentLimitsText(AGENT_LIMIT_FIELDS, info.limits), ...agentLimitsText(AGENT_LIMIT_RANGES, info.ranges) };
+  // Keep what the owner is typing; refresh the fields they haven't changed.
+  for (const [id, text] of Object.entries(now)) {
+    if (reset || !before || typed[id] === was[id]) agentLimitsInput(id).value = text;
+  }
+  $("#agent-limits-summary").textContent = `In effect: ${info.summary}.`;
+  $("#agent-limits-ranges-summary").textContent = `${info.ranges_summary.charAt(0).toUpperCase()}${info.ranges_summary.slice(1)}.`;
+  const lines = agentLimitsBossLines(info);
+  $("#agent-limits-boss").hidden = !lines.length;
+  $("#agent-limits-boss-list").replaceChildren(...lines.map((text) => el("li", { text })));
+  renderAgentLimitsControls();
+}
+
+function renderAgentLimitsControls() {
+  const save = $("#agent-limits-save");
+  save.disabled = savingAgentLimits || !agentLimits;
+  save.textContent = savingAgentLimits ? "Saving…" : "Save limits";
+  $("#agent-limits-cancel").disabled = savingAgentLimits || !agentLimits;
+}
+
+async function loadAgentLimits() {
+  try {
+    const info = await api("/api/limits");
+    if (!savingAgentLimits) renderAgentLimits(info);
+  } catch (err) {
+    if (!agentLimits) $("#agent-limits-error").textContent = err.message;
+  }
+}
+
+async function saveAgentLimits(event) {
+  event.preventDefault();
+  if (savingAgentLimits || !agentLimits) return;
+  const error = $("#agent-limits-error");
+  error.textContent = "";
+  const all = [...AGENT_LIMIT_FIELDS, ...AGENT_LIMIT_RANGES];
+  for (const f of all) agentLimitsInput(f.id).removeAttribute("aria-invalid");
+  const typed = Object.fromEntries(all.map((f) => [f.id, agentLimitsInput(f.id).value]));
+  const { body, field, problem } = agentLimitsBody(typed, agentLimits);
+  if (!body) {
+    error.textContent = problem;
+    agentLimitsInput(field).setAttribute("aria-invalid", "true");
+    agentLimitsInput(field).focus();
+    return;
+  }
+  if (!Object.keys(body).length) return;
+  savingAgentLimits = true;
+  renderAgentLimitsControls();
+  try {
+    const info = await api("/api/limits", { method: "POST", body: JSON.stringify(body) });
+    savingAgentLimits = false;
+    renderAgentLimits(info, true);
+    toast("Saved this agent's limits");
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingAgentLimits = false;
+    renderAgentLimitsControls();
+  }
+}
+
+function cancelAgentLimits() {
+  if (!agentLimits || savingAgentLimits) return;
+  $("#agent-limits-error").textContent = "";
+  for (const f of [...AGENT_LIMIT_FIELDS, ...AGENT_LIMIT_RANGES]) agentLimitsInput(f.id).removeAttribute("aria-invalid");
+  renderAgentLimits(agentLimits, true);
+}
+
+/** Undoes a controlling boss's changes: the owner's own limits are in effect again. */
+async function resetBossLimits() {
+  const button = $("#agent-limits-reset-boss");
+  if (button.disabled) return;
+  const error = $("#agent-limits-error");
+  error.textContent = "";
+  button.disabled = true;
+  button.textContent = "Resetting…";
+  try {
+    renderAgentLimits(await api("/api/limits/reset-boss", { method: "POST" }));
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Reset to my values";
+    // The button hides with the boss's changes: focus goes on to the form.
+    if (focusLost() || (document.activeElement === button && $("#agent-limits-boss").hidden)) {
+      $("#agent-limits-save").focus();
+    }
   }
 }
 
@@ -7607,6 +7879,12 @@ async function loadAudit() {
           e.pull ? " · " : null, e.pull ? externalLink(e.pull, "pull request", "Its pull request on GitHub") : null)));
       continue;
     }
+    if (e.limits_by) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.limits_text ?? `${e.limits_by} set this agent's limits` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
@@ -8071,8 +8349,10 @@ function openGrantDialog(peer, opener) {
   $("#add-m365-tools").checked = !!peer.m365?.tools;
   $("#add-upgrade").checked = !!peer.can_upgrade;
   $("#add-upgrade-label").textContent = `Let ${peer.name} upgrade this agent`;
-  $("#add-control").checked = !!peer.can_control;
+  $("#add-control").checked = !!peer.can_control && peer.control_scope?.availability !== false;
   $("#add-control-label").textContent = `Let ${peer.name} set this agent's availability`;
+  $("#add-control-limits").checked = !!peer.can_control && peer.control_scope?.limits !== false;
+  $("#add-control-limits-label").textContent = `Let ${peer.name} change this agent's limits, within your ranges`;
   syncDelegateFields();
   syncM365Fields();
   $("#add-error").textContent = "";
@@ -8123,7 +8403,15 @@ async function submitAdd(e) {
   try {
     if (peer) {
       const upgrade = $("#add-upgrade").checked;
-      const control = $("#add-control").checked;
+      // What its control grant covers (#1107): its availability, its limits or both.
+      const availability = $("#add-control").checked;
+      const limits = $("#add-control-limits").checked;
+      const control = availability || limits;
+      const had = {
+        availability: !!peer.can_control && peer.control_scope?.availability !== false,
+        limits: !!peer.can_control && peer.control_scope?.limits !== false,
+      };
+      const scopeChanged = availability !== had.availability || limits !== had.limits;
       await api(`/api/trust/${encodeURIComponent(peer.id)}`, {
         method: "PUT",
         body: JSON.stringify({
@@ -8131,6 +8419,7 @@ async function submitAdd(e) {
           // Don't overwrite a CLI change to a permission that wasn't edited here.
           can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
           can_control: control !== !!peer.can_control ? control : undefined,
+          control_scope: control && scopeChanged ? { availability, limits } : undefined,
         }),
       });
       if (dialog.open) dialog.close();
@@ -8437,7 +8726,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -8594,6 +8883,7 @@ function applyEvent(msg) {
   else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
   else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
   else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
+  else if (msg.type === "limits") loadAgentLimits();
   else if (msg.type === "plan-settings") {
     loadAutoResume();
     // Pending automatic resumes follow the owner's setting.
@@ -8892,6 +9182,9 @@ function init() {
     $("#plan-keep-awake-error").textContent = "";
     showKeepAwake(keepAwake, true);
   });
+  $("#agent-limits-form").addEventListener("submit", saveAgentLimits);
+  $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
+  $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);

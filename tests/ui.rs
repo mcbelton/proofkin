@@ -7305,9 +7305,9 @@ async fn the_feed_reports_an_offline_drain_without_an_owner_pause() {
 
 /// Machine limits… in the web UI asks a peer that lets this agent control it to keep its
 /// floors, ceiling and budget, sizes read as `proofkin agent limits` reads them: the peer
-/// saves them in its own profile and the answer is what it applied. A size that can't be
-/// read, a ceiling over 100% and a peer off the allowlist are refused, saying why, and the
-/// peer's limits stay as they were.
+/// saves them separately from its owner's limits and answers with what it applied. A size
+/// that can't be read, a ceiling over 100% and a peer off the allowlist are refused, saying
+/// why, and the peer's limits stay as they were.
 #[tokio::test]
 async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
     use proofkin::protocol::ResourceLimits;
@@ -7345,7 +7345,12 @@ async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
         serde_json::from_value::<ResourceLimits>(answer.json()).unwrap(),
         applied
     );
-    assert_eq!(worker_profile.reload().unwrap().config.limits, applied);
+    let saved = worker_profile.reload().unwrap().config;
+    assert_eq!(saved.effective_limits(), applied);
+    assert!(
+        saved.limits.is_empty(),
+        "the owner's own limits stay as they were"
+    );
 
     for (body, error) in [
         (json!({ "disk_floor": "lots" }), "disk floor: "),
@@ -7362,7 +7367,9 @@ async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
             .to_owned();
         assert!(said.starts_with(error), "{said}");
     }
-    assert_eq!(worker_profile.reload().unwrap().config.limits, applied);
+    let after = worker_profile.reload().unwrap().config;
+    assert_eq!(after.limits, saved.limits);
+    assert_eq!(after.boss_limits, saved.boss_limits);
     let stranger = SecretKey::generate().public();
     let answer = page
         .call(
@@ -15033,6 +15040,52 @@ fn settings_deep_links_open_their_section_and_search_finds_a_setting() {
 #[test]
 fn the_main_page_has_no_configuration_cards_and_its_links_open_their_settings() {
     settings_cases("main");
+}
+
+/// This agent › Limits (#1107) shows the owner's limits and ranges and a boss's change in
+/// effect ("Set by release-boss: tasks at once: 3 (within your range 1 to 4)"), with Reset to
+/// my values; it saves only what changed, says "Saving…" while it saves, and shows a wrong
+/// value inline in the agent's words.
+#[test]
+fn the_limits_setting_shows_the_bosss_change_within_the_owners_range_and_resets_it() {
+    settings_cases("limits");
+}
+
+/// Runs one part of the capacity limits' cases (tests/capacity-limits.test.cjs) in node.
+fn capacity_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("capacity-limits.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the capacity limits tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The boss's Machine limits… dialog shows each limit with its owner's value and range,
+/// refuses a value past it naming the range, and keeps today's form for an older peer.
+#[test]
+fn the_machine_limits_dialog_shows_the_owners_ranges_and_accepts_only_values_within_them() {
+    capacity_cases("dialog");
+}
+
+/// A peer's card says "1/3 busy · 2 of 10 queued" and when its queue is full; an older peer's
+/// keeps "2 queued"; a grant's scope decides its availability menu and Machine limits….
+#[test]
+fn a_peer_card_says_how_much_of_its_queue_waits_and_shows_what_its_grant_covers() {
+    capacity_cases("card");
+}
+
+/// The Allowlist dialog's two toggles say what a control grant covers (availability, limits
+/// or both) and send it; an existing grant has both.
+#[test]
+fn the_allowlist_dialog_scopes_a_control_grant_to_availability_or_limits() {
+    capacity_cases("grant");
 }
 
 #[test]

@@ -17,10 +17,10 @@ const body = (typed) => plain(vmApi.peerLimitsBody(typed));
 const GIB = 2 ** 30;
 // Shown exactly, so saving again changes nothing; none set shows every field empty.
 assert.deepEqual(fields({ memory_floor: 4 * GIB, disk_floor: 512 * 2 ** 20, cpu_ceiling: 85, machine_tasks: 3 }), {
-  memory: "4 GiB", disk: "512 MiB", cpu: "85", tasks: "3",
+  slots: "", queue: "", memory: "4 GiB", disk: "512 MiB", cpu: "85", tasks: "3",
 });
-assert.deepEqual(fields({ disk_floor: 1500 }), { memory: "", disk: "1500", cpu: "", tasks: "" });
-assert.deepEqual(fields(undefined), { memory: "", disk: "", cpu: "", tasks: "" });
+assert.deepEqual(fields({ disk_floor: 1500 }), { slots: "", queue: "", memory: "", disk: "1500", cpu: "", tasks: "" });
+assert.deepEqual(fields(undefined), { slots: "", queue: "", memory: "", disk: "", cpu: "", tasks: "" });
 
 // What is typed goes as the peer's whole limits: empty fields back to their defaults.
 assert.deepEqual(body({ memory: " 4GiB ", disk: "", cpu: "85", tasks: "3" }), {

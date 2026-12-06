@@ -18,7 +18,7 @@ const fields = Object.fromEntries([...dialog.matchAll(/\bid="([^"]+)"/g)].map(([
   value: "", checked: false,
   focus() {}, removeAttribute() {}, replaceChildren() {},
 }]));
-for (const id of ["add-upgrade", "add-control"]) {
+for (const id of ["add-upgrade", "add-control", "add-control-limits"]) {
   const input = dialog.match(new RegExp(`<input id="${id}" type="checkbox"[^>]*>`))?.[0];
   assert(input, `${id} is a checkbox in the dialog`);
   assert(!input.includes("checked"), `${id} is unchecked by default`);
@@ -65,6 +65,7 @@ const submit = () => submitAdd({ preventDefault() {} });
     assert.equal(control.checked, saved.can_control);
     upgrade.checked = can_upgrade;
     control.checked = can_control;
+    fields["add-control-limits"].checked = can_control;
     const saving = submit();
     assert.equal(button.disabled, true);
     assert.equal(button.textContent, "Saving…");

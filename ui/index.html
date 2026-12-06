@@ -572,6 +572,85 @@
               </div>
             </form>
           </section>
+          <section class="card setting" aria-labelledby="setting-limits-h" data-setting="limits">
+            <div class="card-head"><h3 id="setting-limits-h">Limits</h3></div>
+            <div class="setting-about"></div>
+            <p class="small" id="agent-limits-summary" role="status">Loading...</p>
+            <div id="agent-limits-boss" hidden>
+              <ul class="small" id="agent-limits-boss-list"></ul>
+              <p class="muted small">A boss you let control this agent changed these, within your ranges. Saving your own limits replaces its changes.</p>
+              <button type="button" class="btn small" id="agent-limits-reset-boss">Reset to my values</button>
+            </div>
+            <form id="agent-limits-form" novalidate>
+              <fieldset class="field">
+                <legend>Your limits</legend>
+                <label class="field narrow">
+                  <span>Tasks at once</span>
+                  <input id="agent-limits-tasks" type="number" min="1" step="1" inputmode="numeric" aria-describedby="agent-limits-tasks-hint">
+                  <span class="muted small" id="agent-limits-tasks-hint">The most peers' tasks this agent runs at the same time. Empty: 2.</span>
+                </label>
+                <label class="field narrow">
+                  <span>Queue</span>
+                  <input id="agent-limits-queue" type="number" min="0" step="1" inputmode="numeric" aria-describedby="agent-limits-queue-hint">
+                  <span class="muted small" id="agent-limits-queue-hint">The most tasks that may wait for a slot; a task past a full queue is refused. Empty: 10.</span>
+                </label>
+                <label class="field narrow">
+                  <span>Memory floor</span>
+                  <input id="agent-limits-memory" type="text" autocomplete="off" spellcheck="false" aria-describedby="agent-limits-memory-hint">
+                  <span class="muted small" id="agent-limits-memory-hint">Tasks and checks wait while less memory is available, for example 4GiB. Empty: the larger of 10% and 2 GiB.</span>
+                </label>
+                <label class="field narrow">
+                  <span>Disk floor</span>
+                  <input id="agent-limits-disk" type="text" autocomplete="off" spellcheck="false" aria-describedby="agent-limits-disk-hint">
+                  <span class="muted small" id="agent-limits-disk-hint">Tasks and checks wait, and idle worktrees lose their build caches, while less disk is free. Empty: the larger of 10% and 10 GiB.</span>
+                </label>
+                <label class="field narrow">
+                  <span>Processor ceiling (%)</span>
+                  <input id="agent-limits-cpu" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="agent-limits-cpu-hint">
+                  <span class="muted small" id="agent-limits-cpu-hint">Checks wait while the processors are busier over a minute. Empty: 90.</span>
+                </label>
+                <label class="field narrow">
+                  <span>Tasks on this machine</span>
+                  <input id="agent-limits-machine-tasks" type="number" min="1" step="1" inputmode="numeric" aria-describedby="agent-limits-machine-tasks-hint">
+                  <span class="muted small" id="agent-limits-machine-tasks-hint">The most tasks all the agents on this machine run at once. Empty: the sum of their own slots.</span>
+                </label>
+              </fieldset>
+              <fieldset class="field">
+                <legend>How far a controlling boss may go</legend>
+                <p class="muted small" id="agent-limits-ranges-summary">Loading...</p>
+                <p class="muted small">Leave a field empty and a boss may only lower the load there: fewer tasks, a shorter queue, a higher floor or a lower ceiling than your own.</p>
+                <label class="field narrow">
+                  <span>Most tasks at once</span>
+                  <input id="agent-limits-tasks-max" type="number" min="1" step="1" inputmode="numeric">
+                </label>
+                <label class="field narrow">
+                  <span>Longest queue</span>
+                  <input id="agent-limits-queue-max" type="number" min="0" step="1" inputmode="numeric">
+                </label>
+                <label class="field narrow">
+                  <span>Lowest memory floor</span>
+                  <input id="agent-limits-memory-floor-min" type="text" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field narrow">
+                  <span>Lowest disk floor</span>
+                  <input id="agent-limits-disk-floor-min" type="text" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field narrow">
+                  <span>Highest processor ceiling (%)</span>
+                  <input id="agent-limits-cpu-ceiling-max" type="number" min="1" max="100" step="1" inputmode="numeric">
+                </label>
+                <label class="field narrow">
+                  <span>Most tasks on this machine</span>
+                  <input id="agent-limits-machine-tasks-max" type="number" min="1" step="1" inputmode="numeric">
+                </label>
+              </fieldset>
+              <p class="form-error" id="agent-limits-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="agent-limits-cancel" disabled>Cancel</button>
+                <button type="submit" class="btn small primary" id="agent-limits-save" disabled>Save limits</button>
+              </div>
+            </form>
+          </section>
           <section class="card setting" aria-labelledby="setting-auto-resume-h" data-setting="auto-resume">
             <div class="card-head"><h3 id="setting-auto-resume-h">Resume runs after failures</h3></div>
             <div class="setting-about"></div>
@@ -914,7 +993,11 @@
           <input id="add-control" type="checkbox" aria-describedby="control-hint">
           <span id="add-control-label"></span>
         </label>
-        <span class="muted small" id="control-hint">This peer can bring this agent online, pause it, or take it offline if you allow it.</span>
+        <label class="check">
+          <input id="add-control-limits" type="checkbox" aria-describedby="control-hint">
+          <span id="add-control-limits-label"></span>
+        </label>
+        <span class="muted small" id="control-hint">With its availability, this peer can bring this agent online, pause it, or take it offline. With its limits, it can change the tasks this agent runs at once, its queue and its machine's limits, only within the ranges you set under This agent › Limits (without a range, only to lower the load).</span>
       </fieldset>
       <div class="dialog-footer">
         <p class="form-error" id="add-error" role="alert"></p>
@@ -1938,25 +2021,42 @@
     <form method="dialog" id="peer-limits-form" novalidate>
       <h2 id="peer-limits-h">Machine limits</h2>
       <p class="muted small" id="peer-limits-about">The peer holds work back on its machine past these limits. It keeps them in its own profile and may refuse.</p>
+      <p class="muted small" id="peer-limits-owner" hidden></p>
+      <label class="field narrow" id="peer-limits-slots-field" hidden>
+        <span>Tasks at once</span>
+        <input id="peer-limits-slots" type="number" min="1" step="1" inputmode="numeric" aria-describedby="peer-limits-slots-hint peer-limits-slots-range">
+        <span class="muted small" id="peer-limits-slots-hint">The most peers' tasks it runs at the same time. Empty: its owner's value.</span>
+        <span class="muted small" id="peer-limits-slots-range"></span>
+      </label>
+      <label class="field narrow" id="peer-limits-queue-field" hidden>
+        <span>Queue</span>
+        <input id="peer-limits-queue" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-limits-queue-hint peer-limits-queue-range">
+        <span class="muted small" id="peer-limits-queue-hint">The most tasks that may wait for one of its slots; past it, tasks are refused. Empty: its owner's value.</span>
+        <span class="muted small" id="peer-limits-queue-range"></span>
+      </label>
       <label class="field narrow">
         <span>Memory floor</span>
-        <input id="peer-limits-memory" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-limits-memory-hint">
+        <input id="peer-limits-memory" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-limits-memory-hint peer-limits-memory-range">
         <span class="muted small" id="peer-limits-memory-hint">Tasks and checks wait while less memory is available, for example 4GiB. Empty: the larger of 10% and 2 GiB.</span>
+        <span class="muted small" id="peer-limits-memory-range"></span>
       </label>
       <label class="field narrow">
         <span>Disk floor</span>
-        <input id="peer-limits-disk" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-limits-disk-hint">
+        <input id="peer-limits-disk" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-limits-disk-hint peer-limits-disk-range">
         <span class="muted small" id="peer-limits-disk-hint">Tasks and checks wait, and idle worktrees lose their build caches, while less disk is free, for example 20GiB. Empty: the larger of 10% and 10 GiB.</span>
+        <span class="muted small" id="peer-limits-disk-range"></span>
       </label>
       <label class="field narrow">
         <span>Processor ceiling (%)</span>
-        <input id="peer-limits-cpu" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="peer-limits-cpu-hint">
+        <input id="peer-limits-cpu" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="peer-limits-cpu-hint peer-limits-cpu-range">
         <span class="muted small" id="peer-limits-cpu-hint">Checks wait while the processors are busier over a minute. Empty: 90.</span>
+        <span class="muted small" id="peer-limits-cpu-range"></span>
       </label>
       <label class="field narrow">
         <span>Tasks on its machine</span>
-        <input id="peer-limits-tasks" type="number" min="1" step="1" inputmode="numeric" aria-describedby="peer-limits-tasks-hint">
+        <input id="peer-limits-tasks" type="number" min="1" step="1" inputmode="numeric" aria-describedby="peer-limits-tasks-hint peer-limits-tasks-range">
         <span class="muted small" id="peer-limits-tasks-hint">The most tasks all the agents on its machine run at once. Empty: the sum of their own slots.</span>
+        <span class="muted small" id="peer-limits-tasks-range"></span>
       </label>
       <p class="form-error" id="peer-limits-error" role="alert"></p>
       <div class="dialog-actions">

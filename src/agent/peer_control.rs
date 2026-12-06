@@ -15,8 +15,8 @@ use crate::Profile;
 use crate::audit::AuditLog;
 use crate::profile::AvailabilityChoice;
 use crate::protocol::{
-    ControlOrigin, ControlState, ControlStatus, Message, PeerAvailability, PeerPauseReport,
-    ResourceLimits, UpgradeStatus,
+    ControlOrigin, ControlScope, ControlState, ControlStatus, Message, PeerAvailability,
+    PeerPauseReport, ResourceLimits, UpgradeStatus,
 };
 use crate::trust::TrustStore;
 use crate::workers::Supervisor;
@@ -66,7 +66,10 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             request_id: _,
             status: _,
         }
-        | Message::ControlPermission { allowed: _ }
+        | Message::ControlPermission {
+            allowed: _,
+            scope: _,
+        }
         | Message::ControlAvailability { availability: _ }
         | Message::LimitsRequest {
             request_id: _,
@@ -86,6 +89,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             waiting: _,
             paused: _,
             machine: _,
+            queue_limit: _,
         }
         | Message::Goodbye => true,
         _ => false,
@@ -429,6 +433,18 @@ impl Inner {
         self.allows_control_with(&self.trust.lock().unwrap(), id)
     }
 
+    /// What `id`'s control grant covers: everything for this worker's owner, else what the
+    /// saved allowlist says.
+    pub(super) fn control_scope(&self, id: &EndpointId) -> ControlScope {
+        if self.owner_id == Some(*id) {
+            return ControlScope::default();
+        }
+        match self.controls.profile.as_ref().map(Profile::trust) {
+            Some(Ok(saved)) => saved.control_scope(id),
+            _ => self.trust.lock().unwrap().control_scope(id),
+        }
+    }
+
     fn allows_control_with(&self, live: &TrustStore, id: &EndpointId) -> bool {
         let allows = |store: &TrustStore| {
             store
@@ -694,6 +710,11 @@ impl Inner {
                 request.name
             );
             ensure!(
+                self.control_scope(&peer).availability,
+                "this agent does not allow {} to set its availability, only its limits",
+                request.name
+            );
+            ensure!(
                 !*self.controls.worker_stopping.borrow(),
                 "this worker is stopping"
             );
@@ -823,9 +844,12 @@ impl Inner {
     }
 
     /// Applies a controller's [`Message::LimitsRequest`] to this agent's profile, or
-    /// refuses it, and answers with the limits this agent now has.
+    /// refuses it, and answers with the limits this agent now has. A boss's change must be
+    /// within the ranges this agent's owner allows (see [`crate::protocol::Bounds`]); it
+    /// stays apart from the owner's own limits, which replace it when the owner changes
+    /// them. This worker's owner changes the limits themselves.
     pub(super) fn receive_limits(
-        &self,
+        self: &Arc<Self>,
         peer: EndpointId,
         conn_id: u64,
         request_id: u64,
@@ -843,10 +867,23 @@ impl Inner {
             return;
         };
         let asks_only = change.is_empty() && !reset;
+        let owner = self.owner_id == Some(peer);
+        let resources = self
+            .slots
+            .lock()
+            .unwrap()
+            .machine
+            .as_ref()
+            .and_then(|machine| machine.resources.clone());
+        let mut set = Vec::new();
         let applied = (|| -> Result<ResourceLimits> {
             ensure!(
                 self.allows_peer_control(&peer),
                 "this agent does not allow control from {name}"
+            );
+            ensure!(
+                self.control_scope(&peer).limits,
+                "this agent does not allow {name} to change its limits, only its availability"
             );
             let profile = self
                 .controls
@@ -854,20 +891,48 @@ impl Inner {
                 .as_ref()
                 .context("this agent has no profile to keep its limits in")?;
             if asks_only {
-                return Ok(profile.reload()?.config.limits);
+                return Ok(profile.reload()?.config.effective_limits());
             }
-            let limits = profile.update_limits(&change, reset)?;
-            self.apply_limits(limits);
+            let limits = if owner {
+                profile.update_limits(&change, reset)?
+            } else {
+                profile.update_boss_limits(
+                    &name,
+                    &peer.to_string(),
+                    &change,
+                    reset,
+                    |owner, ranges| {
+                        let bounds = self.limit_bounds(owner, ranges, resources.as_ref());
+                        set = bounds.describe(&change);
+                        bounds
+                    },
+                )?
+            };
+            AuditLog::new(profile.audit_path()).record_limits(crate::audit::LimitsRecord {
+                ts_ms: 0,
+                limits_by: name.clone(),
+                requester: Some(peer),
+                limits: change,
+                ranges: Default::default(),
+                reset,
+            });
+            self.refresh_control_pause(profile);
             Ok(limits)
         })();
         let (warn, text, answer) = match applied {
             Ok(limits) => (
                 false,
-                format!(
-                    "{name} {} this agent's limits: {}",
-                    if asks_only { "read" } else { "set" },
-                    limits.summary()
-                ),
+                if asks_only || owner {
+                    format!(
+                        "{name} {} this agent's limits: {}",
+                        if asks_only { "read" } else { "set" },
+                        limits.summary()
+                    )
+                } else if set.is_empty() {
+                    format!("{name} set this agent's limits back to your values")
+                } else {
+                    format!("{name} set this agent's limits: {}", set.join("; "))
+                },
                 Message::LimitsStatus {
                     request_id,
                     limits: Some(limits),
@@ -1056,15 +1121,23 @@ impl Inner {
             .map(|p| p.trust().unwrap_or_default());
         let mut availability = self.availability(draining);
         for (id, handle) in self.peers.lock().unwrap().iter_mut() {
+            let store = saved.as_ref().unwrap_or(&live);
             let allowed = live.get(id).is_some()
-                && saved
-                    .as_ref()
-                    .unwrap_or(&live)
+                && store
                     .get(id)
                     .is_some_and(|p| p.can_control || self.owner_id == Some(*id));
-            if handle.advertised_control != allowed {
-                let _ = handle.tx.send(Message::ControlPermission { allowed });
+            let scope = if self.owner_id == Some(*id) {
+                ControlScope::default()
+            } else {
+                store.control_scope(id)
+            };
+            if handle.advertised_control != allowed || handle.advertised_scope != scope {
+                let _ = handle.tx.send(Message::ControlPermission {
+                    allowed,
+                    scope: (!scope.is_all()).then_some(scope),
+                });
                 handle.advertised_control = allowed;
+                handle.advertised_scope = scope;
                 handle.sent_availability = None;
             }
             availability.pause = Some(if !paused {

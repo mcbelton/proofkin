@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::protocol::{MachineInfo, ResourceLimits};
+use crate::protocol::{
+    Bounds, LimitRanges, MachineInfo, MachineResources, OwnerLimits, ResourceLimits,
+};
 use crate::resources::{Gauge, Volume, Work, gib, gib_up};
 use crate::worktree::NumberedWorktree;
 
@@ -59,6 +61,9 @@ pub(crate) struct Machine {
     admission: Option<Arc<Gauge>>,
     /// The agent's own floors, ceiling and task budget (`proofkin agent limits`).
     limits: Mutex<ResourceLimits>,
+    /// Its owner's own limits, ranges for a controlling boss, and the boss whose changes
+    /// are in effect, for its report.
+    owner: Mutex<Option<(ResourceLimits, LimitRanges, Option<String>)>>,
     /// The task budget from [`MACHINE_TASKS_ENV`], unless the limits set one.
     budget_env: Option<usize>,
     /// The machine's check slots, for its report.
@@ -102,6 +107,7 @@ impl Machine {
             gauge: crate::resources::system(),
             admission: crate::resources::admission(),
             limits: Mutex::default(),
+            owner: Mutex::default(),
             budget_env: machine_tasks_env(),
             check_slots: slot_limit()
                 .ok()
@@ -220,6 +226,23 @@ impl Machine {
         *self.limits.lock().unwrap() = limits;
     }
 
+    /// Reports the owner's own `limits`, its `ranges` for a controlling boss, and the boss
+    /// whose changes are in effect.
+    pub fn set_owner(&self, limits: ResourceLimits, ranges: LimitRanges, set_by: Option<String>) {
+        *self.owner.lock().unwrap() = Some((limits, ranges, set_by));
+    }
+
+    /// How far a controlling boss may set each limit, the floors' defaults from `resources`.
+    pub fn bounds(
+        &self,
+        owner: &ResourceLimits,
+        ranges: &LimitRanges,
+        resources: Option<&MachineResources>,
+    ) -> Bounds {
+        let env = self.budget_env.and_then(|n| u32::try_from(n).ok());
+        Bounds::new(owner, ranges, resources, env)
+    }
+
     /// While free space on a volume of the agent's worktrees is under the disk floor,
     /// removes the build caches of its idle worktrees there, the least recently used first,
     /// until 5 GiB more than the floor is free. Returns what it did, for the agent's log.
@@ -278,6 +301,7 @@ impl Machine {
             task_budget: self.budget().and_then(|budget| u32::try_from(budget).ok()),
             check_slots: self.check_slots,
             limits: self.limits(),
+            owner: None,
         };
         let entries =
             fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
@@ -301,7 +325,18 @@ impl Machine {
             }
         }
         drop(queue);
-        load.resources = Some(self.gauge.read(&self.home, self.worktrees.as_deref()));
+        let resources = self.gauge.read(&self.home, self.worktrees.as_deref());
+        load.owner = self
+            .owner
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|(limits, ranges, set_by)| OwnerLimits {
+                bounds: self.bounds(&limits, &ranges, Some(&resources)),
+                limits,
+                set_by,
+            });
+        load.resources = Some(resources);
         Ok(Some(load))
     }
 }
@@ -676,7 +711,7 @@ pub(crate) fn budget_text(running: usize, budget: usize) -> String {
 }
 
 /// The task budget in [`MACHINE_TASKS_ENV`], if it holds a positive whole number.
-fn machine_tasks_env() -> Option<usize> {
+pub(crate) fn machine_tasks_env() -> Option<usize> {
     let value = std::env::var(MACHINE_TASKS_ENV).ok()?;
     match value.trim().parse() {
         Ok(budget) if budget > 0 => Some(budget),

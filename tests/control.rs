@@ -10,8 +10,8 @@ use proofkin::audit::{AuditLog, AuditRecord};
 use proofkin::llm::Ran;
 use proofkin::plan::{self, Plan, SquadStore, StepState, run_plan};
 use proofkin::protocol::{
-    ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, ResourceLimits, Waiting,
-    write_message,
+    ALPN, ControlScope, ControlState, ControlStatus, LimitRanges, Message, Origin, PeerPauseReport,
+    ResourceLimits, Waiting, write_message,
 };
 use proofkin::schedule::{Launch, Outcome, Schedule, ScheduleStore, Scheduler};
 use proofkin::shares::ShareStore;
@@ -392,7 +392,13 @@ async fn a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profil
         .await
         .unwrap();
     assert_eq!(applied, change);
-    assert_eq!(mesh.profile.reload().unwrap().config.limits, change);
+    let config = mesh.profile.reload().unwrap().config;
+    assert_eq!(config.effective_limits(), change);
+    assert!(
+        config.limits.is_empty(),
+        "the owner's own limits stay as they were"
+    );
+    assert_eq!(config.boss_limits.unwrap().name, "boss");
     timeout(wait(), async {
         loop {
             if let Some(Event::PeerControl { warn, text }) = mesh.boss_events.recv().await
@@ -410,7 +416,7 @@ async fn a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profil
     .await
     .expect("the boss's feed shows the peer's limits");
 
-    // No change asks for the peer's limits; a reset starts again from its defaults.
+    // No change asks for the peer's limits; a reset starts again from its owner's.
     let asked = ResourceLimits::default();
     let read = mesh.boss.request_peer_limits("worker", asked, false).await;
     assert_eq!(read.unwrap(), change);
@@ -420,7 +426,10 @@ async fn a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profil
     };
     let reset = mesh.boss.request_peer_limits("worker", budget, true).await;
     assert_eq!(reset.unwrap(), budget);
-    assert_eq!(mesh.profile.reload().unwrap().config.limits, budget);
+    assert_eq!(
+        mesh.profile.reload().unwrap().config.effective_limits(),
+        budget
+    );
 
     // Only a peer that grants control may ask; a bad value isn't sent.
     let error = mesh
@@ -442,7 +451,297 @@ async fn a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profil
             .await
             .is_err()
     );
-    assert_eq!(mesh.profile.reload().unwrap().config.limits, budget);
+    assert_eq!(
+        mesh.profile.reload().unwrap().config.effective_limits(),
+        budget
+    );
+    mesh.stop().await;
+}
+
+/// Issue #1107: a controlling boss sets a limit within the range its owner allows; past it,
+/// the peer refuses naming the range; without a range the boss may only lower the load. The
+/// boss's change stays apart from the owner's, the audit log names who made it, and the
+/// owner's own change replaces it.
+#[tokio::test]
+async fn a_boss_sets_limits_only_within_the_owners_ranges_and_the_owners_change_replaces_them() {
+    let mesh = Mesh::new().await;
+    let ranges = LimitRanges {
+        tasks_max: Some(4),
+        ..LimitRanges::default()
+    };
+    mesh.profile.update_limit_ranges(&ranges, false).unwrap();
+    let ask = |limits: ResourceLimits| mesh.boss.request_peer_limits("worker", limits, false);
+    let tasks = |n| ResourceLimits {
+        tasks: Some(n),
+        ..ResourceLimits::default()
+    };
+    let load = || mesh.boss.peers().first().and_then(|peer| peer.load);
+
+    assert_eq!(ask(tasks(3)).await.unwrap(), tasks(3));
+    until("3 slots on the worker's card", || {
+        load().is_some_and(|load| load.slots == 3)
+    })
+    .await;
+    let over = ask(tasks(6)).await.unwrap_err().to_string();
+    assert!(
+        over.contains("tasks: 6 is over this agent's maximum of 4"),
+        "{over}"
+    );
+
+    let lower = ResourceLimits {
+        queue: Some(5),
+        cpu_ceiling: Some(80),
+        memory_floor: Some(3 << 30),
+        ..ResourceLimits::default()
+    };
+    let mine = ResourceLimits {
+        tasks: Some(3),
+        ..lower
+    };
+    assert_eq!(ask(lower).await.unwrap(), mine);
+    for (more, range) in [
+        (
+            ResourceLimits {
+                queue: Some(11),
+                ..ResourceLimits::default()
+            },
+            "queue: 11 is over this agent's maximum of 10",
+        ),
+        (
+            ResourceLimits {
+                cpu_ceiling: Some(95),
+                ..ResourceLimits::default()
+            },
+            "processor ceiling: 95% is over this agent's maximum of 90%",
+        ),
+        (
+            ResourceLimits {
+                disk_floor: Some(1 << 30),
+                ..ResourceLimits::default()
+            },
+            "disk floor: 1 GiB is under this agent's minimum of 10 GiB",
+        ),
+    ] {
+        let error = ask(more).await.unwrap_err().to_string();
+        assert!(error.contains(range), "{error}");
+    }
+    let config = mesh.profile.reload().unwrap().config;
+    assert!(
+        config.limits.is_empty(),
+        "the owner's own stay as they were"
+    );
+    let boss = config.boss_limits.expect("the boss's changes, kept apart");
+    assert_eq!((boss.name.as_str(), boss.limits), ("boss", mine));
+    let audit = AuditLog::read_records(&mesh.profile.audit_path(), 10).unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| matches!(entry, AuditRecord::Limits(record)
+        if record.limits_by == "boss" && record.requester == Some(mesh.boss.id())
+            && record.limits == tasks(3)))
+    );
+
+    // The owner's change replaces the boss's.
+    mesh.profile.update_limits(&tasks(1), false).unwrap();
+    let config = mesh.profile.reload().unwrap().config;
+    let effective = config.effective_limits();
+    assert_eq!((config.boss_limits, effective), (None, tasks(1)));
+    until("the owner's 1 slot and queue of 10 on the card", || {
+        load().is_some_and(|load| load.slots == 1 && load.queue_limit == Some(10))
+    })
+    .await;
+    mesh.stop().await;
+}
+
+/// Issue #1107: a grant for availability only lets the boss set the peer's availability and
+/// refuses its limit changes; one for limits only does the opposite. The boss learns what
+/// the grant covers.
+#[tokio::test]
+async fn a_grant_for_availability_only_refuses_limit_changes() {
+    let mesh = Mesh::new().await;
+    let boss = mesh.boss.id();
+    let scope = |availability, limits| ControlScope {
+        availability,
+        limits,
+    };
+    let grant_only = |covers: ControlScope| {
+        mesh.profile
+            .update_trust(|trust| {
+                trust.set_control_scope(&boss, covers);
+                Ok(())
+            })
+            .unwrap();
+    };
+    let change = ResourceLimits {
+        tasks: Some(1),
+        ..ResourceLimits::default()
+    };
+
+    grant_only(scope(true, false));
+    until("the boss learns the grant covers availability only", || {
+        mesh.boss
+            .peers()
+            .first()
+            .is_some_and(|peer| peer.control_scope == scope(true, false))
+    })
+    .await;
+    let error = mesh
+        .boss
+        .request_peer_limits("worker", change, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error
+            .contains("this agent does not allow boss to change its limits, only its availability"),
+        "{error}"
+    );
+    assert!(mesh.profile.reload().unwrap().config.boss_limits.is_none());
+    assert_eq!(
+        mesh.control(ControlState::Paused).await,
+        ControlStatus::Applied
+    );
+
+    grant_only(scope(false, true));
+    until("the boss learns the grant covers limits only", || {
+        mesh.boss
+            .peers()
+            .first()
+            .is_some_and(|peer| peer.control_scope == scope(false, true))
+    })
+    .await;
+    let refused = mesh
+        .boss
+        .request_peer_control("worker", ControlState::Online, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("this agent does not allow boss to set its availability, only its limits"),
+        "{refused}"
+    );
+    let applied = mesh.boss.request_peer_limits("worker", change, false).await;
+    assert_eq!(applied.unwrap(), change);
+    mesh.stop().await;
+}
+
+/// Issue #1107: a worker runs as many peers' tasks at once as its owner's `--tasks` says,
+/// queues `--queue` more, and refuses a task past its full queue with the reason; the boss's
+/// card shows the limits, and a larger `--tasks` starts the queued task.
+#[tokio::test]
+async fn a_worker_runs_its_owners_tasks_at_once_and_refuses_a_task_past_its_full_queue() {
+    let mesh = Mesh::new().await;
+    let limits = ResourceLimits {
+        tasks: Some(1),
+        queue: Some(1),
+        ..ResourceLimits::default()
+    };
+    mesh.profile.update_limits(&limits, false).unwrap();
+    let load = || mesh.boss.peers().first().and_then(|peer| peer.load);
+    until("1 slot and a queue of 1 on the worker's card", || {
+        load().is_some_and(|load| load.slots == 1 && load.queue_limit == Some(1))
+    })
+    .await;
+    let send = || {
+        let task = LlmTask::new(Provider::Copilot, "build it");
+        mesh.boss.send_task(mesh.worker.id(), task, None).unwrap()
+    };
+    let first = send();
+    timeout(wait(), mesh.model.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let second = send();
+    until("one task running and one queued", || {
+        load().is_some_and(|load| load.running == 1 && load.queued == 1)
+    })
+    .await;
+    assert!(load().unwrap().queue_full());
+    let third = timeout(wait(), send().finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(third.refused && !third.ok);
+    assert_eq!(third.output, "worker's queue is full: 1 of 1");
+    assert_eq!(
+        mesh.model.started.available_permits(),
+        0,
+        "the queued task waits for the slot"
+    );
+
+    let two = ResourceLimits {
+        tasks: Some(2),
+        ..ResourceLimits::default()
+    };
+    mesh.profile.update_limits(&two, false).unwrap();
+    timeout(wait(), mesh.model.started.acquire())
+        .await
+        .expect("two at once: the queued task starts")
+        .unwrap()
+        .forget();
+    mesh.model.finish.add_permits(2);
+    for task in [first, second] {
+        let done = timeout(wait(), task.finish(|_| {})).await.unwrap().unwrap();
+        assert!(done.ok, "{}", done.output);
+    }
+    mesh.stop().await;
+}
+
+/// Issue #1107: a step pinned to a peer whose queue is full waits at the boss, saying so,
+/// instead of failing, and goes when the queue has room.
+#[tokio::test]
+async fn a_step_pinned_to_a_peer_with_a_full_queue_waits_at_the_boss_and_starts_when_there_is_room()
+{
+    let mesh = Mesh::new().await;
+    let limits = ResourceLimits {
+        tasks: Some(1),
+        queue: Some(0),
+        ..ResourceLimits::default()
+    };
+    mesh.profile.update_limits(&limits, false).unwrap();
+    let load = || mesh.boss.peers().first().and_then(|peer| peer.load);
+    until("1 slot and no queue on the worker's card", || {
+        load().is_some_and(|load| load.slots == 1 && load.queue_limit == Some(0))
+    })
+    .await;
+    let task = LlmTask::new(Provider::Copilot, "build it");
+    let busy = mesh.third.send_task(mesh.worker.id(), task, None).unwrap();
+    timeout(wait(), mesh.model.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    until("the boss sees the full queue", || {
+        load().is_some_and(|load| load.queue_full())
+    })
+    .await;
+
+    let (updates, mut seen) = mpsc::unbounded_channel();
+    let boss = mesh.boss.clone();
+    let run = tokio::spawn(async move {
+        let plan = Plan::parse("build @worker:data Build it").unwrap();
+        run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                let _ = updates.send(progress.text.clone());
+            }
+        })
+        .await
+    });
+    let waiting = timeout(wait(), seen.recv()).await.unwrap().unwrap();
+    assert_eq!(waiting, "waiting: worker's queue is full, 0 of 0");
+    assert_eq!(
+        mesh.model.started.available_permits(),
+        0,
+        "the step waits at the boss"
+    );
+
+    mesh.model.finish.add_permits(2);
+    let done = timeout(wait(), busy.finish(|_| {})).await.unwrap().unwrap();
+    assert!(done.ok, "{}", done.output);
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    let state = serde_json::to_value(&states["build"]).unwrap();
+    assert_eq!(state["output"], "finished", "{state}");
     mesh.stop().await;
 }
 
