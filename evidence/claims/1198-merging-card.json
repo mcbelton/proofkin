@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "UI-MERGING-CARD-1198",
+      "area": "ui",
+      "claim": "Settings › GitHub and the tracker has one Merging card with three switches (role=\"switch\" with aria-checked) named by their setting, each reading out its state line and a plain description: Merge pull requests automatically, One at a time (merge queue), which says what each choice costs and is disabled, saying why, while automatic merges are off, and Hold all merges, whose state line says \"On: held by you since … · N ready and waiting\" or \"Off\". Each switch sets its setting through the API it used before (Hold all merges sends from=web_ui), shows Saving… while it saves and a refusal inline; turning Hold all merges off asks first, and Cancel keeps every merge held.",
+      "tests": [
+        "ui::the_merging_card_switches_show_their_state_and_set_it",
+        "ui::the_plan_card_shows_the_place_in_the_merge_queue"
+      ]
+    },
+    {
+      "id": "UI-MERGING-HELD-LIST-1198",
+      "area": "ui",
+      "claim": "The Merging card lists the pull requests held one by one, from what /api/state says of each running step's hold: each with its pull request linked (or the step's pull request before it has one), its plan and step, who held it and when, and Release…. Release… asks first (\"Release the hold on #1190? The boss merges it as soon as it's ready: CI passed and sign-offs approved.\"), Cancel releases nothing, and confirmed it releases only that step's hold, showing a refusal inline in the server's words. With none held it says \"None held. To hold one, use Hold merge on its step's card in Tasks.\"",
+      "tests": [
+        "ui::the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking"
+      ]
+    },
+    {
+      "id": "UI-MERGE-RELEASE-ASKS-1198",
+      "area": "ui",
+      "claim": "A step card's release of its merge hold is Release hold… in the \"Merge held\" notice, not in Hold merge's place next to Pause step, so a click meant for Pause step or made while the card is drawn again can't release it; it asks first, Cancel releases nothing, and it says Releasing… while it asks.",
+      "tests": [
+        "ui::a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking"
+      ]
+    },
+    {
+      "id": "PR-MERGE-HOLD-FROM-1198",
+      "area": "pull-requests",
+      "claim": "Each merge hold, release, freeze and thaw records where it came from in its audit record (from: web_ui, command_line or api) and the activity line says it, for example \"All merges held by you from the web UI\": step cards and the Merging card are the web UI, `proofkin pr hold|release` and `proofkin plans merge freeze|thaw` the command line, and other clients of the web UI's API, which leave it out, the API. Records before it and the plan's own merge=hold say no place.",
+      "tests": [
+        "ui::a_merge_hold_or_release_records_where_it_came_from_and_the_activity_says_so",
+        "lib::audit::a_merge_hold_record_keeps_where_it_came_from_and_says_it_in_words"
+      ]
+    }
+  ]
+}

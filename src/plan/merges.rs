@@ -916,6 +916,7 @@ pub(super) fn report_hold(
                 MergeHoldEvent::Release
             },
             by: by.to_owned(),
+            from: None,
             run: ctx.run_id.clone(),
             step: Some(step.to_owned()),
             pull: None,

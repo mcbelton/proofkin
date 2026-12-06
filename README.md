@@ -1869,8 +1869,22 @@ The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn 
 sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
 This is off by default.
 
-Pull request merges wait for you by default. Turn on **automatic merges** in the **Plans**
-card or run `proofkin plans merge auto --profile boss` (`owner` to turn it off). The boss
+Pull request merges wait for you by default. Settings › GitHub and the tracker has one
+**Merging** card (#1198): three switches that each show whether they are on, with what they
+do under them, and the pull requests held one by one.
+
+- **Merge pull requests automatically** (or `proofkin plans merge auto|owner --profile boss`):
+  the boss merges a plan's pull request with your GitHub account once its CI passes and its
+  sign-offs are approved. Off, you merge them on GitHub.
+- **One at a time (merge queue)**: see [the merge queue](#the-merge-queue) below. It is
+  disabled while automatic merges are off, and says why.
+- **Hold all merges**: for a release; see [Holding merges](#holding-merges). Its line says
+  **Off**, or **On: held by you since 09:00 · 2 ready and waiting**.
+- **Held pull requests**: each pull request held one by one, linked, with its plan and step,
+  who held it and when, and **Release…**. With none held it says to use **Hold merge** on a
+  step's card in Tasks.
+
+With automatic merges on, the boss
 uses its own profile's GitHub account, not the folder agent's, and only merges after every
 sign-off in the plan is approved. It checks GitHub again and pins the merge to the ready
 head commit. If it can't merge, the step says why and waits for you. The boss tries each
@@ -1901,10 +1915,15 @@ merges and records them in the feed and audit log.
   its pull request again, waiting for GitHub to compute its mergeability against the new
   main. With the merge queue this is the queue's order; with the queue off it still holds.
 
+##### The merge queue
+
 With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
 time per repository, each tested on the latest main. It is strict by default; change it with
-**Merge queue** in Settings (GitHub and the tracker) or with
-`proofkin plans merge-queue strict|off --profile boss`.
+**One at a time (merge queue)** in Settings › Merging or with
+`proofkin plans merge-queue strict|off --profile boss`. On, each pull request is brought up
+to date with main and merges only after its CI passes again: slower, but two pull requests
+can't break main together. Off, each merges as soon as its CI passes: faster, but pull
+requests that pass at the same time can conflict or break main.
 
 - A ready pull request (its plan's sign-offs approved, its CI passed) joins its
   repository's queue, in the order the pull requests became ready. The others wait while
@@ -1938,7 +1957,9 @@ time per repository, each tested on the latest main. It is strict by default; ch
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
 
-**Holding merges.** You can say "not yet" to one pull request, or to every merge for a
+##### Holding merges
+
+You can say "not yet" to one pull request, or to every merge for a
 while, for example during a release (#1125):
 
 - **Hold one pull request.** Use **Hold merge** on a running pull request step's card, or run
@@ -1946,21 +1967,29 @@ while, for example during a release (#1125):
   `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
   start it held. While held, the step keeps the pull request up to date and ready: conflicts,
   CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
-  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold**
-  (`proofkin pr release <number|url> --profile boss`) lets the boss merge it once ready,
-  through the merge queue. A hold is kept with the run, so it survives restarts of the boss
+  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold…**
+  in that notice, **Release…** in Settings › Merging › Held pull requests, or
+  `proofkin pr release <number|url> --profile boss` lets the boss merge it once ready,
+  through the merge queue. In the web UI a release asks first (**Release the hold on #1190?
+  The boss merges it as soon as it's ready: CI passed and sign-offs approved.**), and it
+  isn't in Hold merge's place next to **Pause step**, so a click meant for that can't
+  release it (#1198). A hold is kept with the run, so it survives restarts of the boss
   and of the step's agent; `merge=hold` holds the step once per run, so a released step
   stays released after a restart.
-- **Hold every merge.** Use **Hold all merges** in the **Plans** card, or run
+- **Hold every merge.** Turn on **Hold all merges** in Settings › Merging, or run
   `proofkin plans merge freeze --profile boss`. No plan's pull request merges; each open pull
-  request step's card says **All merges held**, by whom and since when. **Release all merges**
-  (`proofkin plans merge thaw --profile boss`) ends that; pull requests held one by one stay
+  request step's card says **All merges held**, by whom and since when. Turning the switch
+  off asks first (**Release all merges?**); it, or
+  `proofkin plans merge thaw --profile boss`, ends that; pull requests held one by one stay
   held. The settings API is `GET`/`PUT /api/plans/merge-freeze` with `{"frozen": true}`.
 - **The queue skips held pull requests.** A held pull request leaves its repository's merge
   queue, and joins it again at the end once released and ready. A merge the boss already
   started isn't stopped.
 - **Records.** Each hold and release, and each freeze and thaw, goes to the audit log and the
-  feed, with who did it. The pull request gets one comment per change of its own hold
+  feed, with who did it and where from (#1198): the web UI, the command line or the API, for
+  example **Merge hold released by you from the web UI: step ship**. The audit record's
+  `from` is `web_ui`, `command_line` or `api`; another client of the API may send
+  `"from": "api"` or leave it out. The pull request gets one comment per change of its own hold
   (**Merge held by the owner** / **Hold released**), once even across restarts; a freeze
   doesn't comment.
 

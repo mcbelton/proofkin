@@ -840,22 +840,30 @@
             <div id="tracker"></div>
           </section>
           <section class="card setting" aria-labelledby="setting-merge-h" data-setting="merge">
-            <div class="card-head"><h3 id="setting-merge-h">Automatic merges</h3></div>
+            <div class="card-head"><h3 id="setting-merge-h">Merging</h3></div>
             <div class="setting-about"></div>
-            <button type="button" class="btn small" id="plan-merge" aria-describedby="plan-merge-hint" disabled>Loading...</button>
-            <p class="muted small setting-what" id="plan-merge-hint">Let the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.</p>
-            <p class="form-error" id="plan-merge-error" role="alert"></p>
-            <button type="button" class="btn small" id="plan-merge-freeze" aria-describedby="plan-merge-freeze-hint plan-merge-freeze-state" disabled>Loading...</button>
-            <p class="muted small setting-what" id="plan-merge-freeze-hint">Hold every pull request's merge, for example during a release: steps keep their pull requests ready, and the boss merges none until you release them. To hold one pull request, use Hold merge on its step's card.</p>
-            <p class="small" id="plan-merge-freeze-state" aria-live="polite"></p>
-            <p class="form-error" id="plan-merge-freeze-error" role="alert"></p>
-          </section>
-          <section class="card setting" aria-labelledby="setting-merge-queue-h" data-setting="merge-queue">
-            <div class="card-head"><h3 id="setting-merge-queue-h">Merge queue</h3></div>
-            <div class="setting-about"></div>
-            <button type="button" class="btn small" id="plan-merge-queue" aria-describedby="plan-merge-queue-hint" disabled>Loading...</button>
-            <p class="muted small setting-what" id="plan-merge-queue-hint">With automatic merges: merge ready pull requests one at a time per repository, in the order they became ready, each only once its CI ran on the latest main. Turned off, each merges as soon as its CI passed.</p>
-            <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
+            <div class="merge-part">
+              <button type="button" role="switch" class="merge-switch" id="plan-merge" aria-checked="false" aria-describedby="plan-merge-state plan-merge-hint" disabled>Merge pull requests automatically</button>
+              <p class="small merge-state" id="plan-merge-state" aria-live="polite">Loading…</p>
+              <p class="muted small setting-what" id="plan-merge-hint">On: the boss merges a plan's pull request with your GitHub account once its CI passes and its sign-offs are approved. Off: you merge them on GitHub.</p>
+              <p class="form-error" id="plan-merge-error" role="alert"></p>
+            </div>
+            <div class="merge-part">
+              <button type="button" role="switch" class="merge-switch" id="plan-merge-queue" aria-checked="false" aria-describedby="plan-merge-queue-state plan-merge-queue-why plan-merge-queue-hint" disabled>One at a time (merge queue)</button>
+              <p class="small merge-state" id="plan-merge-queue-state" aria-live="polite">Loading…</p>
+              <p class="small merge-state" id="plan-merge-queue-why"></p>
+              <p class="muted small" id="plan-merge-queue-hint">On: each pull request is brought up to date with main and merges only after its CI passes again. This is slower, but two pull requests can't break main together. Off: each merges as soon as its CI passes. This is faster, but pull requests that pass at the same time can conflict or break main.</p>
+              <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
+            </div>
+            <div class="merge-part">
+              <button type="button" role="switch" class="merge-switch" id="plan-merge-freeze" aria-checked="false" aria-describedby="plan-merge-freeze-state plan-merge-freeze-hint" disabled>Hold all merges</button>
+              <p class="small merge-state" id="plan-merge-freeze-state" aria-live="polite">Loading…</p>
+              <p class="muted small" id="plan-merge-freeze-hint">For a release. Pull requests stay ready, and none merges until you turn this off. Pull requests held one by one stay held when you do.</p>
+              <p class="form-error" id="plan-merge-freeze-error" role="alert"></p>
+            </div>
+            <h4 class="merge-holds-h" id="plan-merge-holds-h" tabindex="-1">Held pull requests</h4>
+            <ul class="merge-holds" id="plan-merge-holds" aria-labelledby="plan-merge-holds-h"></ul>
+            <p class="form-error" id="plan-merge-holds-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-cancel-ci-h" data-setting="cancel-ci">
             <div class="card-head"><h3 id="setting-cancel-ci-h">Cancel CI on conflicts</h3></div>
