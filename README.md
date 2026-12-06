@@ -1778,16 +1778,27 @@ time per repository, each tested on the latest main. It is strict by default; ch
   when CI ran: a pull request that merged meanwhile can break the combination without a
   conflict. If main moved since, the boss asks the step's folder agent to merge main into
   the branch, as for a conflict (with a `Fix the merge of main into <branch>` commit if the
-  merge fails the step's checks). CI runs again, and the pull request keeps its place.
-- A pull request whose CI fails leaves the queue for a CI-fix round, and one that waits for
+  merge fails the step's checks). If the agent can't (it runs a release older than v0.53.0,
+  isn't connected, or hasn't pushed within 5 minutes), the boss merges main in itself
+  through GitHub's **Update branch** (a merge commit, only while the head is the one it
+  checked). Either way CI runs again, and the pull request keeps its first place while it
+  does, for up to an hour; the others wait. GitHub's **Ready to merge** isn't enough: it
+  doesn't know main moved since the pull request's CI ran.
+- If merging main in hits a conflict, only that pull request steps aside: it leaves the
+  queue for the step's conflict round, the next one goes on, and it joins again at the end
+  once ready. If GitHub refuses the update for another reason, the merge is left to you.
+- A pull request whose CI fails, or whose CI on the merge runs longer than an hour, leaves
+  the queue (a CI-fix round runs for a failure), and one that waits for
   a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
   leaves so the others go on. Each joins again at the end once ready. A step with
   `update=off` that is behind main is left to you.
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
-  queue for mcbelton/proofkin, after #1082**. The queue lives in the boss profile's
+  queue for mcbelton/proofkin, after #1082**, and while main is merged in, what the queue
+  waits for and since when, for example **1st in the merge queue for acme/app: waiting for
+  CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it
+  keeps its place**. The queue lives in the boss profile's
   `merge-queue.json`, shared by its running plans; an entry whose plan stopped without
-  taking it out is dropped after 5 minutes. If the folder agent hasn't merged main in 20
-  minutes after being asked, the merge is left to you.
+  taking it out is dropped after 5 minutes.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
 
@@ -2814,8 +2825,9 @@ ship after ok pr @alice:shop
   [held](#what-the-boss-does-by-itself) until you release it.
   With the merge queue on (the default), the boss merges one ready pull request at a time
   per repository and first checks with GitHub that the ready head contains the base
-  branch's current commit; if not, it asks the folder's agent to merge the base in and
-  waits for CI on that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
+  branch's current commit; if not, it asks the folder's agent to merge the base in (or, if
+  the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
+  that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
   settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict"}` or
   `{"mode": "off"}`.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review

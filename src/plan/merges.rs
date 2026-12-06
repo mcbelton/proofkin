@@ -14,7 +14,9 @@ use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Ste
 use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
-use crate::github::{GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull};
+use crate::github::{
+    BranchUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull,
+};
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
 use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
@@ -25,8 +27,15 @@ use crate::resume::ContinuedPull;
 use crate::retro::RoundKind;
 use crate::tracker::GhApi;
 
-/// How long a queued pull request waits for its folder's agent to merge the base in.
-const UPDATE_WAIT: Duration = Duration::from_secs(20 * 60);
+/// The first release whose agents merge the base in when the boss asks ([`Message::PullUpdate`]).
+///
+/// [`Message::PullUpdate`]: crate::protocol::Message::PullUpdate
+const PULL_UPDATE_SINCE: &str = "0.53.0";
+/// How long a queued pull request waits for its folder's agent to merge the base in before
+/// the boss merges it in through GitHub (#1164).
+const AGENT_UPDATE_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How long a pull request whose branch was updated keeps its place while CI runs on it.
+const UPDATE_CI_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How often a plan marks its queued pull requests seen (see [`merge_queue::STALE`]).
 const SEEN_EVERY: Duration = Duration::from_secs(30);
 
@@ -53,14 +62,87 @@ struct Pull {
     /// The note of a merge the boss left to its owner that its card shows, and what the
     /// step waited for before it (#1132).
     left_shown: Option<(String, Option<Waiting>)>,
+    /// The ready head GitHub couldn't update for a conflict: it waits for the step's conflict
+    /// round out of the merge queue, and joins again once a new head is ready (#1164).
+    conflicted: Option<String>,
 }
 
 #[derive(Default)]
 struct Queued {
-    /// Its place in words, as the plan card shows it.
+    /// Its place in words, as the plan card shows it, and since when it waits for its
+    /// update.
     shown: Option<String>,
-    /// The head the boss asked the folder's agent to merge the base into, the base, and when.
-    updating: Option<(String, String, Instant)>,
+    shown_since: Option<u64>,
+    /// Its update: the boss found it behind its base branch, and it keeps its place while the
+    /// base is merged in and CI runs on the merge.
+    updating: Option<Updating>,
+}
+
+/// A queued pull request's update: its base branch merged into its branch (#1164).
+struct Updating {
+    /// The ready head that was behind, and the base branch.
+    head: String,
+    base: String,
+    /// When the boss found it behind.
+    since: Instant,
+    since_ms: u64,
+    by: UpdateBy,
+}
+
+enum UpdateBy {
+    /// The boss asked the step's agent.
+    Agent,
+    /// Through GitHub, as its agent can't (why, in words); `merged` once GitHub did.
+    Github {
+        why: String,
+        merged: Option<Instant>,
+    },
+}
+
+impl Updating {
+    fn new(head: String, base: String, by: UpdateBy) -> Self {
+        Self {
+            head,
+            base,
+            since: Instant::now(),
+            since_ms: merge_queue::now_ms(),
+            by,
+        }
+    }
+
+    /// Whether CI on the update ran longer than [`UPDATE_CI_WAIT`]: it leaves the queue then.
+    fn waited_too_long(&self) -> bool {
+        let from = match &self.by {
+            UpdateBy::Github {
+                merged: Some(at), ..
+            } => *at,
+            _ => self.since,
+        };
+        from.elapsed() >= UPDATE_CI_WAIT
+    }
+
+    /// What the queue waits for, after the place on the card.
+    fn words(&self) -> String {
+        let base = &self.base;
+        let doing = match &self.by {
+            UpdateBy::Agent => {
+                format!("waiting for its agent to merge {base} in, and for CI on the merge")
+            }
+            UpdateBy::Github { why, merged: None } => {
+                format!("waiting for GitHub to merge {base} in, as the boss asked ({why})")
+            }
+            UpdateBy::Github {
+                why,
+                merged: Some(_),
+            } => format!(
+                "waiting for CI on the merge: the boss merged {base} in through GitHub ({why})"
+            ),
+        };
+        format!(
+            ": {doing}; it keeps its place. GitHub's Ready to merge isn't enough: {base} moved \
+             since its CI ran"
+        )
+    }
 }
 
 /// This plan's view of the profile's merge queues (see [`merge_queue`]).
@@ -149,6 +231,12 @@ impl Queue {
     fn place(&self, step: &str) -> Option<String> {
         merge_queue::place(&self.entries, &self.run, step)
     }
+
+    fn entry(&self, step: &str) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.run == self.run && entry.step == step)
+    }
 }
 
 pub(super) struct Attempt {
@@ -165,6 +253,12 @@ enum AttemptKind {
     Behind {
         head: String,
         base: String,
+    },
+    /// The head the folder's agent reported ready didn't contain its base branch's current
+    /// commit, so GitHub was asked to merge the base in: what it did, or why it refused.
+    Updated {
+        head: String,
+        outcome: std::result::Result<BranchUpdate, String>,
     },
     /// The pull request was told its merge is held or released.
     Told,
@@ -194,6 +288,7 @@ impl Merges {
                     review_note: None,
                     queued: None,
                     left_shown: None,
+                    conflicted: None,
                 },
             );
         }
@@ -240,12 +335,12 @@ impl Merges {
     /// Takes a queued pull request out of its queue when its step's progress shows it no
     /// longer waits only for its turn: it waits for a person, or a round changes its head
     /// (a CI fix, review changes, or a conflict update the boss didn't ask for). It joins
-    /// again at the end once ready.
+    /// again at the end once ready. While its base is merged in, it keeps its place.
     pub(super) fn observe(&mut self, step: &str, progress: &Progress) {
         let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
-        let Some(queued) = &mut pull.queued else {
+        let Some(queued) = &pull.queued else {
             return;
         };
         let updating = queued.updating.is_some();
@@ -263,13 +358,6 @@ impl Merges {
         if leaves {
             pull.queued = None;
             self.queue.leave(&[step]);
-            return;
-        }
-        if let Some((head, ..)) = &queued.updating
-            && ready(progress).is_some_and(|ready| ready.head != *head)
-        {
-            // The update's new head: CI ran on it, so the boss checks it again.
-            queued.updating = None;
         }
     }
 
@@ -412,6 +500,10 @@ impl Merges {
             if pull.sent.merge_attempts.contains_key(&ready.head) {
                 continue;
             }
+            // GitHub couldn't merge the base in for a conflict: the step's round resolves it.
+            if pull.conflicted.as_ref() == Some(&ready.head) {
+                continue;
+            }
             let profile = profile.reload();
             let owner = profile
                 .as_ref()
@@ -433,24 +525,35 @@ impl Merges {
                 if let Some(entry) = entry.filter(|_| !self.queue.contains(&step.id)) {
                     self.queue.join(entry);
                 }
-                if let Some((head, base, asked)) = &queued.updating {
-                    if *head == ready.head {
-                        if asked.elapsed() < UPDATE_WAIT {
-                            continue;
-                        }
-                        let note = format!(
-                            "the boss left the merge to you: {base} moved since its CI ran, and \
-                             the folder's agent didn't merge it in within {}",
-                            crate::pulls::duration_words(UPDATE_WAIT)
-                        );
-                        pull.sent.merge_attempts.insert(ready.head.clone(), note);
-                        keep(ctx, &step.id, &pull.sent);
-                        pull.queued = None;
-                        self.queue.leave(&[step.id.as_str()]);
-                        changed.push(step.id.clone());
-                        continue;
+                if let Some(updating) = &mut queued.updating
+                    && updating.head == ready.head
+                {
+                    // Its base is merged in: CI runs on the merge, and the others wait.
+                    if matches!(updating.by, UpdateBy::Agent)
+                        && updating.since.elapsed() >= AGENT_UPDATE_WAIT
+                    {
+                        updating.by = UpdateBy::Github {
+                            why: format!(
+                                "its agent didn't merge it in within {}",
+                                crate::pulls::duration_words(AGENT_UPDATE_WAIT)
+                            ),
+                            merged: None,
+                        };
                     }
-                    queued.updating = None;
+                    if matches!(updating.by, UpdateBy::Github { merged: None, .. })
+                        && let Some(entry) = self.queue.entry(&step.id)
+                    {
+                        update_through_github(
+                            &mut self.jobs,
+                            ctx,
+                            &step.id,
+                            pull.sent.task_id,
+                            ready,
+                            entry,
+                        );
+                        pull.checking = true;
+                    }
+                    continue;
                 }
                 // The others wait meanwhile.
                 if !self.queue.is_first(&step.id) {
@@ -513,18 +616,35 @@ impl Merges {
             });
         }
         for (id, pull) in &mut self.pulls {
+            let Some(queued) = &pull.queued else {
+                continue;
+            };
+            // CI on its update ran too long: it leaves, and joins again at the end once ready.
+            if !pull.checking
+                && queued
+                    .updating
+                    .as_ref()
+                    .is_some_and(Updating::waited_too_long)
+            {
+                pull.queued = None;
+                self.queue.leave(&[id.as_str()]);
+                changed.push(id.clone());
+                continue;
+            }
             let Some(queued) = &mut pull.queued else {
                 continue;
             };
             let mut shown = self.queue.place(id);
-            if let (Some(text), Some((_, base, _))) = (&mut shown, &queued.updating) {
-                text.push_str(&format!(
-                    ": {base} moved since its CI ran, so the boss asked for {base} to be merged \
-                     in; it keeps its place"
-                ));
+            if let (Some(text), Some(updating)) = (&mut shown, &queued.updating) {
+                text.push_str(&updating.words());
             }
-            if queued.shown != shown {
+            let since = shown
+                .as_ref()
+                .and(queued.updating.as_ref())
+                .map(|updating| updating.since_ms);
+            if queued.shown != shown || queued.shown_since != since {
                 queued.shown = shown;
+                queued.shown_since = since;
                 changed.push(id.clone());
             }
         }
@@ -539,6 +659,11 @@ impl Merges {
         };
         // The boss's own word on the queue, whatever the folder's agent sent.
         progress.merge_queue = pull.queued.as_ref().and_then(|q| q.shown.clone());
+        progress.merge_queue_since_ms = pull
+            .queued
+            .as_ref()
+            .and_then(|q| q.shown_since)
+            .map(Box::new);
         let merge_note = ready(progress)
             .filter(|_| !pull.checking)
             .and_then(|ready| pull.sent.merge_attempts.get(&ready.head))
@@ -633,19 +758,21 @@ impl Merges {
                         "the boss left the merge to you: {base} moved since its CI ran, and this \
                          step doesn't merge {base} into its branch (update=off)"
                     ))
-                } else if !pull
-                    .sent
-                    .peer_id
-                    .as_deref()
-                    .is_some_and(|peer| agent.ask_pull_update(peer, task))
-                {
-                    Some(format!(
-                        "the boss left the merge to you: {base} moved since its CI ran, and the \
-                         folder's agent isn't connected to merge it in"
-                    ))
                 } else {
+                    // The step's agent merges the base in when asked, unless it can't: then
+                    // the boss merges it in through GitHub (#1164).
+                    let peer = pull.sent.peer_id.as_deref();
+                    let by = match agent_cannot_update(agent, peer) {
+                        None if peer.is_some_and(|peer| agent.ask_pull_update(peer, task)) => {
+                            UpdateBy::Agent
+                        }
+                        why => UpdateBy::Github {
+                            why: why.unwrap_or_else(|| "its agent isn't connected".into()),
+                            merged: None,
+                        },
+                    };
                     if let Some(queued) = &mut pull.queued {
-                        queued.updating = Some((head.clone(), base, Instant::now()));
+                        queued.updating = Some(Updating::new(head.clone(), base, by));
                     }
                     None
                 };
@@ -658,6 +785,51 @@ impl Merges {
                 }
                 keep(ctx, &step, &pull.sent);
                 applies
+            }
+            AttemptKind::Updated { head, outcome } => {
+                let Some(updating) = pull
+                    .queued
+                    .as_mut()
+                    .and_then(|queued| queued.updating.as_mut())
+                    .filter(|updating| updating.head == head)
+                else {
+                    // It left the queue meanwhile, and joins again once ready.
+                    return None;
+                };
+                let base = updating.base.clone();
+                match outcome {
+                    Ok(BranchUpdate::Updated | BranchUpdate::HeadMoved) => {
+                        // CI runs on the new head; it keeps its place meanwhile.
+                        if let UpdateBy::Github { merged, .. } = &mut updating.by {
+                            *merged = Some(Instant::now());
+                        }
+                        false
+                    }
+                    Ok(BranchUpdate::Conflict) => {
+                        // Only it steps aside: the next one goes on while the step's conflict
+                        // round merges the base in, and it joins again at the end once ready.
+                        pull.conflicted = Some(head);
+                        pull.queued = None;
+                        self.queue.leave(&[step.as_str()]);
+                        true
+                    }
+                    Err(why) => {
+                        let applies =
+                            ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                        pull.sent.merge_attempts.insert(
+                            head,
+                            format!(
+                                "the boss left the merge to you: {base} moved since its CI ran, \
+                                 and GitHub didn't merge it in: {}",
+                                super::cut_text(&crate::runs::one_line(&why), 500)
+                            ),
+                        );
+                        keep(ctx, &step, &pull.sent);
+                        pull.queued = None;
+                        self.queue.leave(&[step.as_str()]);
+                        applies
+                    }
+                }
             }
             AttemptKind::Told => false,
         };
@@ -818,6 +990,59 @@ fn tell_hold(
             step,
             task,
             kind: AttemptKind::Told,
+            note: String::new(),
+        }
+    });
+}
+
+/// Why the step's agent `peer` (its endpoint ID) can't merge the base in when the boss asks
+/// ([`Agent::ask_pull_update`]), if it can't: it isn't connected, or runs a release from
+/// before [`PULL_UPDATE_SINCE`] that doesn't know the request (#1164).
+fn agent_cannot_update(agent: &Agent, peer: Option<&str>) -> Option<String> {
+    let id = peer.and_then(|peer| peer.parse::<iroh::EndpointId>().ok());
+    let Some(info) = id.and_then(|id| agent.peers().into_iter().find(|info| info.id == id)) else {
+        return Some("its agent isn't connected".into());
+    };
+    match info.version.as_deref() {
+        None => Some("its agent doesn't say which release it runs".into()),
+        Some(version) if info.older_than(PULL_UPDATE_SINCE) => {
+            Some(format!("its agent runs v{version}"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Asks GitHub, as the boss, to merge the base branch into the branch of the queued pull
+/// request `ready` names, in the repository of its queue entry `entry` (#1164).
+fn update_through_github(
+    jobs: &mut JoinSet<Attempt>,
+    ctx: &RunContext,
+    step: &str,
+    task: u64,
+    ready: &ReadyPullRequest,
+    entry: &Entry,
+) {
+    let profile = ctx.owner_profile.clone();
+    let host = entry
+        .repo
+        .split_once('/')
+        .map_or_else(String::new, |(host, _)| host.to_owned());
+    let (slug, step, ready) = (entry.slug.clone(), step.to_owned(), ready.clone());
+    jobs.spawn(async move {
+        let outcome = async {
+            let profile = profile.context("the plan has no boss profile")?.reload()?;
+            let creds = profile.github()?;
+            creds.update_plan_pull_branch(&host, &slug, &ready).await
+        }
+        .await
+        .map_err(|error| crate::redact::redact(&format!("{error:#}")).0);
+        Attempt {
+            step,
+            task,
+            kind: AttemptKind::Updated {
+                head: ready.head,
+                outcome,
+            },
             note: String::new(),
         }
     });

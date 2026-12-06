@@ -2655,6 +2655,11 @@ function taskNode(t, planGoing = false) {
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+    // While its base is merged in: since when the queue waits for it (#1164).
+    if (t.progress.merge_queue_since_ms) {
+      node.append(el("p", { class: "task-activity merge-queue-since",
+        text: `waiting since ${stamp(t.progress.merge_queue_since_ms)}` }));
+    }
   }
   // What its pull request still needs approved, and by whom (#1126).
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {

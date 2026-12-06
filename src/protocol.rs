@@ -1260,6 +1260,11 @@ pub struct Progress {
     /// repository, e.g. "2nd in the merge queue for acme/app, after #5". Set by the boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<String>,
+    /// For a queued pull request whose base branch is being merged in: since when the queue
+    /// waits for it (Unix milliseconds, the boss's clock). Set by the boss (#1164). Boxed, as
+    /// `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_since_ms: Option<Box<u64>>,
     /// For checks run on demand: the check's output since the last progress message,
     /// redacted. Sent once, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]

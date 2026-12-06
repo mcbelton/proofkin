@@ -76,10 +76,14 @@ assert.equal(line.tag, "p");
 assert.equal(line.textContent, place);
 assert.ok(byClass(queued, "task-progress").textContent.includes("ready to merge"));
 
-// Waiting while the boss asked for main to be merged in, it keeps its place.
-const updating = "1st in the merge queue for acme/app: main moved since its CI ran, so the boss " +
-  "asked for main to be merged in; it keeps its place";
-assert.equal(byClass(card(step(ready({ merge_queue: updating }))), "merge-queue").textContent, updating);
+// Waiting while main is merged in, it keeps its place, and says what it waits for since when.
+const updating = "1st in the merge queue for acme/app: waiting for CI on the merge: the boss " +
+  "merged main in through GitHub (its agent runs v0.50.0); it keeps its place. GitHub's Ready " +
+  "to merge isn't enough: main moved since its CI ran";
+const merging = card(step(ready({ merge_queue: updating, merge_queue_since_ms: 42 })));
+assert.equal(byClass(merging, "merge-queue").textContent, updating);
+assert.equal(byClass(merging, "merge-queue-since").textContent, "waiting since at 42");
+assert.equal(byClass(queued, "merge-queue-since"), undefined);
 
 // Not queued, or no longer running: no place.
 assert.equal(byClass(card(step(ready())), "merge-queue"), undefined);
