@@ -2198,8 +2198,10 @@ ship after ok pr @alice:shop
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
 - In a folder whose checks include the claims gate (a `claims` check, or a repository with
-  `evidence/claims.json`), the model of a review round or a CI fix is told that a test it
-  adds must be named in a claim in the claims file, or the claims gate fails. When the
+  `evidence/claims.json` or an `evidence/claims/` folder), the model of a review round or a
+  CI fix is told that a test it adds must be named in a claim in the claims files, or the
+  claims gate fails, and to put new claims in a file of their own in `evidence/claims/` when
+  the repository has that folder. When the
   claims check is offered to it through `run_check`, it is also told to run it before
   finishing. Elsewhere these prompts don't mention claims.
 - A check that times out or runs out of disk space or memory, or a model that runs out of
@@ -3650,7 +3652,7 @@ A **spec package** lives in the project folder:
 | `spec/SPEC.md` | Problem, users, user stories (`- US-1: As a ..., I want ..., so that ...`), acceptance criteria tied to a story (`- AC-1 (US-1): Given ..., when ..., then ...` or `... must ...`), non-functional requirements (security and privacy included), out of scope, open questions | `spec:spec`: every story has a criterion, every criterion names an existing story and is testable, ids are unique, security and privacy are covered |
 | `spec/openapi.json` | The REST API contract (OpenAPI 3, JSON). Each operation lists the criteria it serves: `"x-acceptance": ["AC-1"]` | `spec:api`: `operationId` and summary, a 2xx and a 4xx response, a JSON request body for POST/PUT/PATCH, and every example matches its schema (types, required properties, enums, `$ref`) |
 | `prototype/index.html` | A self-contained, clickable prototype that uses the API's examples as data. Screens are marked with what they show: `data-story="US-1" data-ac="AC-1 AC-2"` | `spec:ux`: no external resources and no server calls; every story is shown |
-| `evidence/claims.json` | A claim per acceptance criterion (`"id": "AC-1"`), which development proves with tests | `spec:trace`: every criterion is covered by the API or the prototype and claimed; nothing refers to an unknown id |
+| `evidence/claims.json` | A claim per acceptance criterion (`"id": "AC-1"`), which development proves with tests. Claims may also be in files of their own in `evidence/claims/` (`<issue>-<name>.json`, the same `claims` list), which `spec:trace` reads too | `spec:trace`: every criterion is covered by the API or the prototype and claimed; nothing refers to an unknown id |
 
 Start from a working example, edit it, and check it as you go:
 
@@ -6135,9 +6137,11 @@ Debug builds and tests omit dependency debug information to use less disk space 
 Proofkin's own code still has full debug information. To step into a dependency, restore its
 debug information for one build with `cargo build --config 'profile.dev.package."*".debug=true'`.
 
-Every behavior Proofkin promises is written down as a **claim** in
-[evidence/claims.json](evidence/claims.json), with the evidence that proves it: unit and
-integration tests, and checks from the live internet test. For example:
+Every behavior Proofkin promises is written down as a **claim**, with the evidence that
+proves it: unit and integration tests, and checks from the live internet test. Claims live
+in [evidence/claims.json](evidence/claims.json) and in files of their own in
+[evidence/claims/](evidence/claims/), one per change, named `<issue>-<name>.json` (such as
+`evidence/claims/1051-claims-per-change.json`) with the same `claims` list. For example:
 
 ```json
 { "id": "AUD-1", "claim": "Every task a peer asks an agent to run is recorded ... without the prompt text.",
@@ -6146,7 +6150,8 @@ integration tests, and checks from the live internet test. For example:
 ```
 
 [scripts/evidence.py](scripts/evidence.py) runs the gates and the tests, matches each result
-to the claims and writes a report. It gives the tests a temporary Proofkin home so they can
+to the claims of every claims file and writes a report. It gives the tests a temporary
+Proofkin home so they can
 run their own checks even when the harness holds a check slot, and sets
 `PROOFKIN_RESOURCE_FLOORS=off` so they don't wait on the machine's resources (see
 **Resource floors**). If you run `cargo test`
@@ -6162,11 +6167,13 @@ Run the harness with:
 
 It fails when a gate fails, any claim has missing or failing evidence, or a test or live
 check proves no claim. Every claim needs evidence, and every test must prove a claim. Before
-it runs anything, it checks that every claim has an `id` of its own: two claims with the same
-id (as two pull requests can each add with the next free id, and git merges without a
-conflict) fail it with a `DUPLICATE CLAIM ID` line for each, naming the id and the start of
-the claim, and a claim with a missing or empty id fails it with `CLAIM WITHOUT ID`; renumber
-one and run it again. `python scripts/evidence.py --ids-only` runs only that check. When
+it runs anything, it checks that every claim has an `id` of its own across all the claims
+files: two claims with the same id (as two pull requests can each add with the next free id,
+and git merges without a conflict) fail it with a `DUPLICATE CLAIM ID` line for each, naming
+the id, its file and the start of the claim, and a claim with a missing or empty id fails it
+with `CLAIM WITHOUT ID`; renumber one and run it again. `python scripts/evidence.py --ids-only`
+runs only that check, and `--test-output FILE` matches the claims against a saved
+`cargo test` output instead of running the tests. When
 `cargo test` fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
 log), and `report.json` (`failed_tests`) and `report.md` list them too. CI
@@ -6175,7 +6182,11 @@ runs it on every push, publishes the report in the run summary and keeps it as t
 
 Workflow for a change:
 
-1. Write or update the claim in `evidence/claims.json` first (what will be true).
+1. Write the claim first (what will be true), in a new claims file of the change's own,
+   `evidence/claims/<issue>-<name>.json`, with an id no other claim uses. Leave
+   `evidence/claims.json` as it is: claims there stay where they are, but a change that adds
+   to its end conflicts with every other pull request that does. To change what an existing
+   claim says, edit it where it is.
 2. Add the tests (and a live check in `scripts/live_test.py` if it involves real peers or
    providers) and list them under the claim. Test ids are `<target>::<path>` as printed by
    `cargo test`, without `::tests` (`lib::...`, `bin::...`, or the file name in `tests/`).
@@ -6183,7 +6194,11 @@ Workflow for a change:
    `{"check": "<name>", "needs": "<VARIABLE>"}`: it counts only while that variable is set,
    as `PROOFKIN_LIVE_WORKIQ` is for the Work IQ checks of `scripts/live_workiq.py`.
 3. Implement until `.\scripts\p2p.ps1 evidence` passes. Run with `-Live` before a release.
-4. Keep the report (`target\evidence\report.md`) with the PR or release as its evidence.
+4. Document it. A feature's long description goes in a page of its own in `docs/` (like
+   [docs/stand-in.md](docs/stand-in.md)), linked from the README with a sentence or two,
+   rather than growing the README's shared sections, which every pull request would then
+   change.
+5. Keep the report (`target\evidence\report.md`) with the PR or release as its evidence.
 
 ## Troubleshooting
 
@@ -6312,7 +6327,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
 - [src/workiq/](src/workiq): the Work IQ MCP client (streamable HTTP, JSON or SSE replies, session renewal, cached `tools/list`, typed `retrieve`, `ask`, `fetch`, `fetch_blob` and `list_agents` calls, classified `WorkIqError`s with a fix and the request ids, and safe retries: one token refresh on 401, throttling waited for, transient failures of read tools backed off, changes never sent again) behind a `Transport` trait, and the content policy (`content.rs`: only `allowed` results, label allowlist per audience, redaction, size cap, envelope), the gateway (`gateway.rs`: a task's own MCP address on 127.0.0.1 for `mcp=workiq`, with a bearer that ends with the task), and spec documents (`document.rs`: a Word, Markdown or text document on SharePoint or OneDrive by its link, for `spec import --from`); see [docs/work-iq.md](docs/work-iq.md)
 - [src/llm/changes.rs](src/llm/changes.rs): workspace snapshots and the "files changed" report on task results
-- [evidence/claims.json](evidence/claims.json), [scripts/evidence.py](scripts/evidence.py): claims and the evidence harness (see [Evidence-driven development](#evidence-driven-development))
+- [evidence/claims.json](evidence/claims.json), [evidence/claims/](evidence/claims/) (a claims file per change), [scripts/evidence.py](scripts/evidence.py): claims and the evidence harness (see [Evidence-driven development](#evidence-driven-development))
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
