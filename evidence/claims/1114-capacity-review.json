@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-REVIEW-1114-TOOLS",
+      "area": "machines",
+      "claim": "The boss's AI sees capacity (issue #1114). The MCP list_peers tool gives each peer a capacity: its load (running, queued, slots), its machine (the agents sharing it, tasks and checks running, processors, memory and disk), the last hour from the telemetry (lowest memory, highest processor use, waits for memory, disk or processors), its checks' typical times and costs per folder, and when it is expected to have room. A new capacity tool returns the same for one peer or a squad (#any included) and refuses an unknown peer or squad, or neither or both. Capacity carries numbers and peer, squad, folder and check names only: no paths or host names.",
+      "tests": [
+        "lib::capacity::capacity_has_load_machine_hour_checks_and_room_in_numbers_and_names_only",
+        "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a"
+      ]
+    },
+    {
+      "id": "CAPACITY-REVIEW-1114-INSTRUCTIONS",
+      "area": "plans",
+      "claim": "Drafting a plan is told each connected peer's capacity in numbers, and drafting and Develop's leads (which get a capacity tool) are told to read capacity, prefer squads to pinned peers unless the plan needs one machine, stagger heavy steps rather than start them together, and say in the plan's about: why work goes where it does (issue #1114).",
+      "tests": [
+        "lib::capacity::drafting_is_told_each_peers_capacity_in_numbers",
+        "lib::plan_draft::the_drafter_is_told_each_peers_capacity_and_to_prefer_squads_and_stagger_heavy_steps",
+        "lib::develop::the_lead_is_told_to_read_capacity_prefer_squads_stagger_heavy_steps_and_say_why"
+      ]
+    },
+    {
+      "id": "CAPACITY-REVIEW-1114-PROPOSALS",
+      "area": "machines",
+      "claim": "The boss reviews its peers' machines every minute, proposing at most once an hour per peer (issue #1114). A machine under pressure (work waited for memory, disk or processors 3 times in the last hour, or 2 checks run past twice their usual time) gets a proposal of a machine task budget one lower; at the hourly review, a peer whose tasks kept waiting while its machine stayed within its limits gets a slot more. Each proposal carries its evidence (\"memory went under 2 GiB 4 times in the last hour while 2 checks ran at once\"), and the feed says what the boss saw, what became of it and the evidence.",
+      "tests": [
+        "lib::capacity::a_machine_under_pressure_gets_a_lower_budget_with_its_evidence",
+        "lib::capacity::tasks_waiting_on_a_calm_machine_get_a_slot_more_at_the_hourly_review",
+        "lib::ui::capacity::the_feed_says_what_the_boss_saw_what_became_of_it_and_the_evidence"
+      ]
+    },
+    {
+      "id": "CAPACITY-REVIEW-1114-APPLY",
+      "area": "machines",
+      "claim": "The boss applies its capacity proposal only with Automatic limits on (off by default, in Settings) and within the peer owner's ranges, on a peer that grants it control of its limits; out of range, or with Automatic limits off, nothing is applied and the proposal goes, with its evidence, to the peer for its owner (issue #1114).",
+      "tests": [
+        "lib::capacity::the_boss_applies_a_proposal_only_with_automatic_limits_within_the_owners_ranges",
+        "control::a_capacity_proposal_is_applied_within_range_with_automatic_limits_and_offered_otherwise"
+      ]
+    },
+    {
+      "id": "CAPACITY-REVIEW-1114-UI",
+      "area": "web-ui",
+      "claim": "In the web UI (issue #1114), each machine under Connected peers shows the boss's capacity proposal for each of its peers: what it suggests, the evidence, the limits it changes, when, and whether it was applied within the owner's ranges, sent to the owner or not sent, as text only. On the peer's own page, This agent > Limits lists a received proposal with its evidence; Apply makes it the owner's limits (saying Applying…, showing a refusal inline), and Dismiss drops it. Settings has Automatic limits, off by default.",
+      "tests": [
+        "ui::the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence",
+        "ui::the_limits_setting_offers_the_bosss_capacity_proposal_with_its_evidence_to_apply",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    }
+  ]
+}

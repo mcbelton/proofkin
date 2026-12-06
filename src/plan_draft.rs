@@ -242,6 +242,29 @@ impl Available {
         self.problems(Plan::parse(text))
     }
 
+    /// Each connected peer's capacity for the drafting prompt (see
+    /// [`crate::capacity::prompt_text`]), with its checks' typical times from the profile's
+    /// evidence runs.
+    fn capacity_text(&self) -> String {
+        let history = match &self.profile {
+            Some(profile) => crate::check_history::CheckHistory::load(
+                &profile.runs_dir(),
+                crate::runs::unix_now(),
+            ),
+            None => crate::check_history::CheckHistory::default(),
+        };
+        let now = crate::check_history::now_ms();
+        let capacities: Vec<crate::capacity::Capacity> = self
+            .peers
+            .iter()
+            .map(|peer| {
+                let costs = history.costs(&peer.name);
+                crate::capacity::of(peer, &self.peers, &Default::default(), costs, now)
+            })
+            .collect();
+        crate::capacity::prompt_text(&capacities)
+    }
+
     fn problems(&self, parsed: Result<Plan>) -> Vec<Problem> {
         match parsed {
             Ok(plan) => {
@@ -544,6 +567,10 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
+    text += "\n\n## Capacity\n\n";
+    text += crate::capacity::RULES;
+    text += " Each connected peer now:\n\n";
+    text += &wrap("capacity", &available.capacity_text());
     text += "\n\nThe owner chooses whether and how to track the run with **Track on GitHub** \
              beside **Run plan**. The plan is tracked in the linked tracker's repository unless \
              it says `tracker: owner/repo` or names a repository in `track: owner/repo#N`. \
@@ -1226,6 +1253,28 @@ mod tests {
         let no_tree: Ask = serde_json::from_value(serde_json::json!({"issue": "#12"})).unwrap();
         let asked = prompt(&no_tree.request(Some(issue())), &f.available);
         assert!(!asked.contains("sub-issues\">"), "{asked}");
+    }
+
+    #[test]
+    fn the_drafter_is_told_each_peers_capacity_and_to_prefer_squads_and_stagger_heavy_steps() {
+        let mut f = fixture();
+        f.available.peers[0].load = Some(crate::agent::PeerLoad {
+            running: 2,
+            queued: 1,
+            slots: 2,
+            ..Default::default()
+        });
+        let asked = prompt(&goal("Fix the parser"), &f.available);
+        let capacity = asked.find("## Capacity").expect("a capacity section");
+        assert!(asked.find("## What you may use").unwrap() < capacity);
+        for said in [
+            "prefer a squad (`#squad:folder`) to a pinned peer unless the plan needs one machine",
+            "stagger heavy steps",
+            "say in the plan's description (`about:`) why work goes where it does",
+            "- @alice: 2 of 2 slots busy, 1 queued",
+        ] {
+            assert!(asked.contains(said), "{said}");
+        }
     }
 
     #[test]

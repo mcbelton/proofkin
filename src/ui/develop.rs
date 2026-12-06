@@ -74,8 +74,9 @@ use crate::worktree::Worktree;
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change, then the
 /// release tools.
-const TOOLS: [&str; 19] = [
+const TOOLS: [&str; 20] = [
     "state",
+    "capacity",
     "board_items",
     "read_issue",
     "read_pull_request",
@@ -1524,6 +1525,22 @@ fn tools_list() -> Vec<Value> {
             "inputSchema": none,
         }),
         json!({
+            "name": "capacity",
+            "description": "What one peer or squad can take on, in numbers: its load (running, \
+                            queued, slots), its machine (the agents sharing it, tasks and \
+                            checks running, memory and disk), the last hour (waits for \
+                            resources), its checks' typical times and costs per folder, and \
+                            when it is expected to have room. Use it to choose where steps \
+                            run: prefer squads, and stagger heavy steps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "peer": text("A connected peer's name."),
+                    "squad": text("A squad's name, e.g. #any (give a peer or a squad)."),
+                },
+            },
+        }),
+        json!({
             "name": "board_items",
             "description": "The items on the project's board (or its open issues, without a \
                             board), with their status, sub-issues and the issues they need.",
@@ -1866,6 +1883,7 @@ fn doing(name: &str, arguments: &Value) -> String {
     let number = arguments.get("number").and_then(Value::as_u64);
     match (name, number) {
         ("state", _) => "Reading what the agents are doing".to_owned(),
+        ("capacity", _) => "Reading the agents' capacity".to_owned(),
         ("board_items", _) => "Reading the board".to_owned(),
         ("read_issue", Some(n)) => format!("Reading issue #{n}"),
         ("read_pull_request", Some(n)) => format!("Reading pull request #{n}"),
@@ -1891,6 +1909,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
     let profile = s.profile_now();
     match name {
         "state" => Ok(state(s)),
+        "capacity" => super::connect::capacity_tool(s, args).map_err(anyhow::Error::msg),
         "board_items" => s.develop.github().board_items(&profile).await,
         "read_issue" => {
             let (repo, number) = (repo_arg(args)?, number_arg(args)?);

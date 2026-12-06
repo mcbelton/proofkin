@@ -20,7 +20,9 @@
 // reviews:  This agent › Pull request reviews (#1127) lists what it reviews for whom and the
 //   account it posts with, opts in per repository and peers with an engine (off by default),
 //   says what's missing inline, shows Saving…, and Stop asks before it turns one off.
-// approve:  the same setting (#1128) adds approving per repository and peer, off by default:
+// proposals: This agent › Limits (#1114) lists a boss's capacity proposals with their evidence;
+//   Apply makes one the owner's limits (Applying…, a refusal inline), Dismiss drops it.
+// approve:  Pull request reviews (#1128) adds approving per repository and peer, off by default:
 //   ask or auto, with never-approve paths and limits shown only then, wrong limits named inline;
 //   the list says how it approves for whom, and Stop approving asks, then turns it off.
 "use strict";
@@ -30,7 +32,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "approve"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -181,6 +183,8 @@ answer("GET /api/plans/install-releases", { enabled: false });
 answer("PUT /api/plans/install-releases", (body) => body);
 answer("GET /api/plans/work-off", { enabled: false });
 answer("PUT /api/plans/work-off", (body) => body);
+answer("GET /api/plans/auto-limits", { enabled: false });
+answer("PUT /api/plans/auto-limits", (body) => body);
 answer("GET /api/plans/keep-awake", { mode: "plugged-in", status: "idle" });
 answer("PUT /api/plans/keep-awake", (body) => ({ mode: body.mode, status: "idle" }));
 answer("PUT /api/pause", (body) => ({ paused: body.paused, standby: false }));
@@ -280,7 +284,7 @@ run(slice("function limitSize(", "/** The limits form's fields"), "app.js");
 run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
-  "plan-work-off", "agent-limits-",
+  "plan-work-off", "plan-auto-limits", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
@@ -357,7 +361,7 @@ async function sectionsCases() {
   const expected = {
     identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
     "install-releases": "Off",
-    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
+    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "merge-queue": "Strict", "cancel-ci": "On",
@@ -387,6 +391,13 @@ async function sectionsCases() {
   assert.equal($("#plan-work-off").textContent, "Let work run on this machine");
   S.settingsRefresh();
   assert.equal(nowValue("work-off"), "On");
+  // Automatic limits (#1114): off by default; on, the boss applies proposals within ranges.
+  assert.equal($("#plan-auto-limits").textContent, "Apply limits within the owners' ranges");
+  assert.deepEqual(await writes(() => fire($("#plan-auto-limits"), "click")),
+    [{ method: "PUT", path: "/api/plans/auto-limits", body: { enabled: true } }]);
+  assert.equal($("#plan-auto-limits").textContent, "Only propose limits");
+  S.settingsRefresh();
+  assert.equal(nowValue("auto-limits"), "On");
   assert.deepEqual(await writes(() => fire($("#pause-agent"), "click")),
     [{ method: "PUT", path: "/api/pause", body: { paused: true } }]);
   S.settingsRefresh();
@@ -656,6 +667,7 @@ async function mainCases() {
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
     "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
+    "plan-auto-limits",
     "plan-checks-control"];
   for (const id of moved) {
     const node = document.getElementById(id);
@@ -928,6 +940,67 @@ async function reviewsCases() {
   assert.equal(words(field("account")), "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.");
 }
 
+// ---------- proposals ----------
+async function proposalsCases() {
+  S.initSettings(win);
+  const proposal = {
+    from: "release-boss", at_ms: Date.UTC(2025, 0, 2, 3, 4), text: "suggest a machine task budget of 3",
+    evidence: ["memory went under 2 GiB 4 times in the last hour", "2 cargo builds overlapped"],
+    changed: ["tasks on this machine 3"], limits: { tasks: 2, machine_tasks: 3 },
+  };
+  limitsInfo.proposals = [proposal];
+  await S.loadAgentLimits();
+  go("#settings/agent");
+  const box = $("#agent-limits-proposals");
+  assert.ok(shown(box));
+  const [item] = $("#agent-limits-proposal-list").querySelectorAll("li.limit-proposal");
+  assert.ok(item, "the proposal is listed");
+  assert.equal(words(item.querySelector("p")), "release-boss proposes: suggest a machine task budget of 3");
+  assert.deepEqual(item.querySelector(".limit-evidence").querySelectorAll("li").map(words), proposal.evidence);
+  assert.ok(words(item).includes(`Apply sets tasks on this machine 3 · proposed ${new Date(proposal.at_ms).toISOString()}`), words(item));
+  const button = (text) => item.querySelectorAll("button").find((b) => b.textContent === text);
+  assert.ok(button("Dismiss") && button("Apply"), "Dismiss and Apply");
+  assert.ok(button("Apply").className.includes("primary"));
+
+  // The agent's refusal shows inline, in its words, and the proposal stays to try again.
+  let during;
+  answer("POST /api/limits/proposals/apply", () => {
+    during = { disabled: button("Applying…")?.disabled, other: button("Dismiss").disabled };
+    throw new Error("tasks on this machine 3 is outside your range");
+  });
+  await fire(button("Apply"), "click");
+  assert.deepEqual(during, { disabled: true, other: true }, "the buttons are disabled and Apply says Applying…");
+  const error = item.querySelector(".form-error");
+  assert.equal(words(error), "tasks on this machine 3 is outside your range");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.equal(button("Apply").disabled, false);
+
+  // Apply sends who proposed it; the owner's limits come back and the proposal is gone.
+  answer("POST /api/limits/proposals/apply", () => {
+    Object.assign(limitsInfo, { limits: { tasks: 2, machine_tasks: 3 }, proposals: [] });
+    return limitsInfo;
+  });
+  assert.deepEqual(await writes(() => fire(button("Apply"), "click")),
+    [{ method: "POST", path: "/api/limits/proposals/apply", body: { from: "release-boss" } }]);
+  assert.ok(!shown(box));
+  assert.equal($("#agent-limits-machine-tasks").value, "3");
+  assert.ok(toasts.some((t) => t.text === "Applied release-boss's proposal: tasks on this machine 3"));
+
+  // Dismiss drops another one without changing the limits.
+  limitsInfo.proposals = [{ ...proposal, from: "night-boss" }];
+  await S.loadAgentLimits();
+  assert.ok(shown(box));
+  answer("POST /api/limits/proposals/dismiss", () => {
+    limitsInfo.proposals = [];
+    return limitsInfo;
+  });
+  const [other] = $("#agent-limits-proposal-list").querySelectorAll("li.limit-proposal");
+  const dismiss = other.querySelectorAll("button").find((b) => b.textContent === "Dismiss");
+  assert.deepEqual(await writes(() => fire(dismiss, "click")),
+    [{ method: "POST", path: "/api/limits/proposals/dismiss", body: { from: "night-boss" } }]);
+  assert.ok(!shown(box));
+}
+
 // ---------- approve ----------
 async function approveCases() {
   S.initSettings(win);
@@ -1026,7 +1099,7 @@ async function approveCases() {
   assert.equal(words(field("account")), "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
 }
 
-const cases = { sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases, approve: approveCases };
+const cases = { sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases, proposals: proposalsCases, approve: approveCases };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
   (err) => {

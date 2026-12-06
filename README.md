@@ -575,7 +575,7 @@ the checks it runs, and `--machine-tasks` takes the place of `PROOFKIN_MACHINE_T
 that agent. In the web UI, **This agent > Limits** in Settings sets the same limits and the
 ranges below.
 
-**What a controlling boss may change.** The machine's owner owns its capacity. From
+<a id="limit-ranges"></a>**What a controlling boss may change.** The machine's owner owns its capacity. From
 another agent, `proofkin peers limits worker --disk-floor 20GiB --profile boss` asks a
 connected peer that grants it control of its limits (`proofkin peers control boss on`, on
 the peer) to change them, and with no options shows them. The boss may only go as far as
@@ -683,6 +683,52 @@ Machine 01234567: w1, w2
 
 Like the machine report, telemetry carries numbers only: never paths, process names or
 host names.
+
+<a id="capacity"></a>**Capacity for the boss's AI, and limit proposals.** The boss's AI
+sees each peer's capacity. Its MCP `list_peers` tool (and Develop's leads' `list_peers`)
+gives each peer a `capacity` with these fields:
+- `load`: running, queued and slots.
+- `machine`: the agents sharing it, the tasks and checks running, processors, memory and
+  disk.
+- `last_hour`: from the telemetry above. Its samples, the lowest memory available, the
+  highest processor use, and how many times work waited for memory, disk or the processors.
+- `checks`: each check's typical time, peak memory and processor time, by folder.
+- `room`: whether it has a free slot, and when it is expected to have one.
+
+The `capacity` tool returns the same for one `peer`, or for a `squad` (for example `#any`)
+with each member's. Capacity is numbers only, plus peer, squad, folder and check names:
+never paths or host names. Drafting a plan ([Drafting a plan with a
+model](#drafting-a-plan-with-a-model)) is told each connected peer's capacity. Drafting and
+Develop's leads are told to:
+- prefer a squad to a pinned `@peer` unless the plan needs one machine;
+- stagger heavy steps (long or memory-hungry checks) rather than start them together on one
+  machine;
+- say in the plan's `about:` why work goes where it does.
+
+The boss reviews its peers' machines every minute. It proposes a change at most once an
+hour per peer, in two cases:
+- **Pressure.** Work on a machine waited for memory, disk or the processors 3 times in the
+  last hour, or 2 of its checks are running past twice their usual time. The boss proposes
+  a machine task budget one lower.
+- **The hourly review.** A peer's tasks waited for its slots in at least half of 10 or more
+  looks while its machine stayed within its limits. The boss proposes one slot more.
+
+Each proposal comes with its evidence, for example *the machine of w1 and w2: memory went
+under 2 GiB 4 times in the last hour while 2 checks ran at once; suggest a machine task
+budget of 3*. It goes to the boss's feed and to the machine's card under **Connected
+peers**. The card shows what was proposed, the evidence, the limits it changes, when, and
+what became of it: *Applied within w1's owner's ranges*, *Sent to w1's owner to apply on its
+own page: …* or *Not sent: …*.
+
+The boss applies a proposal itself only when both of these hold:
+- **Automatic limits** is on. It is off by default; find it in **Settings** under the
+  agent's settings, next to the other plan settings.
+- The peer grants the boss control of its limits, and the change is within the owner's
+  [ranges](#limit-ranges).
+
+Otherwise the boss sends the proposal to the peer. The peer's feed says so, and **This
+agent > Limits** on the peer's own page lists it with its evidence. **Apply** makes it the
+owner's own limits; **Dismiss** drops it. An agent on an older release ignores proposals.
 
 `proofkin profile delete --profile P` removes a profile: its identity key, stored
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
@@ -6114,7 +6160,9 @@ proofkin --name boss --ui --ui-port 7420
 | A2A agents | Agent card at `http://127.0.0.1:7420/.well-known/agent-card.json`; headers `Authorization: Bearer <token>` and `A2A-Version: 1.0` |
 
 **MCP tools:** `list_peers` (who can take work: providers, shared folders and their
-checks, squads with the built-in `#any`), `delegate` (a task on a peer, in a folder it shares), `get_task` (waits for
+checks, squads with the built-in `#any`, and each peer's [capacity](#capacity)), `capacity`
+(one peer's or squad's load, machine, last hour, checks' typical costs and when it is
+expected to have room), `delegate` (a task on a peer, in a folder it shares), `get_task` (waits for
 the result, up to `wait_seconds`), `cancel_task`, `check_plan`, `draft_plan` (the
 profile's model writes a plan from a goal, an issue, or a plan and a note, and answers it
 with its problems; it runs nothing: see [Drafting a plan with a

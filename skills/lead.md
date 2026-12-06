@@ -27,6 +27,10 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
 - `state`: the agents online with their folders and free slots, the plans and tasks with
   their status and live progress, the automatic resumes coming (each stopped run's, with when
   it is due) and the plans kept with `run_plan_after`.
+- `capacity`: one peer's or squad's capacity in numbers: its load (running, queued, slots),
+  its machine (the agents sharing it, memory, disk, processors), the last hour (waits for
+  resources), its checks' typical times and costs per folder, and when it is expected to have
+  room. Read it before you choose where steps run.
 - `board_items`: the items on the project's board.
 - `read_issue`: an issue with its sub-issues and the issues it needs. Read it before you file
   one, so you don't file the same thing twice.
@@ -71,6 +75,10 @@ ship after ui pr @alice:shop
   an `about:` that says what and why, and `track:` naming the parent issue.
 - Steps run on peers that share the folder and have free slots (see `state`). Give each work
   step `model=`, `skill=`, `verify=`, `attempts=` and `timeout=`.
+- **Capacity: where work goes.** Read `capacity` first. Prefer a squad (`#squad:folder`) to a
+  pinned peer unless the plan needs one machine (its steps share a worktree or a build
+  cache). Stagger heavy steps (long or memory-hungry checks, builds) with `after` rather than
+  start them together on one machine. Say in the plan's `about:` why work goes where it does.
 - **Checks, so the pull request's CI passes the first time.** Each model step checks its work
   with the folder's quick checks (`verify=` the fast ones, as formatting and lint). The last
   model step before a pull request checks with every check the folder offers that its CI

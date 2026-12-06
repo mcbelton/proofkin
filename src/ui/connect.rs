@@ -60,8 +60,10 @@ const MAX_TEXT: usize = 200_000;
 const TOKEN_TTL: Duration = Duration::from_secs(5);
 
 const INSTRUCTIONS: &str = "Proofkin hands work to the agents of your teammates (peers), \
-peer to peer, and proves it. list_peers: who can take work, with the folders they share \
-and their checks. delegate: run a task on a peer (its result is signed by that peer). \
+peer to peer, and proves it. list_peers: who can take work, with the folders they share, \
+their checks and their capacity. capacity: one peer's or squad's load, machine and checks' \
+typical costs, and when it has room. delegate: run a task on a peer (its result is signed \
+by that peer). \
 run_plan: run an evidence plan across peers (check it first with check_plan); its \
 claims are proven only by passing checks or sign-offs. draft_plan: have the owner's model \
 write a plan from a goal or an issue (it runs nothing: show it, then run_plan). get_task: \
@@ -703,8 +705,15 @@ fn tools() -> Value {
     let text = |description: &str| json!({ "type": "string", "description": description });
     json!({ "tools": [
         tool("list_peers", "List peers",
-            "The connected peers (teammates' agents): the providers they run tasks with (copilot, claude, codex), the folders they share with this agent (access, checks, worktrees, MCP servers) and what they are for; and the squads.",
+            "The connected peers (teammates' agents): the providers they run tasks with (copilot, claude, codex), the folders they share with this agent (access, checks, worktrees, MCP servers) and what they are for, and each one's capacity (load, machine, the last hour, its checks' typical times and costs); and the squads.",
             json!({}), &[], true),
+        tool("capacity", "Read capacity",
+            "What one peer or squad can take on: its load (running, queued, slots), its machine (the agents sharing it, tasks and checks running, processors, memory and disk), the last hour (lowest memory, waits for resources), its checks' typical times and costs per folder, and when it is expected to have room. Numbers only. Prefer squads to pinned peers, and stagger heavy steps.",
+            json!({
+                "peer": text("A connected peer's name (see list_peers)"),
+                "squad": text("A squad's name, e.g. #any (give a peer or a squad)"),
+            }),
+            &[], true),
         tool("delegate", "Delegate a task to a peer",
             "Run a task on a peer's agent, in a folder it shares with this agent; the result is signed by that peer. Without a peer, any connected peer that runs tasks (with the provider, if given) takes it. With a progress token (_meta.progressToken) and Accept listing text/event-stream, it streams notifications/progress while the task runs, then the result.",
             json!({
@@ -1158,6 +1167,7 @@ async fn call_tool(s: &AppState, params: &Value) -> Result<Value, String> {
     }
     let outcome = match name {
         "list_peers" => Ok(peers(s)),
+        "capacity" => capacity_tool(s, &args),
         "delegate" | "run_plan" | "get_task" => match start_job(s, name, &args) {
             Ok(job) => {
                 wait(s, &job, wait_arg(&args)).await;
@@ -1225,11 +1235,12 @@ fn tool_result(outcome: Result<Value, String>) -> Value {
 }
 
 fn peers(s: &Shared) -> Value {
-    let peers: Vec<Value> = s
-        .agent
-        .peers()
+    let connected = s.agent.peers();
+    let capacities = capacities(s, &connected);
+    let peers: Vec<Value> = connected
         .into_iter()
-        .map(|p| {
+        .zip(capacities)
+        .map(|(p, capacity)| {
             json!({
                 "name": p.name,
                 "providers": p.capabilities,
@@ -1238,6 +1249,8 @@ fn peers(s: &Shared) -> Value {
                 "folders": p.shares,
                 "role": p.role,
                 "worker_of": p.owner,
+                // Its load, machine, the last hour and its checks' costs, in numbers (#1114).
+                "capacity": capacity,
             })
         })
         .collect();
@@ -1256,8 +1269,59 @@ fn peers(s: &Shared) -> Value {
         "agent": s.agent.name(),
         "peers": peers,
         "squads": squads,
-        "about": "Peers without providers run no tasks. A folder's checks (verify=check in a plan step) are what prove claims. Squad #any is built in: every peer on your allowlist.",
+        "about": "Peers without providers run no tasks. A folder's checks (verify=check in a plan step) are what prove claims. Squad #any is built in: every peer on your allowlist. Each peer's capacity is its load, its machine, the last hour and its checks' typical times and costs; prefer squads, and stagger heavy steps.",
     })
+}
+
+/// Each of `peers`' capacity (see [`crate::capacity::of`]), with its checks' typical costs
+/// from the evidence runs and the last hour of its machine.
+fn capacities(s: &Shared, peers: &[crate::agent::PeerInfo]) -> Vec<crate::capacity::Capacity> {
+    let history = s.agent.machine_history();
+    let now = crate::check_history::now_ms();
+    let mut times = s.check_times.lock().unwrap();
+    let checks = times.now(&s.info.profile.runs_dir());
+    peers
+        .iter()
+        .map(|peer| crate::capacity::of(peer, peers, &history, checks.costs(&peer.name), now))
+        .collect()
+}
+
+/// `capacity`: what one peer or squad can take on now, and when it is expected to have
+/// room; numbers only, besides peer and squad names.
+pub(in crate::ui) fn capacity_tool(s: &Shared, args: &Value) -> Result<Value, String> {
+    let arg = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let peers = s.agent.peers();
+    let all = capacities(s, &peers);
+    match (arg("peer"), arg("squad")) {
+        (Some(peer), None) => all
+            .into_iter()
+            .find(|capacity| capacity.name == peer)
+            .map(|capacity| json!({ "peer": capacity }))
+            .ok_or_else(|| format!("{peer} is not a connected peer (see list_peers)")),
+        (None, Some(squad)) => {
+            let name = squad.trim_start_matches('#');
+            let saved = s.squads.lock().unwrap().clone();
+            let members: Vec<String> = if saved.is_any(name) {
+                let trusted = s.agent.trusted();
+                let mut names: Vec<String> = trusted.peers.iter().map(|t| t.name.clone()).collect();
+                names.sort_unstable();
+                names.dedup();
+                names
+            } else {
+                match saved.get(name) {
+                    Some(q) => q.members.clone(),
+                    None => return Err(format!("there is no squad {name} (see list_peers)")),
+                }
+            };
+            Ok(json!({ "squad": crate::capacity::squad(&format!("#{name}"), &members, &all) }))
+        }
+        _ => Err("capacity needs a peer or a squad, not both".into()),
+    }
 }
 
 /// Work another agent asks for.

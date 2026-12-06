@@ -9,6 +9,7 @@ pub mod audit;
 pub mod auth;
 pub mod awake;
 pub mod boundary;
+pub mod capacity;
 mod cargo_deps;
 mod chat_context;
 mod check_cost;

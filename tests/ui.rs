@@ -14920,6 +14920,26 @@ fn machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Each machine under Peers shows the boss's capacity proposal for each of its peers (#1114):
+/// what it suggests, the evidence it saw, the limits it changes, when, and whether it was
+/// applied within the owner's ranges, sent to the owner or not sent, as text only
+/// (tests/capacity-proposal.test.cjs, run in node).
+#[test]
+fn the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("capacity-proposal.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the capacity proposal tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A connected peer whose folder's Rust toolchain will fail its Cargo checks shows a warning
 /// chip for that folder in its words ("app: Rust 1.93.1, needs 1.94: its clippy and test
 /// checks will fail"), as text, with where its owner finds the fix; a peer that reports none
@@ -15106,6 +15126,14 @@ fn the_limits_setting_shows_the_bosss_change_within_the_owners_range_and_resets_
 #[test]
 fn the_pull_request_reviews_setting_opts_in_per_repository_and_peer() {
     settings_cases("reviews");
+}
+
+/// This agent › Limits (#1114) lists a controlling boss's capacity proposal with its evidence;
+/// Apply sends who proposed it and makes it the owner's limits, saying "Applying…" and showing
+/// a refusal inline in the agent's words; Dismiss drops it.
+#[test]
+fn the_limits_setting_offers_the_bosss_capacity_proposal_with_its_evidence_to_apply() {
+    settings_cases("proposals");
 }
 
 /// Runs one part of the peer review cases (tests/peer-reviews.test.cjs) in node, on
