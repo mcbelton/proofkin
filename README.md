@@ -6621,7 +6621,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   their last hour's charts are as wide as their column. Drag the border between
   two panes to resize them, or focus it (Tab) and use the arrow keys (Shift for bigger
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
-  heading with the chevron beside it. Under the feed, **Message box** hides the message box
+  heading with the chevron beside it. In a narrow pane a card's buttons, notes and count
+  move onto a line under its heading, aligned to the right, instead of running over it; a
+  button's label never breaks. Under the feed, **Message box** hides the message box
   so the feed grows, and the border above it resizes the split between the feed and the
   message box the same way. The layout is kept in this browser; **Reset layout** in the
   header returns every pane, card and the message box to the default. On phones the panes

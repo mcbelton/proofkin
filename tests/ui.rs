@@ -16032,6 +16032,12 @@ fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
     action_rows_cases("narrow");
 }
 
+/// In a narrow pane the Tasks head's actions wrap below its title, buttons whole (#1262).
+#[test]
+fn in_a_narrow_pane_the_tasks_heads_actions_wrap_below_its_title_with_one_line_labels() {
+    action_rows_cases("head");
+}
+
 /// The icons' outline never reaches text in an inline SVG; the plan graph's text has none (#1168).
 #[test]
 fn text_in_an_inline_svg_never_inherits_the_icon_outline() {

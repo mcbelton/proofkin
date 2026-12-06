@@ -75,6 +75,10 @@ its definition of done.
   wrapping text with an action (allowed web UI hosts, a shared folder's Task limit and
   Team plan), the action doesn't shrink (`flex: none`), the text takes the rest, and the
   row wraps (`flex-wrap: wrap`) to put the action under the text in a narrow pane.
+- A card's title never shrinks below its text. A card head wraps: when its
+  `.head-actions` don't fit beside the title they move onto a line below it, aligned to
+  the end, and wrap between items; head buttons keep one-line labels (`white-space:
+  nowrap`) and the count stays last.
 
 ## Design tokens
 
