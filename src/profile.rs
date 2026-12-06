@@ -1693,6 +1693,12 @@ impl Profile {
         self.dir.join("peers.json")
     }
 
+    /// What GitHub said other people's peers may do in the linked repositories shared with
+    /// them (see [`crate::repo_access`]).
+    pub fn repo_access_path(&self) -> PathBuf {
+        self.dir.join("repo-access.json")
+    }
+
     /// Live owner-pause reports for `proofkin peers list`, not part of the allowlist.
     pub fn peer_pause_reports_path(&self) -> PathBuf {
         self.dir.join("peer-pause-reports.json")

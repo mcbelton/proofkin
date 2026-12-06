@@ -672,8 +672,21 @@ impl GithubCredentials {
     }
 
     pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
+        Ok(self.collaborator_permission(slug, login).await?
+            == crate::repo_access::RepoPermission::Write)
+    }
+
+    /// What GitHub account `login` may do in repository `slug`, as GitHub counts it: as a
+    /// collaborator, through a team or through its organization's base permission. An
+    /// account GitHub doesn't know, or that can't see the repository, has none.
+    pub async fn collaborator_permission(
+        &self,
+        slug: &str,
+        login: &str,
+    ) -> Result<crate::repo_access::RepoPermission> {
+        use crate::repo_access::RepoPermission;
         if !login_ok(login) {
-            return Ok(false);
+            return Ok(RepoPermission::None);
         }
         let mut cmd = self.gh_command();
         cmd.args([
@@ -689,7 +702,7 @@ impl GithubCredentials {
         if !out.status.success() {
             let error = String::from_utf8_lossy(&out.stderr);
             if error.contains("(HTTP 404)") {
-                return Ok(false);
+                return Ok(RepoPermission::None);
             }
             bail!(
                 "couldn't check {login}'s repository permission: {}",
@@ -702,7 +715,7 @@ impl GithubCredentials {
             .as_str()
             .context("GitHub didn't report the collaborator's permission")?;
         // GitHub reports the effective base permission, including write for maintain.
-        Ok(matches!(permission, "write" | "maintain" | "admin"))
+        Ok(RepoPermission::from_github(permission))
     }
 
     /// Asks GitHub account `login` to review pull request `number` of the repository. GitHub
