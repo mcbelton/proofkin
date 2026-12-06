@@ -388,6 +388,12 @@ pub struct Evidence {
     /// Another passing route did the work after the requested route failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
+    /// What its `e2e` checks' Playwright tests found (see [`crate::e2e`]): each test's result
+    /// and the hashes of its screenshots and failure recordings, signed; the files' bytes
+    /// travel with the record but aren't signed (absent when there were none, so other
+    /// records sign as before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub e2e: Vec<crate::e2e::E2eReport>,
     /// Ed25519 signature (hex) over everything above.
     #[serde(default)]
     pub signature: String,
@@ -427,6 +433,7 @@ impl Evidence {
             model: None,
             pull_request: None,
             fallback: None,
+            e2e: Vec::new(),
             signature: String::new(),
         }
     }
@@ -434,6 +441,10 @@ impl Evidence {
     fn signed_bytes(&self) -> Vec<u8> {
         let mut unsigned = self.clone();
         unsigned.signature.clear();
+        // A file's hash is signed, its bytes aren't: a saved run keeps them apart.
+        for report in &mut unsigned.e2e {
+            report.drop_data();
+        }
         let mut bytes = DOMAIN.to_vec();
         bytes.extend(serde_json::to_vec(&unsigned).expect("evidence serializes"));
         bytes
@@ -539,6 +550,9 @@ impl Evidence {
             for name in &self.left_to_ci {
                 text += &format!("- ⏭️ `{}`: {LEFT_TO_CI}\n", name.replace('`', "'"));
             }
+        }
+        for report in &self.e2e {
+            text += &report.summary_markdown();
         }
         if let Some(git) = &self.git {
             match &git.commit {
@@ -797,6 +811,7 @@ pub(crate) async fn run_check_baseline(
         dir,
         timeout,
         first_error_line,
+        &CheckOptions::default(),
         progress,
     )
     .await
@@ -811,9 +826,53 @@ pub(crate) async fn run_check_in(
     timeout: Duration,
     progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
-    run_check_with_output(slots, name, command, dir, timeout, output_tail, progress).await
+    let options = CheckOptions::default();
+    run_check_with_output(
+        slots,
+        name,
+        command,
+        dir,
+        timeout,
+        output_tail,
+        &options,
+        progress,
+    )
+    .await
 }
 
+/// What a check runs with besides its command: more environment variables, and where its
+/// output goes as it comes (a check run on demand shows it live).
+#[derive(Default)]
+pub(crate) struct CheckOptions {
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+/// [`run_check_reporting`] with `options`: its output also goes to `options.live` as it comes.
+pub(crate) async fn run_check_live(
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    options: &CheckOptions,
+    progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    let slots = CheckSlots::for_user();
+    run_check_with_output(
+        slots.as_ref(),
+        name,
+        command,
+        dir,
+        timeout,
+        output_tail,
+        options,
+        progress,
+    )
+    .await
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_check_with_output(
     slots: Result<&CheckSlots, &anyhow::Error>,
     name: &str,
@@ -821,6 +880,7 @@ async fn run_check_with_output(
     dir: &Path,
     timeout: Duration,
     keep: fn(&str) -> String,
+    options: &CheckOptions,
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
     let admission: Result<_> = async {
@@ -846,7 +906,7 @@ async fn run_check_with_output(
     match admission {
         Ok((history, slot)) => {
             progress(CheckProgress::Starting);
-            let check = run_check_command(name, command, dir, timeout, keep);
+            let check = run_check_command(name, command, dir, timeout, keep, options);
             let (result, overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
@@ -878,6 +938,7 @@ async fn run_check_command(
     dir: &Path,
     timeout: Duration,
     keep: fn(&str) -> String,
+    options: &CheckOptions,
 ) -> CheckResult {
     let started = Instant::now();
     let mut cmd = shell(command);
@@ -889,6 +950,10 @@ async fn run_check_command(
     for var in INHERITED_CREDENTIAL_VARS {
         cmd.env_remove(var);
     }
+    for (key, value) in &options.env {
+        cmd.env(key, value);
+    }
+    let live = options.live.as_ref();
     let (exit_code, output) = match cmd.spawn() {
         Err(e) => (None, format!("could not start the check: {e}")),
         Ok(mut child) => {
@@ -899,12 +964,12 @@ async fn run_check_command(
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let read_out = async {
                     if let Some(s) = stdout.as_mut() {
-                        let _ = s.read_to_end(&mut out).await;
+                        read_streaming(s, &mut out, live).await;
                     }
                 };
                 let read_err = async {
                     if let Some(s) = stderr.as_mut() {
-                        let _ = s.read_to_end(&mut err).await;
+                        read_streaming(s, &mut err, live).await;
                     }
                 };
                 let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
@@ -930,6 +995,28 @@ async fn run_check_command(
         &output,
         keep,
     )
+}
+
+/// Reads `stream` to its end into `into`, sending each chunk to `live` as it comes.
+async fn read_streaming(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    into: &mut Vec<u8>,
+    live: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+    let Some(live) = live else {
+        let _ = stream.read_to_end(into).await;
+        return;
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                into.extend_from_slice(&buf[..n]);
+                let _ = live.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        }
+    }
 }
 
 fn check_result(

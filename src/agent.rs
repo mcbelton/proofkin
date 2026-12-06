@@ -41,6 +41,7 @@ use crate::trust::{TrustStore, TrustedPeer};
 use crate::upgrade::PeerUpdater;
 use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, markers_named};
 
+mod check_run;
 mod lead;
 mod pause;
 mod peer_control;
@@ -1142,6 +1143,8 @@ struct PeerHandle {
     chat_workiq: bool,
     /// It runs turns of this agent's lead sessions.
     lead_turns: bool,
+    /// It runs its folders' checks on demand.
+    check_runs: bool,
     context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
     close: Arc<Notify>,
@@ -2842,6 +2845,17 @@ impl Agent {
             .collect()
     }
 
+    /// Connected peers that run their folders' checks on demand.
+    pub fn check_run_peers(&self) -> HashSet<EndpointId> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, p)| p.check_runs.then_some(*id))
+            .collect()
+    }
+
     /// Delegates an LLM task to a connected peer and waits for its result.
     /// Fails if the peer doesn't serve the provider, refuses the task, its checks
     /// fail, or it disconnects.
@@ -2951,6 +2965,12 @@ impl Agent {
         if task.lead.is_some() && !handle.lead_turns {
             bail!(
                 "{} doesn't run lead turns: update it to a newer Proofkin",
+                handle.name
+            );
+        }
+        if task.check_run.is_some() && !handle.check_runs {
+            bail!(
+                "{} doesn't run checks on demand: update it to a newer Proofkin",
                 handle.name
             );
         }
@@ -4798,9 +4818,11 @@ impl Inner {
                 .map(|(pull, ..)| pull.clone());
         }
         if progress.retro.is_none() {
-            // A round is reported once: a reconnect mustn't count it again.
+            // A round (or a chunk of a check's output) is reported once: a reconnect mustn't
+            // count it again.
             let kept = Progress {
                 pull_round: None,
+                output: None,
                 ..progress.clone()
             };
             self.last_progress
@@ -5373,6 +5395,11 @@ impl Inner {
         }
         if task.lead.is_some() {
             lead::check(task)?;
+        }
+        if task.check_run.is_some() {
+            return self
+                .run_checks_on_demand(id, from, task_id, task, origin, run)
+                .await;
         }
         if let Some(request) = &task.team {
             // A deployed agent whose release doesn't delegate hands work to nobody.
@@ -9932,6 +9959,7 @@ async fn run_connection(
         can_upgrade: advertised_upgrade,
         can_control: advertised_control,
         lead_turns: inner.runs_lead_turns(),
+        check_runs: true,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -9964,6 +9992,7 @@ async fn run_connection(
         can_upgrade,
         can_control,
         lead_turns,
+        check_runs,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -10009,6 +10038,7 @@ async fn run_connection(
         exact_effort,
         chat_workiq,
         lead_turns,
+        check_runs,
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
         close: close.clone(),
@@ -10070,7 +10100,8 @@ async fn run_connection(
             if matches!(msg, Message::TaskRequest { task, .. }
                 if (task.exact_effort && !exact_effort)
                     || (task.question_only && !chat_context)
-                    || (task.lead.is_some() && !lead_turns))
+                    || (task.lead.is_some() && !lead_turns)
+                    || (task.check_run.is_some() && !check_runs))
             {
                 // Closing the reply fails the request rather than running it with
                 // different settings after a reconnect to an older version.
@@ -11223,6 +11254,7 @@ mod tests {
                 exact_effort: false,
                 chat_workiq: false,
                 lead_turns: false,
+                check_runs: false,
                 context_conn: None,
                 tx,
                 close: Arc::new(Notify::new()),

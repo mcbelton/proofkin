@@ -25,7 +25,10 @@
 //! - `develop-sdlc`: the flow Proofkin is developed with: a change's issue, model steps on
 //!   chosen agents under the quick checks, the last one under all of CI's checks, the
 //!   owner's acceptance, the pull request (review, conflict and CI rounds), then a release
-//!   once a batch is in.
+//!   once a batch is in;
+//! - `e2e`: end-to-end UX tests of a web app in the folder: Playwright tests a model writes
+//!   from its spec and test plan (each user flow with the keyboard, both themes, axe,
+//!   screenshots), run by the folder's `e2e` check, then accepted by a person.
 //!
 //! A profile also keeps playbooks of its own ([`Saved`], saved from the web UI's graph view):
 //! plans with `{{var}}` placeholders and a description, offered with the built-in ones.
@@ -102,6 +105,11 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         "The flow Proofkin is developed with: an issue built on chosen agents under the quick checks, finished under all of CI's checks, accepted, its pull request through review, conflict and CI rounds, then a release once a batch is in",
         include_str!("../playbooks/develop-sdlc.plan"),
     ),
+    (
+        "e2e",
+        "End-to-end UX tests of a web app: Playwright tests of every user flow from its spec and test plan, with the keyboard, in both themes, with axe and screenshots, run by the e2e check and accepted by you",
+        include_str!("../playbooks/e2e.plan"),
+    ),
 ];
 
 /// Names and descriptions of the playbooks.
@@ -147,6 +155,8 @@ fn default(playbook: &str, var: &str) -> Option<&'static str> {
         "list" => RELEASE_LIST,
         "quick" if playbook == "develop-sdlc" => "fmt,clippy",
         "ci" if playbook == "develop-sdlc" => "fmt,clippy,test,claims",
+        "app" if playbook == "e2e" => "the web app in the folder",
+        "e2e" => crate::e2e::CHECK,
         _ => return None,
     })
 }
@@ -1285,6 +1295,31 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+        }
+    }
+
+    /// The built-in e2e playbook: a model step following the e2e skill under the folder's
+    /// e2e check, then the owner's acceptance; only the peer is left to pick.
+    #[test]
+    fn the_e2e_playbook_writes_playwright_tests_under_the_e2e_check() {
+        let needed: Vec<String> = variables("e2e")
+            .unwrap()
+            .into_iter()
+            .filter(|(_, default)| default.is_none())
+            .map(|(var, _)| var)
+            .collect();
+        assert_eq!(needed, ["peer"]);
+        let plan = Plan::parse(&render("e2e", &vars(&[("peer", "alice")])).unwrap()).unwrap();
+        let write = &plan.steps[0];
+        assert_eq!(write.skills, ["e2e"]);
+        assert_eq!(write.checks, [crate::e2e::CHECK]);
+        assert!(write.prompt.contains("keyboard"), "{}", write.prompt);
+        assert!(plan.steps[1].approve);
+        let skill = crate::skills::Skills::new(std::env::temp_dir().join("p2p-no-skills"))
+            .instructions(&["e2e".to_owned()])
+            .unwrap();
+        for needed in ["AxeBuilder", "colorScheme", "toBeFocused", "screenshot"] {
+            assert!(skill.contains(needed), "the e2e skill covers {needed}");
         }
     }
 

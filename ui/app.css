@@ -818,6 +818,38 @@ textarea { resize: vertical; }
 .run-workiq p { margin: 0; }
 .run-workiq-sources { margin: 2px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
 .run-workiq-sources li { overflow-wrap: anywhere; }
+/* Checks run on demand: their output so far, on the task card. */
+.check-live {
+  margin: 6px 0 0; padding: 8px 10px; max-height: 240px; overflow: auto; overscroll-behavior: contain;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px;
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+/* A run's end-to-end tests: failures first, screenshots inline. */
+.run-e2e { display: grid; gap: 8px; flex: none; max-height: 50vh; overflow: auto; padding: 2px; }
+.run-e2e h3 { font-size: 14px; margin: 0; }
+.run-e2e h4 { font-size: 13px; margin: 6px 0 0; }
+.e2e-tally { margin: 0; }
+.e2e-tally.bad strong { color: var(--danger); }
+.e2e-tests, .e2e-violations { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.e2e-test { padding: 8px 10px; border: 1px solid var(--border); border-inline-start-width: 4px; border-radius: var(--radius-sm); background: var(--surface); }
+.e2e-test.failed { border-inline-start-color: var(--danger); }
+.e2e-test.flaky { border-inline-start-color: var(--warn); }
+.e2e-test.passed { border-inline-start-color: var(--success); }
+.e2e-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; }
+.e2e-title { font-weight: 600; overflow-wrap: anywhere; }
+.e2e-status { font-size: 12.5px; font-weight: 600; }
+.e2e-status.failed { color: var(--danger); }
+.e2e-status.flaky { color: var(--warn); }
+.e2e-status.passed { color: var(--success); }
+.e2e-status.skipped { color: var(--muted); }
+.e2e-error {
+  margin: 6px 0 0; padding: 6px 8px; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 11.5px; background: var(--danger-soft); color: var(--text); border-radius: var(--radius-sm);
+}
+.e2e-shots { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.e2e-shots figure { margin: 0; max-width: min(100%, 320px); }
+.e2e-shots img { display: block; max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.e2e-violations li { font-size: 12.5px; overflow-wrap: anywhere; }
 .worker-log { margin-top: 6px; }
 .worker-log > summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
 .worker-log pre {

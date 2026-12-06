@@ -190,10 +190,18 @@ pub struct McpOffer {
     pub replace: bool,
 }
 
-/// Parses `name=command` check definitions.
+/// Parses `name=command` check definitions. A bare `e2e` runs the folder's Playwright tests
+/// ([`crate::e2e::DEFAULT_COMMAND`]).
 pub fn parse_checks(defs: &[String]) -> Result<BTreeMap<String, String>> {
     let mut checks = BTreeMap::new();
     for def in defs {
+        if def.trim() == crate::e2e::CHECK {
+            checks.insert(
+                def.trim().to_owned(),
+                crate::e2e::DEFAULT_COMMAND.to_owned(),
+            );
+            continue;
+        }
         let (name, command) = def
             .split_once('=')
             .with_context(|| format!("check {def:?} must look like name=command"))?;
@@ -687,6 +695,14 @@ fn plain_path(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_e2e_check_runs_the_folders_playwright_tests() {
+        let checks = parse_checks(&["e2e".into(), "test=cargo test".into()]).unwrap();
+        assert_eq!(checks["e2e"], crate::e2e::DEFAULT_COMMAND);
+        assert_eq!(checks["test"], "cargo test");
+        assert!(parse_checks(&["lint".into()]).is_err());
+    }
 
     #[test]
     fn older_share_info_has_no_repository() {
