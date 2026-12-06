@@ -230,6 +230,13 @@ pub enum Message {
         request_id: u64,
         version: String,
     },
+    /// Like `upgrade_request`, from a peer this agent lets control it (Upgrade now): stop
+    /// the tasks running here and install the release without waiting for an idle moment.
+    /// Older peers ignore it.
+    UpgradeNow {
+        request_id: u64,
+        version: String,
+    },
     UpgradePermission {
         allowed: bool,
     },
@@ -304,7 +311,15 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UpgradeStatus {
-    Waiting,
+    Waiting {
+        /// The release a pending request was for, before this newer one replaced it. Older
+        /// peers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<String>,
+        /// It is stopping its tasks to install now (Upgrade now), not waiting to be idle.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        now: bool,
+    },
     Installing,
     Refused {
         reason: String,
@@ -1592,6 +1607,46 @@ mod tests {
         let json = serde_json::to_string(&plain).unwrap();
         assert_eq!(json, r#"{"state":"installed"}"#);
         assert_eq!(serde_json::from_str::<UpgradeStatus>(&json).unwrap(), plain);
+    }
+
+    /// A waiting report saying which request a newer one replaced, or that the peer upgrades
+    /// now, is new (#1163): older bosses read it as waiting, and theirs still reads.
+    #[test]
+    fn a_replaced_or_immediate_upgrade_keeps_older_bosses_working() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum OlderUpgradeStatus {
+            Waiting,
+        }
+
+        let status = UpgradeStatus::Waiting {
+            instead_of: Some("0.52.0".into()),
+            now: true,
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            json,
+            r#"{"state":"waiting","instead_of":"0.52.0","now":true}"#
+        );
+        let older: OlderUpgradeStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(older, OlderUpgradeStatus::Waiting);
+        assert_eq!(
+            serde_json::from_str::<UpgradeStatus>(r#"{"state":"waiting"}"#).unwrap(),
+            UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            }
+        );
+        let now = Message::UpgradeNow {
+            request_id: 5,
+            version: "0.53.0".into(),
+        };
+        let json = serde_json::to_string(&now).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"upgrade_now","request_id":5,"version":"0.53.0"}"#
+        );
+        assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), now);
     }
 
     /// The machine report's resources are new: older agents read a report with them, a report

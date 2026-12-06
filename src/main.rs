@@ -2358,6 +2358,14 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// After how many minutes a peer's upgrade request drains it (no new squad, `#any` or
+    /// fallback steps go to it until it upgrades), or `off` (60 by default).
+    UpgradeDrain {
+        /// Minutes (1 or more), or `off`.
+        setting: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Install new Proofkin releases when idle (off by default).
     InstallReleases {
         #[arg(value_enum)]
@@ -6738,6 +6746,29 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 "Automatic peer upgrades are {state} for '{}'.",
                 profile.name
             );
+        }
+        PlanCommand::UpgradeDrain { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let minutes = match setting.trim() {
+                "off" => None,
+                minutes => Some(
+                    minutes
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|m| *m > 0)
+                        .with_context(|| {
+                            format!("expected minutes (1 or more) or off, not {minutes:?}")
+                        })?,
+                ),
+            };
+            profile.set_upgrade_drain(minutes)?;
+            match minutes {
+                Some(minutes) => println!(
+                    "Peers whose upgrade request waited {minutes} minutes drain for '{}': no new squad, #any or fallback steps go to them until they upgrade.",
+                    profile.name
+                ),
+                None => println!("Upgrade drains are off for '{}'.", profile.name),
+            }
         }
         PlanCommand::InstallReleases { setting, profile } => {
             let profile = Profile::open(&profile.name)?;

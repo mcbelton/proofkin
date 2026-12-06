@@ -3904,6 +3904,7 @@ pub fn choose_peer(
         history,
         None,
         false,
+        &HashMap::new(),
         |_| None,
     )
 }
@@ -3938,6 +3939,7 @@ fn choose_peer_with(
     history: &CheckHistory,
     own_machine: Option<&str>,
     work_off: bool,
+    draining: &HashMap<String, String>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
@@ -3985,6 +3987,17 @@ fn choose_peer_with(
                 .filter(|p| refusal(p).is_none())
                 .collect();
             let mut pool = allowing(step, able);
+            // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
+            let mut skipped: Vec<String> = Vec::new();
+            let mut drained: Vec<String> = Vec::new();
+            pool.retain(|p| match draining.get(&p.name) {
+                Some(why) => {
+                    skipped.push(format!("{} skipped: {why}", p.name));
+                    drained.push(p.name.clone());
+                    false
+                }
+                None => true,
+            });
             // Not on the boss's own machine, if a member elsewhere can run it; never, with
             // work kept off it.
             let mut kept_off: Vec<String> = Vec::new();
@@ -4012,13 +4025,13 @@ fn choose_peer_with(
                 .iter()
                 .filter_map(|p| Some((p.name.clone(), p.machine.as_ref()?.under_floor()?)))
                 .collect();
-            let mut skipped: Vec<String> = Vec::new();
             if !short.is_empty() && short.len() < pool.len() {
                 pool.retain(|p| !short.iter().any(|(name, _)| name == &p.name));
-                skipped = short
-                    .into_iter()
-                    .map(|(name, why)| format!("{name} skipped: {why}"))
-                    .collect();
+                skipped.extend(
+                    short
+                        .into_iter()
+                        .map(|(name, why)| format!("{name} skipped: {why}")),
+                );
             }
             // Not where the folder's Rust fails its checks, if another member's can pass them.
             let behind: Vec<(String, String)> = pool
@@ -4074,6 +4087,14 @@ fn choose_peer_with(
                 return Err(PausedSquad(format!(
                     "waiting for a member of #{name} to {action}: {}",
                     paused.join("; ")
+                ))
+                .into());
+            }
+            if best.is_none() && !drained.is_empty() {
+                return Err(PausedSquad(format!(
+                    "waiting: {} {} draining to upgrade and no other member of #{name} can run it",
+                    drained.join(", "),
+                    if drained.len() == 1 { "is" } else { "are" }
                 ))
                 .into());
             }
@@ -7085,6 +7106,7 @@ fn pick_peer(
         history,
         agent.machine_id().as_deref(),
         agent.work_off(),
+        &agent.upgrade_drains(),
         route_refusal,
     )
 }
@@ -12365,6 +12387,7 @@ p after a pr @bob:app {option}"
                 &history,
                 own,
                 false,
+                &HashMap::new(),
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .unwrap()
@@ -12402,6 +12425,7 @@ p after a pr @bob:app {option}"
                 &history,
                 Some("boss-machine"),
                 true,
+                &HashMap::new(),
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .map(|choice| choice.peer.name)
@@ -12415,6 +12439,98 @@ p after a pr @bob:app {option}"
             )
         );
         assert_eq!(choose("work @w1:app check it", None).unwrap(), "w1");
+    }
+
+    /// A peer draining so it can upgrade gets no new squad, `#any` or fallback step, though
+    /// it is the least busy, and the choice says why; a step pinned to it still goes to it,
+    /// and a squad of only draining members waits, saying why.
+    #[test]
+    fn a_draining_peer_gets_no_squad_or_any_steps_but_keeps_pinned_ones() {
+        let peers = checked_peers(&["w1", "w2"]);
+        let busy = HashMap::from([("w2".to_owned(), 2)]);
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w1".into(), "w2".into()])
+            .unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let history = CheckHistory::default();
+        let draining =
+            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.53.0".to_owned())]);
+        let choose = |text: &str, draining: &HashMap<String, String>| {
+            let step = Plan::parse(text).unwrap().steps.remove(0);
+            choose_peer_with(
+                &step,
+                &peers,
+                &squads,
+                &busy,
+                &HashMap::new(),
+                None,
+                &history,
+                None,
+                false,
+                draining,
+                |_| None,
+            )
+        };
+        let none = HashMap::new();
+        assert_eq!(
+            choose("work #any:app check it", &none).unwrap().peer.name,
+            "w1"
+        );
+        for text in ["work #any:app check it", "work #devboxes:app check it"] {
+            let choice = choose(text, &draining).unwrap();
+            assert_eq!(choice.peer.name, "w2", "{text}");
+            assert!(
+                choice
+                    .why
+                    .as_deref()
+                    .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.53.0")),
+                "{:?}",
+                choice.why
+            );
+        }
+        // A pinned step with a fallback squad goes to its peer; moved to the squad, it is
+        // placed like any squad step.
+        assert_eq!(
+            choose("work @w1:app or #devboxes check it", &draining)
+                .unwrap()
+                .peer
+                .name,
+            "w1"
+        );
+        let mut moved = Plan::parse("work @w1:app or #devboxes check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        moved.target = Target::Squad(moved.fallback.take().unwrap().squad);
+        let choice = choose_peer_with(
+            &moved,
+            &peers,
+            &squads,
+            &busy,
+            &HashMap::new(),
+            None,
+            &history,
+            None,
+            false,
+            &draining,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(choice.peer.name, "w2");
+
+        assert_eq!(
+            choose("work @w1:app check it", &draining)
+                .unwrap()
+                .peer
+                .name,
+            "w1"
+        );
+        let error = choose("work #solo:app check it", &draining).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
+        );
     }
 
     /// `@peer:folder or #squad move-after=N` gives a step pinned to a peer a fallback squad

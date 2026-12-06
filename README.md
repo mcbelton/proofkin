@@ -801,6 +801,29 @@ it prints its new process ID. You'll see **Upgrading when idle** on its card and
 result and restart in both feeds. If the peer doesn't answer within 10 seconds, the boss's
 feed says so and tells you to run `proofkin --upgrade` on the peer. Source builds can't
 replace themselves. Peers that don't report a version are treated as up to date for routing.
+
+A newer release replaces a request the peer is still waiting on: when a boss on v0.53.0
+asks a peer waiting to install v0.52.0, the peer waits for v0.53.0 instead, so it installs
+one release, not two, and the feeds say **worker will upgrade to v0.53.0 when idle (instead
+of v0.52.0)**. If another boss had asked for v0.52.0, its feed says its request was
+replaced. A request for the same or an older release is refused as before (**this agent
+already has an upgrade request**). The boss's request keeps the time of the first one, and
+the peer's card says how long it has waited (**upgrading to v0.53.0 when idle · waited
+1 h 5 min**).
+
+A busy peer may never be idle. Once its request has waited an hour, the boss **drains**
+it: no new squad, `#any` or fallback steps go to it, so its accepted work ends and it
+can upgrade. Steps named for it (`@worker`) and the work it already has go on. The card
+says **draining to upgrade to v0.53.0 · 2 steps left** (this boss's steps it still has),
+the feed says so once, and a squad whose only members drain waits, saying why. The drain
+ends when the peer upgrades or its request ends. Change the time with
+`proofkin plans upgrade-drain <minutes> --profile boss`, or turn draining off with
+`proofkin plans upgrade-drain off --profile boss`.
+
+**Upgrade now** on the card, offered when the peer lets this boss control it, does what
+`proofkin --upgrade` does on the peer, after asking: the peer stops the tasks it runs for
+peers, installs the boss's release and restarts, without waiting for an idle moment (work
+of its own still ends first). A peer that doesn't let the boss control it refuses.
 What to check after an upgrade or a restart is in
 [After a deploy or upgrade](docs/troubleshooting.md#after-a-deploy-or-upgrade).
 
@@ -1823,7 +1846,9 @@ queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queu
 **Automatic peer upgrades** are off by default. Turn them on in the **Plans** card or
 with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss asks
 each older peer that allows it once per announced version. The peer waits until it's idle
-to install exactly the boss's version and restart.
+to install exactly the boss's version and restart. A newer boss release replaces the one it
+waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
+fallback steps until it upgrades (see `proofkin plans upgrade-drain`).
 
 #### Keeping the machine awake
 
