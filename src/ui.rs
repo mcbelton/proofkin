@@ -1572,6 +1572,14 @@ pub async fn hold_pull_in_running_ui(
     ask_running_ui(profile, reqwest::Method::POST, &path, &json!({ "pr": pr })).await
 }
 
+/// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left to
+/// its owner, in the profile's running web UI (#1132): what it says, or `None` if none is
+/// running.
+pub async fn merge_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let body = json!({ "pr": pr });
+    ask_running_ui(profile, reqwest::Method::POST, "/api/pr/merge", &body).await
+}
+
 /// Holds every merge (or with `frozen` false, releases them) in the profile's running web
 /// UI (#1125): what it says, or `None` if none is running.
 pub async fn freeze_merges_in_running_ui(
@@ -2093,6 +2101,7 @@ async fn start_inner(
         .route("/api/pr/retry", post(retry_pull_request))
         .route("/api/pr/hold", post(hold_pull_request))
         .route("/api/pr/release", post(release_pull_request))
+        .route("/api/pr/merge", post(merge_pull_request))
         .route("/api/previews", post(create_preview))
         .route("/api/documents", post(open_documents))
         .route("/api/approvals/{id}", post(answer_approval))
@@ -3985,11 +3994,15 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             {
                 t.pull = Some(pull);
             }
-            // A wait keeps its start while it waits for the same kind of thing.
+            // A wait keeps its start while it waits for the same kind of thing; the boss
+            // leaving a merge to its owner starts a new one (#1132).
             let waiting = progress.as_ref().and_then(|progress| progress.waiting);
             let before = t.progress.as_ref().and_then(|progress| progress.waiting);
+            let left_now = progress.as_ref().is_some_and(|p| p.merge_left);
+            let left_before = t.progress.as_ref().is_some_and(|p| p.merge_left);
+            let same = before == waiting && left_now == left_before;
             t.waiting_since_ms = match waiting {
-                Some(kind) if before == Some(kind) => t.waiting_since_ms.or_else(|| Some(now_ms())),
+                Some(_) if same => t.waiting_since_ms.or_else(|| Some(now_ms())),
                 Some(_) => Some(now_ms()),
                 None => None,
             };
@@ -4988,6 +5001,58 @@ async fn release_pull_request(
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
     let message = hold_merge(&s, plan, &step, true, "you")?;
     Ok(Json(json!({ "message": message })))
+}
+
+/// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left
+/// to its owner (#1132): it checks the pull request and merges it as it would have done
+/// itself. A 409 if the boss hasn't left that merge to its owner.
+async fn merge_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = retry_merge(&s, plan, &step)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// Asks the boss to try again the merge of pull request step `step` of running plan `plan`
+/// that it left to its owner: what to tell the owner, or a 404 for a plan that isn't running
+/// here or an unknown step, and a 409 when the boss hasn't left that merge to its owner.
+fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let pull = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
+        .filter(|t| t.progress.as_ref().is_some_and(|p| p.merge_left))
+        .and_then(|t| t.pull.clone());
+    let Some(pull) = pull else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("the boss hasn't left the merge of step {step} to you")
+            })),
+        ));
+    };
+    control.pauses.retry_merge(step);
+    Ok(format!(
+        "Asked the boss to check pull request #{} and merge it again.",
+        pull.number
+    ))
 }
 
 #[derive(Deserialize)]
@@ -9549,6 +9614,120 @@ mod tests {
         assert_eq!(runs["run_links"], links);
         assert_eq!(runs["auto_resumes"], json!([]));
         assert_eq!(reads(), before + 3);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// `POST /api/pr/merge` asks the boss to try again only a merge it left to its owner
+    /// (#1132): a 409 while the step's merge isn't left to the owner, a 404 for a pull request
+    /// no running plan here has, a 400 for a value that isn't one; else the run's pauses carry
+    /// the ask for the step, which the boss takes once.
+    #[tokio::test]
+    async fn trying_a_merge_again_needs_a_merge_left_to_the_owner() {
+        use crate::agent::AgentConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse("ship @worker Ship it").unwrap();
+        let pauses = crate::plan::RunPauses::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: pauses.clone(),
+                moves: crate::plan::RunMoves::new(Default::default()),
+                plan: Arc::new(plan),
+                steps: HashMap::from([("ship".to_owned(), 77)]),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Ship it".to_owned(),
+                repo: None,
+                files: BTreeSet::new(),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let url = "https://github.com/acme/app/pull/1115";
+        let mut card = task(77, "running", Some(5));
+        card.step = Some("ship".to_owned());
+        card.pull_request = true;
+        card.pull = Some(crate::pulls::retry::PullRef {
+            number: 1115,
+            url: url.to_owned(),
+        });
+        card.progress = Some(crate::protocol::Progress::default());
+        s.tasks.lock().unwrap().push(card);
+        let ask = |pr: &str| {
+            let s = s.clone();
+            let pr = pr.to_owned();
+            async move {
+                match merge_pull_request(State(s), Ok(Json(HoldPullRequest { pr }))).await {
+                    Ok(Json(answer)) => (200, answer),
+                    Err((status, Json(error))) => (status.as_u16(), error),
+                }
+            }
+        };
+
+        let (status, answer) = ask(url).await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(
+            answer["error"],
+            "the boss hasn't left the merge of step ship to you"
+        );
+        assert!(!pauses.take_merge_retry("ship"));
+        assert_eq!(ask("1116").await.0, 404);
+        assert_eq!(ask("nope").await.0, 400);
+
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            t.progress.as_mut().unwrap().merge_left = true;
+        }
+        let (status, answer) = ask("1115").await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(
+            answer["message"],
+            "Asked the boss to check pull request #1115 and merge it again."
+        );
+        assert!(pauses.take_merge_retry("ship"), "the boss takes the ask");
+        assert!(!pauses.take_merge_retry("ship"), "once");
+        // `proofkin pr merge` asks the running web UI the same.
+        let said = merge_pull_in_running_ui(&profile, url).await.unwrap();
+        assert_eq!(
+            said.as_deref(),
+            Some("Asked the boss to check pull request #1115 and merge it again.")
+        );
+        assert!(pauses.take_merge_retry("ship"));
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            t.progress.as_mut().unwrap().merge_left = false;
+        }
+        let refused = merge_pull_in_running_ui(&profile, "1115")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the boss hasn't left the merge of step ship to you"
+        );
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

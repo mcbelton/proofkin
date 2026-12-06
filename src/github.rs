@@ -1050,6 +1050,28 @@ impl GithubCredentials {
         Ok(id.to_owned())
     }
 
+    /// Whether the pull request `ready` names was merged (#1132): `Some(true)` by this
+    /// account at the ready head (a merge whose answer was lost), `Some(false)` otherwise,
+    /// and `None` while it isn't merged.
+    pub(crate) async fn plan_pull_merged(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<bool>> {
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("MERGED") {
+            return Ok(None);
+        }
+        let by_boss = pr["headRefOid"].as_str() == Some(ready.head.as_str())
+            && pr["mergedBy"]["login"]
+                .as_str()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&self.user));
+        Ok(Some(by_boss))
+    }
+
+    /// Asks GitHub to merge the pull request at its ready head, as the boss. A refusal, or
+    /// no answer, is a [`MergeRefusal`].
     pub(crate) async fn merge_plan_pull(
         &self,
         slug: &str,
@@ -1067,15 +1089,12 @@ impl GithubCredentials {
             "--match-head-commit",
             &ready.head,
         ]);
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .context("GitHub didn't answer the merge request")?
-            .context("running the GitHub CLI (gh) to merge the pull request")?;
+        let Ok(out) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await else {
+            return Err(MergeRefusal::new(MERGE_NO_ANSWER).into());
+        };
+        let out = out.context("running the GitHub CLI (gh) to merge the pull request")?;
         if !out.status.success() {
-            bail!(
-                "GitHub refused to merge the pull request: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(MergeRefusal::new(String::from_utf8_lossy(&out.stderr).trim()).into());
         }
         // A successful CLI exit can also mean the PR was already merged or was queued.
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)
@@ -1446,6 +1465,74 @@ pub(crate) enum PlanMergeCheck {
     /// Its CI passed, but the head doesn't contain the base branch's current commit.
     Behind { base: String },
 }
+
+/// What [`GithubCredentials::merge_plan_pull`] says when GitHub didn't answer in time.
+const MERGE_NO_ANSWER: &str = "GitHub didn't answer the merge request in 60 seconds";
+
+/// GitHub refused the boss's merge request, or didn't answer it (#1132): what it said.
+#[derive(Debug)]
+pub(crate) struct MergeRefusal {
+    pub(crate) said: String,
+}
+
+impl MergeRefusal {
+    pub(crate) fn new(said: impl Into<String>) -> Self {
+        Self { said: said.into() }
+    }
+
+    /// Why GitHub refused, in a few words, when the refusal passes and the same merge may
+    /// work moments later: the base branch moved while GitHub was merging, a server error
+    /// or no answer, a secondary rate limit, or mergeability GitHub was still computing.
+    /// `None` when it doesn't pass: a required review or check, a merge method the
+    /// repository doesn't allow, a conflict, a head that moved, or anything else.
+    pub(crate) fn passes(&self) -> Option<&'static str> {
+        let said = self.said.to_ascii_lowercase();
+        if said.contains("base branch was modified") {
+            return Some("base branch was modified");
+        }
+        const STAYS: [&str; 13] = [
+            "required",
+            "approving review",
+            "changes requested",
+            "merge method",
+            "not allowed",
+            "prohibit",
+            "conflict",
+            "cleanly",
+            "head branch was modified",
+            "head was modified",
+            "permission",
+            "write access",
+            "draft",
+        ];
+        if STAYS.iter().any(|stays| said.contains(stays)) {
+            return None;
+        }
+        let has = |words: &[&str]| words.iter().any(|word| said.contains(word));
+        if has(&["secondary rate limit", "submitted too quickly"]) {
+            Some("a secondary rate limit")
+        } else if has(&["http 5", "server error", "something went wrong"]) {
+            Some("a GitHub server error")
+        } else if has(&["didn't answer", "timed out", "timeout"]) {
+            Some("no answer in time")
+        } else if has(&["not mergeable", "mergeability"]) {
+            Some("GitHub was still checking whether it can be merged")
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for MergeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.said == MERGE_NO_ANSWER {
+            return f.write_str(&self.said);
+        }
+        write!(f, "GitHub refused to merge the pull request: {}", self.said)
+    }
+}
+
+impl std::error::Error for MergeRefusal {}
 
 fn full_commit_id(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -2254,6 +2341,49 @@ fn proof_markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_merge_refusals_that_pass_are_retried() {
+        for (said, passes) in [
+            (
+                "GraphQL: Base branch was modified. Review and try the merge again. \
+                 (mergePullRequest)",
+                Some("base branch was modified"),
+            ),
+            (
+                "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+                Some("a GitHub server error"),
+            ),
+            (MERGE_NO_ANSWER, Some("no answer in time")),
+            (
+                "GraphQL: You have exceeded a secondary rate limit.",
+                Some("a secondary rate limit"),
+            ),
+            (
+                "GraphQL: Pull Request is not mergeable (mergePullRequest)",
+                Some("GitHub was still checking whether it can be merged"),
+            ),
+            (
+                "GraphQL: At least 1 approving review is required by reviewers with write \
+                 access. (mergePullRequest)",
+                None,
+            ),
+            ("GraphQL: Required status check \"ci\" is expected.", None),
+            (
+                "GraphQL: Merge commits are not allowed on this repository.",
+                None,
+            ),
+            ("GraphQL: Pull Request has merge conflicts", None),
+            (
+                "GraphQL: Head branch was modified. Review and try the merge again.",
+                None,
+            ),
+            ("write access required", None),
+            ("could not resolve to a repository", None),
+        ] {
+            assert_eq!(MergeRefusal::new(said).passes(), passes, "{said}");
+        }
+    }
 
     #[test]
     fn only_transient_git_push_refusals_are_retried() {

@@ -14472,6 +14472,47 @@ fn step_cards_offer_the_right_retry_or_link_to_the_resumed_run() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A pull request step's card offers **Try the merge again** only while the boss left its
+/// merge to its owner, and the button asks the boss through `POST /api/pr/merge`, saying
+/// "Merging…" meanwhile and the server's refusal inline (#1132). The cases
+/// (tests/merge_retry.test.cjs) run in node on ui/app.js's own functions.
+#[test]
+fn try_the_merge_again_shows_only_on_a_merge_left_to_its_owner() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_retry.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge retry tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// `proofkin pr merge <number|url> --profile boss` asks the profile's running web UI, where
+/// its plans run, to try again a merge the boss left to its owner (#1132); with none running
+/// it fails and says how to start one.
+#[test]
+fn proofkin_pr_merge_needs_the_running_web_ui_of_the_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["pr", "merge", "7", "--profile", "boss"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no web UI of 'boss' is running")
+            && stderr.contains("to ask the boss to try a merge again"),
+        "{stderr}"
+    );
+}
+
 /// The Resume… dialog lists what resuming a stopped run reuses and what runs, each with why,
 /// as each failed step goes on: run again where it ran or on another folder, or its work sent
 /// back, so that the steps it builds on and the steps after them run again. It asks for just

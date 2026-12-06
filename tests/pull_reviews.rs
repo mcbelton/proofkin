@@ -1135,7 +1135,9 @@ exec node '{}' "$@"
         .args(["--exact", test, "--nocapture"])
         .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         // Tries for a failed job's log wait 50 ms apart here, not 150 s.
-        .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50");
+        .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50")
+        // And the boss tries a refused merge again 50 ms later, not 10 s.
+        .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -2316,8 +2318,7 @@ fn a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge() {
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             f.state["bossMergeRefusal"] = json!("write access required");
             let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
-            run.says("GitHub refused to merge the pull request: write access required")
-                .await;
+            run.says("(tried once): write access required").await;
             f.state["mergeStateStatus"] = json!("BLOCKED");
             f.save();
             run.says("waiting for GitHub's required reviews or checks")
@@ -2352,6 +2353,170 @@ fn a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge() {
 
 /// The run of another plan whose pull requests wait in the profile's merge queue.
 const OTHER_RUN: &str = "other-boss-run";
+
+/// The note on the step's card says when GitHub refused the merge (`HH:MM`), how often the
+/// boss tried, and GitHub's answer: `said`.
+async fn left_to_owner(run: &MergePlan, tried: &str, said: &str) -> Progress {
+    let note = format!("({tried}): {said}");
+    let left = || {
+        run.updates
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.merge_left && p.text.contains(&note))
+            .cloned()
+    };
+    wait_for(&note, || left().is_some() || run.task.is_finished()).await;
+    let progress = left().expect("the boss left the merge to its owner");
+    let at = progress
+        .text
+        .split("the boss left the merge to you: GitHub refused the merge at ")
+        .nth(1)
+        .expect("the note says when GitHub refused");
+    let (hours, minutes) = (&at[..2], &at[3..5]);
+    assert!(
+        at.as_bytes()[2] == b':' && [hours, minutes].iter().all(|n| n.parse::<u8>().is_ok()),
+        "{}",
+        progress.text
+    );
+    assert_eq!(progress.waiting, Some(Waiting::Person));
+    progress
+}
+
+/// The boss's merge of the pull request: one audit record and one comment saying so.
+fn merged_once(f: &Fixture, profile: &Profile) {
+    let comments: Vec<Value> = f
+        .calls("BossPullRequestUpdateComment")
+        .into_iter()
+        .filter(|call| {
+            call["body"]
+                .as_str()
+                .unwrap()
+                .contains("merged this pull request for its owner")
+        })
+        .collect();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    let audits = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audits.len(), 1);
+    assert!(audits[0].is_automatic_merge());
+    assert_eq!(f.calls("Merged").len(), 1, "merged once");
+}
+
+/// Issue #1132: GitHub refuses the boss's first merge with "Base branch was modified", which
+/// passes: the boss checks the pull request again and merges it on its next try, without a
+/// person, with one audit record and one comment.
+#[test]
+fn a_base_branch_refusal_is_tried_again_and_merged_without_a_person() {
+    with_fake_gh(
+        "a_base_branch_refusal_is_tried_again_and_merged_without_a_person",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossMergeRefusals"] = json!([
+                "GraphQL: Base branch was modified. Review and try the merge again. \
+                 (mergePullRequest)",
+                null,
+            ]);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(
+                f.calls("MergeAttempt"),
+                [json!({"head": f.signed}), json!({"head": f.signed})]
+            );
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1132: a refusal that doesn't pass (a required review) isn't tried again: the boss
+/// leaves the merge to its owner at once, and the note says when GitHub refused and names
+/// what it wants.
+#[test]
+fn a_required_review_refusal_is_left_to_the_owner_at_once_and_named() {
+    with_fake_gh(
+        "a_required_review_refusal_is_left_to_the_owner_at_once_and_named",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let said = "GraphQL: At least 1 approving review is required by reviewers with \
+                        write access. (mergePullRequest)";
+            f.state["bossMergeRefusal"] = json!(said);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            left_to_owner(&run, "tried once", said).await;
+            f.wait_polls(3).await;
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(
+                AuditLog::read(&profile.audit_path(), 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            f.state["state"] = json!("MERGED"); // The owner merges it on GitHub.
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1132: GitHub merged the pull request but its answer was lost (a 504): the boss's
+/// next try finds it merged, records that merge once and doesn't merge again.
+#[test]
+fn a_merge_whose_answer_was_lost_is_found_merged_and_recorded_once() {
+    with_fake_gh(
+        "a_merge_whose_answer_was_lost_is_found_merged_and_recorded_once",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossMergeLostAnswer"] = json!(true);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1132: once the boss left a merge to its owner, the owner's "Try the merge again"
+/// (the run's pauses, as the card, `proofkin pr merge` and `POST /api/pr/merge` ask) has the
+/// boss check the pull request and merge it as it would have done itself: one audit record
+/// and one comment; the note goes.
+#[test]
+fn try_the_merge_again_merges_a_merge_left_to_the_owner_through_the_boss_checks() {
+    with_fake_gh(
+        "try_the_merge_again_merges_a_merge_left_to_the_owner_through_the_boss_checks",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let said = "Required status check \"deploy\" is expected.";
+            f.state["bossMergeRefusal"] = json!(said);
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let pauses = RunPauses::default();
+            let (journal, _) = decline_journal();
+            let run = f.held_plan(&profile, "update=off ci=off", pauses.clone(), journal, None);
+            left_to_owner(&run, "tried once", said).await;
+            f.wait_polls(2).await;
+            assert_eq!(f.calls("MergeAttempt").len(), 1, "left to the owner");
+            f.state["bossMergeRefusal"] = Value::Null;
+            f.save();
+            assert!(pauses.retry_merge("ship"));
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(
+                f.calls("MergeAttempt"),
+                [json!({"head": f.signed}), json!({"head": f.signed})]
+            );
+            assert!(
+                f.calls("BossPullRequestState").len() >= 2,
+                "the boss checked the pull request again"
+            );
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
 
 /// Queues another plan's pull request `number` of acme/app, as its step `step` became ready.
 fn queue_other(profile: &Profile, number: u64, step: &str) {

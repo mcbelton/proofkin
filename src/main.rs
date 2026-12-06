@@ -2628,6 +2628,14 @@ enum PrCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Ask the boss to try again a merge it left to you: it checks the pull request and
+    /// merges it as it would have done itself (needs the profile's web UI running).
+    Merge {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// `proofkin plans merge`: who merges plan pull requests, or holding every merge.
@@ -7232,6 +7240,7 @@ async fn run_pr(command: PrCommand) -> Result<()> {
         } => (pr, wait, network, profile),
         PrCommand::Hold { pr, profile } => return hold_pull(&pr, &profile.name, false).await,
         PrCommand::Release { pr, profile } => return hold_pull(&pr, &profile.name, true).await,
+        PrCommand::Merge { pr, profile } => return merge_pull(&pr, &profile.name).await,
     };
     let profile = Profile::open(&profile.name)?;
     match request(&profile, &pr)? {
@@ -7268,6 +7277,21 @@ async fn hold_pull(pr: &str, profile: &str, release: bool) -> Result<()> {
         None => bail!(
             "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
              hold or release a merge",
+            profile.name
+        ),
+    }
+    Ok(())
+}
+
+/// `proofkin pr merge`: asks the boss to try again a merge it left to its owner, through
+/// the profile's running web UI, where its plan runs (#1132).
+async fn merge_pull(pr: &str, profile: &str) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    match proofkin::ui::merge_pull_in_running_ui(&profile, pr).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             ask the boss to try a merge again",
             profile.name
         ),
     }
