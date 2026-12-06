@@ -10686,6 +10686,233 @@ async fn named_and_squad_steps_wait_until_both_kinds_of_pause_clear() {
     );
 }
 
+/// The events of started agents, kept until the test ends.
+type Events = Vec<UnboundedReceiver<Event>>;
+
+/// Boss `boss` started and connected to `workers` (each trusting it), started; `w1` starts
+/// paused by its owner (as `profile`), and the boss sees it is.
+async fn boss_with_w1_paused(
+    profile: &Profile,
+    workers: Vec<Node>,
+    boss: Node,
+) -> (Agent, Vec<Agent>, Events) {
+    profile.set_paused(true).unwrap();
+    let (boss, boss_events) = boss.start().await;
+    let mut events = vec![boss_events];
+    let mut started = Vec::new();
+    for worker in workers {
+        let paused = worker.name == "w1";
+        let (worker, worker_events) = worker
+            .start_with(|config| {
+                if paused {
+                    config.pause_profile = Some(profile.clone());
+                }
+            })
+            .await;
+        boss.connect(worker.addr()).await.unwrap();
+        started.push(worker);
+        events.push(worker_events);
+    }
+    wait_for_peers(&boss, started.len()).await;
+    wait_until(|| {
+        boss.peers()
+            .iter()
+            .any(|peer| peer.name == "w1" && peer.pause().is_some())
+    })
+    .await;
+    (boss, started, events)
+}
+
+/// Move to… (#1050): a step pinned to a peer that waits there (here, paused by its owner)
+/// goes to the peer its owner moves it to, and the pull request step that opens its branch
+/// follows the branch to that peer, though the plan names the first.
+#[tokio::test]
+async fn a_waiting_step_moves_to_the_peer_chosen_and_its_pull_request_step_follows_the_branch() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "w1").unwrap();
+    let repos = [git_repo(), git_repo()];
+    let pulls = [
+        Arc::new(FakePulls::default()),
+        Arc::new(FakePulls::default()),
+    ];
+    let mut boss = Node::new("boss");
+    let mut workers = Vec::new();
+    for (i, name) in ["w1", "w2"].into_iter().enumerate() {
+        let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+        mutual(&mut worker, &mut boss);
+        worker
+            .shares
+            .add_with(
+                "app",
+                repos[i].path(),
+                Access::WorkspaceWrite,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        worker.shares.set_pull_requests("app", true, false).unwrap();
+        worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+        worker.pulls = Some(pulls[i].clone());
+        workers.push(worker);
+    }
+    let (boss, _workers, _events) = boss_with_w1_paused(&profile, workers, boss).await;
+    let plan = Plan::parse("impl @w1:app create feature.txt\nship after impl pr @w1:app").unwrap();
+    let ctx = RunContext::default();
+    let moves = ctx.moves.clone();
+    let merged = pulls[1].clone();
+    let states = timeout(
+        wait(),
+        run_plan_with(
+            &boss,
+            &SquadStore::default(),
+            &plan,
+            &ctx,
+            |id, state| match state {
+                StepState::WaitingForPeer { .. } if id == "impl" => {
+                    moves.move_step("impl", proofkin::plan::Target::Peer("w2".into()));
+                }
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } if id == "ship" && progress.text.starts_with("pull request #1 is open") => {
+                    merged.states.lock().unwrap().insert(1, "MERGED".into());
+                }
+                _ => {}
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["impl"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert!(
+        matches!(&states["ship"], StepState::Done { peer, verified: true, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert!(pulls[0].calls.lock().unwrap().is_empty());
+    assert_eq!(pulls[1].calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctx.moves.now(),
+        std::collections::BTreeMap::from([(
+            "impl".to_owned(),
+            proofkin::plan::Target::Peer("w2".into())
+        )])
+    );
+}
+
+/// A step pinned to a peer with a fallback (`@w1 or #any move-after=1`) waits there for its
+/// `move-after=` minutes (here a minute lasts 200 ms), then goes to its squad, as a
+/// held-back squad step does, and runs on a member that can take it.
+#[tokio::test]
+async fn a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "w1").unwrap();
+    let mut boss = Node::new("boss");
+    let mut workers = vec![
+        Node::new("w1").serving(vec![Provider::Copilot]),
+        Node::new("w2").serving(vec![Provider::Copilot]),
+    ];
+    for worker in &mut workers {
+        mutual(worker, &mut boss);
+    }
+    let (boss, _workers, _events) = boss_with_w1_paused(&profile, workers, boss).await;
+    let plan = Plan::parse("build @w1 or #any move-after=1 do it").unwrap();
+    let ctx = RunContext {
+        fallback_minute: Some(Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let mut waited = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                waited.push(progress.text.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(
+        waited.first().is_some_and(|w| w.contains("w1 to resume")),
+        "{waited:?}"
+    );
+    assert!(
+        matches!(&states["build"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert_eq!(
+        ctx.moves.now(),
+        std::collections::BTreeMap::from([(
+            "build".to_owned(),
+            proofkin::plan::Target::Squad("any".into())
+        )])
+    );
+}
+
+/// With work kept off the boss's machine (`proofkin machine work off`), a squad step never
+/// goes to an agent there, even when none elsewhere can run it: it waits, saying why, and
+/// goes there once work may run on it again. A step named for that agent still goes to it.
+#[tokio::test]
+async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
+    let own = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    boss.machine_home = Some(own.path().to_path_buf());
+    let mut here = Node::new("here").serving(vec![Provider::Copilot]);
+    here.machine_home = Some(own.path().to_path_buf());
+    mutual(&mut here, &mut boss);
+    let (boss, _be) = boss.start().await;
+    let (here, _he) = here.start().await;
+    boss.connect(here.addr()).await.unwrap();
+    wait_until(|| {
+        boss.peers()
+            .first()
+            .is_some_and(|peer| peer.machine.as_ref().map(|m| m.id.clone()) == boss.machine_id())
+    })
+    .await;
+    boss.set_work_off(true);
+    let squads = SquadStore::default();
+    let named = Plan::parse("work @here do it").unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &named, |_, _| {}))
+        .await
+        .unwrap();
+    assert!(matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"));
+
+    let (said, mut why) = mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            let plan = Plan::parse("work #any do it").unwrap();
+            run_plan(&boss, &squads, &plan, |_, state| {
+                if let StepState::WaitingForPeer { progress } = state {
+                    let _ = said.send(progress.text.clone());
+                }
+            })
+            .await
+        }
+    });
+    let waiting = timeout(wait(), why.recv()).await.unwrap().unwrap();
+    assert!(
+        waiting.contains("work is kept off this machine (here is on it)")
+            && waiting.contains("proofkin machine work on lets it run here"),
+        "{waiting}"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !run.is_finished(),
+        "it still waits: nothing went to the boss's machine"
+    );
+    boss.set_work_off(false);
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"),
+        "{states:?}"
+    );
+}
+
 #[tokio::test]
 async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_running_them() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;

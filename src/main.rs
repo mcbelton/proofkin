@@ -105,6 +105,9 @@ enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// This machine, as the boss's plans see it.
+    #[command(subcommand)]
+    Machine(MachineCommand),
     /// Run an agent at sign-in and restart it after a failure (this machine only).
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -335,6 +338,71 @@ examples:
         #[arg(long)]
         port: u16,
     },
+    /// Remote access through a private Microsoft Dev Tunnel the running agent sets up, hosts,
+    /// checks, replaces and removes, as the Remote access card in Settings does.
+    #[command(subcommand)]
+    Tunnel(UiTunnelCommand),
+}
+
+#[derive(Subcommand)]
+#[command(after_help = "\
+Install the devtunnel CLI and sign in to it once on this computer (Proofkin never signs in for
+you): https://aka.ms/devtunnels/cli, then devtunnel user login -g. Start the agent with a fixed
+web UI port, such as proofkin --name boss --ui --ui-port 7420. The tunnel needs a GitHub app
+for the sign-in at its host (proofkin ui github-app --help).
+examples:
+  proofkin ui tunnel status --profile boss
+  proofkin ui tunnel setup --profile boss
+  proofkin ui tunnel start --profile boss
+  proofkin ui tunnel replace --yes --profile boss   (when its live stream is wedged)
+The manual steps still work: see proofkin ui hosts add --help.")]
+enum UiTunnelCommand {
+    /// Whether the devtunnel CLI is installed and signed in, the tunnel, whether it is hosted,
+    /// and its last check.
+    Status {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Make a private tunnel whose port forwards the web UI's port with the Host and Origin
+    /// headers unchanged, and let the web UI answer at its host with a GitHub sign-in.
+    Setup {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Host the tunnel (devtunnel host, restarted after a crash), now and whenever the agent
+    /// starts, and check it.
+    Start {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop hosting the tunnel, also when the agent starts again.
+    Stop {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Check the tunnel end to end: the page loads, the API asks for a sign-in, MCP is
+    /// refused, and a live stream carries an event.
+    Check {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Replace the tunnel with a new private one (when the relay wedged its live stream): adds
+    /// the new host, removes the old one, and stops and deletes the old tunnel.
+    Replace {
+        /// Go ahead: without it, says what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop the tunnel, remove its host and delete it.
+    Remove {
+        /// Go ahead: without it, says what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -430,7 +498,28 @@ async fn run_ui(command: UiCommand) -> Result<()> {
             println!("the web UI answers at 127.0.0.1:{port}");
             Ok(())
         }
+        UiCommand::Tunnel(command) => run_ui_tunnel(command).await,
     }
+}
+
+async fn run_ui_tunnel(command: UiTunnelCommand) -> Result<()> {
+    use proofkin::ui::TunnelAction;
+
+    let (action, yes, profile) = match command {
+        UiTunnelCommand::Status { profile } => (TunnelAction::Status, false, profile),
+        UiTunnelCommand::Setup { profile } => (TunnelAction::Setup, false, profile),
+        UiTunnelCommand::Start { profile } => (TunnelAction::Start, false, profile),
+        UiTunnelCommand::Stop { profile } => (TunnelAction::Stop, false, profile),
+        UiTunnelCommand::Check { profile } => (TunnelAction::Check, false, profile),
+        UiTunnelCommand::Replace { yes, profile } => (TunnelAction::Replace, yes, profile),
+        UiTunnelCommand::Remove { yes, profile } => (TunnelAction::Remove, yes, profile),
+    };
+    let profile = Profile::open(&profile.name)?;
+    print!(
+        "{}",
+        proofkin::ui::tunnel_command(&profile, action, yes).await?
+    );
+    Ok(())
 }
 
 fn run_ui_hosts(command: UiHostsCommand) -> Result<()> {
@@ -767,6 +856,24 @@ written, read back and cleaned up.")]
 enum Switch {
     On,
     Off,
+}
+
+#[derive(Subcommand)]
+enum MachineCommand {
+    /// Whether the profile's plans may send work to agents on this machine. With `off`, no
+    /// squad, #any or fallback step ever goes to an agent on the boss's own machine, even
+    /// when no other member can run it: such a step waits and says why. Steps pinned to a
+    /// peer on this machine still run there.
+    #[command(after_help = "\
+examples:
+  proofkin machine work off --profile boss
+  proofkin machine work on --profile boss")]
+    Work {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// Where sign-off notices go.
@@ -2211,6 +2318,23 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Move a step of a running plan that hasn't started (waiting, or queued on its peer for
+    /// a free slot) to another peer or squad that can run it, in the profile's running web
+    /// UI. It keeps its folder; the pull request steps that open its branch go with it.
+    #[command(after_help = "\
+examples:
+  proofkin plan move 12 build @belton-devbox-office2 --profile boss
+  proofkin plan move 12 build #devboxes --profile boss")]
+    Move {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to move.
+        step: String,
+        /// Where it goes: @peer or #squad.
+        to: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(ClapArgs)]
@@ -3416,6 +3540,23 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Online { profile }) => {
             Profile::open(&profile.name)?.set_paused(false)?;
             println!("{} is set to online", profile.name);
+            Ok(())
+        }
+        Some(Command::Machine(MachineCommand::Work { setting, profile })) => {
+            let off = setting == Switch::Off;
+            Profile::open(&profile.name)?.set_work_off(off)?;
+            if off {
+                println!(
+                    "{}'s plans keep work off this machine: squad, #any and fallback steps \
+                     never go to an agent here",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "{}'s plans may send work to agents on this machine",
+                    profile.name
+                );
+            }
             Ok(())
         }
         Some(Command::Service(command)) => run_service(command).await,
@@ -6127,6 +6268,25 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             step,
             profile,
         } => pause_plan_command(&profile.name, plan, step.as_deref(), true).await?,
+        PlanCommand::Move {
+            plan,
+            step,
+            to,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let Some(message) =
+                proofkin::ui::move_step_in_running_ui(&profile, plan, &step, &to).await?
+            else {
+                anyhow::bail!(
+                    "the web UI of '{}' isn't running: its plans run there (start the agent \
+                     with `--ui --profile {}`)",
+                    profile.name,
+                    profile.name
+                );
+            };
+            println!("{message}");
+        }
         PlanCommand::Retro { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;

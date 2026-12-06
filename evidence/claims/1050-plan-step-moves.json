@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-STEP-MOVES-1050-1",
+      "area": "plans",
+      "claim": "Move to… moves a plan step that hasn't started (waiting, waiting for its peer, or queued on it) to another peer or squad, from its chip or card in the web UI or with proofkin plan move <plan> <step> @peer|#squad, provided the target can run it (provider, folder, checks and access) and the pull request steps that open its branch; sign-off, pull request, team, availability and @workiq steps don't move, and a step queued on its peer is taken back first. The move is kept with the run. A pull request step goes to the peer that made the moved step's branch (issue #1050).",
+      "tests": [
+        "lib::plan::a_moved_steps_pull_request_step_follows_the_peer_that_made_its_branch",
+        "lib::plan::move_to_refuses_a_pull_request_step_and_a_peer_that_cant_run_the_step",
+        "ui::the_web_ui_moves_a_step_that_hasnt_started_and_refuses_one_that_cant_move",
+        "agents::a_waiting_step_moves_to_the_peer_chosen_and_its_pull_request_step_follows_the_branch"
+      ]
+    },
+    {
+      "id": "PLAN-STEP-MOVES-1050-2",
+      "area": "plans",
+      "claim": "A step pinned to a peer takes a fallback squad (@peer:folder or #squad, with move-after=N minutes, 1 to 1440, default 10): while its peer isn't connected it goes to the squad at once; while it waits there for a free slot or for the peer to resume it moves to the squad after move-after= minutes, saying why, as a held-back squad step does. Squad, sign-off, pull request and team steps take no fallback, the fallback takes no folder, and move-after= needs one (issue #1050).",
+      "tests": [
+        "lib::plan::a_pinned_step_takes_a_fallback_squad_and_how_long_it_waits_on_its_peer",
+        "lib::plan::a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes",
+        "agents::a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes"
+      ]
+    },
+    {
+      "id": "PLAN-STEP-MOVES-1050-3",
+      "area": "plans",
+      "claim": "With work kept off the boss's machine (proofkin machine work off, or Keep work off this machine in the web UI's settings), no squad, #any or fallback step goes to an agent with the boss's machine ID, even when no member elsewhere can run it: the step waits and says why, and goes there once work may run on it again. A step named for that agent still goes to it (issue #1050).",
+      "tests": [
+        "lib::plan::with_work_off_no_squad_step_goes_to_an_agent_on_the_boss_machine",
+        "agents::with_work_off_no_step_goes_to_an_agent_on_the_boss_machine"
+      ]
+    }
+  ]
+}
