@@ -4506,10 +4506,14 @@ impl PauseRig {
         self.worked.gates[prompt].add_permits(n);
     }
 
-    /// How many times the worker started a task whose prompt is `prompt`.
+    /// How many times the worker started a task whose own one-line prompt is `prompt`.
+    /// Any context from earlier steps comes before that line.
     fn started(&self, prompt: &str) -> usize {
         let started = self.worked.started.lock().unwrap();
-        started.iter().filter(|p| *p == prompt).count()
+        started
+            .iter()
+            .filter(|p| p.lines().last() == Some(prompt))
+            .count()
     }
 
     async fn until_started(&self, prompt: &str, times: usize) {

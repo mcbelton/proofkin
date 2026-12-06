@@ -7,7 +7,7 @@ const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), 
 const eol = String.fromCharCode(10);
 const declarations = ["el", "shownStatus", "waitKind", "taskWait", "waitingTitle", "statusNode", "taskStatusText",
   "reviewText", "teamResult", "progressParts", "usageText", "taskActivityNode",
-  "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent", "planTitle", "planNode"].map((name) => {
+  "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent", "planTitle", "planNode", "pausedLine", "pauseButton"].map((name) => {
   const start = `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
 });
@@ -34,7 +34,7 @@ const shown = [];
 const planNode = vm.runInNewContext([statuses, ...declarations, "planNode"].join(eol), {
   Node,
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
-  state: { runs: [] }, openPlans: new Map(), openResults: new Map(),
+  state: { runs: [] }, openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(),
   stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot",
   showStep: (id) => shown.push(id),
   promptNode: () => null, resumeOffer: () => ({}), resumeCardLine: () => null,

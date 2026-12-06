@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitKind", "taskWait",
-  "stepRetryChoice", "stepRetryNode", "taskNode", "planTitle", "planNode"].map((name) => {
+  "stepRetryChoice", "stepRetryNode", "taskNode", "planTitle", "planNode", "pausedLine", "pauseButton"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
   assert.ok(body, `app.js defines ${name}`);
@@ -27,7 +27,7 @@ class Node {
 const { taskNode: card, planNode } = vm.runInNewContext(`${declarations.join(eol)}; ({ taskNode, planNode })`, {
   Node,
   state: { runs: [] },
-  openPlans: new Map(),
+  openPlans: new Map(), pauseRequests: new Map(),
   resumeOffer: () => ({}), resumeCardLine: () => null,
   planResumeParts: () => ({ actions: [], line: null }),
   icon: () => null, ICONS: {},
