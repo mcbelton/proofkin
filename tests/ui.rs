@@ -5787,6 +5787,188 @@ fn merge_owner_is_the_only_merge_option_and_only_pull_request_steps_take_it() {
     }
 }
 
+/// Issue #1125: `merge=hold` starts a pull request step with its merge held; it is the
+/// only other merge option, once per step, and only for pull request steps.
+#[test]
+fn merge_hold_in_plan_text_starts_the_pull_request_step_held() {
+    let parse = |option| {
+        proofkin::plan::Plan::parse(
+            &[
+                "build @worker:app Build it",
+                &format!("ship after build pr @worker:app {option}"),
+            ]
+            .join(&char::from(10).to_string()),
+        )
+    };
+    let plan = parse("").unwrap();
+    assert!(!plan.steps[1].merge_hold);
+    let held = parse("merge=hold").unwrap();
+    assert!(held.steps[1].merge_hold && !held.steps[1].merge_owner);
+    assert!(!held.steps[0].merge_hold);
+    let error = parse("merge=later").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("'owner' or 'hold'"),
+        "{error:#}"
+    );
+    assert!(parse("merge=owner merge=hold").is_err());
+    let error = proofkin::plan::Plan::parse("build @worker:app merge=hold Do it").unwrap_err();
+    assert!(format!("{error:#}").contains("merge= is only for pull request steps"));
+}
+
+/// Issue #1125: holding or releasing a merge names a running pull request step: a step that
+/// isn't one is refused, an unknown plan, step or pull request isn't found, and a bad pull
+/// request is refused in the server's words. Nothing is audited for them.
+#[tokio::test]
+async fn holding_a_merge_needs_a_running_pull_request_step() {
+    let rig = PauseRig::new(&["first"]).await;
+    let boss = rig.boss().await;
+    let plan = boss.plan("first @worker first").await;
+    rig.until_started("first", 1).await;
+    for action in ["hold", "release"] {
+        let not_pr = boss
+            .call("POST", &format!("/api/plans/{plan}/steps/first/{action}"))
+            .await;
+        assert_eq!(not_pr.status, 400, "{}", not_pr.body);
+        assert!(
+            not_pr.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains("isn't a pull request step")
+        );
+        let unknown_step = boss
+            .call("POST", &format!("/api/plans/{plan}/steps/nope/{action}"))
+            .await;
+        assert_eq!(unknown_step.status, 404, "{}", unknown_step.body);
+        let unknown_plan = boss
+            .call("POST", &format!("/api/plans/999999/steps/first/{action}"))
+            .await;
+        assert_eq!(unknown_plan.status, 404, "{}", unknown_plan.body);
+        for (pr, status) in [
+            ("7", 404),
+            ("https://github.com/o/r/pull/7", 404),
+            ("nope", 400),
+        ] {
+            let body = json!({ "pr": pr }).to_string();
+            let answer = request(
+                boss.port,
+                "POST",
+                &format!("/api/pr/{action}"),
+                &boss.host,
+                Some(&boss.token),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(answer.status, status, "{pr}: {}", answer.body);
+            assert!(answer.json()["error"].is_string(), "{}", answer.body);
+        }
+    }
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let audited = proofkin::audit::AuditLog::read_records(&profile.audit_path(), 100).unwrap();
+    assert!(
+        !audited
+            .iter()
+            .any(|r| matches!(r, proofkin::audit::AuditRecord::MergeHold(_))),
+        "a refused hold was audited"
+    );
+    rig.open("first", 1);
+    boss.agent.shutdown().await;
+}
+
+/// Issue #1125: Hold all merges in the Plans card: off by default; holding saves who and
+/// when to the profile, is audited, and is refused when already so; releasing it is audited
+/// too.
+#[tokio::test]
+async fn holding_all_merges_is_saved_to_the_profile_audited_and_released() {
+    use proofkin::audit::{AuditRecord, MergeHoldEvent};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-freeze";
+    assert!(page.call("GET", path, None).await.json()["freeze"].is_null());
+    let frozen = page
+        .call("PUT", path, Some(json!({ "frozen": true })))
+        .await;
+    assert_eq!(frozen.status, 200, "{}", frozen.body);
+    assert_eq!(frozen.json()["freeze"]["by"], "you");
+    assert!(frozen.json()["freeze"]["at_ms"].as_u64().unwrap() > 0);
+    assert!(frozen.json()["message"].is_string());
+    assert_eq!(
+        profile
+            .reload()
+            .unwrap()
+            .config
+            .plan_merge_freeze
+            .unwrap()
+            .by,
+        "you"
+    );
+    assert_eq!(
+        page.call("GET", path, None).await.json()["freeze"]["by"],
+        "you"
+    );
+    let again = page
+        .call("PUT", path, Some(json!({ "frozen": true })))
+        .await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("already held")
+    );
+    let invalid = page
+        .call("PUT", path, Some(json!({ "frozen": "yes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    let thawed = page
+        .call("PUT", path, Some(json!({ "frozen": false })))
+        .await;
+    assert_eq!(thawed.status, 200, "{}", thawed.body);
+    assert!(thawed.json()["freeze"].is_null());
+    assert!(profile.reload().unwrap().config.plan_merge_freeze.is_none());
+    let again = page
+        .call("PUT", path, Some(json!({ "frozen": false })))
+        .await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let audited: Vec<(MergeHoldEvent, String)> = AuditLog::read_records(&profile.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::MergeHold(hold) => Some((hold.merge_hold, hold.by)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        audited,
+        [
+            (MergeHoldEvent::Freeze, "you".to_owned()),
+            (MergeHoldEvent::Thaw, "you".to_owned()),
+        ]
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1125: a pull request step's card says its merge is held, by whom and since when,
+/// whether it is ready, and offers Hold merge or Release hold ("Holding…" while it asks); the
+/// Plans card's Hold all merges says so on every card and shows refusals inline
+/// (tests/merge_holds.test.cjs, run in node).
+#[test]
+fn the_pull_request_card_holds_and_releases_its_merge_and_the_plans_card_holds_all_merges() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_holds.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge hold card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 #[tokio::test]
 async fn the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_audit() {
     use proofkin::plan::StepState;

@@ -2221,10 +2221,12 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Have the boss merge ready plan pull requests, or leave merging to the owner.
+    /// Have the boss merge ready plan pull requests (auto), or leave merging to the owner
+    /// (owner); or hold every merge (freeze) until released (thaw), which keeps pull requests
+    /// held one by one held.
     Merge {
         #[arg(value_enum)]
-        setting: proofkin::profile::PlanMerge,
+        setting: MergeSetting,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2596,6 +2598,35 @@ enum PrCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Hold a running pull request step's merge: the step keeps it ready, and the boss
+    /// doesn't merge it until you release it (needs the profile's web UI running).
+    Hold {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Release a pull request's merge hold: the boss merges it once ready, through the
+    /// merge queue.
+    Release {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// `proofkin plans merge`: who merges plan pull requests, or holding every merge.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum MergeSetting {
+    /// The boss merges ready plan pull requests.
+    Auto,
+    /// The owner merges them.
+    Owner,
+    /// Hold every merge until thawed.
+    Freeze,
+    /// Release every merge; pull requests held one by one stay held.
+    Thaw,
 }
 
 #[derive(Subcommand)]
@@ -3774,6 +3805,10 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                     timestamp(record.ts_ms),
                     record.standin.name()
                 );
+                continue;
+            }
+            AuditRecord::MergeHold(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.text());
                 continue;
             }
         };
@@ -6276,8 +6311,44 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
         }
         PlanCommand::Merge { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
-            profile.set_plan_merge(setting)?;
-            let who = match setting {
+            let mode = match setting {
+                MergeSetting::Auto => proofkin::profile::PlanMerge::Auto,
+                MergeSetting::Owner => proofkin::profile::PlanMerge::Owner,
+                MergeSetting::Freeze | MergeSetting::Thaw => {
+                    let frozen = setting == MergeSetting::Freeze;
+                    if let Some(message) =
+                        proofkin::ui::freeze_merges_in_running_ui(&profile, frozen).await?
+                    {
+                        println!("{message}");
+                        return Ok(());
+                    }
+                    let Some(record) = proofkin::plan::freeze_merges(&profile, frozen, "you")?
+                    else {
+                        bail!(if frozen {
+                            "every merge is already held"
+                        } else {
+                            "merges aren't all held"
+                        });
+                    };
+                    AuditLog::new(profile.audit_path()).record_merge_hold(&record);
+                    if frozen {
+                        println!(
+                            "Held every merge for '{}': no pull request merges until you \
+                             thaw them.",
+                            profile.name
+                        );
+                    } else {
+                        println!(
+                            "Released every merge for '{}'; pull requests held one by one \
+                             stay held.",
+                            profile.name
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+            profile.set_plan_merge(mode)?;
+            let who = match mode {
                 proofkin::profile::PlanMerge::Auto => "the boss when ready",
                 proofkin::profile::PlanMerge::Owner => "the owner",
             };
@@ -7116,12 +7187,16 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
 
 async fn run_pr(command: PrCommand) -> Result<()> {
     use proofkin::pulls::retry::{Requested, request};
-    let PrCommand::Retry {
-        pr,
-        wait,
-        network,
-        profile,
-    } = command;
+    let (pr, wait, network, profile) = match command {
+        PrCommand::Retry {
+            pr,
+            wait,
+            network,
+            profile,
+        } => (pr, wait, network, profile),
+        PrCommand::Hold { pr, profile } => return hold_pull(&pr, &profile.name, false).await,
+        PrCommand::Release { pr, profile } => return hold_pull(&pr, &profile.name, true).await,
+    };
     let profile = Profile::open(&profile.name)?;
     match request(&profile, &pr)? {
         Requested::Live(pull) => println!(
@@ -7144,6 +7219,21 @@ async fn run_pr(command: PrCommand) -> Result<()> {
                 .await?;
             }
         }
+    }
+    Ok(())
+}
+
+/// `proofkin pr hold|release`: holds (or releases) a running pull request step's merge
+/// through the profile's running web UI, where its plan runs (#1125).
+async fn hold_pull(pr: &str, profile: &str, release: bool) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    match proofkin::ui::hold_pull_in_running_ui(&profile, pr, release).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             hold or release a merge",
+            profile.name
+        ),
     }
     Ok(())
 }
@@ -9236,7 +9326,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                 }
                 Event::ApprovalClosed { .. } => {}
-                Event::AutomaticMerge { text } => println!("  {text}"),
+                Event::AutomaticMerge { text } | Event::MergeHold { text } => println!("  {text}"),
                 Event::NoticeFailed { title, error } => println!(
                     "! the Microsoft 365 notice of the sign-off \"{title}\" wasn't sent (it isn't sent again; the sign-off still waits): {error}"
                 ),

@@ -670,6 +670,10 @@
             <button type="button" class="btn small" id="plan-merge" aria-describedby="plan-merge-hint" disabled>Loading...</button>
             <p class="muted small setting-what" id="plan-merge-hint">Let the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.</p>
             <p class="form-error" id="plan-merge-error" role="alert"></p>
+            <button type="button" class="btn small" id="plan-merge-freeze" aria-describedby="plan-merge-freeze-hint plan-merge-freeze-state" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-merge-freeze-hint">Hold every pull request's merge, for example during a release: steps keep their pull requests ready, and the boss merges none until you release them. To hold one pull request, use Hold merge on its step's card.</p>
+            <p class="small" id="plan-merge-freeze-state" aria-live="polite"></p>
+            <p class="form-error" id="plan-merge-freeze-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-merge-queue-h" data-setting="merge-queue">
             <div class="card-head"><h3 id="setting-merge-queue-h">Merge queue</h3></div>

@@ -1034,6 +1034,8 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
+| `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
+| `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
@@ -1719,6 +1721,32 @@ time per repository, each tested on the latest main. It is strict by default; ch
   minutes after being asked, the merge is left to you.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
+
+**Holding merges.** You can say "not yet" to one pull request, or to every merge for a
+while, for example during a release (#1125):
+
+- **Hold one pull request.** Use **Hold merge** on a running pull request step's card, or run
+  `proofkin pr hold <number|url> --profile boss` (this needs the boss's web UI running). Add
+  `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
+  start it held. While held, the step keeps the pull request up to date and ready: conflicts,
+  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
+  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold**
+  (`proofkin pr release <number|url> --profile boss`) lets the boss merge it once ready,
+  through the merge queue. A hold is kept with the run, so it survives restarts of the boss
+  and of the step's agent; `merge=hold` holds the step once per run, so a released step
+  stays released after a restart.
+- **Hold every merge.** Use **Hold all merges** in the **Plans** card, or run
+  `proofkin plans merge freeze --profile boss`. No plan's pull request merges; each open pull
+  request step's card says **All merges held**, by whom and since when. **Release all merges**
+  (`proofkin plans merge thaw --profile boss`) ends that; pull requests held one by one stay
+  held. The settings API is `GET`/`PUT /api/plans/merge-freeze` with `{"frozen": true}`.
+- **The queue skips held pull requests.** A held pull request leaves its repository's merge
+  queue, and joins it again at the end once released and ready. A merge the boss already
+  started isn't stopped.
+- **Records.** Each hold and release, and each freeze and thaw, goes to the audit log and the
+  feed, with who did it. The pull request gets one comment per change of its own hold
+  (**Merge held by the owner** / **Hold released**), once even across restarts; a freeze
+  doesn't comment.
 
 Why a pull request waits: [Why is my pull request waiting in the merge
 queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)
@@ -2642,7 +2670,9 @@ ship after ok pr @alice:shop
   still running or GitHub still doesn't call the pull request clean and mergeable, for
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
-  builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+  builder's **Leave merging to the owner**) to always leave this step's merge to a person,
+  or `merge=hold` (**Start with its merge held**) to start it with its merge
+  [held](#what-the-boss-does-by-itself) until you release it.
   With the merge queue on (the default), the boss merges one ready pull request at a time
   per repository and first checks with GitHub that the ready head contains the base
   branch's current commit; if not, it asks the folder's agent to merge the base in and
@@ -2677,7 +2707,7 @@ ship after ok pr @alice:shop
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
-  `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. It needs edit access
+  `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. It needs edit access
   (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
@@ -2814,7 +2844,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |

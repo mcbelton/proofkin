@@ -308,6 +308,12 @@ cases.push(
     `step0.target: ${ERRORS.mergeOption}`],
   ["a step cannot override the profile to merge automatically", needs(planText.parsePlan("ship pr @alice:app merge=auto Add it")),
     `step0.target: ${ERRORS.mergeValue}`],
+  ["a pull request step can start with its merge held", part("ship pr @alice:app Add| it", "merge=hold"),
+    "ship pr @alice:app merge=hold Add it[]"],
+  ["a pull request step that starts held is a complete step", needs(planText.parsePlan("ship pr @alice:app merge=hold Add it")),
+    ""],
+  ["other steps cannot hold their merge", needs(planText.parsePlan("build @alice:app merge=hold Build it")),
+    `step0.target: ${ERRORS.mergeOption}`],
   // A pinned step's fallback squad (#1050): `or #squad` after its peer, then move-after=.
   ["a pinned step's fallback squad comes back as it was",
     planText.formatPlan(planText.parsePlan("build @alice:app or #devboxes move-after=5 verify=test Build it")).text,

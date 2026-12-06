@@ -2472,11 +2472,32 @@ function taskNode(t, planGoing = false) {
     : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
     : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
     : null;
+  // Its owner holds its pull request's merge, and releases it; or every merge is held (#1125).
+  const mergeOpen = t.pull_request && t.plan && !t.for_peer && !t.finished_ms;
+  const mergeHeld = mergeOpen ? t.paused?.merge : null;
+  const allHeld = mergeOpen ? state.mergeFreeze : null;
+  if (mergeHeld) {
+    const since = `${mergeHeld.by} since ${stamp(mergeHeld.at_ms)}`;
+    node.append(el("p", { class: "task-meta merge-held" },
+      el("span", { class: "badge paused", text: "Merge held" }),
+      t.status === "running" && t.progress?.ready_pull_request
+        ? ` Ready, held by ${since}. The boss merges it once you release the hold.`
+        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`));
+  }
+  if (allHeld) {
+    node.append(el("p", { class: "task-meta merge-held" },
+      el("span", { class: "badge paused", text: "All merges held" }),
+      ` By ${allHeld.by} since ${stamp(allHeld.at_ms)}: the boss merges no pull request until they are released.`));
+  }
+  const holdOffer = !mergeOpen || !planGoing || !["running", "waiting"].includes(t.status) ? null
+    : mergeHeld ? { pause: false, label: "Release hold", busy: "Releasing…", title: "Let the boss merge it once it is ready, through the merge queue", merge: true }
+    : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
   // A step that hasn't started moves to another peer or squad (#1050).
   const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
-  if (pauseOffer || moveOffer) {
+  if (pauseOffer || holdOffer || moveOffer) {
     node.append(el("div", { class: "task-actions" },
       pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
+      holdOffer ? pauseButton(t.plan, t.step, holdOffer) : null,
       moveOffer ? moveStepButton(t) : null));
   }
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
@@ -2786,22 +2807,24 @@ function pausedLine(pause, means) {
  * button stays disabled and says so while the cards are drawn again. */
 const pauseRequests = new Map();
 
-/** The button that pauses or resumes plan `planId`, or its step `step`: `label` is what it
- * says, `title` what it does. */
-function pauseButton(planId, step, { pause, label, busy, title, stop = false }) {
-  const key = `${planId}:${step ?? ""}`;
+/** The button that pauses or resumes plan `planId`, or its step `step` (with `merge`, holds
+ * or releases the merge of its pull request, #1125): `label` is what it says, `title` what it
+ * does. */
+function pauseButton(planId, step, { pause, label, busy, title, stop = false, merge = false }) {
+  const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   const going = pauseRequests.get(key);
   return el("button", {
     type: "button", class: "btn small", "data-pause": key, title,
     "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
     disabled: going ? true : undefined,
-    onclick: () => setPause(planId, step, { pause, busy, stop }),
+    onclick: () => setPause(planId, step, { pause, busy, stop, merge }),
   }, stop ? icon(ICONS.stop) : null, going ?? label);
 }
 
-/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first). */
-async function setPause(planId, step, { pause, busy, stop }) {
-  const key = `${planId}:${step ?? ""}`;
+/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first); with
+ * `merge`, holds or releases its pull request's merge. */
+async function setPause(planId, step, { pause, busy, stop, merge = false }) {
+  const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   if (pauseRequests.has(key)) return;
   if (stop && !(await confirmDialog({
     title: `Stop step ${step}?`,
@@ -2814,9 +2837,10 @@ async function setPause(planId, step, { pause, busy, stop }) {
   renderTasks();
   refocus();
   try {
+    const action = merge ? (pause ? "hold" : "release") : pause ? "pause" : "resume";
     const path = step == null
-      ? `/api/plans/${planId}/${pause ? "pause" : "resume"}`
-      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${pause ? "pause" : "resume"}`;
+      ? `/api/plans/${planId}/${action}`
+      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${action}`;
     const result = await api(path, { method: "POST" });
     if (result.message) toast(result.message);
   } catch (err) {
@@ -3746,6 +3770,53 @@ async function changeMergeQueueSetting() {
   } finally {
     savingMergeQueue = false;
     renderMergeQueueSetting();
+  }
+}
+
+// Every merge held until released (proofkin plans merge freeze, #1125): state.mergeFreeze is
+// who held them and since when, null when they aren't, undefined while it loads.
+let savingMergeFreeze = false;
+
+function renderMergeFreezeSetting() {
+  const button = $("#plan-merge-freeze");
+  const freeze = state.mergeFreeze;
+  button.disabled = savingMergeFreeze || freeze === undefined;
+  button.textContent = savingMergeFreeze ? (freeze ? "Releasing…" : "Holding…")
+    : freeze === undefined ? "Loading…" : freeze ? "Release all merges" : "Hold all merges";
+  $("#plan-merge-freeze-state").textContent = freeze
+    ? `All merges held by ${freeze.by} since ${stamp(freeze.at_ms)}. Releasing them keeps pull requests held one by one held.`
+    : "";
+}
+
+async function loadMergeFreezeSetting() {
+  try {
+    const { freeze } = await api("/api/plans/merge-freeze");
+    if (!savingMergeFreeze) state.mergeFreeze = freeze ?? null;
+    $("#plan-merge-freeze-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-freeze-error").textContent = err.message;
+  }
+  renderMergeFreezeSetting();
+  // The pull request steps' cards say every merge is held.
+  renderTasks();
+}
+
+async function changeMergeFreezeSetting() {
+  if (savingMergeFreeze) return;
+  savingMergeFreeze = true;
+  $("#plan-merge-freeze-error").textContent = "";
+  renderMergeFreezeSetting();
+  try {
+    const { freeze } = await api("/api/plans/merge-freeze", {
+      method: "PUT", body: JSON.stringify({ frozen: !state.mergeFreeze }),
+    });
+    state.mergeFreeze = freeze ?? null;
+  } catch (err) {
+    $("#plan-merge-freeze-error").textContent = err.message;
+  } finally {
+    savingMergeFreeze = false;
+    renderMergeFreezeSetting();
+    renderTasks();
   }
 }
 
@@ -7249,6 +7320,21 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: its owner held or released a pull request's merge, or every merge (#1125).
+    if (e.merge_hold) {
+      const text = {
+        hold: `Merge held by ${e.by}`,
+        release: `Merge hold released by ${e.by}`,
+        freeze: `All merges held by ${e.by}`,
+        thaw: `All merges released by ${e.by}; pull requests held one by one stay held`,
+      }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${e.by}`;
+      const where = e.step ? ` · step ${e.step}${e.run ? ` of run ${e.run}` : ""}` : "";
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text }),
+        el("div", { class: "task-meta" }, `${stamp(e.ts_ms)}${where}`,
+          e.pull ? " · " : null, e.pull ? externalLink(e.pull, "pull request", "Its pull request on GitHub") : null)));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
@@ -8079,7 +8165,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -8242,6 +8328,7 @@ function applyEvent(msg) {
     loadDelegateSetting();
     loadMergeSetting();
     loadMergeQueueSetting();
+    loadMergeFreezeSetting();
     loadChecksSetting();
     loadUpgradeSettings();
   }
@@ -8525,6 +8612,7 @@ function init() {
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
+  $("#plan-merge-freeze").addEventListener("click", changeMergeFreezeSetting);
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);

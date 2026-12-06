@@ -714,6 +714,7 @@ impl RunRecord {
             ci_off: false,
             draft: false,
             merge_owner: false,
+            merge_hold: false,
             changes: None,
             base: None,
             fallback: None,
