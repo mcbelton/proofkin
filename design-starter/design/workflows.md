@@ -2,6 +2,22 @@
 
 Each workflow names the user story it implements.
 
+## Use case diagram
+
+Mermaid has no use case diagram, so it is a flowchart: each actor is a node of class `actor`, each use case a rounded node, and a link joins an actor to each use case it takes part in.
+
+```mermaid
+flowchart LR
+  M[Member]:::actor
+  subgraph app [Web app]
+    uc1([Add an item])
+    uc2([See my items])
+  end
+  M --> uc1
+  M --> uc2
+  classDef actor stroke-width:2px
+```
+
 ## Add an item (US-1)
 
 ```mermaid

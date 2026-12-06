@@ -41,20 +41,23 @@ const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
 const replyMarker = "<!-- proofkin-review-reply -->";
 const statusFor = (commit) => prior.findLast((c) =>
   ["CommitStatus", "BossCommitStatus"].includes(c.op) && c.variables.commit === commit)?.variables;
-// A `ci` check run on every head when `state.ci` is its result, and the rollup state it gives.
+// A `ci` check run on every head when `state.ci` is its result, and the rollup state it gives;
+// cancelled on a head whose runs the step cancelled.
 const running = ["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"];
-const ciChecks = () => !state.ci ? [] : [running.includes(state.ci)
-  ? { name: "ci", status: state.ci, conclusion: null, isRequired: false }
-  : { name: "ci", status: "COMPLETED", conclusion: state.ci, isRequired: false }];
-const ciState = () => !state.ci ? undefined : running.includes(state.ci) ? "PENDING"
-  : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(state.ci) ? "SUCCESS" : "FAILURE";
+const cancelledOn = (commit) => prior.some((c) => c.op === "CancelRun" && c.variables.head === commit);
+const ciOn = (commit) => state.ci && cancelledOn(commit) ? "CANCELLED" : state.ci;
+const ciChecks = (commit) => !ciOn(commit) ? [] : [running.includes(ciOn(commit))
+  ? { name: "ci", status: ciOn(commit), conclusion: null, isRequired: false }
+  : { name: "ci", status: "COMPLETED", conclusion: ciOn(commit), isRequired: false }];
+const ciState = (commit) => !ciOn(commit) ? undefined : running.includes(ciOn(commit)) ? "PENDING"
+  : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(ciOn(commit)) ? "SUCCESS" : "FAILURE";
 // The checks a test gives for `commit`: the boss's own list, or the list for its check head.
 const givenChecks = (commit) => boss && state.bossChecks ? state.bossChecks
   : state.checkHead === commit && state.checks ? state.checks : undefined;
 // The checks GitHub reports for `commit`: those the test gives, else the `ci` check; with
 // Proofkin's status when honored.
 const checksFor = (commit) => {
-  const checks = [...(givenChecks(commit) ?? ciChecks())];
+  const checks = [...(givenChecks(commit) ?? ciChecks(commit))];
   const status = statusFor(commit);
   if (state.honorProofkinStatus && status) {
     checks.push({ context: status.context, state: status.state.toUpperCase(), isRequired: false });
@@ -68,12 +71,21 @@ if (args[0] === "pr") {
     const pinned = args.at(-1);
     assert.deepEqual(args, ["pr", "merge", "7", "--repo", "github.com/acme/app", "--merge", "--match-head-commit", pinned]);
     assert.equal(pullState(prior), "OPEN");
+    // `bossMergeRefusals` gives each try's answer (null merges); `bossMergeLostAnswer` merges
+    // but answers as if GitHub timed out.
+    const tries = prior.filter((call) => call.op === "MergeAttempt").length;
+    const refusal = state.bossMergeRefusals ? state.bossMergeRefusals[tries] ?? null
+      : state.bossMergeRefusal;
     record({ op: "MergeAttempt", variables: { head: pinned } });
-    if (pinned !== head() || state.bossMergeRefusal) {
-      fs.writeSync(2, state.bossMergeRefusal ?? "the head was modified");
+    if (pinned !== head() || refusal) {
+      fs.writeSync(2, refusal ?? "the head was modified");
       process.exit(1);
     }
     record({ op: "Merged", variables: { head: pinned } });
+    if (state.bossMergeLostAnswer) {
+      fs.writeSync(2, "HTTP 504: Gateway Timeout (https://api.github.com/graphql)");
+      process.exit(1);
+    }
     process.exit(0);
   }
   assert.equal(args[1], "create");
@@ -172,6 +184,33 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   console.log(JSON.stringify({ behind_by: behind }));
   process.exit(0);
 }
+// GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
+const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";
+const runsMatch = runsEndpoint.match(/^repos[/]acme[/]app[/]actions[/]runs(?:[?](.*)|[/](\d+)[/]cancel)$/);
+if (runsMatch) {
+  assert.equal(process.env.GH_TOKEN, "fake-token", "the worker cancels with its own credentials");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const method = args[args.indexOf("--method") + 1];
+  const cancelled = (id) => prior.some((c) => c.op === "CancelRun" && c.variables.id === id);
+  if (runsMatch[2]) {
+    assert.equal(method, "POST");
+    const id = Number(runsMatch[2]);
+    const run = (state.runs ?? []).find((r) => r.id === id);
+    assert.ok(run, `no run ${id}`);
+    record({ op: "CancelRun", variables: { id, head: run.head_sha } });
+    console.log("{}");
+    process.exit(0);
+  }
+  assert.equal(method, "GET");
+  const query = new URLSearchParams(runsMatch[1]);
+  assert.equal(query.get("event"), "pull_request");
+  const sha = query.get("head_sha");
+  record({ op: "ListRuns", variables: { head: sha } });
+  const runs = (state.runs ?? []).filter((r) => r.head_sha === sha && r.event === query.get("event"))
+    .map((r) => cancelled(r.id) ? { ...r, status: "completed", conclusion: "cancelled" } : r);
+  console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
+  process.exit(0);
+}
 if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
   assert.ok(match, args.join(" "));
@@ -234,7 +273,7 @@ switch (op) {
     const checks = checksFor(current);
     const rollup = (state.checkHead === current ? state.ciRollup : state.draftChecks)
       ?? (state.honorProofkinStatus ? proofkin?.state : undefined)
-      ?? (givenChecks(current) ? undefined : ciState()) ?? (checks.length ? "SUCCESS" : undefined);
+      ?? (givenChecks(current) ? undefined : ciState(current)) ?? (checks.length ? "SUCCESS" : undefined);
     const contexts = { nodes: checks.map((check) =>
       check.context === undefined ? { name: check.name } : { context: check.context }) };
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"

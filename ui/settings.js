@@ -60,6 +60,12 @@ const SETTINGS = [
     value: ({ autoResume }) => settingsOnOff(autoResume),
   },
   {
+    id: "work-off", section: "agent", name: "Keep work off this machine",
+    what: "No squad, #any or fallback step goes to an agent on this machine, even when no other member can run it: such a step waits and says why. Off by default.",
+    words: "plans squad boss machine local agents",
+    value: ({ workOff }) => settingsOnOff(workOff),
+  },
+  {
     id: "delegate", section: "agent", name: "Delegated sign-offs",
     what: "Lets the boss's model review and answer your plan sign-offs. You can still answer first; Microsoft 365 changes always need you.",
     words: "plans approve approval boss",
@@ -137,6 +143,12 @@ const SETTINGS = [
     value: ({ mergeQueue }) => (mergeQueue === undefined ? null : mergeQueue === "strict" ? "Strict" : "Off"),
   },
   {
+    id: "cancel-ci", section: "github", name: "Cancel CI on conflicts",
+    what: "When a plan's pull request conflicts with main, its step cancels the queued and running CI on that head, which can't merge.",
+    words: "cancel ci conflict runs actions workflow pull request pr 1145",
+    value: ({ cancelCi }) => (cancelCi === undefined ? null : cancelCi ? "On" : "Off"),
+  },
+  {
     id: "workiq", section: "workiq", name: "Work IQ",
     what: "The Microsoft 365 account for answers in chat and work context for plans, its daily budget, changes and where sign-off notices go.",
     words: "microsoft 365 m365 budget notices mail teams sign-off changes",
@@ -177,6 +189,12 @@ const SETTINGS = [
     what: "The GitHub app tabs at other hosts sign in with, as an account this profile allows.",
     words: "remote github app oauth client sign in users",
     value: ({ me }) => me && (me.ui_github_app === true ? "Set" : me.ui_github_app === false ? "Not set" : "Unknown"),
+  },
+  {
+    id: "tunnel", section: "access", name: "Remote access (Dev Tunnel)",
+    what: "Sets up, starts, checks and replaces a private Dev Tunnel, so you open this web UI from your other devices.",
+    words: "remote tunnel dev tunnel devtunnel phone laptop replace wedged live stream",
+    value: ({ tunnel }) => tunnel,
   },
   {
     id: "tools", section: "tools", name: "Plugins & tools",
@@ -264,9 +282,11 @@ function settingsSnapshot() {
     installReleases: read(() => installReleasesSetting.enabled()),
     upgradePeers: read(() => upgradePeersSetting.enabled()),
     autoResume: read(() => autoResumeEnabled),
+    workOff: read(() => workOffSetting.enabled()),
     delegate: read(() => delegateSetting),
     merge: read(() => mergeMode),
     mergeQueue: read(() => mergeQueueMode),
+    cancelCi: read(() => cancelCiEnabled),
     checks: read(() => checksMode),
     github: read(() => github),
     tracker: read(() => tracker),
@@ -281,6 +301,7 @@ function settingsSnapshot() {
       skills: tools.skills.length,
     } : null)),
     connect: read(() => connectState.info),
+    tunnel: read(() => tunnelSummary()),
   };
 }
 

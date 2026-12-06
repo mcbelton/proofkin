@@ -3,7 +3,7 @@
 //! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,10 +54,12 @@ mod sessions;
 mod sharing;
 mod standin;
 mod tools;
+mod tunnel;
 mod workers;
 mod workiq;
 
 pub use sessions::sign_out_sessions;
+pub use tunnel::{TunnelAction, tunnel_command};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
@@ -90,6 +92,13 @@ const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
+const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
+const DOCS_JS: &str = include_str!("../ui/docs.js");
+/// The Documents view's reader and Mermaid, served only to the documents sandbox (see
+/// [`crate::docs`]).
+const DOCS_READER_JS: &str = include_str!("../ui/docs-reader.js");
+const DOCS_READER_CSS: &str = include_str!("../ui/docs-reader.css");
+const MERMAID_JS: &str = include_str!("../vendor/mermaid/mermaid.min.js");
 const FEED_LIMIT: usize = 500;
 /// Most tasks kept for the page (and for other agents' lookups), besides running ones:
 /// the oldest finished ones go first, failed ones last, a plan's steps together once the
@@ -225,6 +234,15 @@ struct StepPauses {
     plan: Option<PauseView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<PauseView>,
+    /// Who held its pull request's merge, and when (#1125).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge: Option<PauseView>,
+    /// What the plan's `wait:` lines still hold it for (#1094).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waits: Vec<crate::plan::WaitOn>,
+    /// The running plans and open pull requests that touch the plan's files (#1094).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overlaps: Vec<crate::plan::Overlap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -247,6 +265,9 @@ impl StepPauses {
         Self {
             plan: paused.plan.as_ref().map(PauseView::from),
             step: paused.steps.get(step).map(PauseView::from),
+            merge: paused.merge_holds.get(step).map(PauseView::from),
+            waits: paused.waits.clone(),
+            overlaps: paused.overlaps.clone(),
         }
     }
 
@@ -655,6 +676,8 @@ struct Shared {
     proxy_refusals: Mutex<HashSet<String>>,
     /// Lead sessions' running turns and their tools (see [`develop`]).
     develop: develop::Leads,
+    /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
+    tunnel: tunnel::Tunnel,
 }
 
 #[derive(Clone)]
@@ -672,11 +695,23 @@ enum PlanEnd {
     Cancelled,
 }
 
-/// A plan running here: its pauses and its steps' task IDs (see [`pause_plan`]).
+/// A plan running here: the plan as it runs, its pauses, moves and steps' task IDs (see
+/// [`pause_plan`] and [`move_plan_step`]), and what other plans' waits and overlap warnings
+/// see of it (#1094).
 #[derive(Clone)]
 struct PlanControl {
     pauses: crate::plan::RunPauses,
+    moves: crate::plan::RunMoves,
+    plan: Arc<Plan>,
     steps: HashMap<String, u64>,
+    run: String,
+    resumes: Option<String>,
+    title: String,
+    repo: Option<String>,
+    files: BTreeSet<String>,
+    waits_for: Vec<u64>,
+    /// The plans' tracker repository its `wait: #N` lines name issues of.
+    wait_repo: Option<String>,
 }
 
 type AppState = Arc<Shared>;
@@ -1485,6 +1520,89 @@ pub async fn pause_plan_in_running_ui(
     ))
 }
 
+/// Sends `body` to `path` of the profile's running web UI with `method`: the `message` it
+/// answers, its error, or `None` if no web UI is running.
+async fn ask_running_ui(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let reply = client
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(body)?)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value =
+        serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
+/// Holds (or with `release`, releases) the merge of pull request `pr` (its number or URL)
+/// in the profile's running web UI (#1125): what it says, or `None` if none is running.
+pub async fn hold_pull_in_running_ui(
+    profile: &Profile,
+    pr: &str,
+    release: bool,
+) -> Result<Option<String>> {
+    let action = if release { "release" } else { "hold" };
+    let path = format!("/api/pr/{action}");
+    ask_running_ui(profile, reqwest::Method::POST, &path, &json!({ "pr": pr })).await
+}
+
+/// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left to
+/// its owner, in the profile's running web UI (#1132): what it says, or `None` if none is
+/// running.
+pub async fn merge_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let body = json!({ "pr": pr });
+    ask_running_ui(profile, reqwest::Method::POST, "/api/pr/merge", &body).await
+}
+
+/// Holds every merge (or with `frozen` false, releases them) in the profile's running web
+/// UI (#1125): what it says, or `None` if none is running.
+pub async fn freeze_merges_in_running_ui(
+    profile: &Profile,
+    frozen: bool,
+) -> Result<Option<String>> {
+    let body = json!({ "frozen": frozen });
+    let path = "/api/plans/merge-freeze";
+    ask_running_ui(profile, reqwest::Method::PUT, path, &body).await
+}
+
+/// Moves step `step` of plan `plan`, which hasn't started, to `to` (`@peer` or `#squad`) in
+/// the profile's running web UI (#1050): what it says, or `None` if no web UI is running.
+pub async fn move_step_in_running_ui(
+    profile: &Profile,
+    plan: u64,
+    step: &str,
+    to: &str,
+) -> Result<Option<String>> {
+    let path = format!("/api/plans/{plan}/steps/{}/move", urlencoding_path(step));
+    ask_running_ui(profile, reqwest::Method::POST, &path, &json!({ "to": to })).await
+}
+
 /// `text` as one URL path segment.
 fn urlencoding_path(text: &str) -> String {
     text.bytes()
@@ -1598,6 +1716,7 @@ async fn start_inner(
         github_sign_ins: github_sign_in::SignIns::default(),
         proxy_refusals: Mutex::new(HashSet::new()),
         develop: develop::Leads::default(),
+        tunnel: tunnel::Tunnel::new(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1871,7 +1990,7 @@ async fn start_inner(
                 Event::ApprovalClosed { .. } => {
                     pump.send(json!({ "type": "approvals", "approvals": approvals_json(&pump) }));
                 }
-                Event::AutomaticMerge { text } => {
+                Event::AutomaticMerge { text } | Event::MergeHold { text } => {
                     pump.system("task", text);
                     pump.send(json!({ "type": "audit" }));
                 }
@@ -1921,6 +2040,10 @@ async fn start_inner(
             get(auto_resume_setting).put(change_auto_resume_setting),
         )
         .route(
+            "/api/plans/work-off",
+            get(work_off_setting).put(change_work_off_setting),
+        )
+        .route(
             "/api/plans/delegate",
             get(delegate_setting).put(change_delegate_setting),
         )
@@ -1931,6 +2054,14 @@ async fn start_inner(
         .route(
             "/api/plans/merge-queue",
             get(merge_queue_setting).put(change_merge_queue_setting),
+        )
+        .route(
+            "/api/plans/merge-freeze",
+            get(merge_freeze_setting).put(change_merge_freeze_setting),
+        )
+        .route(
+            "/api/plans/cancel-ci-on-conflict",
+            get(cancel_ci_setting).put(change_cancel_ci_setting),
         )
         .route(
             "/api/plans/checks",
@@ -1952,13 +2083,27 @@ async fn start_inner(
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
+        .route(
+            "/api/plans/{id}/waits",
+            post(add_wait_route).delete(stop_waiting_route),
+        )
         .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
+        .route("/api/plans/{id}/steps/{step}/move", post(move_step_route))
         .route(
             "/api/plans/{id}/steps/{step}/resume",
             post(resume_step_route),
         )
+        .route("/api/plans/{id}/steps/{step}/hold", post(hold_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/release",
+            post(release_step_route),
+        )
         .route("/api/pr/retry", post(retry_pull_request))
+        .route("/api/pr/hold", post(hold_pull_request))
+        .route("/api/pr/release", post(release_pull_request))
+        .route("/api/pr/merge", post(merge_pull_request))
         .route("/api/previews", post(create_preview))
+        .route("/api/documents", post(open_documents))
         .route("/api/approvals/{id}", post(answer_approval))
         .route("/api/approvals/{id}/changes", get(approval_changes))
         .route("/api/ops", get(ops_state))
@@ -2183,6 +2328,8 @@ async fn start_inner(
             "/api/develop/settings",
             get(develop::settings).post(develop::set_settings),
         )
+        // Remote access: for this computer alone, never through an allowed host.
+        .merge(tunnel::routes(&shared))
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             sessions::require_token,
@@ -2337,6 +2484,17 @@ async fn start_inner(
             "/factory-share.js",
             get(|| async { asset("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
         )
+        .route(
+            "/tunnel.js",
+            get(|| async { asset("text/javascript; charset=utf-8", TUNNEL_JS) }),
+        )
+        .route(
+            "/docs.js",
+            get(|| async { asset("text/javascript; charset=utf-8", DOCS_JS) }),
+        )
+        // Outside the token check: the documents sandbox loads them, and they hold no
+        // secrets (see crate::docs).
+        .route("/docs-sandbox/{file}", get(docs_sandbox_file))
         // Outside the token check: the unguessable capability in the path is the
         // authorization, and the content runs in a CSP sandbox (see crate::preview).
         .route("/preview/{cap}", get(preview_root))
@@ -2376,6 +2534,7 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
+    tunnel::resume(&shared);
     if shared.listens_wide {
         shared.system(
             "warn",
@@ -2566,13 +2725,13 @@ async fn preview_file(
 /// A prototype file, in a CSP sandbox: an opaque origin without network access, so
 /// it can't reach this UI's API or token.
 fn serve_preview(s: &Shared, cap: &str, path: &str) -> Response {
-    match s.previews.file(cap, path) {
-        Some((kind, body)) => (
+    match s.previews.serve(cap, path) {
+        Some((kind, body, csp)) => (
             [
                 (header::CONTENT_TYPE, kind),
                 (header::CACHE_CONTROL, "no-store"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::CONTENT_SECURITY_POLICY, crate::preview::PREVIEW_CSP),
+                (header::CONTENT_SECURITY_POLICY, csp),
                 (header::REFERRER_POLICY, "no-referrer"),
             ],
             body,
@@ -2637,6 +2796,139 @@ async fn create_preview(
         )
     })?;
     Ok(Json(json!({ "url": format!("/preview/{cap}/") })))
+}
+
+/// A file of the documents sandbox (the reader, its styles, the Markdown renderer and the
+/// vendored Mermaid), served under the sandbox's policy (see [`crate::docs`]).
+async fn docs_sandbox_file(Path(file): Path<String>) -> Response {
+    let (kind, body) = match file.as_str() {
+        "docs-reader.js" => ("text/javascript; charset=utf-8", DOCS_READER_JS),
+        "docs-reader.css" => ("text/css; charset=utf-8", DOCS_READER_CSS),
+        "markdown.js" => ("text/javascript; charset=utf-8", MARKDOWN_JS),
+        "mermaid.min.js" => ("text/javascript; charset=utf-8", MERMAID_JS),
+        _ => return (StatusCode::NOT_FOUND, "There is no such file.").into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, crate::docs::DOCS_CSP),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct DocumentsBody {
+    /// A saved run: the documents its steps' patches created (one step's with `step`).
+    run: Option<String>,
+    step: Option<String>,
+    /// A folder this agent shares: its documents now.
+    share: Option<String>,
+    /// A linked repository (its folder name), at `branch` (default: the one it tracks) or
+    /// at pull request `pull`'s head.
+    repo: Option<String>,
+    branch: Option<String>,
+    pull: Option<u64>,
+}
+
+/// Opens the Documents view of a run's result, a shared folder or a linked repository
+/// (see [`crate::docs`]): returns its sandbox's address, what it shows and the documents'
+/// paths, with the findings of a model's review among them. The documents' text goes only
+/// to the sandbox.
+async fn open_documents(
+    State(s): State<AppState>,
+    Json(body): Json<DocumentsBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (docs, title, source) = if let Some(run) = &body.run {
+        validate_name(run).map_err(|_| bad_request("invalid run"))?;
+        if let Some(step) = &body.step {
+            validate_name(step).map_err(|_| bad_request("invalid step"))?;
+        }
+        let dir = s.info.profile.runs_dir();
+        let record = RunRecord::load(&dir, run)
+            .map_err(|_| bad_request(format!("there is no run {run}")))?;
+        let steps: Vec<String> = match &body.step {
+            Some(step) => vec![step.clone()],
+            None => record.steps.iter().map(|st| st.step.id.clone()).collect(),
+        };
+        let patches: Vec<String> = steps
+            .iter()
+            .filter_map(|step| {
+                std::fs::read_to_string(dir.join(run).join(format!("{step}.patch"))).ok()
+            })
+            .collect();
+        let source = match &body.step {
+            Some(step) => format!("run {run}, step {step}"),
+            None => format!("run {run}"),
+        };
+        let title = Some(record.title()).filter(|t| !t.is_empty());
+        (
+            crate::docs::from_patches(patches.iter().map(String::as_str)),
+            title.unwrap_or_else(|| format!("Run {run}")),
+            source,
+        )
+    } else if let Some(name) = &body.share {
+        let path = s
+            .agent
+            .shares()
+            .get(name)
+            .map(|share| share.path.clone())
+            .ok_or_else(|| bad_request(format!("this agent shares no folder '{name}'")))?;
+        let docs = tokio::task::spawn_blocking(move || crate::docs::from_dir(&path))
+            .await
+            .map_err(internal)?;
+        (docs, name.clone(), format!("shared folder {name}"))
+    } else if let Some(name) = &body.repo {
+        let (repo, creds) = linked(&s, name)?;
+        let branch = body
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let at = match (body.pull, branch) {
+            (Some(number), _) => crate::docs::At::Pull(number),
+            (None, Some(branch)) => crate::docs::At::Branch(branch.to_owned()),
+            (None, None) => crate::docs::At::Branch(repo.branch.clone()),
+        };
+        let api = crate::tracker::GhApi::new(creds);
+        let (docs, label) = crate::docs::from_github(&api, &repo.slug, &at)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        (docs, repo.slug.clone(), label)
+    } else {
+        return Err(bad_request(
+            "give a run, a shared folder, or a linked repository with a branch or pull request",
+        ));
+    };
+    let paths: Vec<&str> = crate::docs::ordered(&docs)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    if paths.is_empty() {
+        return Err(bad_request(crate::docs::NONE_HERE));
+    }
+    let site = crate::docs::site(&title, &source, &docs);
+    let cap = s
+        .previews
+        .add_with_policy(site, crate::docs::DOCS_CSP)
+        .ok_or_else(|| internal("the documents' page is missing"))?;
+    // A model's review (#1041): its findings, as text, for the owner to pick from.
+    let findings: Vec<Value> = crate::docs_review::findings_in(&docs)
+        .iter()
+        .map(crate::docs_review::Finding::json)
+        .collect();
+    Ok(Json(json!({
+        "url": format!("/preview/{cap}/"),
+        "title": title,
+        "source": source,
+        "documents": paths,
+        "review": docs.contains_key(crate::docs_review::REVIEW),
+        "findings": findings,
+    })))
 }
 
 /// The request's `Host`, if it has one.
@@ -3702,11 +3994,15 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             {
                 t.pull = Some(pull);
             }
-            // A wait keeps its start while it waits for the same kind of thing.
+            // A wait keeps its start while it waits for the same kind of thing; the boss
+            // leaving a merge to its owner starts a new one (#1132).
             let waiting = progress.as_ref().and_then(|progress| progress.waiting);
             let before = t.progress.as_ref().and_then(|progress| progress.waiting);
+            let left_now = progress.as_ref().is_some_and(|p| p.merge_left);
+            let left_before = t.progress.as_ref().is_some_and(|p| p.merge_left);
+            let same = before == waiting && left_now == left_before;
             t.waiting_since_ms = match waiting {
-                Some(kind) if before == Some(kind) => t.waiting_since_ms.or_else(|| Some(now_ms())),
+                Some(_) if same => t.waiting_since_ms.or_else(|| Some(now_ms())),
                 Some(_) => Some(now_ms()),
                 None => None,
             };
@@ -3923,6 +4219,23 @@ fn start_plan(
     start_plan_for(s, text, via, None)
 }
 
+/// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`]): each as an
+/// error.
+fn wait_problems(s: &Shared, profile: &crate::profile::Profile, plan: &Plan) -> Vec<String> {
+    if plan.waits.is_empty() {
+        return Vec::new();
+    }
+    let repo = match tracker::plans_repository(profile, plan) {
+        Ok(repo) => repo,
+        Err(e) => return vec![format!("{e:#}")],
+    };
+    let running = running_plans(s);
+    let runs_dir = s.info.profile.runs_dir();
+    crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
+        crate::plan::waits::known_plan(&runs_dir, &running, n)
+    })
+}
+
 /// Starts plan `text` (see [`start_plan`]); lead session `session` asked for it, and follows
 /// through on its run.
 fn start_plan_for(
@@ -3938,6 +4251,13 @@ fn start_plan_for(
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
     tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
+    let wait_errors = wait_problems(s, &profile, &plan);
+    if !wait_errors.is_empty() {
+        return Err(format!(
+            "the plan was not started:\n{}",
+            wait_errors.join("\n")
+        ));
+    }
     let kb = profile.knowledge();
     let skills = profile.skills();
     let squads_now = s.squads.lock().unwrap().clone();
@@ -3979,6 +4299,16 @@ fn start_plan_for(
         started: crate::runs::unix_now(),
         plan: plan_id,
         steps: ids.clone(),
+        // Nothing starts before what it waits for is looked at (#1094).
+        paused: crate::plan::Paused {
+            waits: plan
+                .waits
+                .iter()
+                .cloned()
+                .map(crate::plan::WaitOn::new)
+                .collect(),
+            ..Default::default()
+        },
         ..PlanProgress::default()
     };
     if let Some(session) = session {
@@ -4187,6 +4517,26 @@ async fn change_auto_resume_setting(
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
+/// Whether no squad, `#any` or fallback step of this boss's plans goes to an agent on its
+/// own machine (`proofkin machine work off`, #1050).
+async fn work_off_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.work_off })))
+}
+
+async fn change_work_off_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_work_off(setting.enabled)
+        .map_err(bad_request)?;
+    s.agent.set_work_off(setting.enabled);
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeepAwakeSetting {
@@ -4288,6 +4638,26 @@ async fn change_merge_queue_setting(
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "mode": setting.mode })))
+}
+
+async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "enabled": !profile.config.plan_cancel_ci_on_conflict_off }),
+    ))
+}
+
+async fn change_cancel_ci_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_cancel_ci_on_conflict(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
 #[derive(Deserialize)]
@@ -4454,6 +4824,502 @@ async fn resume_step_route(
 ) -> Result<Json<Value>, ApiError> {
     let message = pause_plan(&s, id, Some(&step), true, "you")?;
     Ok(Json(json!({ "message": message })))
+}
+
+/// Holds (or with `release`, releases) the merge of pull request step `step` of running plan
+/// `plan` for `by` (#1125), audited and said in the activity: what to tell its owner, or a
+/// 404 for a plan that isn't running here or an unknown step, a 400 for a step that isn't a
+/// pull request step, and a 409 for one that already is so or a step that ended.
+fn hold_merge(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    release: bool,
+    by: &str,
+) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let (pull_request, ended, run, pull) = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task)
+        .map(|t| {
+            (
+                t.pull_request,
+                t.finished_ms.is_some(),
+                t.run.clone(),
+                t.pull.clone(),
+            )
+        })
+        .unwrap_or_default();
+    if !pull_request {
+        return Err(bad_request(format!(
+            "step {step} of plan {plan} isn't a pull request step"
+        )));
+    }
+    if ended {
+        return Err(conflict(format!("step {step} has already ended")));
+    }
+    let (event, message) = if release {
+        if !control.pauses.release_merge(step) {
+            return Err(conflict(format!("step {step}'s merge isn't held")));
+        }
+        (
+            crate::audit::MergeHoldEvent::Release,
+            format!(
+                "Released the merge hold of step {step} of plan {plan}: the boss merges it once \
+                 it is ready."
+            ),
+        )
+    } else {
+        if !control.pauses.hold_merge(step, by) {
+            return Err(conflict(format!("step {step}'s merge is already held")));
+        }
+        (
+            crate::audit::MergeHoldEvent::Hold,
+            format!(
+                "Held the merge of step {step} of plan {plan}: it stays ready, and the boss \
+                 merges it only once you release the hold."
+            ),
+        )
+    };
+    shared.agent.report_merge_hold(
+        &shared.info.profile,
+        &crate::audit::MergeHoldRecord {
+            ts_ms: now_ms() as u64,
+            merge_hold: event,
+            by: by.to_owned(),
+            run,
+            step: Some(step.to_owned()),
+            pull: pull.map(|pull| pull.url),
+        },
+    );
+    Ok(message)
+}
+
+async fn hold_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let message = hold_merge(&s, id, &step, false, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn release_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let message = hold_merge(&s, id, &step, true, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoldPullRequest {
+    pr: String,
+}
+
+/// The running plan and pull request step of pull request `pr` (its number or URL), or a
+/// 404 if none here has it, and a 409 if several pull requests have its number.
+fn pull_request_step(shared: &Shared, pr: &str) -> Result<(u64, String), ApiError> {
+    let pr = pr.trim();
+    let url = |text: &str| text.trim_end_matches('/').to_ascii_lowercase();
+    let number = pr.trim_start_matches('#').parse::<u64>().ok();
+    if number.is_none() && !pr.starts_with("https://") {
+        return Err(bad_request("give a pull request number or its HTTPS URL"));
+    }
+    let plans: HashSet<u64> = shared.plans.lock().unwrap().keys().copied().collect();
+    let found: Vec<(u64, String, String)> = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.pull_request && t.finished_ms.is_none())
+        .filter_map(|t| {
+            let (plan, step, pull) = (t.plan?, t.step.clone()?, t.pull.as_ref()?);
+            let matches = match number {
+                Some(number) => pull.number == number,
+                None => url(&pull.url) == url(pr),
+            };
+            (matches && plans.contains(&plan)).then(|| (plan, step, url(&pull.url)))
+        })
+        .collect();
+    let urls: HashSet<&str> = found.iter().map(|(.., url)| url.as_str()).collect();
+    if urls.len() > 1 {
+        let mut urls: Vec<_> = urls.into_iter().collect();
+        urls.sort_unstable();
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!(
+                "pull request {pr} is in more than one repository; give its URL: {}",
+                urls.join(", ")
+            ) })),
+        ));
+    }
+    found
+        .into_iter()
+        .next()
+        .map(|(plan, step, _)| (plan, step))
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": format!("no running pull request step has pull request {pr}")
+                })),
+            )
+        })
+}
+
+async fn hold_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = hold_merge(&s, plan, &step, false, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+async fn release_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = hold_merge(&s, plan, &step, true, "you")?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left
+/// to its owner (#1132): it checks the pull request and merges it as it would have done
+/// itself. A 409 if the boss hasn't left that merge to its owner.
+async fn merge_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = retry_merge(&s, plan, &step)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// Asks the boss to try again the merge of pull request step `step` of running plan `plan`
+/// that it left to its owner: what to tell the owner, or a 404 for a plan that isn't running
+/// here or an unknown step, and a 409 when the boss hasn't left that merge to its owner.
+fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let pull = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
+        .filter(|t| t.progress.as_ref().is_some_and(|p| p.merge_left))
+        .and_then(|t| t.pull.clone());
+    let Some(pull) = pull else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("the boss hasn't left the merge of step {step} to you")
+            })),
+        ));
+    };
+    control.pauses.retry_merge(step);
+    Ok(format!(
+        "Asked the boss to check pull request #{} and merge it again.",
+        pull.number
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeFreezeSetting {
+    frozen: bool,
+}
+
+fn merge_freeze_json(profile: &Profile) -> Value {
+    json!({ "freeze": profile.config.plan_merge_freeze.as_ref().map(PauseView::from) })
+}
+
+/// Whether every merge of the profile's plan runs is held (`proofkin plans merge freeze`,
+/// #1125), by whom and since when.
+async fn merge_freeze_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(merge_freeze_json(&profile)))
+}
+
+/// Holds every merge, or releases that (single holds stay), for `by`: audited and said in
+/// the activity; a 409 if it already is so.
+async fn change_merge_freeze_setting(
+    State(s): State<AppState>,
+    body: Result<Json<MergeFreezeSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    let changed =
+        crate::plan::freeze_merges(&s.info.profile, setting.frozen, "you").map_err(bad_request)?;
+    let Some(record) = changed else {
+        let error = if setting.frozen {
+            "every merge is already held"
+        } else {
+            "merges aren't all held"
+        };
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": error }))));
+    };
+    s.agent.report_merge_hold(&s.info.profile, &record);
+    s.send(json!({ "type": "plan-settings" }));
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    let mut answer = merge_freeze_json(&profile);
+    answer["message"] = json!(if setting.frozen {
+        "Held every merge: no pull request merges until you release them."
+    } else {
+        "Released every merge; pull requests held one by one stay held."
+    });
+    Ok(Json(answer))
+}
+
+/// `target`, a plan step card's peer or squad and folder, moved to `to`: same folder.
+fn moved_target(target: &str, to: &crate::plan::Target) -> String {
+    match target.split_once(':') {
+        Some((_, folder)) => format!("{to}:{folder}"),
+        None => to.to_string(),
+    }
+}
+
+/// Shows where moved steps that haven't started go on their cards (#1050).
+fn show_moves(shared: &Shared, steps: &HashMap<String, u64>, moves: &crate::plan::Moves) {
+    for (step, to) in moves {
+        let Some(id) = steps.get(step) else {
+            continue;
+        };
+        let target = shared
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == *id && t.status == "waiting" && t.finished_ms.is_none())
+            .map(|t| (moved_target(&t.target, to), t.target.clone()));
+        if let Some((target, before)) = target
+            && target != before
+        {
+            shared.update_task(*id, |t| t.target = target);
+        }
+    }
+}
+
+/// Whether plan step task `t` started on its peer: it runs and its peer said it does more
+/// than wait for a free slot (or for the peer to resume, or to reconnect).
+fn step_started(t: &TaskView) -> bool {
+    use crate::protocol::Phase;
+    t.status == "running"
+        && t.progress.as_ref().is_some_and(|progress| {
+            !matches!(
+                progress.phase,
+                Phase::Queued | Phase::PeerPaused | Phase::Reconnecting
+            )
+        })
+}
+
+/// Moves step `step` of running plan `plan`, which hasn't started, to `to` (`@peer` or
+/// `#squad`, #1050): what to tell its owner, or a 404 for a plan that isn't running here or
+/// an unknown step, a 409 for a step that started or ended, or that can't move, and a 400
+/// for a place that can't run it.
+fn move_plan_step(shared: &Shared, plan: u64, step: &str, to: &str) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let defined = control
+        .plan
+        .steps
+        .iter()
+        .find(|s| s.id == step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let (ended, started) = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task)
+        .map_or((false, false), |t| {
+            (t.finished_ms.is_some(), step_started(t))
+        });
+    if ended {
+        return Err(conflict(format!("step {step} has already ended")));
+    }
+    if started {
+        return Err(conflict(format!(
+            "step {step} has started: only a step that hasn't started moves"
+        )));
+    }
+    let squads = shared.squads.lock().unwrap().clone();
+    let peers = shared.agent.peers();
+    if let Some(why) = crate::plan::move_refusal(&control.plan, defined, &to, &peers, &squads) {
+        return Err(if defined.runs_model() {
+            bad_request(why)
+        } else {
+            conflict(why)
+        });
+    }
+    let goes = control.moves.now().get(step).cloned();
+    let same = goes.as_ref().unwrap_or(&defined.target) == &to;
+    if same || !control.moves.move_step(step, to.clone()) {
+        return Err(conflict(format!("step {step} already goes to {to}")));
+    }
+    Ok(format!("Moved step {step} of plan {plan} to {to}."))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveStep {
+    to: String,
+}
+
+async fn move_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+    body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let message = move_plan_step(&s, id, &step, &ask.to)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddWait {
+    wait: String,
+}
+
+/// **Run after it** on a running plan's card (#1094): holds it until what `wait` names is
+/// done.
+async fn add_wait_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+    Json(ask): Json<AddWait>,
+) -> Result<Json<Value>, ApiError> {
+    let message = add_wait(&s, id, &ask.wait)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// **Start without waiting** on a waiting plan's card (#1094).
+async fn stop_waiting_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let control = running_plan_control(&s, id)?;
+    if !control.pauses.stop_waiting() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("plan {id} doesn't wait") })),
+        ));
+    }
+    if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
+        control.waits_for.clear();
+    }
+    s.system("info", format!("Plan {id} starts without waiting"));
+    Ok(Json(
+        json!({ "message": format!("Plan {id} starts without waiting.") }),
+    ))
+}
+
+/// The plan running here as `id`, or 404.
+fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiError> {
+    shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("plan {id} isn't running here") })),
+            )
+        })
+}
+
+/// Holds running plan `plan` until `text` (a `wait:` line's value) is done, as the plan
+/// check would check that line; a wait that would never end is refused.
+fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> {
+    use crate::plan::{Wait, waits};
+    let wait = Wait::parse(text).map_err(|e| bad_request(format!("{e:#}")))?;
+    let control = running_plan_control(shared, plan)?;
+    if let Wait::Plan(n) = wait {
+        if n == plan {
+            return Err(bad_request(format!("plan {plan} can't wait for itself")));
+        }
+        let waiting: BTreeMap<u64, Vec<u64>> = shared
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, control)| (*id, control.waits_for.clone()))
+            .collect();
+        if waits::waits_through(&waiting, n, plan) {
+            return Err(bad_request(format!(
+                "plan {n} waits for plan {plan}: waiting for it would never end"
+            )));
+        }
+    }
+    let running = running_plans(shared);
+    let runs_dir = shared.info.profile.runs_dir();
+    let errors = waits::check(
+        std::slice::from_ref(&wait),
+        control.wait_repo.as_deref(),
+        |n| waits::known_plan(&runs_dir, &running, n),
+    );
+    if let Some(error) = errors.into_iter().next() {
+        return Err(bad_request(error));
+    }
+    if !control.pauses.wait_for(wait.clone()) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("plan {plan} already waits for {wait}") })),
+        ));
+    }
+    if let Wait::Plan(n) = wait
+        && let Some(control) = shared.plans.lock().unwrap().get_mut(&plan)
+    {
+        control.waits_for.push(n);
+    }
+    Ok(format!(
+        "Plan {plan} waits for {wait}: no step starts until it is done; steps already running \
+         finish."
+    ))
 }
 
 #[derive(Deserialize)]
@@ -4681,6 +5547,7 @@ enum PlanStart {
 struct PlanLaunch {
     cancellation: RunCancellation,
     pauses: crate::plan::RunPauses,
+    moves: crate::plan::RunMoves,
     saved: watch::Sender<Option<Result<PlanEnd, String>>>,
     start: PlanStart,
 }
@@ -4707,11 +5574,30 @@ fn spawn_plan(
     let (saved, wait_for_save) = watch::channel(None);
     // It stays paused as it was before a restart (#1035).
     let pauses = crate::plan::RunPauses::new(progress.paused.clone());
+    // And its steps stay where they were moved (#1050).
+    let moves = crate::plan::RunMoves::new(progress.moves.clone());
+    let repo = {
+        let squads = shared.squads.lock().unwrap().clone();
+        crate::plan::work_repo(&plan, &shared.agent.peers(), &squads)
+            .map(|(_, slug)| slug.to_ascii_lowercase())
+    };
+    let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
+        .ok()
+        .flatten();
     shared.plans.lock().unwrap().insert(
         progress.plan,
         PlanControl {
             pauses: pauses.clone(),
+            moves: moves.clone(),
+            plan: Arc::new(ready.clone()),
             steps: progress.steps.clone(),
+            run: progress.run_id.clone(),
+            resumes: progress.resumes.as_ref().map(|r| r.run.clone()),
+            title: crate::plan::waits::plan_title(&plan),
+            repo,
+            files: crate::plan::waits::plan_files(&plan),
+            waits_for: plan_waits_for(&plan.waits),
+            wait_repo,
         },
     );
     {
@@ -4738,10 +5624,235 @@ fn spawn_plan(
         PlanLaunch {
             cancellation,
             pauses,
+            moves,
             saved,
             start,
         },
     ))
+}
+
+/// The plans `waits` waits for (its `wait: plan N` lines).
+fn plan_waits_for(waits: &[crate::plan::Wait]) -> Vec<u64> {
+    waits
+        .iter()
+        .filter_map(|w| match w {
+            crate::plan::Wait::Plan(n) => Some(*n),
+            crate::plan::Wait::Issue(_) => None,
+        })
+        .collect()
+}
+
+/// The plans running here as other plans' waits and overlap warnings see them (#1094).
+fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running> {
+    let plans: Vec<(u64, PlanControl)> = shared
+        .plans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, control)| (*id, control.clone()))
+        .collect();
+    let tasks = shared.tasks.lock().unwrap();
+    let mut running: Vec<_> = plans
+        .into_iter()
+        .map(|(plan, control)| {
+            let mut pulls: Vec<u64> = control
+                .steps
+                .values()
+                .filter_map(|id| Some(tasks.iter().find(|t| t.id == *id)?.pull.as_ref()?.number))
+                .collect();
+            pulls.sort_unstable();
+            pulls.dedup();
+            crate::plan::waits::Running {
+                plan,
+                run: control.run,
+                resumes: control.resumes,
+                title: control.title,
+                repo: control.repo,
+                files: control.files,
+                pulls,
+                waits_for: control.waits_for,
+            }
+        })
+        .collect();
+    running.sort_by_key(|r| r.plan);
+    running
+}
+
+/// How often a waiting plan asks GitHub again about the issues it waits for.
+const WAIT_POLL: Duration = Duration::from_secs(60);
+
+/// Holds plan `plan_id` while its `wait:` lines aren't met (#1094): looks at what each waits
+/// for when the plans here change and every [`WAIT_POLL`], has the card say where each is,
+/// and lets the plan start once all are met. `repo` is the plans' tracker repository.
+async fn watch_waits(
+    shared: AppState,
+    plan_id: u64,
+    repo: Option<String>,
+    pauses: crate::plan::RunPauses,
+) {
+    use crate::plan::waits::{self, Status};
+    let runs_dir = shared.info.profile.runs_dir();
+    let mut changes = pauses.subscribe();
+    // The titles of the plans waited for that were seen running: one that just ended is
+    // saved a moment later.
+    let mut seen_running: HashMap<u64, String> = HashMap::new();
+    let mut issues: HashMap<String, (std::time::Instant, Status)> = HashMap::new();
+    loop {
+        // Made before looking, so a change while it looks wakes it.
+        let changed_tasks = shared.changed.notified();
+        let waiting = changes.borrow_and_update().waits.clone();
+        if waiting.is_empty() {
+            // Nothing to wait for now; a wait added later wakes it.
+            if changes.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let running = running_plans(&shared);
+        for r in &running {
+            seen_running.insert(r.plan, r.title.clone());
+        }
+        let mut seen = Vec::new();
+        for on in &waiting {
+            let status = match &on.wait {
+                crate::plan::Wait::Plan(n) => waits::plan_status(
+                    &runs_dir,
+                    &running,
+                    *n,
+                    seen_running.get(n).map(String::as_str),
+                ),
+                crate::plan::Wait::Issue(issue) => match issues.get(&on.wait.to_string()) {
+                    Some((at, status)) if at.elapsed() < WAIT_POLL => status.clone(),
+                    _ => {
+                        let status = issue_wait_status(&shared, issue, repo.as_deref()).await;
+                        let at = std::time::Instant::now();
+                        issues.insert(on.wait.to_string(), (at, status.clone()));
+                        status
+                    }
+                },
+            };
+            seen.push((on.wait.clone(), status));
+        }
+        let (met, blocked) = pauses.saw(seen);
+        for text in blocked {
+            shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
+        }
+        if !met.is_empty() && pauses.waits().is_empty() {
+            let met: Vec<String> = met.iter().map(ToString::to_string).collect();
+            shared.system(
+                "info",
+                format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
+            );
+        }
+        let follows_plans = pauses
+            .waits()
+            .iter()
+            .any(|w| !w.blocked && matches!(w.wait, crate::plan::Wait::Plan(_)));
+        // Its own change above wakes it once more; that look changes nothing.
+        let tasks_changed = async {
+            if follows_plans {
+                changed_tasks.await;
+                // A plan ends with a burst of changes: look once they settle.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(WAIT_POLL) => {}
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tasks_changed => {}
+        }
+    }
+}
+
+/// Where a wait for `issue` (in the plans' tracker repository `repo`) is, as GitHub says.
+async fn issue_wait_status(
+    shared: &Shared,
+    issue: &crate::plan::NamedIssue,
+    repo: Option<&str>,
+) -> crate::plan::waits::Status {
+    use crate::plan::waits::{self, Status};
+    let Some(repo) = issue.repo().or(repo) else {
+        return Status::Blocked(format!(
+            "Waiting for you: {issue} needs the plans' tracker repository"
+        ));
+    };
+    let seen = match shared.profile_now().github() {
+        Ok(creds) => {
+            let api = crate::tracker::GhApi::new(creds);
+            waits::read_issue(&api, repo, issue.number()).await
+        }
+        Err(e) => Err(e),
+    };
+    waits::issue_status(issue, repo, seen)
+}
+
+/// The running plans (not plan `this`) and the open pull requests of its repository that
+/// touch the files `plan`'s steps name (#1094). The plan can wait for a pull request only in
+/// the plans' tracker repository, `tracker_repo`.
+async fn plan_overlaps(
+    shared: &Shared,
+    plan: &Plan,
+    this: Option<u64>,
+    tracker_repo: Option<&str>,
+) -> Vec<crate::plan::Overlap> {
+    let files = crate::plan::waits::plan_files(plan);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let work = {
+        let squads = shared.squads.lock().unwrap().clone();
+        crate::plan::work_repo(plan, &shared.agent.peers(), &squads)
+            .map(|(host, slug)| (host.to_owned(), slug.to_owned()))
+    };
+    let running: Vec<_> = running_plans(shared)
+        .into_iter()
+        .filter(|r| {
+            Some(r.plan) != this
+                && match (&r.repo, &work) {
+                    (Some(theirs), Some((_, mine))) => theirs.eq_ignore_ascii_case(mine),
+                    _ => true,
+                }
+        })
+        .collect();
+    let pulls = match &work {
+        Some((host, slug)) => open_pulls_of(shared, host, slug).await,
+        None => Vec::new(),
+    };
+    let waitable = matches!(
+        (&work, tracker_repo),
+        (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)
+    );
+    crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable)
+}
+
+/// The open pull requests of `slug` on `host`, if the profile is signed in there; none when
+/// GitHub can't be asked (the overlap warning is a hint).
+async fn open_pulls_of(
+    shared: &Shared,
+    host: &str,
+    slug: &str,
+) -> Vec<crate::plan::waits::OpenPull> {
+    let Ok(creds) = shared.profile_now().github() else {
+        return Vec::new();
+    };
+    if !creds.host.eq_ignore_ascii_case(host) {
+        return Vec::new();
+    }
+    let api = crate::tracker::GhApi::new(creds);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::plan::waits::open_pulls(&api, slug),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
 }
 
 /// A plan run in progress, kept in the profile as its steps are sent and end (see
@@ -4770,9 +5881,38 @@ struct PlanProgress {
     /// For a run that resumes a stopped one: that run, and what it reuses and does again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<crate::resume::Resuming>,
-    /// What its owner paused of it (#1035): it stays paused across restarts.
-    #[serde(default, skip_serializing_if = "crate::plan::Paused::is_empty")]
+    /// What its owner paused of it (#1035), and the merges held (#1125): they stay so
+    /// across restarts.
+    #[serde(default, skip_serializing_if = "crate::plan::Paused::is_unset")]
     paused: crate::plan::Paused,
+    /// Where its steps were moved before they started (#1050): they stay moved.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    moves: crate::plan::Moves,
+    /// Its running steps, each with its peer and what that last said it does (without the
+    /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
+}
+
+/// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see
+/// [`crate::profile::Profile::runs_in_progress_dir`]): each step with its peer and what that
+/// last said it does, as of when its text last changed.
+pub fn running_steps(
+    dir: &std::path::Path,
+    run_id: &str,
+) -> Option<Vec<(String, String, crate::protocol::Progress)>> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
+        .find(|kept| kept.run_id == run_id)
+        .map(|kept| {
+            kept.running
+                .into_iter()
+                .map(|(step, (peer, progress))| (step, peer, progress))
+                .collect()
+        })
 }
 
 impl PlanProgress {
@@ -4788,6 +5928,31 @@ impl PlanProgress {
     fn save(&self, dir: &std::path::Path) {
         if let Err(e) = self.keep(dir) {
             eprintln!("  plan run {} isn't kept for a restart: {e:#}", self.run_id);
+        }
+    }
+
+    /// Keeps what step `step` does while `state` runs, and forgets it once it doesn't; true
+    /// when that changed: its peer, or its progress apart from the model's activity.
+    fn running(&mut self, step: &str, state: &StepState) -> bool {
+        match state {
+            StepState::Running {
+                peer,
+                progress: Some(progress),
+            } => {
+                let now = (
+                    peer.clone(),
+                    crate::protocol::Progress {
+                        activity: None,
+                        ..progress.clone()
+                    },
+                );
+                let changed = self.running.get(step) != Some(&now);
+                if changed {
+                    self.running.insert(step.to_owned(), now);
+                }
+                changed
+            }
+            _ => self.running.remove(step).is_some(),
         }
     }
 
@@ -4862,6 +6027,7 @@ async fn run_plan_here(
     let PlanLaunch {
         cancellation,
         pauses,
+        moves,
         saved,
         start,
     } = launch;
@@ -4899,7 +6065,7 @@ async fn run_plan_here(
             reused: r.reused.clone(),
         }),
         ended: progress.finished.clone(),
-        paused: pauses.now(),
+        paused: pauses.now().pauses_only(),
     };
     let mut tracking_problem = None;
     let tracking = if restarted {
@@ -4989,6 +6155,7 @@ async fn run_plan_here(
             .as_ref()
             .map(|t| t.tracked.clone())
             .or(progress.tracked.clone().filter(|_| restarted)),
+        running: Default::default(),
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
@@ -5008,11 +6175,47 @@ async fn run_plan_here(
                 show_pauses(&shared, &steps, paused);
             }
             if let Some(notice) = &notice {
-                notice.paused(paused);
+                // The plan record says what its owner paused; waits and overlaps are the card's.
+                notice.paused(&paused.pauses_only());
             }
         };
         pauses.set_keep(keep);
     }
+    // Each move is kept with the run, and shown on its step's card (#1050).
+    {
+        let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
+        let weak = Arc::downgrade(&shared);
+        moves.set_keep(move |moved: &crate::plan::Moves| {
+            {
+                let mut kept = kept.lock().unwrap();
+                if kept.moves != *moved {
+                    kept.moves = moved.clone();
+                    kept.save(&dir);
+                }
+            }
+            if let Some(shared) = weak.upgrade() {
+                show_moves(&shared, &steps, moved);
+            }
+        });
+    }
+    // What it waits for holds it until met (#1094); the plans and open pull requests that
+    // touch its files show on its card as it starts.
+    let wait_repo = crate::tracker::plans_repository(&profile, &plan)
+        .ok()
+        .flatten();
+    let watcher = tokio::spawn(watch_waits(
+        shared.clone(),
+        plan_id,
+        wait_repo.clone(),
+        pauses.clone(),
+    ));
+    let overlaps = (!restarted && resuming.is_none()).then(|| {
+        let (shared, plan, pauses) = (shared.clone(), plan.clone(), pauses.clone());
+        tokio::spawn(async move {
+            let found = plan_overlaps(&shared, &plan, Some(plan_id), wait_repo.as_deref()).await;
+            pauses.set_overlaps(found);
+        })
+    });
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -5041,6 +6244,8 @@ async fn run_plan_here(
         journal: Some(journal),
         cancellation,
         pauses: pauses.clone(),
+        moves: moves.clone(),
+        fallback_minute: None,
         notices: crate::plan::notices(
             &shared.info.profile,
             &match &resuming {
@@ -5106,11 +6311,26 @@ async fn run_plan_here(
                 }
                 shared.update_task(id, |t| show_review_round(t, review, signoff_task));
             } else {
-                shared.update_task(id, |t| apply_state(&shared, t, state));
+                // A step taken back to move shows where it goes now (#1050).
+                let moved = matches!(state, StepState::Waiting)
+                    .then(|| moves.now().get(step).cloned())
+                    .flatten();
+                shared.update_task(id, |t| {
+                    apply_state(&shared, t, state);
+                    if let Some(to) = &moved {
+                        t.target = moved_target(&t.target, to);
+                    }
+                });
                 develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
             }
             if let Some(t) = &tracking {
                 t.update(step, state);
+            }
+            {
+                let mut kept = progress.lock().unwrap();
+                if kept.running(step, state) && !state.finished() {
+                    kept.save(&dir);
+                }
             }
             if state.finished() {
                 let mut kept = progress.lock().unwrap();
@@ -5123,8 +6343,13 @@ async fn run_plan_here(
         },
     )
     .await;
-    // An ended plan has nothing left to pause or resume.
+    // An ended plan has nothing left to pause, resume or move.
+    watcher.abort();
+    if let Some(overlaps) = overlaps {
+        overlaps.abort();
+    }
     pauses.set_keep(|_| {});
+    moves.set_keep(|_| {});
     shared.plans.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
     let mut run = RunRecord::new(
@@ -5834,6 +7059,26 @@ async fn plan_check(s: &Shared, text: &str) -> Value {
     );
     problems.extend(tracker::check(&profile, &plan).await);
     problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
+    // Its waits, and the running plans and open pull requests that touch its files (#1094).
+    problems.extend(
+        wait_problems(s, &profile, &plan)
+            .into_iter()
+            .map(|message| crate::plan::Problem {
+                step: None,
+                claim: None,
+                code: Some("plan_wait"),
+                error: true,
+                message,
+                fixes: Vec::new(),
+            }),
+    );
+    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
+    problems.extend(
+        plan_overlaps(s, &plan, None, tracker_repo.as_deref())
+            .await
+            .iter()
+            .map(crate::plan::Overlap::problem),
+    );
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
@@ -7339,17 +8584,25 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         })
         .collect();
     // Steps whose patch created something to preview (POST /api/previews opens it).
-    let previews: Vec<Value> = run
+    let patches: Vec<(&str, String)> = run
         .steps
         .iter()
-        .map(|s| s.step.id.as_str())
-        .filter_map(|step| {
+        .filter_map(|s| {
+            let step = s.step.id.as_str();
             let patch =
                 std::fs::read_to_string(dir.join(&run.id).join(format!("{step}.patch"))).ok()?;
-            let label = crate::preview::label(&crate::preview::sources_from_patch(&patch))?;
+            Some((step, patch))
+        })
+        .collect();
+    let previews: Vec<Value> = patches
+        .iter()
+        .filter_map(|(step, patch)| {
+            let label = crate::preview::label(&crate::preview::sources_from_patch(patch))?;
             Some(json!({ "step": step, "label": label }))
         })
         .collect();
+    // How many documents its steps created (POST /api/documents shows them).
+    let documents = crate::docs::from_patches(patches.iter().map(|(_, p)| p.as_str())).len();
     let mut summary = run.summary();
     // Only the list sees the runs that resume this one.
     summary.resumed_by = RunRecord::list(&dir)
@@ -7365,6 +8618,7 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "graph": run.graph(),
         "signatures": checks,
         "previews": previews,
+        "documents": documents,
         "tracked": run.tracked,
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
@@ -8044,6 +9298,50 @@ async fn remove_peer(
 mod tests {
     use super::*;
 
+    /// A running run's checkpoint keeps each running step's peer and what it last said it
+    /// does, written when that changes (not for the model's activity alone) and dropped once
+    /// the step ends, so `proofkin runs show` can say how long its check has run (#1109).
+    #[test]
+    fn a_running_runs_checkpoint_keeps_its_running_steps_for_runs_show() {
+        use crate::protocol::{Activity, Phase, Progress};
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = PlanProgress {
+            run_id: "run-1".into(),
+            plan: 4,
+            ..PlanProgress::default()
+        };
+        let running = |text: &str, idle_secs| StepState::Running {
+            peer: "w1".into(),
+            progress: Some(Progress {
+                since_ms: Some(1_000),
+                activity: Some(Activity {
+                    idle_secs,
+                    ..Activity::default()
+                }),
+                ..Progress::new(Phase::Checking, text)
+            }),
+        };
+        assert!(kept.running("check", &running("running check claims", 1)));
+        assert!(
+            !kept.running("check", &running("running check claims", 9)),
+            "the model's activity alone isn't kept"
+        );
+        kept.save(dir.path());
+        let steps = running_steps(dir.path(), "run-1").unwrap();
+        let [(step, peer, progress)] = &steps[..] else {
+            panic!("one running step: {steps:?}");
+        };
+        assert_eq!((step.as_str(), peer.as_str()), ("check", "w1"));
+        assert_eq!(progress.text, "running check claims");
+        assert_eq!(progress.since_ms, Some(1_000));
+        assert_eq!(progress.activity, None);
+        assert_eq!(running_steps(dir.path(), "run-2"), None, "not going");
+
+        assert!(kept.running("check", &StepState::Waiting));
+        kept.save(dir.path());
+        assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
+
     #[test]
     fn a_web_ui_listening_beyond_loopback_takes_only_loopback_peers_as_this_computer() {
         let peer = |addr: &str| Some(addr.parse::<SocketAddr>().unwrap());
@@ -8316,6 +9614,120 @@ mod tests {
         assert_eq!(runs["run_links"], links);
         assert_eq!(runs["auto_resumes"], json!([]));
         assert_eq!(reads(), before + 3);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// `POST /api/pr/merge` asks the boss to try again only a merge it left to its owner
+    /// (#1132): a 409 while the step's merge isn't left to the owner, a 404 for a pull request
+    /// no running plan here has, a 400 for a value that isn't one; else the run's pauses carry
+    /// the ask for the step, which the boss takes once.
+    #[tokio::test]
+    async fn trying_a_merge_again_needs_a_merge_left_to_the_owner() {
+        use crate::agent::AgentConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse("ship @worker Ship it").unwrap();
+        let pauses = crate::plan::RunPauses::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: pauses.clone(),
+                moves: crate::plan::RunMoves::new(Default::default()),
+                plan: Arc::new(plan),
+                steps: HashMap::from([("ship".to_owned(), 77)]),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Ship it".to_owned(),
+                repo: None,
+                files: BTreeSet::new(),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let url = "https://github.com/acme/app/pull/1115";
+        let mut card = task(77, "running", Some(5));
+        card.step = Some("ship".to_owned());
+        card.pull_request = true;
+        card.pull = Some(crate::pulls::retry::PullRef {
+            number: 1115,
+            url: url.to_owned(),
+        });
+        card.progress = Some(crate::protocol::Progress::default());
+        s.tasks.lock().unwrap().push(card);
+        let ask = |pr: &str| {
+            let s = s.clone();
+            let pr = pr.to_owned();
+            async move {
+                match merge_pull_request(State(s), Ok(Json(HoldPullRequest { pr }))).await {
+                    Ok(Json(answer)) => (200, answer),
+                    Err((status, Json(error))) => (status.as_u16(), error),
+                }
+            }
+        };
+
+        let (status, answer) = ask(url).await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(
+            answer["error"],
+            "the boss hasn't left the merge of step ship to you"
+        );
+        assert!(!pauses.take_merge_retry("ship"));
+        assert_eq!(ask("1116").await.0, 404);
+        assert_eq!(ask("nope").await.0, 400);
+
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            t.progress.as_mut().unwrap().merge_left = true;
+        }
+        let (status, answer) = ask("1115").await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(
+            answer["message"],
+            "Asked the boss to check pull request #1115 and merge it again."
+        );
+        assert!(pauses.take_merge_retry("ship"), "the boss takes the ask");
+        assert!(!pauses.take_merge_retry("ship"), "once");
+        // `proofkin pr merge` asks the running web UI the same.
+        let said = merge_pull_in_running_ui(&profile, url).await.unwrap();
+        assert_eq!(
+            said.as_deref(),
+            Some("Asked the boss to check pull request #1115 and merge it again.")
+        );
+        assert!(pauses.take_merge_retry("ship"));
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            t.progress.as_mut().unwrap().merge_left = false;
+        }
+        let refused = merge_pull_in_running_ui(&profile, "1115")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the boss hasn't left the merge of step ship to you"
+        );
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

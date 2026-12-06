@@ -3635,6 +3635,15 @@ pub(crate) fn check_issue_destination(plan: &Plan, default_repo: Option<&str>) -
     plan.check_issues(default_repo)
 }
 
+/// The plans' tracker repository of `plan`: the one it names (`tracker:` or `track:`), else
+/// the linked tracker's that would track it. Its `wait: #N` lines name issues there.
+pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>> {
+    if let Some(repo) = plan.tracking_repo() {
+        return Ok(Some(repo.to_owned()));
+    }
+    Ok(Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo))
+}
+
 /// Checks issue references without needing to connect to GitHub.
 pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
     let default = if plan.track != Some(Track::Off)
@@ -5007,11 +5016,122 @@ impl Run {
             .await;
     }
 
+    /// Files an issue for each gap of the production readiness report that step `step`'s
+    /// signed `ready:gaps` check listed (see [`crate::ready`]), once the step is done and
+    /// verified: a sub-issue of the run's issue, labeled `readiness`, ready to plan, with
+    /// what done means. A gap a sub-issue of the run's issue was filed for already (its
+    /// marker) isn't filed again. The step's issue lists the issues filed. Nothing goes on
+    /// GitHub if the step may hold Microsoft 365 content (`m365`).
+    async fn file_gaps(&mut self, step: &Step, state: &StepState, m365: bool) {
+        let StepState::Done {
+            evidence: Some(evidence),
+            verified: true,
+            ..
+        } = state
+        else {
+            return;
+        };
+        if !step.checks.iter().any(|c| c == crate::ready::GAPS) {
+            return;
+        }
+        let Some(check) = evidence
+            .checks
+            .iter()
+            .find(|c| c.name == crate::ready::GAPS && c.passed)
+        else {
+            return;
+        };
+        if m365 {
+            self.problem(format!(
+                "step '{}' may hold Microsoft 365 content, so its readiness gaps aren't filed on GitHub",
+                step.id
+            ));
+            return;
+        }
+        let (gaps, count) = crate::ready::parse_gaps(&check.output);
+        if let Some(count) = count
+            && count > gaps.len()
+        {
+            self.problem(format!(
+                "only {} of the {count} readiness gaps of step '{}' were in its check's output, so only they are filed",
+                gaps.len(),
+                step.id
+            ));
+        }
+        if gaps.is_empty() {
+            return;
+        }
+        let filed_before: HashSet<String> = match self
+            .tracker
+            .issues_in(&self.issue.repo, &[self.issue.number])
+            .await
+        {
+            Ok(mut found) => found
+                .remove(&self.issue.number)
+                .map(|i| {
+                    i.subs
+                        .iter()
+                        .filter_map(|s| crate::ready::marked_gap(&s.body))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(e) => {
+                self.problem(format!(
+                    "the readiness gaps of step '{}' weren't filed: the run's issue can't be read: {e:#}",
+                    step.id
+                ));
+                return;
+            }
+        };
+        let parent = self
+            .issue
+            .repo
+            .eq_ignore_ascii_case(&self.tracker.config.repo)
+            .then_some(self.issue.number);
+        let run = run_name(self.record.info.plan, &self.run_id);
+        let mut filed = Vec::new();
+        for gap in gaps.iter().filter(|g| !filed_before.contains(&g.id)) {
+            let issue = IssueToFile {
+                title: safe(&gap.title(), 200),
+                body: safe(&gap.body(&run), MAX_TEXT),
+                kind: Kind::Enhancement,
+                parent,
+                labels: vec![crate::ready::LABEL.to_owned()],
+            };
+            match self.tracker.file_issue(&issue).await {
+                Ok(made) => {
+                    for p in &made.problems {
+                        self.problem(format!("readiness gap {} (#{}): {p}", gap.id, made.number));
+                    }
+                    filed.push(format!("- #{} {}", made.number, made.title));
+                }
+                Err(e) => self.problem(format!("readiness gap {} wasn't filed: {e:#}", gap.id)),
+            }
+        }
+        if filed.is_empty() {
+            return;
+        }
+        if let Some(subject) = self.steps.get(&step.id).map(|s| s.id.clone()) {
+            let body = format!(
+                "Filed an issue for each gap of the readiness report, ready to plan:\n\n{}",
+                filed.join("\n")
+            );
+            let comment = op(
+                "addComment",
+                "AddCommentInput",
+                json!({ "subjectId": subject, "body": body }),
+            );
+            self.apply_ops("ReadinessGaps", vec![comment], "listing the readiness gaps")
+                .await;
+        }
+    }
+
     /// Follows step `step` to `state` in the plan record and on its issue. When what it
     /// ended with may hold Microsoft 365 content (`m365`, see [`holds_m365`]), its comment
     /// and its line in the record leave that out.
     async fn update(&mut self, step: &Step, state: &StepState, m365: bool) {
         self.note_step(step, state, m365).await;
+        self.file_gaps(step, state, m365).await;
         let Some(issue) = self.steps.get(&step.id).cloned() else {
             return;
         };
@@ -7608,6 +7728,136 @@ mod tests {
         let err = tracker.file_issue(&issue).await.unwrap_err();
         assert!(format!("{err:#}").contains("no issue #99"), "{err:#}");
         assert_eq!(fake.calls("createIssue").len(), 1);
+    }
+
+    /// The readiness playbook (#1046) with a fake model and a fake GitHub: the model's
+    /// package (the starter, with four Partial or Missing items, one of which names an
+    /// issue already) passes its checks, the owner accepts it, and the gaps step's signed
+    /// `ready:gaps` check makes one issue per gap without an issue: a sub-issue of the run's
+    /// issue, labeled `readiness`, ready on the board, with its Done when. The step's issue
+    /// lists them; the step said done again files none twice.
+    #[tokio::test]
+    async fn the_readiness_playbook_files_one_issue_per_gap_with_a_fake_model_and_github() {
+        let vars: BTreeMap<String, String> = [
+            ("peer", "worker"),
+            ("folder", "app"),
+            ("change", "Share a wishlist"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let text = crate::playbooks::render(crate::ready::PLAYBOOK, &vars).unwrap();
+        let plan = Plan::parse(&text).unwrap();
+        let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["fill", "accept", "gaps"]);
+        // The fake model writes the readiness package in the folder: the starter's.
+        let folder = tempfile::tempdir().unwrap();
+        crate::spec::init(folder.path(), "Wishlist", false).unwrap();
+        crate::design::init(folder.path(), "Wishlist", false).unwrap();
+        let mut filled = evidence(None);
+        let mut listed = evidence(None);
+        filled.checks.clear();
+        listed.checks.clear();
+        for name in [
+            crate::ready::REQUIREMENTS,
+            crate::ready::CHECKLIST,
+            crate::ready::GAPS,
+        ] {
+            let check = crate::evidence::run_built_in(name, folder.path()).await;
+            assert!(check.passed, "{name}: {}", check.output);
+            let e = if name == crate::ready::GAPS {
+                &mut listed
+            } else {
+                &mut filled
+            };
+            e.checks.push(check);
+        }
+
+        let fake = Fake::with(&[]);
+        let tracking = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.calls("createIssue").len(), 4);
+        assert_eq!(tracking.tracked.steps["gaps"].number, 4);
+        tracking.update("fill", &done("worker", Some(filled.clone())));
+        tracking.update("accept", &done("you", None));
+        tracking.update("gaps", &done("worker", Some(listed.clone())));
+        tracking.update("gaps", &done("worker", Some(listed.clone())));
+        let mut states = BTreeMap::new();
+        states.insert("fill".to_owned(), done("worker", Some(filled)));
+        states.insert("accept".to_owned(), done("you", None));
+        states.insert("gaps".to_owned(), done("worker", Some(listed)));
+        let mut record = RunRecord::new("boss", "id", &text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+
+        // One issue per gap without an issue (RC-4, RC-5, RC-7; RC-6 names #12), once.
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 7, "{created:#?}");
+        let gaps = &created[4..];
+        let marked: Vec<Option<String>> = gaps
+            .iter()
+            .map(|c| crate::ready::marked_gap(c["body"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                Some("RC-4".into()),
+                Some("RC-5".into()),
+                Some("RC-7".into())
+            ]
+        );
+        let readiness = fake
+            .labels
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, name)| name == crate::ready::LABEL)
+            .map(|(id, _)| id.clone())
+            .expect("the readiness label is made");
+        for c in gaps {
+            let title = c["title"].as_str().unwrap();
+            let body = c["body"].as_str().unwrap();
+            assert!(title.starts_with("Readiness: "), "{title}");
+            assert_eq!(c["parentIssueId"], "I1", "{c}");
+            assert!(
+                c["labelIds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(readiness)),
+                "{c}"
+            );
+            assert!(
+                body.contains("**Done when**\n\n- [ ] ") && body.contains("run `r1`"),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            gaps[2]["title"],
+            "Readiness: Backups and recovery: No backup has been restored"
+        );
+        for n in 5..=7 {
+            assert_eq!(fake.issues.lock().unwrap()[&n].parent, Some(1));
+            assert_eq!(fake.status(n).as_deref(), Some("Todo"));
+        }
+        // The gaps step's issue lists them, once.
+        let listings: Vec<String> = fake
+            .calls("addComment")
+            .iter()
+            .filter(|c| c["subjectId"] == "I4")
+            .filter_map(|c| c["body"].as_str())
+            .filter(|b| b.starts_with("Filed an issue for each gap"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(listings.len(), 1, "{listings:?}");
+        for n in 5..=7 {
+            assert!(
+                listings[0].contains(&format!("- #{n} Readiness: ")),
+                "{}",
+                listings[0]
+            );
+        }
     }
 
     /// A label that can't be made, or a label and type GitHub won't put on new issues,

@@ -4795,6 +4795,75 @@ async fn a_held_step_blocks_only_the_steps_after_it_and_a_stopped_step_resumes()
     boss.agent.shutdown().await;
 }
 
+/// Move to… (#1050): the web UI moves a step that hasn't started to a peer or squad that can
+/// run it, and its card shows where it goes; it refuses a place that can't, where it
+/// already goes, and a step it doesn't know or of a plan that ended.
+#[tokio::test]
+async fn the_web_ui_moves_a_step_that_hasnt_started_and_refuses_one_that_cant_move() {
+    let rig = PauseRig::new(&["gate"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan("gate @worker gate\nlater after gate @worker later")
+        .await;
+    rig.until_started("gate", 1).await;
+    let move_to = async |step: &str, to: &str| {
+        let body = json!({ "to": to }).to_string();
+        let path = format!("/api/plans/{plan}/steps/{step}/move");
+        let answer = request(
+            boss.port,
+            "POST",
+            &path,
+            &boss.host,
+            Some(&boss.token),
+            Some(&body),
+        )
+        .await;
+        let text = answer.json()["error"]
+            .as_str()
+            .or(answer.json()["message"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        (answer.status, text)
+    };
+    assert_eq!(
+        move_to("later", "@nobody").await,
+        (400, "nobody is not connected".to_owned())
+    );
+    let (status, error) = move_to("later", "worker").await;
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("@peer or #squad"), "{error}");
+    assert_eq!(
+        move_to("later", "@worker").await,
+        (409, "step later already goes to @worker".to_owned())
+    );
+    assert_eq!(move_to("nope", "#any").await.0, 404);
+    assert_eq!(
+        move_to("later", "#any").await,
+        (200, format!("Moved step later of plan {plan} to #any."))
+    );
+    boss.until("its card shows where it goes", |steps| {
+        step_of(steps, "later")["target"] == "#any"
+    })
+    .await;
+    assert_eq!(
+        move_to("later", "#any").await,
+        (409, "step later already goes to #any".to_owned())
+    );
+
+    rig.open("gate", 1);
+    boss.until("the plan ended", |steps| {
+        steps.iter().all(|t| t["status"] == "done")
+    })
+    .await;
+    assert_eq!(rig.started("later"), 1);
+    let (status, error) = move_to("later", "@worker").await;
+    assert!(
+        status == 404 || (status == 409 && error == "step later has already ended"),
+        "{status} {error}"
+    );
+    boss.agent.shutdown().await;
+}
+
 /// Pauses are kept with the run (#1035): after the agent restarts the plan is still
 /// paused and a held step still held, until each is resumed.
 #[tokio::test]
@@ -4885,6 +4954,303 @@ async fn pauses_survive_a_restart() {
     .await
     .expect("nothing kept once it ended");
     assert_eq!(rig.started("first"), 1);
+    boss.agent.shutdown().await;
+}
+
+impl PauseBoss {
+    /// Sends `body` to `path` with `method`.
+    async fn send(&self, method: &str, path: &str, body: Value) -> Response {
+        let body = body.to_string();
+        request(
+            self.port,
+            method,
+            path,
+            &self.host,
+            Some(&self.token),
+            Some(&body),
+        )
+        .await
+    }
+
+    /// The plan check of `text`: its problems.
+    async fn check(&self, text: &str) -> Vec<Value> {
+        let checked = self
+            .send("POST", "/api/plans/check", json!({ "text": text }))
+            .await;
+        assert_eq!(checked.status, 200, "{}", checked.body);
+        checked.json()["problems"].as_array().unwrap().clone()
+    }
+}
+
+/// The problems of `problems` with code `code`.
+fn problems_coded<'a>(problems: &'a [Value], code: &str) -> Vec<&'a Value> {
+    problems.iter().filter(|p| p["code"] == code).collect()
+}
+
+/// The `paused` of step `step`'s card in `steps`, if the card is there.
+fn paused_of<'a>(steps: &'a [Value], step: &str) -> Option<&'a Value> {
+    steps
+        .iter()
+        .rfind(|t| t["step"] == step)
+        .map(|t| &t["paused"])
+}
+
+/// A plan's `wait: plan N` line (#1094): the plan check refuses an unknown plan, and warns of
+/// a running plan that touches the same files with **Run after it**, which adds the line. A
+/// waiting plan's card says what it waits for and none of its steps start until that plan is
+/// done; **Run after it** on a running plan's card holds it the same way, and refuses a wait
+/// for itself, for an unknown plan, one it already has or one that would never end.
+#[tokio::test]
+async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
+    let rig = PauseRig::new(&["edit ui/app.js", "tidy ui/app.js"]).await;
+    let boss = rig.boss().await;
+    let first = boss.plan("edit @worker edit ui/app.js").await;
+    rig.until_started("edit ui/app.js", 1).await;
+
+    // The check warns of the overlap; with the wait it adds, it doesn't.
+    let problems = boss.check("fix @worker fix ui/app.js").await;
+    let overlaps = problems_coded(&problems, "plan_overlap");
+    assert_eq!(overlaps.len(), 1, "{problems:#?}");
+    assert_eq!(overlaps[0]["error"], false);
+    let message = overlaps[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("This plan touches ui/app.js, like plan {first} (")),
+        "{message}"
+    );
+    assert_eq!(overlaps[0]["fixes"][0]["label"], "Run after it");
+    assert_eq!(
+        overlaps[0]["fixes"][0]["edits"],
+        json!([{ "do": "add_header", "header": "wait", "value": format!("plan {first}") }])
+    );
+    let waiting_text = format!("wait: plan {first}\nfix @worker fix ui/app.js");
+    let problems = boss.check(&waiting_text).await;
+    assert!(
+        problems_coded(&problems, "plan_overlap").is_empty(),
+        "{problems:#?}"
+    );
+    assert!(
+        problems_coded(&problems, "plan_wait").is_empty(),
+        "{problems:#?}"
+    );
+    let problems = boss
+        .check("wait: plan 999999\nfix @worker fix ui/app.js")
+        .await;
+    let unknown = problems_coded(&problems, "plan_wait");
+    assert_eq!(unknown.len(), 1, "{problems:#?}");
+    assert_eq!(unknown[0]["error"], true);
+    assert!(
+        unknown[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("there is no plan 999999"),
+        "{problems:#?}"
+    );
+    let refused = boss
+        .send(
+            "POST",
+            "/api/plans",
+            json!({ "text": "wait: plan 999999\nfix @worker fix ui/app.js" }),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("there is no plan 999999"),
+        "{}",
+        refused.body
+    );
+
+    // A plan that waits: its card says so.
+    let waiting = boss.plan(&waiting_text).await;
+    boss.until("the waiting plan's card says what it waits for", |steps| {
+        paused_of(steps, "fix").is_some_and(|p| {
+            p["waits"][0]["wait"] == format!("plan {first}")
+                && p["waits"][0]["text"].as_str().is_some_and(|text| {
+                    text.starts_with(&format!("Waiting for plan {first} ("))
+                        && text.ends_with("to finish and merge its pull requests")
+                })
+                && p["waits"][0].get("blocked").is_none()
+        })
+    })
+    .await;
+
+    // A plan that doesn't: its card lists the overlaps, and Run after it holds it.
+    let third = boss
+        .plan("tidy @worker tidy ui/app.js\nsweep after tidy @worker sweep")
+        .await;
+    rig.until_started("tidy ui/app.js", 1).await;
+    let steps = boss
+        .until(
+            "the card lists the running plans touching its files",
+            |steps| {
+                paused_of(steps, "sweep")
+                    .is_some_and(|p| p["overlaps"].as_array().is_some_and(|o| o.len() == 2))
+            },
+        )
+        .await;
+    let overlaps = paused_of(&steps, "sweep").unwrap()["overlaps"].clone();
+    assert_eq!(overlaps[0]["plan"], first, "{overlaps:#}");
+    assert_eq!(overlaps[0]["files"], json!(["ui/app.js"]));
+    assert_eq!(overlaps[0]["wait"], format!("plan {first}"));
+    assert_eq!(overlaps[1]["plan"], waiting, "{overlaps:#}");
+    let waits = format!("/api/plans/{third}/waits");
+    let added = boss
+        .send("POST", &waits, json!({ "wait": format!("plan {first}") }))
+        .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert!(
+        added.json()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("Plan {third} waits for plan {first}")),
+        "{}",
+        added.body
+    );
+    let steps = boss
+        .until("Run after it holds the plan", |steps| {
+            paused_of(steps, "sweep")
+                .is_some_and(|p| p["waits"][0]["wait"] == format!("plan {first}"))
+        })
+        .await;
+    let overlaps = &paused_of(&steps, "sweep").unwrap()["overlaps"];
+    assert_eq!(overlaps.as_array().map(Vec::len), Some(1), "{overlaps:#}");
+    assert_eq!(
+        overlaps[0]["plan"], waiting,
+        "the overlap waited for stays: {overlaps:#}"
+    );
+    for (path, wait, status, error) in [
+        (
+            &waits,
+            format!("plan {first}"),
+            409,
+            "already waits for plan",
+        ),
+        (
+            &waits,
+            format!("plan {third}"),
+            400,
+            "can't wait for itself",
+        ),
+        (
+            &waits,
+            "plan 999999".to_owned(),
+            400,
+            "there is no plan 999999",
+        ),
+        (&waits, "soon".to_owned(), 400, "wait:"),
+        (
+            &format!("/api/plans/{first}/waits"),
+            format!("plan {third}"),
+            400,
+            "would never end",
+        ),
+        (
+            &"/api/plans/999999/waits".to_owned(),
+            format!("plan {first}"),
+            404,
+            "isn't running here",
+        ),
+    ] {
+        let refused = boss.send("POST", path, json!({ "wait": wait })).await;
+        assert_eq!(refused.status, status, "{wait}: {}", refused.body);
+        assert!(
+            refused.json()["error"].as_str().unwrap().contains(error),
+            "{}",
+            refused.body
+        );
+    }
+
+    // Steps already running finish; none that waits starts until the plan waited for is done.
+    rig.open("tidy ui/app.js", 1);
+    boss.until("the running step finished", |steps| {
+        status_of(steps, "tidy") == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        rig.started("fix ui/app.js"),
+        0,
+        "a waiting plan started a step"
+    );
+    assert_eq!(
+        rig.started("sweep"),
+        0,
+        "a plan run after another started a step"
+    );
+
+    rig.open("edit ui/app.js", 1);
+    let steps = boss
+        .until(
+            "both plans started once the plan they wait for was done",
+            |steps| steps.len() == 4 && steps.iter().all(|t| t["status"] == "done"),
+        )
+        .await;
+    assert!(steps.iter().all(|t| t["paused"].is_null()), "{steps:#?}");
+    assert_eq!(rig.started("fix ui/app.js"), 1);
+    assert_eq!(rig.started("sweep"), 1);
+    boss.agent.shutdown().await;
+}
+
+/// A plan that waits for a plan that was cancelled waits for its owner (#1094): its card
+/// says why and nothing starts, until **Start without waiting** starts it.
+#[tokio::test]
+async fn a_cancelled_dependency_leaves_the_plan_waiting_for_its_owner_until_it_starts_anyway() {
+    let rig = PauseRig::new(&["hang"]).await;
+    let boss = rig.boss().await;
+    let first = boss.plan("hang @worker hang").await;
+    rig.until_started("hang", 1).await;
+    let waiting = boss
+        .plan(&format!("wait: plan {first}\nlater @worker later"))
+        .await;
+    let steps = boss
+        .until("the plan waits", |steps| {
+            paused_of(steps, "later").is_some_and(|p| {
+                p["waits"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with("to finish and merge its pull requests"))
+            })
+        })
+        .await;
+    let hang = step_of(&steps, "hang")["id"].as_u64().unwrap();
+    let cancel = boss.call("DELETE", &format!("/api/tasks/{hang}")).await;
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+
+    let steps = boss
+        .until("the plan waits for its owner", |steps| {
+            paused_of(steps, "later").is_some_and(|p| p["waits"][0]["blocked"] == true)
+        })
+        .await;
+    let text = paused_of(&steps, "later").unwrap()["waits"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        text.starts_with(&format!("Waiting for you: plan {first} ("))
+            && text.ends_with("was cancelled"),
+        "{text}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.started("later"),
+        0,
+        "a plan whose dependency was cancelled started"
+    );
+
+    let waits = format!("/api/plans/{waiting}/waits");
+    let started = boss.call("DELETE", &waits).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    assert_eq!(
+        started.json()["message"],
+        format!("Plan {waiting} starts without waiting.")
+    );
+    let steps = boss
+        .until("the plan started without waiting", |steps| {
+            status_of(steps, "later") == "done"
+        })
+        .await;
+    assert!(step_of(&steps, "later")["paused"].is_null(), "{steps:#?}");
+    assert_eq!(rig.started("later"), 1);
+    let again = boss.call("DELETE", &waits).await;
+    assert_eq!(again.status, 404, "{}", again.body);
     boss.agent.shutdown().await;
 }
 
@@ -5321,6 +5687,43 @@ async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both
     server.stopped().await.unwrap();
 }
 
+/// Issue #1145: the Settings page's switch for cancelling a conflicting pull request's CI: on
+/// by default, each value saved to the profile, a bad body refused in the server's words.
+#[tokio::test]
+async fn the_cancel_ci_on_conflict_setting_defaults_to_on_and_persists_both_values() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/cancel-ci-on-conflict";
+    let off = || {
+        profile
+            .reload()
+            .unwrap()
+            .config
+            .plan_cancel_ci_on_conflict_off
+    };
+    assert_eq!(page.call("GET", path, None).await.json()["enabled"], true);
+    assert!(!off());
+    for enabled in [false, true] {
+        let response = page
+            .call("PUT", path, Some(json!({ "enabled": enabled })))
+            .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["enabled"], enabled);
+        assert_eq!(off(), !enabled);
+        let now = page.call("GET", path, None).await.json();
+        assert_eq!(now["enabled"], enabled);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "enabled": "sometimes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert!(!off());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// Issue #1093: a queued pull request's plan card shows its place in its repository's merge
 /// queue while it runs, and the Settings page's switch says what it does, "Saving…" while it
 /// saves, and a refusal inline (tests/merge_queue.test.cjs, run in node).
@@ -5331,6 +5734,26 @@ fn the_plan_card_shows_the_place_in_the_merge_queue() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the merge queue card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1094: a waiting plan's card says what it waits for (and, when it failed, that the
+/// plan waits for its owner and why) with Start without waiting; the running plans and open
+/// pull requests that change the same files are listed with Run after it, which adds the
+/// wait, "Adding…" while it does; the plan check's Run after it fix adds the `wait:` line
+/// once (tests/plan_waits.test.cjs, run in node).
+#[test]
+fn the_plan_card_shows_its_waits_and_overlaps_with_run_after_it() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_waits.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan wait card tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -5399,6 +5822,188 @@ fn merge_owner_is_the_only_merge_option_and_only_pull_request_steps_take_it() {
         let error = proofkin::plan::Plan::parse(&format!("{step} merge=owner Do it")).unwrap_err();
         assert!(format!("{error:#}").contains("merge= is only for pull request steps"));
     }
+}
+
+/// Issue #1125: `merge=hold` starts a pull request step with its merge held; it is the
+/// only other merge option, once per step, and only for pull request steps.
+#[test]
+fn merge_hold_in_plan_text_starts_the_pull_request_step_held() {
+    let parse = |option| {
+        proofkin::plan::Plan::parse(
+            &[
+                "build @worker:app Build it",
+                &format!("ship after build pr @worker:app {option}"),
+            ]
+            .join(&char::from(10).to_string()),
+        )
+    };
+    let plan = parse("").unwrap();
+    assert!(!plan.steps[1].merge_hold);
+    let held = parse("merge=hold").unwrap();
+    assert!(held.steps[1].merge_hold && !held.steps[1].merge_owner);
+    assert!(!held.steps[0].merge_hold);
+    let error = parse("merge=later").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("'owner' or 'hold'"),
+        "{error:#}"
+    );
+    assert!(parse("merge=owner merge=hold").is_err());
+    let error = proofkin::plan::Plan::parse("build @worker:app merge=hold Do it").unwrap_err();
+    assert!(format!("{error:#}").contains("merge= is only for pull request steps"));
+}
+
+/// Issue #1125: holding or releasing a merge names a running pull request step: a step that
+/// isn't one is refused, an unknown plan, step or pull request isn't found, and a bad pull
+/// request is refused in the server's words. Nothing is audited for them.
+#[tokio::test]
+async fn holding_a_merge_needs_a_running_pull_request_step() {
+    let rig = PauseRig::new(&["first"]).await;
+    let boss = rig.boss().await;
+    let plan = boss.plan("first @worker first").await;
+    rig.until_started("first", 1).await;
+    for action in ["hold", "release"] {
+        let not_pr = boss
+            .call("POST", &format!("/api/plans/{plan}/steps/first/{action}"))
+            .await;
+        assert_eq!(not_pr.status, 400, "{}", not_pr.body);
+        assert!(
+            not_pr.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains("isn't a pull request step")
+        );
+        let unknown_step = boss
+            .call("POST", &format!("/api/plans/{plan}/steps/nope/{action}"))
+            .await;
+        assert_eq!(unknown_step.status, 404, "{}", unknown_step.body);
+        let unknown_plan = boss
+            .call("POST", &format!("/api/plans/999999/steps/first/{action}"))
+            .await;
+        assert_eq!(unknown_plan.status, 404, "{}", unknown_plan.body);
+        for (pr, status) in [
+            ("7", 404),
+            ("https://github.com/o/r/pull/7", 404),
+            ("nope", 400),
+        ] {
+            let body = json!({ "pr": pr }).to_string();
+            let answer = request(
+                boss.port,
+                "POST",
+                &format!("/api/pr/{action}"),
+                &boss.host,
+                Some(&boss.token),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(answer.status, status, "{pr}: {}", answer.body);
+            assert!(answer.json()["error"].is_string(), "{}", answer.body);
+        }
+    }
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let audited = proofkin::audit::AuditLog::read_records(&profile.audit_path(), 100).unwrap();
+    assert!(
+        !audited
+            .iter()
+            .any(|r| matches!(r, proofkin::audit::AuditRecord::MergeHold(_))),
+        "a refused hold was audited"
+    );
+    rig.open("first", 1);
+    boss.agent.shutdown().await;
+}
+
+/// Issue #1125: Hold all merges in the Plans card: off by default; holding saves who and
+/// when to the profile, is audited, and is refused when already so; releasing it is audited
+/// too.
+#[tokio::test]
+async fn holding_all_merges_is_saved_to_the_profile_audited_and_released() {
+    use proofkin::audit::{AuditRecord, MergeHoldEvent};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-freeze";
+    assert!(page.call("GET", path, None).await.json()["freeze"].is_null());
+    let frozen = page
+        .call("PUT", path, Some(json!({ "frozen": true })))
+        .await;
+    assert_eq!(frozen.status, 200, "{}", frozen.body);
+    assert_eq!(frozen.json()["freeze"]["by"], "you");
+    assert!(frozen.json()["freeze"]["at_ms"].as_u64().unwrap() > 0);
+    assert!(frozen.json()["message"].is_string());
+    assert_eq!(
+        profile
+            .reload()
+            .unwrap()
+            .config
+            .plan_merge_freeze
+            .unwrap()
+            .by,
+        "you"
+    );
+    assert_eq!(
+        page.call("GET", path, None).await.json()["freeze"]["by"],
+        "you"
+    );
+    let again = page
+        .call("PUT", path, Some(json!({ "frozen": true })))
+        .await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("already held")
+    );
+    let invalid = page
+        .call("PUT", path, Some(json!({ "frozen": "yes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    let thawed = page
+        .call("PUT", path, Some(json!({ "frozen": false })))
+        .await;
+    assert_eq!(thawed.status, 200, "{}", thawed.body);
+    assert!(thawed.json()["freeze"].is_null());
+    assert!(profile.reload().unwrap().config.plan_merge_freeze.is_none());
+    let again = page
+        .call("PUT", path, Some(json!({ "frozen": false })))
+        .await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let audited: Vec<(MergeHoldEvent, String)> = AuditLog::read_records(&profile.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::MergeHold(hold) => Some((hold.merge_hold, hold.by)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        audited,
+        [
+            (MergeHoldEvent::Freeze, "you".to_owned()),
+            (MergeHoldEvent::Thaw, "you".to_owned()),
+        ]
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1125: a pull request step's card says its merge is held, by whom and since when,
+/// whether it is ready, and offers Hold merge or Release hold ("Holding…" while it asks); the
+/// Plans card's Hold all merges says so on every card and shows refusals inline
+/// (tests/merge_holds.test.cjs, run in node).
+#[test]
+fn the_pull_request_card_holds_and_releases_its_merge_and_the_plans_card_holds_all_merges() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_holds.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge hold card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 #[tokio::test]
@@ -9298,6 +9903,9 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "agent-factory",
             "release",
             "develop-sdlc",
+            "review-docs",
+            "improve-docs",
+            "readiness",
         ]
     );
     let discover = &books["playbooks"][1]["outline"];
@@ -9694,19 +10302,34 @@ impl TrackerFixture {
         &self,
         env: &[(&str, &str)],
     ) -> (tokio::process::Child, u16, String, Arc<Mutex<String>>) {
+        self.start_ui_args(&[], env).await
+    }
+
+    /// [`Self::start_ui_with`], with more arguments for the agent.
+    async fn start_ui_args(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (tokio::process::Child, u16, String, Arc<Mutex<String>>) {
         use std::process::Stdio;
 
         let mut child = self
-            .command(&[
-                "--name",
-                "boss",
-                "--network",
-                "local",
-                "--listen",
-                "127.0.0.1:0",
-                "--ui",
-                "--no-open",
-            ])
+            .command(
+                &[
+                    &[
+                        "--name",
+                        "boss",
+                        "--network",
+                        "local",
+                        "--listen",
+                        "127.0.0.1:0",
+                        "--ui",
+                        "--no-open",
+                    ],
+                    args,
+                ]
+                .concat(),
+            )
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -12319,6 +12942,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "factory-catalog-dialog",
         "connect",
         "connect-toggle",
+        "tunnel",
         "standin",
         "standin-toggle",
         "standin-open",
@@ -12342,10 +12966,25 @@ async fn the_page_follows_the_ux_guidelines() {
         "invite-list",
         "invite-command",
         "invite-copy",
+        "docs-open",
+        "docs-dialog",
+        "docs-frame",
+        "docs-review",
+        "docs-review-docs",
+        "docs-review-start",
+        "docs-findings",
+        "docs-findings-list",
+        "docs-improve",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
     }
-    for id in ["invite-error", "invite-copy-error", "invite-list-error"] {
+    for id in [
+        "invite-error",
+        "invite-copy-error",
+        "invite-list-error",
+        "docs-error",
+        "docs-review-error",
+    ] {
         assert!(page.contains(&format!(r#"class="form-error" id="{id}" role="alert""#)));
     }
     // Playbooks need explaining, so they're picked from cards, not a native dropdown.
@@ -12421,9 +13060,11 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory.js",
         "/factory-share.js",
         "/connect.js",
+        "/tunnel.js",
         "/standin.js",
         "/settings.js",
         "/develop.js",
+        "/docs.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -12578,6 +13219,26 @@ fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
 #[test]
 fn pull_request_step_cards_say_whether_they_run_or_wait_and_since_when() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_waits.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A step card's progress line says how long its text has gone on and, for a check, how long
+/// it usually takes on its member, the whole check again for the fails-without-the-change
+/// phase; past twice that and 10 minutes over, it warns in the warning style; without history
+/// only the elapsed time shows (tests/progress_time.test.cjs, run in node).
+#[test]
+fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/progress_time.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()
@@ -13322,6 +13983,422 @@ fn avatars_are_unique_per_key_and_shaped_by_kind() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Documents view (#1040) lists a shared design package's documents, README first,
+/// and serves them only inside the documents sandbox: an opaque origin (no
+/// allow-same-origin) with no network, under its own content security policy. The page
+/// that asked gets their paths, never their text; in the sandbox's page the text is inert
+/// JSON data, so markup in a document can't end its element. The reader's files come from
+/// /docs-sandbox/ under the same policy, and nothing else does.
+#[tokio::test]
+async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in_the_sandbox() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    proofkin::spec::init(app.path(), "Wishlist", false).unwrap();
+    proofkin::design::init(app.path(), "Wishlist", false).unwrap();
+    std::fs::write(
+        app.path().join("README.md"),
+        "# Wishlist\n\n</script><script>steal()</script><img src=x onerror=steal()>\n",
+    )
+    .unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    std::fs::write(empty.path().join("notes.txt"), "not a document").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    for (name, path) in [("app", app.path()), ("empty", empty.path())] {
+        shares
+            .add_with(name, path, Access::ReadOnly, Default::default(), false)
+            .unwrap();
+    }
+    let mut config = AgentConfig::new("solo", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "solo").unwrap(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+
+    let share = r#"{"share":"app"}"#;
+    let anonymous = request(port, "POST", "/api/documents", &host, None, Some(share)).await;
+    assert_eq!(anonymous.status, 401, "opening documents needs the token");
+    let made = request(
+        port,
+        "POST",
+        "/api/documents",
+        &host,
+        Some(token),
+        Some(share),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let answer = made.json();
+    assert_eq!(answer["source"], "shared folder app");
+    let paths: Vec<&str> = answer["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(paths[0], "README.md", "{paths:?}");
+    assert_eq!(paths[1], "spec/SPEC.md", "{paths:?}");
+    for path in [
+        "design/architecture.md",
+        "design/workflows.md",
+        "design/threat-model.md",
+        "design/adr/ADR-0001-cursor-paging.md",
+        "review/leadership.md",
+    ] {
+        assert!(paths.contains(&path), "{path} in {paths:?}");
+    }
+    assert!(
+        !paths.iter().any(|p| p.starts_with("prototype/")),
+        "{paths:?}"
+    );
+    // Their text reaches only the sandbox.
+    assert!(!made.body.contains("steal()"), "{}", made.body);
+    assert!(!made.body.contains("Member"), "{}", made.body);
+
+    let url = answer["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with("/preview/") && url.ends_with('/'), "{url}");
+    let page = request(port, "GET", &url, &host, None, None).await;
+    assert_eq!(page.status, 200);
+    let policy = proofkin::docs::DOCS_CSP.to_ascii_lowercase();
+    let policy_of = |headers: &str| {
+        headers
+            .lines()
+            .find_map(|l| l.strip_prefix("content-security-policy: "))
+            .map(|p| p.trim().to_owned())
+    };
+    assert_eq!(
+        policy_of(&page.headers),
+        Some(policy.clone()),
+        "{}",
+        page.headers
+    );
+    for directive in [
+        "sandbox allow-scripts;",
+        "default-src 'none'",
+        "connect-src 'none'",
+        "form-action 'none'",
+        "frame-src 'none'",
+    ] {
+        assert!(page.headers.contains(directive), "{directive}");
+    }
+    assert!(!page.headers.contains("allow-same-origin"));
+    assert!(page.headers.contains("x-content-type-options: nosniff"));
+    // The documents are data, and the only scripts are the reader's.
+    assert!(
+        page.body
+            .contains(r#"<script type="application/json" id="docs-data">"#)
+    );
+    assert_eq!(page.body.matches("<script").count(), 4, "{}", page.body);
+    for script in ["markdown.js", "mermaid.min.js", "docs-reader.js"] {
+        assert!(
+            page.body.contains(&format!(
+                r#"<script src="/docs-sandbox/{script}" defer></script>"#
+            )),
+            "{script}"
+        );
+    }
+    assert!(!page.body.contains("<script>steal()"));
+    assert!(!page.body.contains("<img src=x"));
+    assert!(
+        page.body
+            .contains(r"\u003c/script\u003e\u003cscript\u003esteal()")
+    );
+    assert!(
+        page.body.contains("M[Member]:::actor"),
+        "Mermaid source as data"
+    );
+
+    for (file, kind) in [
+        ("docs-reader.js", "text/javascript"),
+        ("markdown.js", "text/javascript"),
+        ("mermaid.min.js", "text/javascript"),
+        ("docs-reader.css", "text/css"),
+    ] {
+        let served = request(
+            port,
+            "GET",
+            &format!("/docs-sandbox/{file}"),
+            &host,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(served.status, 200, "{file}");
+        assert_eq!(policy_of(&served.headers), Some(policy.clone()), "{file}");
+        assert!(
+            served.headers.contains(&format!("content-type: {kind}")),
+            "{file}"
+        );
+    }
+    let reader = request(
+        port,
+        "GET",
+        "/docs-sandbox/docs-reader.js",
+        &host,
+        None,
+        None,
+    )
+    .await;
+    assert!(reader.body.contains(r#"securityLevel: "strict""#));
+    for file in ["app.js", "..%2Fapp.js", "index.html"] {
+        let other = request(
+            port,
+            "GET",
+            &format!("/docs-sandbox/{file}"),
+            &host,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(other.status, 404, "{file}");
+    }
+
+    // The page shows the sandbox in a frame that is sandboxed as well.
+    let index = request(port, "GET", "/", &host, None, None).await.body;
+    let start = index.find(r#"<iframe id="docs-frame""#).expect("the frame");
+    let frame = &index[start..start + index[start..].find('>').unwrap()];
+    assert!(frame.contains(r#"sandbox="allow-scripts""#), "{frame}");
+    assert!(frame.contains(r#"referrerpolicy="no-referrer""#), "{frame}");
+    assert!(!frame.contains("allow-same-origin"), "{frame}");
+
+    // What it can't show, it says.
+    for (body, error) in [
+        (r#"{"share":"empty"}"#, proofkin::docs::NONE_HERE.to_owned()),
+        (
+            r#"{"share":"nope"}"#,
+            "this agent shares no folder 'nope'".to_owned(),
+        ),
+        (r#"{"run":"nope"}"#, "there is no run nope".to_owned()),
+        (r#"{"run":"../data"}"#, "invalid run".to_owned()),
+        (
+            "{}",
+            "give a run, a shared folder, or a linked repository with a branch or pull request"
+                .to_owned(),
+        ),
+    ] {
+        let refused = request(
+            port,
+            "POST",
+            "/api/documents",
+            &host,
+            Some(token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        assert_eq!(refused.json()["error"], error, "{body}");
+    }
+    let unlinked = request(
+        port,
+        "POST",
+        "/api/documents",
+        &host,
+        Some(token),
+        Some(r#"{"repo":"nope","pull":12}"#),
+    )
+    .await;
+    assert!(unlinked.status >= 400, "{}", unlinked.body);
+    agent.shutdown().await;
+}
+
+/// Each Mermaid block of a document becomes a diagram (title, a description and its source
+/// for screen readers, Open large, Copy SVG and Copy Mermaid source), and a block that
+/// doesn't parse shows its error and its source; Mermaid runs with securityLevel strict.
+/// Script in a document or a diagram can't reach the page or the network: markup stays
+/// text, links become text, the diagram's SVG loses scripts, handlers, frames and links
+/// out, and the reader's code has no request, message or other window to use. The cases
+/// (tests/docs_reader.test.cjs) run in node with a stub renderer, on the fake page.
+#[test]
+fn the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_reader.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A model's review of the documents (#1041): POST /api/documents answers whether the
+/// folder has review/ai-review.md and its findings (id, severity, the document and section,
+/// the suggestion, whether the product should change, the line the improve-docs playbook
+/// names it by, and the checks of its document), as text; the sandbox gets them as data,
+/// beside the documents. A folder without a review has no findings.
+#[tokio::test]
+async fn the_documents_view_answers_the_reviews_findings_with_their_documents() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    proofkin::spec::init(app.path(), "Wishlist", false).unwrap();
+    proofkin::design::init(app.path(), "Wishlist", false).unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::write(plain.path().join("README.md"), "# Notes\n").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    for (name, path) in [("app", app.path()), ("plain", plain.path())] {
+        shares
+            .add_with(name, path, Access::ReadOnly, Default::default(), false)
+            .unwrap();
+    }
+    let mut config = AgentConfig::new("solo", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "solo").unwrap(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let open = |body: &'static str| {
+        let host = host.clone();
+        async move {
+            request(
+                port,
+                "POST",
+                "/api/documents",
+                &host,
+                Some(token),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    let made = open(r#"{"share":"app"}"#).await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let answer = made.json();
+    assert_eq!(answer["review"], true);
+    assert!(
+        answer["documents"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("review/ai-review.md"))
+    );
+    let findings = answer["findings"].as_array().unwrap();
+    let summary: Vec<(&str, &str, &str)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f["id"].as_str().unwrap(),
+                f["severity"].as_str().unwrap(),
+                f["document"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("F1", "inconsistent", "design/architecture.md"),
+            ("F2", "unclear", "design/workflows.md"),
+            ("F3", "missing", "spec/SPEC.md"),
+        ]
+    );
+    let f1 = &findings[0];
+    assert_eq!(f1["place"], "Components");
+    assert_eq!(f1["product"], false);
+    assert_eq!(f1["checks"], serde_json::json!(["design:arch"]));
+    assert!(!f1["suggestion"].as_str().unwrap().is_empty());
+    assert!(
+        f1["named"]
+            .as_str()
+            .unwrap()
+            .starts_with("F1 (inconsistent, design/architecture.md › Components): "),
+        "{}",
+        f1["named"]
+    );
+    assert_eq!(findings[2]["product"], true);
+    assert_eq!(findings[2]["checks"], serde_json::json!(["spec:spec"]));
+
+    // In the sandbox they are data beside the documents, never markup.
+    let url = answer["url"].as_str().unwrap().to_owned();
+    let page = request(port, "GET", &url, &host, None, None).await;
+    assert_eq!(page.status, 200);
+    let data_start = page
+        .body
+        .find(r#"<script type="application/json" id="docs-data">"#)
+        .unwrap();
+    let data = &page.body[data_start..];
+    let data = &data[data.find('>').unwrap() + 1..data.find("</script>").unwrap()];
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(data["review"], "review/ai-review.md");
+    assert_eq!(data["findings"].as_array().unwrap().len(), 3);
+    assert_eq!(data["findings"][0]["id"], "F1");
+
+    // A folder without a review: nothing to pick.
+    let plain = open(r#"{"share":"plain"}"#).await;
+    assert_eq!(plain.status, 200, "{}", plain.body);
+    assert_eq!(plain.json()["review"], false);
+    assert_eq!(plain.json()["findings"], serde_json::json!([]));
+    agent.shutdown().await;
+}
+
+/// The review's findings show beside their documents in the sandboxed reader (how many in
+/// the tree, each with its severity, where it is, its suggestion and a way to its section;
+/// on the review itself all of them, each opening its document), and the page lists them to
+/// pick: Improve with none picked says so and opens nothing; the picked ones fill in the
+/// improve-docs playbook (in plan mode, named one by one, with the checks of their
+/// documents and the folder they came from); Review with a model fills in review-docs with
+/// the documents chosen. The cases (tests/docs_findings.test.cjs) run in node on the fake
+/// page with app.js's own playbook fill step.
+#[test]
+fn the_review_findings_show_beside_their_documents_and_the_picked_ones_fill_in_improve() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_findings.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Task and step text shows as Markdown: backticks become code, lists and blank-line
 /// paragraphs become list items and paragraphs, and markup in the text stays text. The
 /// cases (tests/markdown.test.cjs) run in node, which loads ui/markdown.js as the page does.
@@ -13415,6 +14492,47 @@ fn step_cards_offer_the_right_retry_or_link_to_the_resumed_run() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A pull request step's card offers **Try the merge again** only while the boss left its
+/// merge to its owner, and the button asks the boss through `POST /api/pr/merge`, saying
+/// "Merging…" meanwhile and the server's refusal inline (#1132). The cases
+/// (tests/merge_retry.test.cjs) run in node on ui/app.js's own functions.
+#[test]
+fn try_the_merge_again_shows_only_on_a_merge_left_to_its_owner() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_retry.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge retry tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// `proofkin pr merge <number|url> --profile boss` asks the profile's running web UI, where
+/// its plans run, to try again a merge the boss left to its owner (#1132); with none running
+/// it fails and says how to start one.
+#[test]
+fn proofkin_pr_merge_needs_the_running_web_ui_of_the_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["pr", "merge", "7", "--profile", "boss"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no web UI of 'boss' is running")
+            && stderr.contains("to ask the boss to try a merge again"),
+        "{stderr}"
+    );
 }
 
 /// The Resume… dialog lists what resuming a stopped run reuses and what runs, each with why,
@@ -19988,4 +21106,807 @@ async fn the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_update
         .collect();
     assert!(waiting.is_empty(), "the page marked both done: {waiting:?}");
     agent.shutdown().await;
+}
+
+// ---------- remote access through a private Dev Tunnel (#1090) ----------
+
+/// The boss of [`TrackerFixture`] with a fake devtunnel CLI (tests/fixtures/fake_devtunnel.cjs)
+/// and a loopback stand-in for the Dev Tunnels relay, which the agent's check goes through.
+struct TunnelFixture {
+    agent: TrackerFixture,
+    dir: std::path::PathBuf,
+    devtunnel: std::path::PathBuf,
+    relay: u16,
+    upstream: Arc<std::sync::atomic::AtomicU16>,
+    wedged: Arc<Mutex<Option<String>>>,
+}
+
+/// The agent of a [`TunnelFixture`], started.
+struct TunnelUi {
+    child: tokio::process::Child,
+    port: u16,
+    token: String,
+    printed: Arc<Mutex<String>>,
+}
+
+impl TunnelFixture {
+    async fn new() -> Self {
+        let agent = TrackerFixture::new();
+        let home = agent.home.path().to_path_buf();
+        let dir = home.join("devtunnel-state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = home.join("fake-devtunnel.cjs");
+        std::fs::write(&script, include_str!("fixtures/fake_devtunnel.cjs")).unwrap();
+        let devtunnel = home.join(if cfg!(windows) {
+            "devtunnel.cmd"
+        } else {
+            "devtunnel"
+        });
+        let script = script.display();
+        let launcher = if cfg!(windows) {
+            format!("@node \"{script}\" %*\r\n")
+        } else {
+            format!("#!/bin/sh\nexec node '{script}' \"$@\"\n")
+        };
+        std::fs::write(&devtunnel, launcher).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&devtunnel, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let upstream = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let wedged = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = listener.local_addr().unwrap().port();
+        tokio::spawn(tunnel_relay(
+            listener,
+            dir.clone(),
+            upstream.clone(),
+            wedged.clone(),
+        ));
+        Self {
+            agent,
+            dir,
+            devtunnel,
+            relay,
+            upstream,
+            wedged,
+        }
+    }
+
+    /// The agent with its web UI at `ui_port`, or at a port of its choosing.
+    async fn start(&self, ui_port: Option<u16>) -> TunnelUi {
+        let relay = format!("http://127.0.0.1:{}", self.relay);
+        let port_arg = ui_port.map(|port| port.to_string());
+        let args: Vec<&str> = match &port_arg {
+            Some(port) => vec!["--ui-port", port],
+            None => Vec::new(),
+        };
+        if let Some(port) = ui_port {
+            self.upstream.store(port, Ordering::SeqCst);
+        }
+        let (child, port, token, printed) = self
+            .agent
+            .start_ui_args(
+                &args,
+                &[
+                    ("PROOFKIN_DEVTUNNEL", self.devtunnel.to_str().unwrap()),
+                    ("FAKE_DEVTUNNEL_DIR", self.dir.to_str().unwrap()),
+                    ("PROOFKIN_TEST_TUNNEL_RELAY", &relay),
+                ],
+            )
+            .await;
+        self.upstream.store(port, Ordering::SeqCst);
+        TunnelUi {
+            child,
+            port,
+            token,
+            printed,
+        }
+    }
+
+    /// Runs `proofkin ARGS --profile boss`: whether it succeeded, and what it printed.
+    async fn cli(&self, args: &[&str]) -> (bool, String, String) {
+        let args = [args, &["--profile", "boss"]].concat();
+        let out = tokio::time::timeout(wait(), self.agent.command(&args).output())
+            .await
+            .expect("the command finished")
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    /// The devtunnel commands run so far, each as its arguments.
+    fn calls(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.dir.join("calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The tunnels the fake CLI has, made and not deleted, with their ports' options.
+    fn tunnels(&self) -> Value {
+        std::fs::read_to_string(self.dir.join("tunnels.json"))
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap()["tunnels"].clone())
+            .unwrap_or_else(|_| json!({}))
+    }
+
+    /// The tunnel IDs of the host processes started so far.
+    fn hosted(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("hosts.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.split(' ').next().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Ends the fake host processes left running, as when the agent is killed.
+    async fn end_hosts(&self) {
+        let stop = self.dir.join("stop-all");
+        std::fs::write(&stop, "").unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        std::fs::remove_file(&stop).unwrap();
+    }
+}
+
+impl Drop for TunnelFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.dir.join("stop-all"), "");
+    }
+}
+
+impl TunnelUi {
+    async fn call(&self, method: &str, path: &str) -> Response {
+        let host = format!("127.0.0.1:{}", self.port);
+        request(self.port, method, path, &host, Some(&self.token), None).await
+    }
+
+    /// `METHOD PATH` of the web UI's API, which must succeed: what it answered.
+    async fn tunnel(&self, method: &str, path: &str) -> Value {
+        let res = self.call(method, path).await;
+        assert_eq!(res.status, 200, "{method} {path}: {}", res.body);
+        res.json()
+    }
+
+    /// The remote access status once `done` holds for it.
+    async fn status_until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + wait();
+        loop {
+            let status = self.tunnel("GET", "/api/tunnel").await;
+            if done(&status) {
+                return status;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "waiting for {what}: {status:#}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The texts of the feed's items.
+    async fn feed(&self) -> Vec<String> {
+        self.tunnel("GET", "/api/state").await["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// The host fake tunnel `n` forwards this web UI's port at.
+    fn host_of(&self, n: u32) -> String {
+        format!("fake-{n}-{}.test.devtunnels.ms", self.port)
+    }
+}
+
+/// The check's parts, by name, and whether each passed.
+fn check_parts(status: &Value) -> Vec<(String, bool)> {
+    status["check"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| {
+            (
+                part["name"].as_str().unwrap().to_owned(),
+                part["ok"] == json!(true),
+            )
+        })
+        .collect()
+}
+
+/// A loopback stand-in for the Dev Tunnels relay. It lets a request through only with the
+/// connect token of a tunnel the fake CLI still has, at that tunnel's host (otherwise it sends
+/// it to a sign-in, as the relay does), and passes it on to the web UI as `devtunnel host`
+/// does: Host unchanged, with the X-Forwarded headers. At the `wedged` host a live stream gets
+/// no answer, as when the relay wedged the port (#1080).
+async fn tunnel_relay(
+    listener: tokio::net::TcpListener,
+    dir: std::path::PathBuf,
+    upstream: Arc<std::sync::atomic::AtomicU16>,
+    wedged: Arc<Mutex<Option<String>>>,
+) {
+    while let Ok((client, _)) = listener.accept().await {
+        let (dir, upstream, wedged) = (dir.clone(), upstream.clone(), wedged.clone());
+        tokio::spawn(async move {
+            let _ = relay_one(client, &dir, &upstream, &wedged).await;
+        });
+    }
+}
+
+async fn relay_one(
+    mut client: TcpStream,
+    dir: &std::path::Path,
+    upstream: &std::sync::atomic::AtomicU16,
+    wedged: &Mutex<Option<String>>,
+) -> std::io::Result<()> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read(&mut byte).await? == 0 {
+            return Ok(());
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head.split("\r\n").filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default().to_owned();
+    let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+    let (mut host, mut auth, mut kept) = (String::new(), String::new(), Vec::new());
+    for line in lines {
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "x-tunnel-authorization" => auth = value.trim().to_owned(),
+            "x-tunnel-skip-antiphishing-page" => {}
+            name => {
+                if name == "host" {
+                    host = value.trim().to_owned();
+                }
+                kept.push(line.to_owned());
+            }
+        }
+    }
+    let tunnels: Value = std::fs::read_to_string(dir.join("tunnels.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let allowed = auth
+        .strip_prefix("tunnel fake-connect-token-")
+        .is_some_and(|id| {
+            let name = id.split('.').next().unwrap_or_default();
+            tunnels["tunnels"].get(id).is_some() && host.starts_with(&format!("{name}-"))
+        });
+    if !allowed {
+        client
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://login.microsoftonline.com/\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        return Ok(());
+    }
+    let held = wedged.lock().unwrap().as_deref() == Some(host.as_str());
+    if held && path.starts_with("/api/events") {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        return Ok(());
+    }
+    let port = loop {
+        match upstream.load(Ordering::SeqCst) {
+            0 => tokio::time::sleep(Duration::from_millis(50)).await,
+            port => break port,
+        }
+    };
+    let mut server = TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut out = format!("{first}\r\n");
+    for line in kept {
+        out += &format!("{line}\r\n");
+    }
+    out += &format!(
+        "X-Forwarded-Host: {host}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n"
+    );
+    server.write_all(out.as_bytes()).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
+}
+
+/// Set up first says what the profile still needs (a GitHub app) and makes nothing; then it
+/// makes a private tunnel (created without --allow-anonymous) whose one port forwards the web
+/// UI's port over HTTP with Host and Origin unchanged, and allows its host with a GitHub
+/// sign-in, without hosting it yet. A second Set up is refused, and a devtunnel CLI that isn't
+/// signed in stops Start with the command that signs in (#1090).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_setup_makes_a_private_tunnel_whose_port_keeps_host_and_origin_and_adds_its_host() {
+    let fixture = TunnelFixture::new().await;
+    let mut ui = fixture.start(None).await;
+    let status = ui.tunnel("GET", "/api/tunnel").await;
+    assert_eq!(status["ready"], "ready", "{status:#}");
+    assert_eq!(status["login"], "alice");
+    assert_eq!(status["tunnel"], Value::Null);
+    let missing = status["missing"].to_string();
+    assert!(
+        missing.contains("proofkin ui github-app <CLIENT-ID> --profile boss"),
+        "{missing}"
+    );
+    let refused = ui.call("POST", "/api/tunnel/setup").await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].as_str().unwrap().to_owned();
+    assert!(
+        error.starts_with("Set up needs first: A GitHub app"),
+        "{error}"
+    );
+    assert!(error.contains("proofkin ui github-app"), "{error}");
+    assert!(fixture.calls().iter().all(|call| call[0] != "create"));
+
+    let (ok, _, error) = fixture
+        .cli(&["ui", "github-app", "Ov23liFakeClient1234"])
+        .await;
+    assert!(ok, "{error}");
+    assert_eq!(ui.tunnel("GET", "/api/tunnel").await["missing"], json!([]));
+    let set_up = ui.tunnel("POST", "/api/tunnel/setup").await;
+    let host = ui.host_of(1);
+    assert_eq!(
+        set_up["tunnel"],
+        json!({
+            "id": "fake-1.test",
+            "host": host,
+            "url": format!("https://{host}/"),
+            "port": ui.port,
+            "on": false,
+            "host_allowed": true,
+        })
+    );
+    assert_eq!(set_up["hosted"], false);
+    // Private: made without --allow-anonymous; its one port forwards the web UI's port.
+    let port = ui.port.to_string();
+    let tunnels = fixture.tunnels();
+    assert_eq!(tunnels["fake-1.test"]["create"], json!([]));
+    assert_eq!(
+        tunnels["fake-1.test"]["ports"],
+        json!([{
+            "port": ui.port,
+            "options": ["-p", port, "--protocol", "http", "--host-header", "unchanged",
+                "--origin-header", "unchanged"],
+        }])
+    );
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .flatten()
+            .all(|arg| !arg.contains("anonymous") && arg != "-a"),
+        "{:?}",
+        fixture.calls()
+    );
+    assert!(fixture.hosted().is_empty(), "Set up doesn't host it");
+    // Its host is allowed with a GitHub sign-in: the link alone doesn't open the web UI there.
+    let state = ui.tunnel("GET", "/api/state").await;
+    assert_eq!(state["me"]["ui_hosts"], json!([host]));
+    assert_eq!(state["me"]["ui_hosts_link_only"], json!([]));
+    let there = request(ui.port, "GET", "/api/state", &host, Some(&ui.token), None).await;
+    assert_eq!(there.status, 401, "{}", there.body);
+    assert_eq!(there.json()["github"], true);
+    let saved = fixture
+        .agent
+        .profile
+        .reload()
+        .unwrap()
+        .config
+        .ui_tunnel
+        .unwrap();
+    assert_eq!(
+        (saved.id.as_str(), saved.host.as_str(), saved.port, saved.on),
+        ("fake-1.test", host.as_str(), ui.port, false)
+    );
+    assert!(
+        ui.feed()
+            .await
+            .iter()
+            .any(|text| text.contains("Remote access: set up the private Dev Tunnel fake-1.test")),
+    );
+
+    let again = ui.call("POST", "/api/tunnel/setup").await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert_eq!(fixture.tunnels().as_object().unwrap().len(), 1);
+
+    std::fs::write(fixture.dir.join("signed-out"), "").unwrap();
+    let status = ui.tunnel("GET", "/api/tunnel").await;
+    assert_eq!(status["ready"], "signed-out");
+    assert_eq!(status["sign_in"], "devtunnel user login -g");
+    let refused = ui.call("POST", "/api/tunnel/start").await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("devtunnel user login -g"), "{error}");
+    assert!(fixture.hosted().is_empty());
+    ui.child.kill().await.unwrap();
+}
+
+/// Start hosts the tunnel as a child process and checks it end to end through the relay with
+/// a connect token: the page loads, the API asks for a sign-in, MCP is refused, and a live
+/// stream opens and carries an event. The host process's output goes to the profile's log; a
+/// host process that crashes starts again; the token is never saved or printed, and the
+/// check's session ends with it. A tunnel left on is hosted and checked again when the agent
+/// starts; Stop ends hosting (#1090).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_tunnel_is_hosted_checked_end_to_end_and_restarted_after_a_crash() {
+    let fixture = TunnelFixture::new().await;
+    let (ok, _, error) = fixture
+        .cli(&["ui", "github-app", "Ov23liFakeClient1234"])
+        .await;
+    assert!(ok, "{error}");
+    let ui_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut ui = fixture.start(Some(ui_port)).await;
+    let host = ui.host_of(1);
+    ui.tunnel("POST", "/api/tunnel/setup").await;
+    let started = ui.tunnel("POST", "/api/tunnel/start").await;
+    assert_eq!(started["tunnel"]["on"], true);
+    assert_eq!(started["hosted"], true);
+    assert_eq!(started["hosting"]["running"], true, "{started:#}");
+    assert_eq!(fixture.hosted(), ["fake-1.test"]);
+    assert_eq!(
+        check_parts(&started),
+        [
+            ("page".to_owned(), true),
+            ("sign-in".to_owned(), true),
+            ("mcp".to_owned(), true),
+            ("stream".to_owned(), true),
+        ],
+        "{started:#}"
+    );
+    assert_eq!(started["check"]["ok"], true);
+    assert_eq!(started["check"]["wedged"], false);
+    assert!(started["check"]["at_ms"].as_u64().unwrap() > 0);
+    let token_call: Vec<String> = ["token", "fake-1.test", "--scopes", "connect"]
+        .map(String::from)
+        .to_vec();
+    assert!(fixture.calls().contains(&token_call));
+    assert!(
+        ui.feed()
+            .await
+            .iter()
+            .any(|text| text.contains(&format!("https://{host}/ passed its check"))),
+    );
+    // The host process's output is in the profile's log.
+    let log = fixture.agent.profile.dir.join("devtunnel-host.log");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("Ready to accept connections for tunnel: fake-1.test"),
+        "{logged}"
+    );
+    assert_eq!(started["log"], log.display().to_string());
+
+    // It crashes: it starts again, after a wait, and says so.
+    std::fs::write(fixture.dir.join("crash-fake-1.test"), "").unwrap();
+    let stopped = ui
+        .status_until("the crash", |s| s["hosting"]["restarts"] == 1)
+        .await;
+    assert_eq!(stopped["hosted"], true);
+    let restarted = ui
+        .status_until("the restart", |s| s["hosting"]["running"] == true)
+        .await;
+    assert_eq!(restarted["hosting"]["restarts"], 1);
+    let deadline = tokio::time::Instant::now() + wait();
+    while fixture.hosted().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fixture.hosted(), ["fake-1.test", "fake-1.test"]);
+    assert!(
+        ui.feed()
+            .await
+            .iter()
+            .any(|text| text.contains("the Dev Tunnel fake-1.test stopped on its own")),
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("Error: the relay closed the connection"),
+        "{logged}"
+    );
+    assert_eq!(
+        logged.matches("--- devtunnel host fake-1.test").count(),
+        2,
+        "{logged}"
+    );
+    let checked = ui.tunnel("POST", "/api/tunnel/check").await;
+    assert_eq!(checked["check"]["ok"], true, "{checked:#}");
+
+    // The connect token is kept nowhere: no file, no output. The check's sessions are gone.
+    let mut files = vec![fixture.agent.home.path().to_path_buf()];
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains("fake-connect-token-fake-1.test"),
+                "{} has the token",
+                path.display()
+            );
+        }
+    }
+    assert!(!ui.printed.lock().unwrap().contains("fake-connect-token"));
+    let sessions = std::fs::read_to_string(fixture.agent.profile.dir.join("ui-sessions.json"))
+        .unwrap_or_default();
+    assert!(!sessions.contains(&host), "{sessions}");
+
+    // Killed with the tunnel on, the agent hosts it again when it starts, and checks it.
+    ui.child.kill().await.unwrap();
+    fixture.end_hosts().await;
+    let mut ui = fixture.start(Some(ui_port)).await;
+    let resumed = ui
+        .status_until("the tunnel hosted again", |s| s["check"]["ok"] == true)
+        .await;
+    assert_eq!(resumed["hosted"], true);
+    assert_eq!(fixture.hosted().len(), 3);
+    assert!(
+        ui.feed()
+            .await
+            .iter()
+            .any(|text| text.contains(&format!("hosting the Dev Tunnel at https://{host}/ again"))),
+    );
+
+    let stopped = ui.tunnel("POST", "/api/tunnel/stop").await;
+    assert_eq!(stopped["hosted"], false);
+    assert_eq!(stopped["tunnel"]["on"], false);
+    let saved = fixture.agent.profile.reload().unwrap().config.ui_tunnel;
+    assert!(!saved.unwrap().on);
+    ui.child.kill().await.unwrap();
+}
+
+/// When the relay wedged the tunnel's port, the check passes the page, the sign-in and MCP but
+/// not the live stream, and says so: Replace is offered. `proofkin ui tunnel replace` asks for
+/// --yes, naming what it deletes. Replace makes a new private tunnel, moves the web UI to its
+/// host (the old one is refused), deletes the old tunnel, and hosts and checks the new one
+/// (#1080, #1090).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_whose_live_stream_is_wedged_is_replaced_by_a_new_one_and_deleted() {
+    let fixture = TunnelFixture::new().await;
+    let (ok, _, error) = fixture
+        .cli(&["ui", "github-app", "Ov23liFakeClient1234"])
+        .await;
+    assert!(ok, "{error}");
+    let mut ui = fixture.start(None).await;
+    let (old, new) = (ui.host_of(1), ui.host_of(2));
+    ui.tunnel("POST", "/api/tunnel/setup").await;
+    let started = ui.tunnel("POST", "/api/tunnel/start").await;
+    assert_eq!(started["check"]["ok"], true, "{started:#}");
+
+    *fixture.wedged.lock().unwrap() = Some(old.clone());
+    let wedged = ui.tunnel("POST", "/api/tunnel/check").await;
+    assert_eq!(
+        check_parts(&wedged),
+        [
+            ("page".to_owned(), true),
+            ("sign-in".to_owned(), true),
+            ("mcp".to_owned(), true),
+            ("stream".to_owned(), false),
+        ],
+        "{wedged:#}"
+    );
+    assert_eq!(wedged["check"]["ok"], false);
+    assert_eq!(wedged["check"]["wedged"], true);
+    let detail = wedged["check"]["parts"][3]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("wedged the tunnel's port (#1080)"),
+        "{detail}"
+    );
+    assert!(
+        ui.feed()
+            .await
+            .iter()
+            .any(|text| text.contains("the relay wedged its port (#1080)")),
+    );
+
+    let (ok, _, error) = fixture.cli(&["ui", "tunnel", "replace"]).await;
+    assert!(!ok);
+    assert!(
+        error.contains(&format!(
+            "this deletes the Dev Tunnel fake-1.test, and the web UI stops answering at {old}"
+        )),
+        "{error}"
+    );
+    assert!(error.contains("--yes"), "{error}");
+    assert!(fixture.tunnels().get("fake-1.test").is_some());
+
+    let replaced = ui.tunnel("POST", "/api/tunnel/replace").await;
+    assert_eq!(replaced["replaced"]["old_id"], "fake-1.test");
+    assert_eq!(replaced["replaced"]["old_host"], old);
+    assert_eq!(replaced["replaced"]["url"], format!("https://{new}/"));
+    assert_eq!(replaced["replaced"]["warnings"], json!([]));
+    assert_eq!(replaced["tunnel"]["id"], "fake-2.test");
+    assert_eq!(replaced["tunnel"]["host"], new);
+    assert_eq!(replaced["tunnel"]["on"], true);
+    assert_eq!(replaced["hosted"], true);
+    assert_eq!(replaced["check"]["ok"], true, "{replaced:#}");
+    assert_eq!(replaced["check"]["id"], "fake-2.test");
+    // The old tunnel is deleted; the new one is private, with the same port options.
+    let delete_call: Vec<String> = ["delete", "fake-1.test", "-f"].map(String::from).to_vec();
+    assert!(fixture.calls().contains(&delete_call));
+    let tunnels = fixture.tunnels();
+    assert_eq!(
+        tunnels.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["fake-2.test"]
+    );
+    assert_eq!(tunnels["fake-2.test"]["create"], json!([]));
+    assert_eq!(
+        tunnels["fake-2.test"]["ports"][0]["options"],
+        json!([
+            "-p",
+            ui.port.to_string(),
+            "--protocol",
+            "http",
+            "--host-header",
+            "unchanged",
+            "--origin-header",
+            "unchanged"
+        ])
+    );
+    assert_eq!(fixture.hosted(), ["fake-1.test", "fake-2.test"]);
+    // The web UI answers at the new host alone.
+    let state = ui.tunnel("GET", "/api/state").await;
+    assert_eq!(state["me"]["ui_hosts"], json!([new]));
+    let gone = request(ui.port, "GET", "/", &old, None, None).await;
+    assert_eq!(gone.status, 403);
+    let page = request(ui.port, "GET", "/", &new, None, None).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        ui.feed()
+            .await
+            .iter()
+            .any(|text| text.contains("replaced the Dev Tunnel fake-1.test with fake-2.test")),
+    );
+    ui.child.kill().await.unwrap();
+}
+
+/// `proofkin ui tunnel` does what the card does through the running agent: status, setup,
+/// start (with its check), check, stop, and remove, which asks for --yes and then stops the
+/// tunnel, removes its host and deletes it. Without a running agent it says how to start one
+/// (#1090).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proofkin_ui_tunnel_sets_up_starts_checks_and_removes_the_tunnel_from_the_command_line() {
+    let fixture = TunnelFixture::new().await;
+    let (ok, _, error) = fixture.cli(&["ui", "tunnel", "status"]).await;
+    assert!(!ok);
+    assert!(
+        error.contains("has no running agent with a web UI on this computer"),
+        "{error}"
+    );
+    let (ok, _, error) = fixture
+        .cli(&["ui", "github-app", "Ov23liFakeClient1234"])
+        .await;
+    assert!(ok, "{error}");
+    let mut ui = fixture.start(None).await;
+    let host = ui.host_of(1);
+
+    let (ok, out, error) = fixture.cli(&["ui", "tunnel", "status"]).await;
+    assert!(ok, "{error}");
+    assert!(
+        out.contains("devtunnel CLI: ready, signed in as alice"),
+        "{out}"
+    );
+    assert!(out.contains("No Dev Tunnel set up"), "{out}");
+    let (ok, out, error) = fixture.cli(&["ui", "tunnel", "setup"]).await;
+    assert!(ok, "{error}");
+    assert!(
+        out.contains(&format!("Dev Tunnel fake-1.test at https://{host}/")),
+        "{out}"
+    );
+    assert!(out.contains("Not hosted"), "{out}");
+    let (ok, out, error) = fixture.cli(&["ui", "tunnel", "start"]).await;
+    assert!(ok, "{error}");
+    assert!(out.contains("Hosted: running since"), "{out}");
+    assert!(out.contains(": passed"), "{out}");
+    assert!(out.contains("A live stream carries an event"), "{out}");
+    let (ok, out, error) = fixture.cli(&["ui", "tunnel", "check"]).await;
+    assert!(ok, "{error}");
+    assert!(out.contains(": passed"), "{out}");
+    let (ok, out, error) = fixture.cli(&["ui", "tunnel", "stop"]).await;
+    assert!(ok, "{error}");
+    assert!(out.contains("Not hosted"), "{out}");
+
+    let (ok, _, error) = fixture.cli(&["ui", "tunnel", "remove"]).await;
+    assert!(!ok);
+    assert!(
+        error.contains(&format!(
+            "this deletes the Dev Tunnel fake-1.test, and the web UI stops answering at {host}"
+        )),
+        "{error}"
+    );
+    assert!(fixture.tunnels().get("fake-1.test").is_some());
+    let (ok, out, error) = fixture.cli(&["ui", "tunnel", "remove", "--yes"]).await;
+    assert!(ok, "{error}");
+    assert!(
+        out.contains("Removed the Dev Tunnel and its host."),
+        "{out}"
+    );
+    assert!(out.contains("No Dev Tunnel set up"), "{out}");
+    assert_eq!(fixture.tunnels(), json!({}));
+    let delete_call: Vec<String> = ["delete", "fake-1.test", "-f"].map(String::from).to_vec();
+    assert!(fixture.calls().contains(&delete_call));
+    let profile = fixture.agent.profile.reload().unwrap();
+    assert!(profile.config.ui_tunnel.is_none());
+    assert!(profile.config.ui_hosts.is_empty());
+    let gone = request(ui.port, "GET", "/", &host, None, None).await;
+    assert_eq!(gone.status, 403);
+    ui.child.kill().await.unwrap();
+}
+
+/// Every remote access action answers only this computer: through an allowed host, even with
+/// the agent's link, each is refused (and says where to use it) before any devtunnel command
+/// runs, as is one a proxy forwarded to 127.0.0.1; without a sign-in nothing opens at all
+/// (#1090).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_remote_access_action_is_refused_through_an_allowed_host() {
+    let fixture = TunnelFixture::new().await;
+    let link_only = "relay.example.test";
+    let (ok, _, error) = fixture
+        .cli(&["ui", "hosts", "add", link_only, "--no-github-sign-in"])
+        .await;
+    assert!(ok, "{error}");
+    let mut ui = fixture.start(None).await;
+    let local = format!("127.0.0.1:{}", ui.port);
+    for (method, path) in [
+        ("GET", "/api/tunnel"),
+        ("POST", "/api/tunnel/setup"),
+        ("POST", "/api/tunnel/start"),
+        ("POST", "/api/tunnel/stop"),
+        ("POST", "/api/tunnel/check"),
+        ("POST", "/api/tunnel/replace"),
+        ("DELETE", "/api/tunnel"),
+    ] {
+        let through = request(ui.port, method, path, link_only, Some(&ui.token), None).await;
+        assert_eq!(through.status, 403, "{method} {path}: {}", through.body);
+        let said = through.json();
+        assert_eq!(said["remote"], true);
+        assert!(
+            said["error"]
+                .as_str()
+                .unwrap()
+                .contains("only on this computer"),
+            "{said}"
+        );
+        let anonymous = request(ui.port, method, path, link_only, None, None).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}");
+        let proxied = request_with(
+            ui.port,
+            method,
+            path,
+            &local,
+            Some(&ui.token),
+            None,
+            &[("X-Forwarded-For", "203.0.113.9")],
+        )
+        .await;
+        assert_eq!(proxied.status, 403, "{method} {path}");
+    }
+    assert!(fixture.calls().is_empty(), "{:?}", fixture.calls());
+    let saved = fixture.agent.profile.reload().unwrap().config.ui_tunnel;
+    assert!(saved.is_none());
+    // At 127.0.0.1 with the link it answers.
+    assert_eq!(ui.tunnel("GET", "/api/tunnel").await["ready"], "ready");
+    ui.child.kill().await.unwrap();
+}
+
+/// The Remote access card on the Settings page shows each state: not installed and not signed
+/// in (with the commands that fix it), ready (Set up, or what it needs first), running and
+/// healthy with its last check, and wedged with Replace offered; Replace and Remove ask first,
+/// naming the tunnel and host they delete; through a tunnel host it offers nothing
+/// (tests/tunnel.test.cjs, run in node).
+#[test]
+fn the_remote_access_card_shows_each_state_and_offers_replace_for_a_wedged_tunnel() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tunnel.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the remote access card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }

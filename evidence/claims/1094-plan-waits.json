@@ -1,0 +1,53 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-WAIT-LINES-1094",
+      "area": "plans",
+      "claim": "A plan's wait: lines (wait: #N, wait: owner/repo#N or wait: plan N, several allowed, none twice) parse into the waits that hold the whole plan; anything else is refused. The plan check and starting the plan refuse a wait for a plan that isn't running and didn't run here, a bare #N without the plans' tracker repository, and an issue outside it. Run after it on a running plan's card adds a wait, and refuses one for itself, for an unknown plan, one it already has, or one that would never end because that plan waits for this one.",
+      "tests": [
+        "lib::plan::waits::wait_lines_parse_into_issues_and_plans_and_refuse_anything_else",
+        "lib::plan::waits::the_wait_check_refuses_an_unknown_plan_and_an_issue_outside_the_tracker_repository",
+        "ui::a_plan_that_waits_for_another_starts_once_it_is_done"
+      ]
+    },
+    {
+      "id": "PLAN-WAIT-START-1094",
+      "area": "plans",
+      "claim": "A waiting plan starts no step and its card says what it waits for, such as \"Waiting for #1037 (Settings page) to merge\" or \"Waiting for plan 187 (Parser) to finish and merge its pull requests\". It starts once the issue it waits for is closed as completed (or the pull request merged), or once the plan it waits for has finished with every step done and its pull requests merged, also when that plan was resumed by another run that finished so.",
+      "tests": [
+        "lib::plan::waits::an_issue_wait_is_met_when_it_closes_as_completed_and_waits_for_the_owner_otherwise",
+        "lib::plan::waits::github_says_what_a_wait_and_the_open_pull_requests_are",
+        "lib::plan::waits::a_plan_wait_is_met_once_the_plan_is_done_with_its_pull_requests_merged",
+        "ui::a_plan_that_waits_for_another_starts_once_it_is_done"
+      ]
+    },
+    {
+      "id": "PLAN-WAIT-OWNER-1094",
+      "area": "plans",
+      "claim": "When what a plan waits for fails, is cancelled, is closed as not planned or as a duplicate, or is a pull request closed without being merged, the plan waits for its owner: its card says why (\"Waiting for you: ...\"), the feed says it isn't started, and nothing starts until Start without waiting (DELETE /api/plans/{id}/waits) starts it, unless a resume of the failed plan finishes it.",
+      "tests": [
+        "lib::plan::waits::an_issue_wait_is_met_when_it_closes_as_completed_and_waits_for_the_owner_otherwise",
+        "lib::plan::waits::a_failed_or_unmerged_plan_leaves_the_wait_for_the_owner_until_a_resume_finishes_it",
+        "ui::a_cancelled_dependency_leaves_the_plan_waiting_for_its_owner_until_it_starts_anyway"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-1094",
+      "area": "plans",
+      "claim": "When a plan is checked or started, the boss lists the files its steps name (paths in the step text) and compares them with the steps of the plans running here and the open pull requests of the same repository. The plan check and the plan card list each overlap, such as \"This plan touches ui/app.js, like plan 175 (open pull request #1082)\", as a warning only, with Run after it, which adds the matching wait: line (wait: plan N, or wait: #N for a pull request of the plans' tracker repository); a plan that already waits for it isn't warned.",
+      "tests": [
+        "lib::plan::waits::the_files_a_step_names_are_paths_in_its_text",
+        "lib::plan::waits::the_overlap_check_lists_the_shared_files_and_who_touches_them_with_run_after_it",
+        "ui::a_plan_that_waits_for_another_starts_once_it_is_done"
+      ]
+    },
+    {
+      "id": "PLAN-WAIT-CARD-1094",
+      "area": "web-ui",
+      "claim": "The plan card shows each wait (Waiting, or Waits for you when it waits for its owner) with Start without waiting, and lists the overlaps with Run after it, which asks the boss to hold the plan; the plan check's Run after it adds the wait: line to the plan text after its other header lines, once.",
+      "tests": [
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it"
+      ]
+    }
+  ]
+}

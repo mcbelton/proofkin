@@ -6,7 +6,10 @@
 // names of the peers it knows to the hue of their avatar) makes @name a chip in that hue,
 // `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, and `breaks`
 // keeps a paragraph's line breaks (a chat message's bubble shows them). Without them, @name
-// and #N are text.
+// and #N are text. The Documents view (ui/docs-reader.js) passes two more: `fence(lang,
+// code)` draws a fenced block with a language (a Mermaid diagram) as the node it returns, or
+// as code when it returns null; and `outline`, an array, gets each heading as { level, text,
+// node }, with the heading at the level it was written (# to ######).
 "use strict";
 
 // GitHub's owner/repo, as a tracker's repository is named: nothing else becomes a link.
@@ -139,7 +142,9 @@ function renderMarkdown(text, refs = {}) {
       const closes = (l) => /^`+$/.test(l.trim()) && l.trim().length >= fence[1].length;
       const code = [];
       for (i++; i < lines.length && !closes(lines[i]); i++) code.push(lines[i]);
-      root.append(mdEl("pre", {}, mdEl("code", { text: code.join("\n") })));
+      const lang = line.trim().slice(fence[1].length).trim().split(/\s+/)[0];
+      const drawn = lang && typeof refs.fence === "function" ? refs.fence(lang, code.join("\n")) : null;
+      root.append(drawn ?? mdEl("pre", {}, mdEl("code", { text: code.join("\n") })));
       continue;
     }
     // A rule (---, *** or ___) on its own line; right under a text line it stays text.
@@ -148,10 +153,15 @@ function renderMarkdown(text, refs = {}) {
       root.append(mdEl("hr"));
       continue;
     }
-    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    const outline = Array.isArray(refs.outline) ? refs.outline : null;
+    const heading = line.match(outline ? /^(#{1,6})\s+(.*)$/ : /^(#{1,4})\s+(.*)$/);
     if (heading) {
       flushPara(); endList();
-      root.append(mdEl(`h${Math.min(6, heading[1].length + 2)}`, {}, inlineMd(heading[2], refs)));
+      const level = outline ? heading[1].length : Math.min(6, heading[1].length + 2);
+      const written = outline ? heading[2].replace(/\s+#+\s*$/, "") : heading[2];
+      const node = mdEl(`h${level}`, {}, inlineMd(written, refs));
+      root.append(node);
+      if (outline) outline.push({ level, text: node.textContent, node });
       continue;
     }
     const item = line.match(/^\s*([-*+]|\d+[.)])\s+(.*)$/);

@@ -761,6 +761,9 @@ function grammarCases() {
   assert.deepEqual(ids("l team #q:app "), ["claims=", "skill=", "timeout=", "issue=", "context=", "save=", "workiq=", "levels="]);
   assert.deepEqual(ids("w @workiq "), ["timeout=", "issue=", "apply=", "save=", "agent="]);
   assert.deepEqual(ids("o offline @bob "), [], "an availability step takes no options");
+  // A pinned step with a fallback squad (#1050) takes how long it waits on its peer, too.
+  assert.deepEqual(ids("f @bob:app or #q ").slice(-1), ["move-after="], "a fallback step: move-after= too");
+  assert.ok(!ids("a @bob:app ").includes("move-after="), "no move-after= without a fallback squad");
   // Narrowed by what is typed, from its start; not those the step has already.
   assert.deepEqual(ids("a @bob:app s"), ["skill=", "save="]);
   assert.deepEqual(ids("a @bob:app M"), ["mcp=", "model="]);
@@ -769,7 +772,7 @@ function grammarCases() {
   assert.deepEqual(ids("a @bob:app verify=test skills=adr |Do it"), ["claims=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq="]);
   assert.deepEqual(ids("a @bob:app Fix it"), [], "what to do has begun");
   // Every option (not another way to write one) is offered to some step, with its meaning.
-  const keys = new Set(["a @bob:app ", "p pr @bob:app ", "ok approve @me ", "l team #q:app "].flatMap(ids));
+  const keys = new Set(["a @bob:app ", "p pr @bob:app ", "ok approve @me ", "l team #q:app ", "f @bob:app or #q "].flatMap(ids));
   const aliases = ["skills", "claim", "reviewer"];
   assert.deepEqual([...keys].sort(), Array.from(tokenizer.GRAMMAR.options).filter((k) => !aliases.includes(k)).map((k) => `${k}=`).sort());
   for (const k of tokenizer.GRAMMAR.options) assert.ok(meanings.options[k], `${k}= means something`);
@@ -777,12 +780,12 @@ function grammarCases() {
   // At the start of a line: a new step and the header lines, each with what it means.
   assert.deepEqual(offered(""), [
     "step1 | a new step: its name, then who runs it, its options and what to do",
-    ...["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks"].map((h) => `${h}: | ${meanings.headers[h]}`),
+    ...["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate", "checks", "wait"].map((h) => `${h}: | ${meanings.headers[h]}`),
   ]);
   assert.deepEqual(ids("tr"), ["track:", "tracker:"]);
-  assert.deepEqual(ids("track: #1\nclaim: C-1 Works\na @x Do\n|\nstep2 @y Go"), ["step3", "claim:", "tracker:", "retro:", "resume:", "delegate:", "checks:"],
+  assert.deepEqual(ids("track: #1\nclaim: C-1 Works\nwait: plan 4\na @x Do\n|\nstep2 @y Go"), ["step3", "claim:", "tracker:", "retro:", "resume:", "delegate:", "checks:", "wait:"],
     "once-only headers the plan has, and below a claim or step those that go before them, aren't offered");
-  assert.deepEqual(ids("kind: bug\n|"), ["step1", "claim:", "track:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:", "checks:"]);
+  assert.deepEqual(ids("kind: bug\n|"), ["step1", "claim:", "track:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:", "checks:", "wait:"]);
   assert.deepEqual(ids("fix"), [], "a step's own name");
 
   // A step's kind, before who runs it, with after where it can go.
@@ -871,7 +874,7 @@ function ctrlSpaceCases() {
   input.value = "";
   input.setSelectionRange(0, 0);
   ctrlSpace();
-  assert.deepEqual(labels(), ["step1", "claim:", "track:", "kind:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:", "checks:"]);
+  assert.deepEqual(labels(), ["step1", "claim:", "track:", "kind:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:", "checks:", "wait:"]);
   key("Escape");
   input.value = "fix ";
   input.setSelectionRange(4, 4);

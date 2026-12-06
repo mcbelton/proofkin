@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-RETRY-1132",
+      "area": "pull-requests",
+      "claim": "When GitHub refuses the boss's merge in a way that passes (\"Base branch was modified\", a server error or no answer in time, a secondary rate limit, \"not mergeable\" while GitHub computes mergeability), the boss tries again after 10 s, 30 s and 60 s. Before each try it checks the pull request again as for the first, and it merges without a person, with one audit record and one comment. A merge whose answer was lost is found merged, recorded once and not merged again. After the last try, the merge is left to the owner with GitHub's last answer.",
+      "tests": [
+        "pull_reviews::a_base_branch_refusal_is_tried_again_and_merged_without_a_person",
+        "pull_reviews::a_merge_whose_answer_was_lost_is_found_merged_and_recorded_once",
+        "lib::github::only_merge_refusals_that_pass_are_retried"
+      ]
+    },
+    {
+      "id": "PR-MERGE-REFUSAL-NOTE-1132",
+      "area": "pull-requests",
+      "claim": "A refusal that doesn't pass (a required review or check, a merge method the repository doesn't allow, conflicts, a head that moved, missing write access) isn't tried again. The boss leaves the merge to its owner at once, and the step waits for a person. Its note says when GitHub refused, how often the boss tried and what GitHub said, e.g. \"GitHub refused the merge at 20:46 (tried once): …\". A head left this way still merges once a new head is ready.",
+      "tests": [
+        "pull_reviews::a_required_review_refusal_is_left_to_the_owner_at_once_and_named",
+        "pull_reviews::a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge",
+        "lib::github::only_merge_refusals_that_pass_are_retried"
+      ]
+    },
+    {
+      "id": "PR-MERGE-ONE-AT-A-TIME-1132",
+      "area": "pull-requests",
+      "claim": "The boss's merges into one repository never overlap, whether the merge queue is on or off. The next one starts once the one before it has finished, and since that merge moved the base branch, the boss checks its pull request again before merging. Merges into another repository don't wait.",
+      "tests": [
+        "lib::plan::merges::the_boss_merges_into_one_repository_one_at_a_time"
+      ]
+    },
+    {
+      "id": "PR-MERGE-TRY-AGAIN-1132",
+      "area": "pull-requests",
+      "claim": "When the boss has left a merge to its owner, the pull request step's card shows Try the merge again (only then), and `proofkin pr merge <number|url> --profile boss` and POST /api/pr/merge {pr} do the same. Each is refused with 409 when the boss hasn't left that merge to its owner, 404 for a pull request no running plan has and 400 for a value that isn't one, and the CLI needs the profile's running web UI. The boss then checks the pull request again and merges it as it would have done itself, with one audit record and one comment.",
+      "tests": [
+        "pull_reviews::try_the_merge_again_merges_a_merge_left_to_the_owner_through_the_boss_checks",
+        "lib::ui::trying_a_merge_again_needs_a_merge_left_to_the_owner",
+        "ui::try_the_merge_again_shows_only_on_a_merge_left_to_its_owner",
+        "ui::proofkin_pr_merge_needs_the_running_web_ui_of_the_profile"
+      ]
+    }
+  ]
+}

@@ -275,7 +275,60 @@ fn pull_work_basis(
     basis
 }
 
-/// The checks a pull request round runs: the signed work's, then the folder's pull request
+/// A pull request round's failure when its model ended without finishing.
+const MODEL_UNFINISHED: &str = "the model didn't finish";
+
+/// A merge or its resolution changed files other than the conflicts, which a conflict
+/// round may not change.
+#[derive(Debug)]
+struct OutsideConflicts {
+    /// The model's resolution, not the merge itself, changed them.
+    resolution: bool,
+    files: Vec<String>,
+}
+
+impl std::fmt::Display for OutsideConflicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.resolution {
+            "the merge resolution"
+        } else {
+            "the merge"
+        };
+        write!(
+            f,
+            "{what} changed files other than the conflicts: {}",
+            conflicts_named(&self.files)
+        )
+    }
+}
+
+impl std::error::Error for OutsideConflicts {}
+
+/// Why a conflict round left its conflicts to a person, as a sentence, redacted and cut, and
+/// whether another round can help: it can when the model failed or the machine stopped it.
+fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, bool) {
+    if let Some(outside) = error.downcast_ref::<OutsideConflicts>() {
+        let who = if outside.resolution {
+            "The model's resolution"
+        } else {
+            "The merge"
+        };
+        let named = crate::plan::cut_text(&conflicts_named(&outside.files), 300);
+        let why = format!("{who} also changed {named}, which a conflict round may not change.");
+        return (crate::redact::redact(&why).0, false);
+    }
+    let reason = crate::redact::redact(&format!("{error:#}")).0;
+    let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+    let reason = reason.trim_end_matches('.');
+    let stopped = error.is::<MachineStop>();
+    let why = if model_failed && !stopped {
+        format!("The round gave up because the model didn't finish: {reason}.")
+    } else {
+        format!("The round gave up because {reason}.")
+    };
+    (why, stopped || model_failed)
+}
+
 /// checks, each once. Without pull request checks, a CI fix also runs the folder's check
 /// named like the failed CI check, when the requester may run it. A CI fix in a folder whose
 /// pull requests' CI runs some checks runs only the quick ones: CI runs the rest, and the
@@ -790,6 +843,10 @@ pub enum Event {
     },
     /// The boss merged a plan's pull request with its own GitHub account.
     AutomaticMerge {
+        text: String,
+    },
+    /// A pull request's merge, or every merge, was held or released (#1125).
+    MergeHold {
         text: String,
     },
     /// The notice in Microsoft 365 of a sign-off that waits (titled `title`) couldn't be
@@ -1799,6 +1856,8 @@ struct Inner {
     next_conn_id: AtomicU64,
     shutdown: watch::Sender<bool>,
     paused: AtomicBool,
+    /// Keep the work of this boss's plans off its own machine (see [`Agent::work_off`]).
+    work_off: AtomicBool,
     keep_awake: Option<crate::keep_awake::Keeper>,
     workspaces: workspace::Workspaces,
     executor: Option<Arc<dyn Executor>>,
@@ -1978,6 +2037,7 @@ impl Agent {
             next_conn_id: AtomicU64::new(0),
             shutdown: watch::Sender::new(false),
             paused: AtomicBool::new(paused),
+            work_off: AtomicBool::new(pause_profile.as_ref().is_some_and(|p| p.config.work_off)),
             keep_awake: config.keep_awake_profile.and_then(|profile| {
                 match crate::keep_awake::Keeper::start(profile) {
                     Ok(keeper) => Some(keeper),
@@ -2183,6 +2243,18 @@ impl Agent {
             .machine
             .as_ref()
             .map(|machine| machine.id().to_owned())
+    }
+
+    /// Whether its plans keep work off this machine: no squad, `#any` or fallback step goes
+    /// to an agent with its machine ID, even when no member elsewhere can run it. Its
+    /// profile's setting (`proofkin machine work off`), read again as it changes.
+    pub fn work_off(&self) -> bool {
+        self.inner.work_off.load(Ordering::Relaxed)
+    }
+
+    /// Keeps work off this machine, or lets it run here, until its profile says otherwise.
+    pub fn set_work_off(&self, off: bool) {
+        self.inner.work_off.store(off, Ordering::Relaxed);
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
@@ -3397,6 +3469,18 @@ impl Agent {
 
     pub(crate) fn report_automatic_merge(&self, text: String) {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
+    }
+
+    /// Audits a merge hold or release and says it in the activity (#1125).
+    pub fn report_merge_hold(
+        &self,
+        profile: &crate::Profile,
+        record: &crate::audit::MergeHoldRecord,
+    ) {
+        crate::audit::AuditLog::new(profile.audit_path()).record_merge_hold(record);
+        let _ = self.inner.events.send(Event::MergeHold {
+            text: record.text(),
+        });
     }
 
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the
@@ -5951,6 +6035,8 @@ impl Inner {
         let mut copilot_done = None;
         let mut unasked_push = false;
         let mut tried: HashMap<(String, String), RetryRound> = HashMap::new();
+        // Heads whose CI this step cancelled, or tried to, because they conflicted.
+        let mut cancelled_heads: HashSet<String> = HashSet::new();
         let mut round_watch = None;
         let mut review_note = String::new();
         let mut ci_note = String::new();
@@ -6168,6 +6254,37 @@ impl Inner {
                 .as_ref()
                 .filter(|conflict| conflict.head_commit == head)
                 .or(requested.as_ref());
+            // The head GitHub says conflicts can't merge: a round's merge replaces it, and CI
+            // runs again there. Its runs would only hold runners until then (#1145).
+            let conflicting = now
+                .conflict
+                .as_ref()
+                .filter(|conflict| conflict.head_commit == head);
+            if let Some(conflicting) = conflicting
+                && !ask.ci_cancel_off
+                && cancelled_heads.insert(head.clone())
+            {
+                let short: String = head.chars().take(7).collect();
+                match pulls.cancel_ci(&share.name, opened.number, &head).await {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        let note = format!(
+                            "CI on `{short}` cancelled: the pull request conflicts with {}",
+                            conflicting.base
+                        );
+                        progress(&note);
+                        statuses.set(&head, CommitStatus::Pending, &note).await;
+                        last_wait.clear();
+                    }
+                    Err(error) => progress(
+                        &crate::redact::redact(&format!(
+                            "couldn't cancel CI on `{short}`, which conflicts with {}: {error:#}",
+                            conflicting.base
+                        ))
+                        .0,
+                    ),
+                }
+            }
             if !ask.update_off
                 && let Some(conflict) = conflict
             {
@@ -6276,8 +6393,10 @@ impl Inner {
             }
             let ci_stalled = rounds.ci_needs_person(&head);
             let mut ci_needs_person = false;
+            // While the head conflicts, resolving that comes first: CI runs again on the result.
             if pushed.is_none()
                 && !ask.ci_off
+                && conflicting.is_none()
                 && now.checks_pending_or_failed
                 && (rounds.can_fix_ci(&head) || ci_stalled)
             {
@@ -7345,10 +7464,11 @@ impl Inner {
                     bail!("the merge adds conflict markers");
                 }
                 if !outside.is_empty() {
-                    bail!(
-                        "the merge changed files other than the conflicts: {}",
-                        conflicts_named(&outside)
-                    );
+                    return Err(OutsideConflicts {
+                        resolution: false,
+                        files: outside,
+                    }
+                    .into());
                 }
                 let tree = wt.resolution_tree().await?;
                 // The merge queue merges what CI tests next: check that it still builds.
@@ -7632,6 +7752,25 @@ impl Inner {
                 } else {
                     format!("conflicts with {target}{where_}: they need resolving by hand")
                 };
+                let model_failed = failures.last().is_some_and(|why| why == MODEL_UNFINISHED);
+                let (why, again) = conflict_round_why(&error, model_failed);
+                let help = if again {
+                    let boss = if crate::profile::name_ok(boss) {
+                        boss
+                    } else {
+                        "<boss>"
+                    };
+                    format!(
+                        "Another round can help: `proofkin pr retry {} --profile {boss}`, or \
+                         **Try another round** on the step's card.",
+                        opened.number
+                    )
+                } else {
+                    "Another round would give up the same way: resolve it by hand, then \
+                     **Try again**."
+                        .to_owned()
+                };
+                let note = format!("{note}. {why} {help}");
                 let mut comment = note.clone();
                 let fix_failures = !merge_failures.is_empty();
                 for (index, failure) in merge_failures.iter().enumerate() {
@@ -7658,7 +7797,7 @@ All three machine tries stopped. The last stopped because {}.",
                         crate::runs::one_line(&format!("{error:#}")),
                     );
                 }
-                (None, comment, format!("{note} ({error:#})"))
+                (None, comment, note)
             }
         };
         retry.needs_person = head.is_none();
@@ -7962,7 +8101,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(MachineStop(format!("the model timed out: {error:#}")).into());
                     }
                     Err(error) if used < attempts => {
-                        retry.failures.push("the model didn't finish".to_owned());
+                        retry.failures.push(MODEL_UNFINISHED.to_owned());
                         let changes = if activity.is_some() {
                             match wt.diff_stat().await {
                                 Ok(stat) => Some(stat),
@@ -7990,7 +8129,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         continue;
                     }
                     Err(error) => {
-                        retry.failures.push("the model didn't finish".to_owned());
+                        retry.failures.push(MODEL_UNFINISHED.to_owned());
                         return Err(error);
                     }
                 };
@@ -8014,8 +8153,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         "the merge resolution changed files other than the conflicts: {named}"
                     );
                     if checks.is_empty() {
-                        retry.failures.push(why.clone());
-                        bail!("{why}");
+                        retry.failures.push(why);
+                        return Err(OutsideConflicts {
+                            resolution: true,
+                            files: staged.outside,
+                        }
+                        .into());
                     }
                     retry.failures.push(why);
                     return Ok(VerifiedPullTask {

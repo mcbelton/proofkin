@@ -714,8 +714,10 @@ impl RunRecord {
             ci_off: false,
             draft: false,
             merge_owner: false,
+            merge_hold: false,
             changes: None,
             base: None,
+            fallback: None,
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims
@@ -756,6 +758,7 @@ impl RunRecord {
             kind: None,
             about: None,
             checks: None,
+            waits: Vec::new(),
         };
         let state = StepState::from_delivered(peer.to_owned(), &step, delivered);
         let states = BTreeMap::from([("task".to_owned(), state)]);

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use proofkin::audit::{AuditLog, AuditRecord, Outcome, PauseEvent};
 use proofkin::auth::{LoginMethod, ProviderTools};
+use proofkin::check_history::{now_ms, progress_line};
 use proofkin::plan::{
     ANY_SQUAD, Choice, Plan, RunCancellation, SquadStore, StepState, run_plan_with,
 };
@@ -104,6 +105,9 @@ enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// This machine, as the boss's plans see it.
+    #[command(subcommand)]
+    Machine(MachineCommand),
     /// Run an agent at sign-in and restart it after a failure (this machine only).
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -334,6 +338,71 @@ examples:
         #[arg(long)]
         port: u16,
     },
+    /// Remote access through a private Microsoft Dev Tunnel the running agent sets up, hosts,
+    /// checks, replaces and removes, as the Remote access card in Settings does.
+    #[command(subcommand)]
+    Tunnel(UiTunnelCommand),
+}
+
+#[derive(Subcommand)]
+#[command(after_help = "\
+Install the devtunnel CLI and sign in to it once on this computer (Proofkin never signs in for
+you): https://aka.ms/devtunnels/cli, then devtunnel user login -g. Start the agent with a fixed
+web UI port, such as proofkin --name boss --ui --ui-port 7420. The tunnel needs a GitHub app
+for the sign-in at its host (proofkin ui github-app --help).
+examples:
+  proofkin ui tunnel status --profile boss
+  proofkin ui tunnel setup --profile boss
+  proofkin ui tunnel start --profile boss
+  proofkin ui tunnel replace --yes --profile boss   (when its live stream is wedged)
+The manual steps still work: see proofkin ui hosts add --help.")]
+enum UiTunnelCommand {
+    /// Whether the devtunnel CLI is installed and signed in, the tunnel, whether it is hosted,
+    /// and its last check.
+    Status {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Make a private tunnel whose port forwards the web UI's port with the Host and Origin
+    /// headers unchanged, and let the web UI answer at its host with a GitHub sign-in.
+    Setup {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Host the tunnel (devtunnel host, restarted after a crash), now and whenever the agent
+    /// starts, and check it.
+    Start {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop hosting the tunnel, also when the agent starts again.
+    Stop {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Check the tunnel end to end: the page loads, the API asks for a sign-in, MCP is
+    /// refused, and a live stream carries an event.
+    Check {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Replace the tunnel with a new private one (when the relay wedged its live stream): adds
+    /// the new host, removes the old one, and stops and deletes the old tunnel.
+    Replace {
+        /// Go ahead: without it, says what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop the tunnel, remove its host and delete it.
+    Remove {
+        /// Go ahead: without it, says what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -429,7 +498,28 @@ async fn run_ui(command: UiCommand) -> Result<()> {
             println!("the web UI answers at 127.0.0.1:{port}");
             Ok(())
         }
+        UiCommand::Tunnel(command) => run_ui_tunnel(command).await,
     }
+}
+
+async fn run_ui_tunnel(command: UiTunnelCommand) -> Result<()> {
+    use proofkin::ui::TunnelAction;
+
+    let (action, yes, profile) = match command {
+        UiTunnelCommand::Status { profile } => (TunnelAction::Status, false, profile),
+        UiTunnelCommand::Setup { profile } => (TunnelAction::Setup, false, profile),
+        UiTunnelCommand::Start { profile } => (TunnelAction::Start, false, profile),
+        UiTunnelCommand::Stop { profile } => (TunnelAction::Stop, false, profile),
+        UiTunnelCommand::Check { profile } => (TunnelAction::Check, false, profile),
+        UiTunnelCommand::Replace { yes, profile } => (TunnelAction::Replace, yes, profile),
+        UiTunnelCommand::Remove { yes, profile } => (TunnelAction::Remove, yes, profile),
+    };
+    let profile = Profile::open(&profile.name)?;
+    print!(
+        "{}",
+        proofkin::ui::tunnel_command(&profile, action, yes).await?
+    );
+    Ok(())
 }
 
 fn run_ui_hosts(command: UiHostsCommand) -> Result<()> {
@@ -766,6 +856,24 @@ written, read back and cleaned up.")]
 enum Switch {
     On,
     Off,
+}
+
+#[derive(Subcommand)]
+enum MachineCommand {
+    /// Whether the profile's plans may send work to agents on this machine. With `off`, no
+    /// squad, #any or fallback step ever goes to an agent on the boss's own machine, even
+    /// when no other member can run it: such a step waits and says why. Steps pinned to a
+    /// peer on this machine still run there.
+    #[command(after_help = "\
+examples:
+  proofkin machine work off --profile boss
+  proofkin machine work on --profile boss")]
+    Work {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// Where sign-off notices go.
@@ -1973,17 +2081,20 @@ examples:
 #[derive(Subcommand)]
 enum SpecCommand {
     /// Run built-in checks on a folder: a check (api, threats, review:decks, ...), a
-    /// group (spec, design, review, agent) or all.
+    /// group (spec, design, review, agent, ready) or all.
     #[command(after_help = "\
 checks:
   spec:spec spec:api spec:ux spec:trace              the spec package (spec/, prototype/, evidence/claims.json)
   design:arch design:data design:threats             the design package (design/)
   design:tests design:ops
   review:decks review:rehearsal                      the review pack (review/) and its rehearsal
+  review:findings                                    a model's review of the documents (review/ai-review.md)
   agent:blueprint agent:evals agent:report           an agent kept as code (agent/, proofkin factory init)
-'all' (the default) runs the spec checks, and the design, review and agent checks when
-design/, review/ and agent/ exist; name a check or a group (spec, design, review, agent)
-to run it anyway. Short names work too: api, threats, decks.
+  ready:requirements ready:checklist ready:gaps      the readiness package (ready/): requirements,
+                                                     checklist, report, and its gaps without an issue
+'all' (the default) runs the spec checks, and the design, review, agent and ready checks
+when design/, review/, agent/ and ready/ exist; name a check or a group (spec, design,
+review, agent, ready) to run it anyway. Short names work too: api, threats, decks.
 A spec package is:
   spec/SPEC.md          user stories (US-1: ...) and acceptance criteria (AC-1 (US-1): Given/When/Then)
   spec/openapi.json     the REST API contract; operations list their criteria in x-acceptance
@@ -1994,7 +2105,7 @@ examples:
   proofkin spec check api --dir D:\\src\\shop
   proofkin spec check design")]
     Check {
-        /// A check, a group (spec, design, review, agent) or all.
+        /// A check, a group (spec, design, review, agent, ready) or all.
         #[arg(default_value = "all")]
         part: String,
         /// The folder holding the package.
@@ -2055,8 +2166,8 @@ examples:
 
 #[derive(Subcommand)]
 enum DesignCommand {
-    /// Create a starter design package and review pack (an example that, with the
-    /// spec starter, passes every check) to edit.
+    /// Create a starter design package, review pack and readiness package (an example
+    /// that, with the spec starter, passes every check) to edit.
     #[command(after_help = "\
 It writes:
   design/architecture.md      context, components, domain model, deployment, quality attributes, decisions
@@ -2071,7 +2182,10 @@ It writes:
   review/product.md           product review deck (Marp)
   review/leadership.md        leadership review deck (Marp)
   review/customer-feedback.md customer feedback document
-Check them with: proofkin spec check design (and review)")]
+  ready/requirements.md       functional requirements traced to the stories, measurable non-functional ones
+  ready/checklist.md          the production readiness checklist (RC-1), each item with its proof
+  ready/report.md             each item Met (with evidence), Partial or Missing, and the verdict
+Check them with: proofkin spec check design (and review, ready)")]
     Init {
         /// The feature's title.
         title: String,
@@ -2112,10 +2226,12 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Have the boss merge ready plan pull requests, or leave merging to the owner.
+    /// Have the boss merge ready plan pull requests (auto), or leave merging to the owner
+    /// (owner); or hold every merge (freeze) until released (thaw), which keeps pull requests
+    /// held one by one held.
     Merge {
         #[arg(value_enum)]
-        setting: proofkin::profile::PlanMerge,
+        setting: MergeSetting,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2125,6 +2241,15 @@ enum PlanCommand {
     MergeQueue {
         #[arg(value_enum)]
         setting: proofkin::profile::PlanMergeQueue,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Cancel a pull request's queued and running CI while it conflicts with its base (on,
+    /// the default): the conflict round's merge replaces that head. Off leaves it running,
+    /// for a repository whose required checks come from elsewhere.
+    CancelCiOnConflict {
+        #[arg(value_enum)]
+        setting: Switch,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2205,6 +2330,23 @@ examples:
         /// The step to resume, not the whole plan.
         #[arg(long)]
         step: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Move a step of a running plan that hasn't started (waiting, or queued on its peer for
+    /// a free slot) to another peer or squad that can run it, in the profile's running web
+    /// UI. It keeps its folder; the pull request steps that open its branch go with it.
+    #[command(after_help = "\
+examples:
+  proofkin plan move 12 build @belton-devbox-office2 --profile boss
+  proofkin plan move 12 build #devboxes --profile boss")]
+    Move {
+        /// The plan's number, as its card shows it.
+        plan: u64,
+        /// The step to move.
+        step: String,
+        /// Where it goes: @peer or #squad.
+        to: String,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2470,6 +2612,43 @@ enum PrCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Hold a running pull request step's merge: the step keeps it ready, and the boss
+    /// doesn't merge it until you release it (needs the profile's web UI running).
+    Hold {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Release a pull request's merge hold: the boss merges it once ready, through the
+    /// merge queue.
+    Release {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Ask the boss to try again a merge it left to you: it checks the pull request and
+    /// merges it as it would have done itself (needs the profile's web UI running).
+    Merge {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// `proofkin plans merge`: who merges plan pull requests, or holding every merge.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum MergeSetting {
+    /// The boss merges ready plan pull requests.
+    Auto,
+    /// The owner merges them.
+    Owner,
+    /// Hold every merge until thawed.
+    Freeze,
+    /// Release every merge; pull requests held one by one stay held.
+    Thaw,
 }
 
 #[derive(Subcommand)]
@@ -3386,6 +3565,23 @@ async fn main() -> Result<ExitCode> {
             println!("{} is set to online", profile.name);
             Ok(())
         }
+        Some(Command::Machine(MachineCommand::Work { setting, profile })) => {
+            let off = setting == Switch::Off;
+            Profile::open(&profile.name)?.set_work_off(off)?;
+            if off {
+                println!(
+                    "{}'s plans keep work off this machine: squad, #any and fallback steps \
+                     never go to an agent here",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "{}'s plans may send work to agents on this machine",
+                    profile.name
+                );
+            }
+            Ok(())
+        }
         Some(Command::Service(command)) => run_service(command).await,
         Some(Command::Invite(args)) => args.run(),
         Some(Command::Join(args)) => run_join(args).await,
@@ -3631,6 +3827,10 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                     timestamp(record.ts_ms),
                     record.standin.name()
                 );
+                continue;
+            }
+            AuditRecord::MergeHold(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.text());
                 continue;
             }
         };
@@ -5957,7 +6157,11 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
     Ok(match part {
         "all" => {
             let mut names = group("spec:");
-            for (folder, prefix) in [("design", "design:"), ("review", "review:")] {
+            for (folder, prefix) in [
+                ("design", "design:"),
+                ("review", "review:"),
+                ("ready", "ready:"),
+            ] {
                 if dir.join(folder).is_dir() {
                     names.extend(group(prefix));
                 } else {
@@ -5967,6 +6171,10 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
             // A rehearsal is optional: the rehearse playbook writes it.
             if !dir.join("review").join("rehearsal.md").exists() {
                 names.retain(|n| *n != "review:rehearsal");
+            }
+            // So is a model's review of the documents: the review-docs playbook writes it.
+            if !dir.join(proofkin::docs_review::REVIEW).exists() {
+                names.retain(|n| *n != proofkin::docs_review::CHECK);
             }
             // An agent kept as code, with its report once it was evaluated.
             if dir.join("agent").is_dir() {
@@ -5984,7 +6192,7 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
             }
             names
         }
-        "design" | "review" | "agent" => group(&format!("{part}:")),
+        "design" | "review" | "agent" | "ready" => group(&format!("{part}:")),
         name if read_only().any(|n| n == name) => {
             vec![read_only().find(|n| *n == name).expect("listed")]
         }
@@ -5995,7 +6203,7 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
                 .collect();
             if found.len() != 1 {
                 bail!(
-                    "there is no check '{short}' (checks: {}; groups: spec, design, review, agent, all)",
+                    "there is no check '{short}' (checks: {}; groups: spec, design, review, agent, ready, all)",
                     read_only().collect::<Vec<_>>().join(", ")
                 );
             }
@@ -6091,6 +6299,25 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             step,
             profile,
         } => pause_plan_command(&profile.name, plan, step.as_deref(), true).await?,
+        PlanCommand::Move {
+            plan,
+            step,
+            to,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let Some(message) =
+                proofkin::ui::move_step_in_running_ui(&profile, plan, &step, &to).await?
+            else {
+                anyhow::bail!(
+                    "the web UI of '{}' isn't running: its plans run there (start the agent \
+                     with `--ui --profile {}`)",
+                    profile.name,
+                    profile.name
+                );
+            };
+            println!("{message}");
+        }
         PlanCommand::Retro { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
@@ -6110,8 +6337,44 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
         }
         PlanCommand::Merge { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
-            profile.set_plan_merge(setting)?;
-            let who = match setting {
+            let mode = match setting {
+                MergeSetting::Auto => proofkin::profile::PlanMerge::Auto,
+                MergeSetting::Owner => proofkin::profile::PlanMerge::Owner,
+                MergeSetting::Freeze | MergeSetting::Thaw => {
+                    let frozen = setting == MergeSetting::Freeze;
+                    if let Some(message) =
+                        proofkin::ui::freeze_merges_in_running_ui(&profile, frozen).await?
+                    {
+                        println!("{message}");
+                        return Ok(());
+                    }
+                    let Some(record) = proofkin::plan::freeze_merges(&profile, frozen, "you")?
+                    else {
+                        bail!(if frozen {
+                            "every merge is already held"
+                        } else {
+                            "merges aren't all held"
+                        });
+                    };
+                    AuditLog::new(profile.audit_path()).record_merge_hold(&record);
+                    if frozen {
+                        println!(
+                            "Held every merge for '{}': no pull request merges until you \
+                             thaw them.",
+                            profile.name
+                        );
+                    } else {
+                        println!(
+                            "Released every merge for '{}'; pull requests held one by one \
+                             stay held.",
+                            profile.name
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+            profile.set_plan_merge(mode)?;
+            let who = match mode {
                 proofkin::profile::PlanMerge::Auto => "the boss when ready",
                 proofkin::profile::PlanMerge::Owner => "the owner",
             };
@@ -6133,6 +6396,24 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 "The boss's automatic merges for '{}' go {how}.",
                 profile.name
             );
+        }
+        PlanCommand::CancelCiOnConflict { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_plan_cancel_ci_on_conflict(enabled)?;
+            if enabled {
+                println!(
+                    "Pull request steps for '{}' cancel their pull request's CI while it \
+                     conflicts with its base.",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "Pull request steps for '{}' leave their pull request's CI running while it \
+                     conflicts with its base.",
+                    profile.name
+                );
+            }
         }
         PlanCommand::Checks { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -6874,10 +7155,19 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
             // A running run's ready pull requests waiting for their turn to merge.
             let places =
                 proofkin::plan::merge_queue::places_for_run(&profile.merge_queue_path(), &id);
+            // A running run's running steps, and how long their checks have run (#1109).
+            let going = proofkin::ui::running_steps(&profile.runs_in_progress_dir(), &id);
             match RunRecord::load(&profile.runs_dir(), &id) {
                 Ok(run) => print!("{}", run.render_markdown()),
-                Err(error) if places.is_empty() => return Err(error),
+                Err(error) if places.is_empty() && going.is_none() => return Err(error),
                 Err(_) => println!("Run {id} is still running."),
+            }
+            if let Some(steps) = going.filter(|steps| !steps.is_empty()) {
+                println!("\nRunning steps:");
+                for (step, peer, progress) in steps {
+                    let line = progress_line(&progress, now_ms());
+                    println!("- step {step} on {peer}: {line}");
+                }
             }
             if !places.is_empty() {
                 println!("\nMerge queue:");
@@ -6941,12 +7231,17 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
 
 async fn run_pr(command: PrCommand) -> Result<()> {
     use proofkin::pulls::retry::{Requested, request};
-    let PrCommand::Retry {
-        pr,
-        wait,
-        network,
-        profile,
-    } = command;
+    let (pr, wait, network, profile) = match command {
+        PrCommand::Retry {
+            pr,
+            wait,
+            network,
+            profile,
+        } => (pr, wait, network, profile),
+        PrCommand::Hold { pr, profile } => return hold_pull(&pr, &profile.name, false).await,
+        PrCommand::Release { pr, profile } => return hold_pull(&pr, &profile.name, true).await,
+        PrCommand::Merge { pr, profile } => return merge_pull(&pr, &profile.name).await,
+    };
     let profile = Profile::open(&profile.name)?;
     match request(&profile, &pr)? {
         Requested::Live(pull) => println!(
@@ -6969,6 +7264,36 @@ async fn run_pr(command: PrCommand) -> Result<()> {
                 .await?;
             }
         }
+    }
+    Ok(())
+}
+
+/// `proofkin pr hold|release`: holds (or releases) a running pull request step's merge
+/// through the profile's running web UI, where its plan runs (#1125).
+async fn hold_pull(pr: &str, profile: &str, release: bool) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    match proofkin::ui::hold_pull_in_running_ui(&profile, pr, release).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             hold or release a merge",
+            profile.name
+        ),
+    }
+    Ok(())
+}
+
+/// `proofkin pr merge`: asks the boss to try again a merge it left to its owner, through
+/// the profile's running web UI, where its plan runs (#1132).
+async fn merge_pull(pr: &str, profile: &str) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    match proofkin::ui::merge_pull_in_running_ui(&profile, pr).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             ask the boss to try a merge again",
+            profile.name
+        ),
     }
     Ok(())
 }
@@ -9061,7 +9386,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                 }
                 Event::ApprovalClosed { .. } => {}
-                Event::AutomaticMerge { text } => println!("  {text}"),
+                Event::AutomaticMerge { text } | Event::MergeHold { text } => println!("  {text}"),
                 Event::NoticeFailed { title, error } => println!(
                     "! the Microsoft 365 notice of the sign-off \"{title}\" wasn't sent (it isn't sent again; the sign-off still waits): {error}"
                 ),
@@ -9955,14 +10280,11 @@ fn print_step(id: &str, state: &StepState) {
             peer,
             progress: Some(progress),
         } => {
+            let line = progress_line(progress, now_ms());
             if let Some(activity) = &progress.activity {
-                println!(
-                    "  step {id}: {peer}: {} · {}",
-                    progress.text,
-                    activity.describe()
-                );
+                println!("  step {id}: {peer}: {line} · {}", activity.describe());
             } else {
-                println!("  step {id}: {peer}: {}", progress.text);
+                println!("  step {id}: {peer}: {line}");
             }
         }
         StepState::Running { peer, .. } => println!("  step {id}: running on {peer}"),
@@ -10221,6 +10543,13 @@ mod tests {
         }
         let all = spec_checks("all", dir.path()).unwrap();
         assert!(all.contains(&"review:decks") && !all.contains(&"review:rehearsal"));
+        assert!(!all.contains(&"review:findings"));
+        std::fs::write(dir.path().join("review/ai-review.md"), "# Review\n").unwrap();
+        assert!(
+            spec_checks("all", dir.path())
+                .unwrap()
+                .contains(&"review:findings")
+        );
         std::fs::write(dir.path().join("review/rehearsal.md"), "# Rehearsal\n").unwrap();
         assert!(
             spec_checks("all", dir.path())

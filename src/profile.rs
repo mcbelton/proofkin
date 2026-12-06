@@ -463,10 +463,23 @@ pub struct ProfileConfig {
     /// Whether automatic merges wait their turn in each repository's merge queue.
     #[serde(default, skip_serializing_if = "PlanMergeQueue::is_strict")]
     pub plan_merge_queue: PlanMergeQueue,
+    /// Who held every merge of this profile's plan runs, and when (`proofkin plans merge
+    /// freeze`, #1125): none merges until thawed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_merge_freeze: Option<crate::plan::Pause>,
+    /// Leave a pull request step's CI running on a head that conflicts with its base
+    /// (`proofkin plans cancel-ci-on-conflict off`); by default the step cancels it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_cancel_ci_on_conflict_off: bool,
     /// Where this profile's plan steps run the checks their folder's pull request CI also
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
     pub plan_checks: PlanChecks,
+    /// Keep work off this machine (`proofkin machine work off`): no squad, `#any` or
+    /// fallback step of this boss's plans goes to an agent on the boss's own machine, even
+    /// when no member elsewhere can run it; such a step waits and says why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_off: bool,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +546,10 @@ pub struct ProfileConfig {
     /// profile's own (`proofkin ui github-users add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_github_accounts: Vec<String>,
+    /// The private Dev Tunnel the agent set up to reach its web UI from other devices, and
+    /// whether it hosts it (`proofkin ui tunnel`, see [`crate::ui::tunnel`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_tunnel: Option<UiTunnel>,
     /// This agent's limits on starting work: its memory and disk floors, processor
     /// ceiling and the machine's task budget (`proofkin agent limits`).
     #[serde(
@@ -540,6 +557,18 @@ pub struct ProfileConfig {
         skip_serializing_if = "crate::protocol::ResourceLimits::is_empty"
     )]
     pub limits: crate::protocol::ResourceLimits,
+}
+
+/// A private Dev Tunnel to the web UI (see [`crate::ui::tunnel`]): its ID, the host name it
+/// is reached at (allowed for the web UI with a GitHub sign-in), the local port it forwards,
+/// and whether the agent hosts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiTunnel {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub on: bool,
 }
 
 /// Held while an agent runs with a profile, so a profile runs in one agent at a
@@ -912,6 +941,27 @@ impl Profile {
         profile.write_config()
     }
 
+    /// Holds every merge of this profile's plan runs for `by`, or with `None` ends that
+    /// (#1125): false if it already was so. Single holds stay as they are.
+    pub fn set_plan_merge_freeze(&self, by: Option<&str>) -> Result<bool> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        if profile.config.plan_merge_freeze.is_some() == by.is_some() {
+            return Ok(false);
+        }
+        profile.config.plan_merge_freeze = by.map(crate::plan::Pause::now);
+        profile.write_config()?;
+        Ok(true)
+    }
+
+    /// Whether pull request steps cancel CI on a head that conflicts with its base.
+    pub fn set_plan_cancel_ci_on_conflict(&self, on: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_cancel_ci_on_conflict_off = !on;
+        profile.write_config()
+    }
+
     /// The boss's merge queues across this profile's plan runs (see
     /// [`crate::plan::merge_queue`]).
     pub fn merge_queue_path(&self) -> PathBuf {
@@ -924,6 +974,15 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_checks = mode;
+        profile.write_config()
+    }
+
+    /// Keeps work off this machine, or lets it run here again (see
+    /// [`ProfileConfig::work_off`]).
+    pub fn set_work_off(&self, off: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.work_off = off;
         profile.write_config()
     }
 
@@ -984,6 +1043,27 @@ impl Profile {
             .config
             .ui_hosts_link_only
             .retain(|kept| !kept.eq_ignore_ascii_case(host));
+        profile.write_config()?;
+        Ok(true)
+    }
+
+    /// Saves (or with `None` forgets) the Dev Tunnel the agent set up for its web UI.
+    pub fn set_ui_tunnel(&self, tunnel: Option<UiTunnel>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.ui_tunnel = tunnel;
+        profile.write_config()
+    }
+
+    /// Whether the agent hosts its Dev Tunnel, also when it starts again: false if no tunnel
+    /// is set up.
+    pub fn set_ui_tunnel_on(&self, on: bool) -> Result<bool> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let Some(tunnel) = profile.config.ui_tunnel.as_mut() else {
+            return Ok(false);
+        };
+        tunnel.on = on;
         profile.write_config()?;
         Ok(true)
     }

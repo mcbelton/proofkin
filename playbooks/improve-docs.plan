@@ -1,0 +1,14 @@
+// Improve documents from a model's review (review-docs): the findings the owner picked in
+// the Documents view are applied once approved, to the documents, or to the code where a
+// finding says the product should change, under the built-in checks of the documents they
+// change (the design:* checks, by default all of them), then a pull request.
+// Nothing changes before the approval: rejected, no later step runs.
+// Run it on the folder the review was written in: shared with --worktrees, edit access,
+// taking pull request steps.
+// Vars: peer, folder, approver, findings (the picked findings, as the Documents view
+//       writes them), checks (built-in checks, joined by commas)
+claim: IMPROVE-1 The owner approved applying the picked findings before anything changed
+claim: IMPROVE-2 The picked findings are applied, and the checks of the documents they change pass
+ok approve @{{approver}} claims=IMPROVE-1 Approve applying these findings of the review of the documents (review/ai-review.md): {{findings}}. Nothing changes before you approve; reject to change nothing.
+improve after ok @{{peer}}:{{folder}} skill=design-doc,code-review verify={{checks}} attempts=3 claims=IMPROVE-2 Apply these findings of the review of the documents: {{findings}}. Change the documents they name, and the code only where a finding says the product should change (with a test for it). Keep the documents consistent with each other and with the code: a changed diagram matches the code. Change nothing the findings don't ask for, and leave review/ai-review.md as it is.
+ship after improve pr @{{peer}}:{{folder}} Improve the documents from their review

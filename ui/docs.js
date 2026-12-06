@@ -1,0 +1,271 @@
+// The Documents view (#1040): a folder's Markdown documents (spec/, design/, review/, docs/
+// and the README) with their Mermaid diagrams. They come from a run's result, a folder this
+// agent shares (read only) or a linked repository at a branch or a pull request, read through
+// GitHub with the profile's account. POST /api/documents puts them in a sandbox like the
+// previews' (an opaque origin with no network) and answers its address and the documents'
+// paths: their text never reaches this page, only the sandboxed frame, which draws them with
+// docs-reader.js.
+// Loaded before app.js; it uses app.js's helpers ($, el, api, state, github…) once the page
+// has started: docsView.init() is called from app.js's init().
+"use strict";
+
+const docsView = (() => {
+  let opener = null;
+  let url = "";
+  /// What the view shows: its documents' paths and the review's findings (as text).
+  let shown = null;
+  /// The folder to suggest to the playbook: the shared folder's or the repository's name.
+  let folderHint = null;
+
+  const dialog = () => $("#docs-dialog");
+
+  function themeHash() {
+    return `#theme=${document.documentElement.dataset.theme === "dark" ? "dark" : "light"}`;
+  }
+
+  /// "#12" or "12" is a pull request, anything else a branch; empty is the tracked branch.
+  function parseAt(text) {
+    const at = (text ?? "").trim();
+    if (!at) return {};
+    const pull = /^#?(\d+)$/.exec(at);
+    if (pull) return { pull: Number(pull[1]) };
+    return { branch: at };
+  }
+
+  function options(select, items, chosen) {
+    select.replaceChildren(...items.map(([value, label]) => el("option", { value, text: label })));
+    if (chosen != null && items.some(([value]) => value === chosen)) select.value = chosen;
+  }
+
+  function sources() {
+    return {
+      // Saved runs only: a run still resuming has no result yet.
+      run: (state.runs ?? []).filter((r) => r.id && !("step_outcomes" in r))
+        .map((r) => [r.id, r.title ? `${r.title} (${r.id})` : r.id]),
+      share: (state.me?.shares ?? []).map((s) => [s.name, s.name]),
+      repo: (github?.repos ?? []).map((r) => [r.name, `${r.name} · ${r.slug}`]),
+    };
+  }
+
+  function showSource() {
+    const kind = $("#docs-source").value;
+    $("#docs-run-field").hidden = kind !== "run";
+    $("#docs-share-field").hidden = kind !== "share";
+    $("#docs-repo-field").hidden = kind !== "repo";
+    $("#docs-at-field").hidden = kind !== "repo";
+    $("#docs-error").textContent = "";
+  }
+
+  function fill(preset) {
+    const lists = sources();
+    options($("#docs-run"), lists.run, preset.run);
+    options($("#docs-share"), lists.share, preset.share);
+    options($("#docs-repo"), lists.repo, preset.repo);
+    const kind = preset.run ? "run" : preset.share ? "share" : preset.repo ? "repo"
+      : lists.share.length ? "share" : lists.repo.length ? "repo" : "run";
+    $("#docs-source").value = kind;
+    $("#docs-at").value = preset.pull ? `#${preset.pull}` : preset.branch ?? "";
+    showSource();
+  }
+
+  function clearFrame() {
+    url = "";
+    const frame = $("#docs-frame");
+    frame.hidden = true;
+    frame.removeAttribute("src");
+    $("#docs-tab").hidden = true;
+    $("#docs-status").textContent = "";
+    shown = null;
+    $("#docs-review").hidden = true;
+    $("#docs-findings").hidden = true;
+    $("#docs-findings-list").replaceChildren();
+    $("#docs-review-error").textContent = "";
+  }
+
+  // ---------- a model's review (#1041) ----------
+
+  const severityClass = { wrong: "danger", missing: "warn", inconsistent: "warn" };
+
+  /// Under the documents: what to review with a model, and the review's findings to pick.
+  function showReview(res, kind, value) {
+    shown = {
+      documents: res.documents ?? [],
+      findings: Array.isArray(res.findings) ? res.findings : [],
+      review: Boolean(res.review),
+    };
+    folderHint = kind === "share" || kind === "repo" ? value : null;
+    const reviewPath = "review/ai-review.md";
+    options($("#docs-review-docs"), [["all", "All the documents"],
+      ...shown.documents.filter((p) => p !== reviewPath).map((p) => [p, p])], "all");
+    $("#docs-review").hidden = false;
+    $("#docs-review-error").textContent = "";
+    $("#docs-findings").hidden = !shown.review;
+    const list = $("#docs-findings-list");
+    const any = shown.findings.length > 0;
+    $("#docs-improve").hidden = !any;
+    $("#docs-findings-all").hidden = !any;
+    if (!any) {
+      list.replaceChildren(el("li", { class: "muted small", text: `${reviewPath} has no findings: nothing to improve.` }));
+      return;
+    }
+    list.replaceChildren(...shown.findings.map((f, i) => {
+      const id = `docs-finding-${i}`;
+      const severity = typeof f.severity === "string" ? f.severity : "unrated";
+      const where = f.place ? `${f.document} › ${f.place}` : f.document;
+      const product = f.product ? " · the product should change" : "";
+      return el("li", { class: "docs-finding" },
+        el("input", { type: "checkbox", id, value: String(i), "aria-describedby": `${id}-more` }),
+        el("label", { for: id },
+          el("span", { class: `badge ${severityClass[severity] ?? "neutral"}`, text: severity }), " ",
+          el("strong", { text: `${f.id}: ` }), String(f.title ?? "")),
+        el("p", { class: "muted small", id: `${id}-more`,
+          text: `${where}${product} · Suggestion: ${f.suggestion ?? ""}` }));
+    }));
+  }
+
+  function pickedFindings() {
+    return [...document.querySelectorAll("#docs-findings-list input[type=checkbox]")]
+      .filter((c) => c.checked)
+      .map((c) => shown?.findings[Number(c.value)])
+      .filter(Boolean);
+  }
+
+  /// The improve-docs playbook's values for `picked`: the findings in a line each joined by
+  /// "; ", and the built-in checks of the documents they change (else the playbook's own).
+  function improveValues(picked) {
+    const values = { findings: picked.map((f) => f.named).join("; ") };
+    const checks = [...new Set(picked.flatMap((f) => (Array.isArray(f.checks) ? f.checks : [])))].sort();
+    if (checks.length) values.checks = checks.join(",");
+    return values;
+  }
+
+  /// Opens playbook `name`'s fill step with `values`, in place of this view.
+  function startPlaybook(name, values) {
+    const error = $("#docs-review-error");
+    const preset = { ...(folderHint ? { folder: folderHint } : {}), ...values };
+    error.textContent = "";
+    // The playbook's dialog takes the focus: closing this one mustn't hand it back.
+    const problem = openPlaybookFill(name, preset, {
+      before: () => {
+        opener = null;
+        dialog().close();
+      },
+    });
+    if (problem) error.textContent = problem;
+  }
+
+  function reviewWithModel() {
+    startPlaybook("review-docs", { docs: $("#docs-review-docs").value || "all" });
+  }
+
+  function improve() {
+    const picked = pickedFindings();
+    if (!picked.length) {
+      $("#docs-review-error").textContent = "Pick the findings to apply first.";
+      document.querySelector("#docs-findings-list input[type=checkbox]")?.focus();
+      return;
+    }
+    startPlaybook("improve-docs", improveValues(picked));
+  }
+
+  function pickAll() {
+    for (const c of document.querySelectorAll("#docs-findings-list input[type=checkbox]")) c.checked = true;
+    $("#docs-review-error").textContent = "";
+  }
+
+  /// Opens the view; with a run, a share or a repo in `preset`, shows its documents at once.
+  function open(preset = {}, from = null) {
+    opener = from ?? document.activeElement;
+    clearFrame();
+    fill(preset);
+    $("#docs-form").hidden = false;
+    if (!dialog().open) dialog().showModal();
+    if (preset.run || preset.share) show();
+    else if (preset.repo) $("#docs-at").focus();
+    else $("#docs-source").focus();
+  }
+
+  function request() {
+    const kind = $("#docs-source").value;
+    const value = $(`#docs-${kind}`).value;
+    if (!value) return null;
+    if (kind === "repo") return { repo: value, ...parseAt($("#docs-at").value) };
+    return { [kind]: value };
+  }
+
+  async function show(e) {
+    e?.preventDefault();
+    const error = $("#docs-error");
+    const submit = $("#docs-submit");
+    const body = request();
+    error.textContent = "";
+    if (!body) {
+      error.textContent = "Choose where the documents are: there is none of this kind here.";
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = "Opening…";
+    $("#docs-status").textContent = "";
+    try {
+      const res = await api("/api/documents", { method: "POST", body: JSON.stringify(body) });
+      url = res.url;
+      const frame = $("#docs-frame");
+      frame.title = `Documents of ${res.source}`;
+      frame.src = url + themeHash();
+      frame.hidden = false;
+      $("#docs-tab").hidden = false;
+      $("#docs-status").textContent =
+        `${res.documents.length} document${res.documents.length === 1 ? "" : "s"} of ${res.source}`;
+      const kind = Object.keys(body).find((k) => k !== "branch" && k !== "pull");
+      showReview(res, kind, body[kind]);
+      frame.focus();
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = "Show documents";
+    }
+  }
+
+  // A new tab is cut off from this page before it loads, like a preview's.
+  function openTab() {
+    if (!url) return;
+    const tab = window.open("", "_blank");
+    if (tab) {
+      tab.opener = null;
+      tab.location.replace(url + themeHash());
+    } else {
+      window.open(url + themeHash(), "_blank", "noopener");
+    }
+  }
+
+  // The frame follows the page's theme: the reader redraws when its address's hash changes.
+  function followTheme() {
+    const frame = $("#docs-frame");
+    if (url && !frame.hidden) frame.src = url + themeHash();
+  }
+
+  function init() {
+    $("#docs-open").addEventListener("click", (e) => open({}, e.currentTarget));
+    $("#docs-form").addEventListener("submit", show);
+    $("#docs-source").addEventListener("change", showSource);
+    $("#docs-cancel").addEventListener("click", () => dialog().close());
+    $("#docs-close").addEventListener("click", () => dialog().close());
+    $("#docs-tab").addEventListener("click", openTab);
+    $("#docs-review-start").addEventListener("click", reviewWithModel);
+    $("#docs-improve").addEventListener("click", improve);
+    $("#docs-findings-all").addEventListener("click", pickAll);
+    $("#docs-findings-list").addEventListener("change", () => {
+      $("#docs-review-error").textContent = "";
+    });
+    dialog().addEventListener("close", () => {
+      clearFrame();
+      if (opener?.isConnected) opener.focus();
+      opener = null;
+    });
+    new MutationObserver(followTheme)
+      .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+
+  return { open, init, parseAt, improveValues };
+})();

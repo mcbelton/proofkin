@@ -301,6 +301,14 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .connect-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; }
 .connect-actions .connect-row { flex: 1 1 100%; margin: 0; }
 .connect-snippet { margin-top: 10px; }
+/* Remote access (Dev Tunnel): commands to run, the tunnel's facts and its last check. */
+.tunnel-command { grid-template-columns: 4.6em minmax(0, 1fr) auto; }
+.tunnel-facts { margin: 6px 0; }
+.tunnel-check { margin: 6px 0; display: flex; flex-direction: column; gap: 2px; }
+.tunnel-check li { padding: 0; border: 0; }
+[data-setting="tunnel"] .form-actions { margin-top: 8px; }
+[data-setting="tunnel"] .form-actions .btn.danger { margin-right: auto; }
+[data-setting="tunnel"] .form-error:empty { display: none; }
 .connect-snippet-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .connect-snippet pre {
   margin: 4px 0 0; padding: 6px 8px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -1014,6 +1022,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-progress { margin: 4px 0 0; font-size: 12.5px; color: var(--accent); overflow-wrap: anywhere; }
 .task-progress.queued, .task-progress.reconnecting,
 .task-progress.peer_paused { color: var(--warn); }
+/* How long the step's check has run and usually takes; a warning past twice that (#1109). */
+.task-progress .progress-time { color: var(--muted); }
+.task-progress .long-run { color: var(--warn); font-weight: 600; }
 .task-activity { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 .task-activity.idle { color: var(--warn); }
 /* What the model said last, quoted on its own line. */
@@ -1049,6 +1060,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-col { position: relative; display: flex; flex-direction: column; gap: 6px; }
 /* Each column waits for the one before it. */
 .plan-col + .plan-col::before { content: "→"; position: absolute; left: -14px; top: 50%; transform: translateY(-50%); color: var(--muted); }
+/* A step that hasn't started: its chip, and the button that moves it (#1050). */
+.step-chip-move { display: inline-flex; align-items: center; gap: 4px; }
+.step-chip-move .chip-move { min-height: 28px; padding: 2px 8px; font-size: 12.5px; }
 .step-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; min-height: 28px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; }
 .step-chip.has-review { display: inline-grid; grid-template-columns: auto auto minmax(0, 1fr); border-radius: var(--radius-sm); text-align: left; }
 .step-chip .chip-review { grid-column: 2 / -1; color: var(--muted); overflow-wrap: anywhere; }
@@ -1069,6 +1083,11 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
 .step-chip.paused .chip-review { color: var(--warn); }
 .plan-paused .badge.paused { margin-right: 6px; }
+/* What a plan waits for, and the plans and pull requests that change the same files (#1094). */
+.plan-waits .badge, .plan-overlaps .badge { margin-right: 6px; }
+.plan-waits .btn, .plan-overlaps .btn { margin-left: 8px; }
+.plan-overlaps { list-style: none; margin: 4px 0; padding: 0; }
+.plan-overlaps > li { margin: 2px 0; }
 /* The step's name stays on one line (open-pr, not open- / pr); its target gives way first. */
 .step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
@@ -1792,6 +1811,31 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 /* Plugins & tools */
 dialog.tall { height: calc(100vh - 64px); overflow: hidden; }
 dialog.tall .dialog-body { height: 100%; max-height: none; }
+/* Documents view: the form in a row over the sandboxed reader, which takes the rest. */
+#docs-dialog { width: min(1280px, calc(100vw - 32px)); }
+.docs-body { min-height: 0; }
+.docs-body > p { margin: 0; }
+.docs-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; padding: 0; }
+.docs-form .field { flex: 1 1 200px; min-width: 0; }
+.docs-form .field select, .docs-form .field input { min-width: 0; max-width: 100%; }
+.docs-form .dialog-actions { flex: 0 0 auto; margin-left: auto; }
+.docs-frame { flex: 1; min-height: 320px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.docs-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.docs-frame[hidden] { display: none; }
+.docs-review { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+.docs-review[hidden], .docs-findings[hidden] { display: none; }
+.docs-review h3 { margin: 0; font-size: 14px; flex: 1 1 100%; }
+.docs-review-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.docs-review-row .docs-review-pick { flex: 1 1 220px; min-width: 0; }
+.docs-review-row .docs-review-pick select { max-width: 100%; }
+.docs-review > p { margin: 0; }
+.docs-findings { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.docs-findings legend { font-weight: 600; padding: 0 4px; }
+.docs-findings > p { margin: 0 0 6px; }
+.docs-findings-list { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.docs-finding { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: baseline; }
+.docs-finding > p { grid-column: 2; margin: 0; overflow-wrap: anywhere; }
+.docs-finding input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); }
 .tabs [role="tab"] {
   border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer;

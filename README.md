@@ -1038,8 +1038,13 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
+| `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
+| `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
+| `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
+| `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
+| `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it) |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
@@ -1318,12 +1323,21 @@ report after api,tests @helper Write a one-paragraph status report
   why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It never
   picks an agent on the boss's own machine (the same machine ID) while another member can
   run it, so the boss's machine keeps its room for the boss.
+- <a id="work-off"></a>**Keep work off this machine.** `proofkin machine work off --profile
+  boss` (or **Keep work off this machine** in the web UI's **Settings**, under the agent's
+  settings) makes it strict: no squad, `#any` or fallback step goes to an agent on the
+  boss's own machine, even when no other member can run it. Such a step waits, and its
+  progress says why: *waiting: work is kept off this machine (w1 is on it) and no member
+  of #any elsewhere can run it; proofkin machine work on lets it run here*. A step that
+  names a peer on that machine (`@w1`) still runs there. `proofkin machine work on` (the
+  default) lets work run there again, and waiting steps go on at once.
 - **A step held back by its machine moves.** A squad or `#any` step that has waited 30
   minutes on its worker for memory, disk space, the processors or a free task slot on that
   machine moves to another member that can run it now, as a turned-down step moves (its
   card says **moved here**: *it waited 30 minutes for its machine: waiting for memory: …*).
   If no other member can take it, it keeps waiting where it is. A step on a named `@peer`
-  keeps waiting there, and its progress says why.
+  keeps waiting there, and its progress says why, unless it has a
+  [fallback](#plan-move) or you move it.
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
@@ -1485,6 +1499,102 @@ proofkin plan resume 12 --profile boss               # or --step review
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
   with who paused it (`by`) and when (`at_ms`).
 
+<a id="plans-that-wait-and-plans-that-touch-the-same-files"></a>
+
+**A plan can wait for an issue or another plan.** Plans that must run in order don't
+need a script that polls GitHub: give the later one `wait:` lines (several if it waits
+for several things):
+
+```text
+wait: #1037
+wait: plan 187
+fix @alice:app verify=test Build the settings form on the new page
+```
+
+- `wait: #N` (or `wait: owner/repo#N`) holds the whole plan until that issue is closed as
+  completed, or that pull request is merged. The issue must be in the plans' tracker
+  repository (`tracker:`, or the profile's tracker link); the boss asks GitHub again
+  every minute.
+- `wait: plan N` holds it until plan N (its task number) has finished with every step
+  done and its pull requests merged. If plan N is resumed, the plan waits for the run
+  that resumes it.
+- A waiting plan starts no step; its card says what it waits for, for example
+  *Waiting for #1037 (Settings page) to merge* or *Waiting for plan 187 (Parser) to
+  finish and merge its pull requests*, and the feed says when it starts.
+- If what it waits for fails, is cancelled, or is closed as not planned (or a pull
+  request is closed without being merged), the plan waits for its owner and says why,
+  for example *Waiting for you: #1037 (Settings page) was closed as not planned*.
+  **Start without waiting** on its card starts it anyway (`DELETE
+  /api/plans/{id}/waits`); otherwise cancel it.
+- The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
+  running and didn't run here, and an issue outside the plans' tracker repository.
+- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`), so a
+  plan still waits after the agent restarts. A run that resumes a stopped one doesn't
+  wait again.
+
+**Plans that touch the same files are shown before they conflict.** When a plan is
+checked or started, the boss lists the files its steps name (paths such as
+`ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
+plans running here and the open pull requests of the same repository (when the profile
+is signed in to its GitHub host). The plan check and the plan's card list each one, for
+example *This plan touches ui/app.js, like plan 175 (open pull request #1082)*, with
+**Run after it**:
+
+- In the plan check, **Run after it** adds the `wait:` line (`wait: plan 175`, or
+  `wait: #1082` for a pull request of the plans' tracker repository).
+- On a running plan's card, it holds the plan the same way: steps already running
+  finish, and no other starts until that plan is done (`POST /api/plans/{id}/waits`
+  with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
+  or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
+  it has already).
+- It is a warning only: plans that overlap may run side by side.
+
+Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
+`blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
+or `pull` it shares them with, its `message` and the `wait` that **Run after it** adds).
+
+<a id="plan-move"></a>
+
+**A step that hasn't started can move to another peer or squad.** A step waits on its
+peer for a free slot, or for the peer to resume, while another peer may be idle. In the
+web UI, **Move…** on its chip, or **Move to…** on its card in **Tasks**, opens **Move
+step**: pick a connected peer that offers the step's folder, or a squad, and **Move
+step**. On the terminal, with the agent's web UI running:
+
+```powershell
+proofkin plan move 12 build @w2 --profile boss        # to a peer
+proofkin plan move 12 build '#devboxes' --profile boss # to a squad
+```
+
+- Only a step that hasn't started moves: one waiting, waiting for its peer, or queued on
+  it (a queued one is taken back from its peer first). It keeps its folder (`@w2`, not
+  `@w2:app`), and goes there only if that peer, or a member of that squad, can run it:
+  its provider, folder, checks and access. Sign-off, pull request, team, availability and
+  `@workiq` steps don't move.
+- **A pull request step follows the branch.** The pull request step that opens a moved
+  step's work goes to the peer that made it, as the routing rules for squads say, so the
+  move is refused when that peer can't open it (*for pull request step ship (folder 'app'
+  on w2 doesn't take pull request steps …)*).
+- The card shows where the step goes now and, once it runs, **moved here** and *by you*.
+  Moves are kept with the run (`moves` in `runs-in-progress\<plan>.json`), so they hold
+  when the agent restarts.
+- **A pinned step can have a fallback.** `build @belton-devbox-office2:proofkin or
+  #devboxes move-after=15 Build it` runs on that peer, but goes to the squad instead:
+  - at once, when the peer isn't connected, turns the step down, or goes away;
+  - after waiting there `move-after=` minutes (1 to 1440, default 10) for a free slot or
+    for the peer to resume, as a [held-back squad step](#squads-and-plans) moves. Its card
+    says **moved here**: *it waited 15 minutes on belton-devbox-office2: …*.
+
+  The fallback takes no folder (the step keeps its own), and only a step pinned to a peer
+  has one: not a squad, sign-off, pull request or team step. The plan check refuses a
+  fallback that isn't a squad, and says when the peer isn't connected (*w1 is not
+  connected: it goes to #devboxes instead*). A fallback never goes to an agent on the
+  boss's machine while [work is kept off it](#work-off).
+- The web UI does it with `POST /api/plans/{id}/steps/{step}/move` and
+  `{"to": "@peer"}` or `{"to": "#squad"}`. It answers `{"message": …}`, 404 for a plan not
+  running here or an unknown step, 400 for a place that can't run it, and 409 for a step
+  that started or ended, can't move, or already goes there.
+
 <a id="run-resume"></a>
 
 **A run that stopped can be resumed.** A run that ended with a step failed, cancelled or
@@ -1591,6 +1701,30 @@ head commit. If it can't merge, the step says why and waits for you. The boss tr
 ready head once; a later commit can be tried when it is ready. It comments on automatic
 merges and records them in the feed and audit log.
 
+**When GitHub refuses a merge** (#1132):
+
+- **Refusals that pass are tried again.** GitHub sometimes refuses a merge that works
+  moments later: "Base branch was modified" (main moved while GitHub was merging), a server
+  error or no answer, a secondary rate limit, or "not mergeable" while it is still
+  computing mergeability after main moved. The boss tries again after 10 s, 30 s and 60 s.
+  Before each try it checks the pull request as it did for the first (same head, CI green
+  on it, no open review thread, not a draft). If an earlier try merged it after all (its
+  answer was lost), the boss records that merge once and doesn't merge again.
+- **Other refusals aren't.** A required review or check, a merge method the repository
+  doesn't allow, a conflict or a head that moved: the merge is left to you at once.
+- **The note says when and what.** For example: *the boss left the merge to you: GitHub
+  refused the merge at 20:46 (base branch was modified; tried 4 times): …*, followed by
+  GitHub's last answer. The step then waits for a person, from that time.
+- **Try the merge again.** A step whose merge the boss left to you shows **Try the merge
+  again** on its card. Use it, `proofkin pr merge <number|url> --profile boss` (this needs
+  the boss's web UI running) or `POST /api/pr/merge` with `{"pr": "1115"}`: the boss checks
+  the pull request and merges it as it would have done itself, with the same audit record
+  and comment. You can still merge it on GitHub.
+- **One merge at a time per repository.** The boss's merges into one repository never
+  overlap, across its plans: the next starts once the one before it finished, and checks
+  its pull request again, waiting for GitHub to compute its mergeability against the new
+  main. With the merge queue this is the queue's order; with the queue off it still holds.
+
 With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
 time per repository, each tested on the latest main. It is strict by default; change it with
 **Merge queue** in Settings (GitHub and the tracker) or with
@@ -1616,6 +1750,32 @@ time per repository, each tested on the latest main. It is strict by default; ch
   minutes after being asked, the merge is left to you.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
+
+**Holding merges.** You can say "not yet" to one pull request, or to every merge for a
+while, for example during a release (#1125):
+
+- **Hold one pull request.** Use **Hold merge** on a running pull request step's card, or run
+  `proofkin pr hold <number|url> --profile boss` (this needs the boss's web UI running). Add
+  `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
+  start it held. While held, the step keeps the pull request up to date and ready: conflicts,
+  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
+  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold**
+  (`proofkin pr release <number|url> --profile boss`) lets the boss merge it once ready,
+  through the merge queue. A hold is kept with the run, so it survives restarts of the boss
+  and of the step's agent; `merge=hold` holds the step once per run, so a released step
+  stays released after a restart.
+- **Hold every merge.** Use **Hold all merges** in the **Plans** card, or run
+  `proofkin plans merge freeze --profile boss`. No plan's pull request merges; each open pull
+  request step's card says **All merges held**, by whom and since when. **Release all merges**
+  (`proofkin plans merge thaw --profile boss`) ends that; pull requests held one by one stay
+  held. The settings API is `GET`/`PUT /api/plans/merge-freeze` with `{"frozen": true}`.
+- **The queue skips held pull requests.** A held pull request leaves its repository's merge
+  queue, and joins it again at the end once released and ready. A merge the boss already
+  started isn't stopped.
+- **Records.** Each hold and release, and each freeze and thaw, goes to the audit log and the
+  feed, with who did it. The pull request gets one comment per change of its own hold
+  (**Merge held by the owner** / **Hold released**), once even across restarts; a freeze
+  doesn't comment.
 
 Why a pull request waits: [Why is my pull request waiting in the merge
 queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)
@@ -1988,6 +2148,17 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   conflicts, addresses review comments, or fixes CI, and go back to plain progress when it
   finishes. If one of these Copilot runs stops, its next attempt is told what files changed,
   which checks the run reported and how they ended, and what the model last said.
+- **How long, and how long usually**: a plan step's progress line says how long its text
+  has stood (the boss times it from when it got the text, so peers on older versions show
+  it too) and, for a check, how long that check usually takes on the member running it:
+  the median of its last 5 passing runs there in the step's folder, from the boss's run
+  history. For example "running check claims (3 of 3) for 9 min · usually 14 min on w1", or
+  "checking whether claims fails without the change for 5 min · the whole check again,
+  usually 14 min on w1" while the step runs the check again on its starting commit. Past
+  twice the usual time, and at least 10 minutes over it, the line warns: "longer than
+  usual: 31 min, usually 14 min on w1" (in the warning color in the web UI). A check with no
+  history there shows only how long it has run. The CLI's live progress says the same, and
+  so does `proofkin runs show` for a running run's running steps.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -2358,7 +2529,12 @@ ship after ok pr @alice:shop
   model provider, they say which conflicts need resolving by hand, and the comment lists
   what failed in each attempt (`Attempt 1`, then `Fix attempt 1` and `Fix attempt 2`),
   including the failing tests named in the check output. The wait names the files changed
-  outside the conflicts and the failing checks, so a person knows where to start. The step
+  outside the conflicts and the failing checks, so a person knows where to start. After
+  the note, the comment and the card say why the round gave up and whether another round
+  can help: when the model failed or the machine stopped it, they offer
+  `proofkin pr retry <PR> --profile <boss>` or **Try another round**; when the resolution
+  changed files outside the conflicts (which a conflict round may not change), they name
+  those files and say to resolve the conflicts by hand. The step
   waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix or review threads
@@ -2370,6 +2546,24 @@ ship after ok pr @alice:shop
   The signed work is still the earlier commit: the comment makes clear that the base
   update came after the sign-offs. Updating the branch doesn't itself merge the pull
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
+- **CI on a conflicting head is cancelled.** A head that conflicts can't merge: the
+  conflict round's merge replaces it, and CI runs again there. So when GitHub reports the
+  pull request conflicting (`mergeable` `CONFLICTING`), whether the step starts a conflict
+  round or waits for a person to resolve it (`update=off`), the folder's agent cancels
+  that head's queued and running GitHub Actions runs of the `pull_request` event, with the
+  step's GitHub credentials, once per head, so they don't hold runners other pull
+  requests' CI is waiting for. The step's progress and the pull request's `proofkin`
+  status say so, e.g. "CI on `177bed4` cancelled: the pull request conflicts with main".
+  Runs it cancelled aren't failures: no CI-fix round starts for them, and the step waits
+  for CI on the new head. While the pull request conflicts, no CI-fix round starts for a
+  failure on that head either: the conflict is resolved first, and CI runs again on the
+  result. A run a person or GitHub cancelled is treated as before: a cancelled check
+  isn't fixed, and the step waits for the failed checks to be fixed. The switch is the
+  boss's, on by default: `proofkin plans cancel-ci-on-conflict off --profile boss` (or
+  **Cancel CI on conflicts** in Settings, under GitHub) leaves the CI running, for a
+  repository whose required checks come from elsewhere; `on` turns it back on. The
+  settings API is `GET`/`PUT /api/plans/cancel-ci-on-conflict` with `{"enabled": true}`
+  or `{"enabled": false}`.
 - While it waits, the step reads GitHub review threads. It only acts on unresolved threads
   started by someone with write, maintain or admin access to the repository, or by Copilot's
   code reviewer. A thread is new if its latest comment is from one of those accounts and
@@ -2395,7 +2589,8 @@ ship after ok pr @alice:shop
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
-- If a required CI check fails on the pull request's current head, the folder's agent gives
+- If a required CI check fails on the pull request's current head, and that head doesn't
+  conflict with its base, the folder's agent gives
   its model the failed job's name and the last 200 lines of its GitHub Actions failure log
   (redacted, as external content) in a worktree of the pull request's branch. If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
@@ -2523,7 +2718,9 @@ ship after ok pr @alice:shop
   still running or GitHub still doesn't call the pull request clean and mergeable, for
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
-  builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+  builder's **Leave merging to the owner**) to always leave this step's merge to a person,
+  or `merge=hold` (**Start with its merge held**) to start it with its merge
+  [held](#what-the-boss-does-by-itself) until you release it.
   With the merge queue on (the default), the boss merges one ready pull request at a time
   per repository and first checks with GitHub that the ready head contains the base
   branch's current commit; if not, it asks the folder's agent to merge the base in and
@@ -2558,7 +2755,7 @@ ship after ok pr @alice:shop
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
-  `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. It needs edit access
+  `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. It needs edit access
   (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
@@ -2660,8 +2857,10 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
+| `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
 
-Use each of these lines at most once. `model:` and `effort:` don't apply to sign-offs,
+Use each of these lines at most once, except `wait:`, which a plan may have several of.
+`model:` and `effort:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice or one a step's peer doesn't allow. Comments (`//`) stay out of the run, so say
 what a plan is for with `about:`:
@@ -2693,7 +2892,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
@@ -3001,6 +3200,9 @@ where, and the plan is filled in and checked.
 | `implement-spec` | The accepted spec (and design) built as specified, with a test proving each acceptance criterion (`test`, `lint`, `spec:api`, `spec:trace`), verified by a reviewer squad, then signed off |
 | `implement-speckit` | A Spec Kit feature, OpenSpec change or spec document on SharePoint or OneDrive built as specified: a claim per user story, requirement and success criterion, a test per claim (`test`), verified by a reviewer squad, then signed off ([Spec Kit and OpenSpec](#spec-kit-and-openspec)) |
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
+| `review-docs` | A model's review of documents (one, several or `all`), read with the code and the spec: `review/ai-review.md`, with findings (wrong, missing, inconsistent, unclear) that say where they are and suggest a change, and the diagrams checked against the code (`review:findings`). See [Review documents with a model](#review-documents-with-a-model) |
+| `improve-docs` | The findings of a review you picked, applied after your approval to the documents, or to the code where a finding says the product should change, under the design checks, then a pull request. See [Review documents with a model](#review-documents-with-a-model) |
+| `readiness` | A feature's production readiness in `ready/`: requirements traced to the spec's stories and measurable, a readiness checklist and a report of each item met with its evidence or its gap (`ready:requirements`, `ready:checklist`), your acceptance, then an issue on the tracker for each gap with its Done when (`ready:gaps`). See [Production readiness](#production-readiness) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 | `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
@@ -3041,6 +3243,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `write-spec`, `api-contract`, `prototype-ux`, `spec-to-claims` | Spec-driven development: a testable spec, a REST API contract, a self-contained UX prototype, and claims from acceptance criteria |
 | `architecture-design`, `adr`, `data-design`, `threat-modeling`, `test-strategy`, `operability-design` | The design package: architecture and diagrams, decision records, data dictionary and flows, STRIDE threat model, test plan, operations plan |
 | `review-technical`, `review-product`, `review-leadership`, `review-customer` | The review pack, each in its audience's tone: technical, product (PM), leadership (LT) decks and the customer feedback document |
+| `production-readiness` | The readiness package: requirements traced and measurable, the readiness checklist, and a report of each item met with the evidence found, or its gap with an issue or a Done when |
 | `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
 | `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass ([docs/troubleshooting.md](docs/troubleshooting.md)) |
 
@@ -4158,8 +4361,8 @@ Start from a working example, or let agents write it:
 
 ```powershell
 proofkin spec init "Wishlist" --dir D:\src\shop
-proofkin design init "Wishlist" --dir D:\src\shop     # design/ and review/ starters that pass every check
-proofkin spec check design --dir D:\src\shop          # or: spec check (everything present), threats, review
+proofkin design init "Wishlist" --dir D:\src\shop     # design/, review/ and ready/ starters that pass every check
+proofkin spec check design --dir D:\src\shop          # or: spec check (everything present), threats, review, ready
 proofkin design render --dir D:\src\shop              # review/html/index.html: decks as slide shows, documents as pages
 npx @marp-team/marp-cli D:\src\shop\review\leadership.md --pptx   # a PowerPoint, if your reviewers want one
 proofkin playbook show design --set peer=alice --set folder=shop --set change="Wishlist" --set change_id=wish `
@@ -4194,6 +4397,210 @@ request (**Open review pack**), or from the step or saved run in the web UI:
 It is served in the same sandbox as prototypes. Decks and documents are rendered
 without their raw HTML, so a model's or a peer's Markdown can't run script. Shared
 folders with `design/` or `review/` offer **Preview review pack** too.
+
+#### Production readiness
+
+Before a feature ships, the `readiness` playbook judges whether it is ready for production
+and turns every gap into an issue ready to plan (#1046). **The readiness package** lives in
+`ready/`, next to `spec/` and `design/`; `proofkin design init` writes a starter that passes
+its checks.
+
+| File | What it holds | Checked by |
+| --- | --- | --- |
+| `requirements.md` | `## Functional requirements`: `FR-1` rows with Requirement, Traces (the user stories or acceptance criteria of `spec/SPEC.md` it comes from) and Measure (how it is proven). `## Non-functional requirements`: `NFR-1` rows with Category, Requirement, Target and Measure | `ready:requirements` |
+| `checklist.md` | `## Checklist`: `RC-1` rows with Area, Item and Proof (what would show it is done) | `ready:checklist` |
+| `report.md` | `## Verdict`: a line starting with **Ready**, **Ready with gaps** or **Not ready**. `## Items`: a row per checklist item with Status (Met, Partial or Missing), Evidence, Gap, Done when and Issue | `ready:checklist` |
+
+**How the requirements are proven** (`ready:requirements`):
+
+- Every functional requirement is **traced**: its Traces names stories (`US-1`) or criteria
+  (`AC-2`) that `spec/SPEC.md` has, and every story of the spec is traced by one.
+- Every requirement is **measurable**: a functional one says how it is proven; a
+  non-functional one has a Target with a number (99.9%, 300 ms, 0 findings, $200) and says
+  where it is measured.
+- The non-functional ones cover every category: security, privacy, reliability, performance,
+  scalability, observability, accessibility, compliance and cost.
+
+The check names each requirement that isn't traced or measurable, each story no requirement
+traces, each category none covers, and an id used twice.
+
+**The readiness checklist** needs an item for each of these areas. The report proves each
+one with evidence a reviewer can open:
+
+| Area | What it means | Evidence that makes it Met |
+| --- | --- | --- |
+| CI/CD | Every change is built, tested and deployed by a pipeline | The workflow file and a passing run |
+| Unit tests | The logic has unit tests, run on every change | The CI run's test report |
+| End-to-end tests | Each user story has an end-to-end test through the real UI and API | The e2e tests' names and a passing run |
+| Performance tests | The performance and scalability targets are proven under load | A load test's report against the NFR targets |
+| Threat mitigations | Every threat of `design/threat-model.md` is mitigated or accepted | The threat model: Met only if every threat's status is Mitigated or Accepted (the check reads it) |
+| Privacy and data retention | The privacy review is done, and data is kept only as long as it may be | The privacy sign-off and the retention job or policy |
+| Backups and recovery | Data is backed up, and a restore was tried within the recovery targets | A restore drill's record |
+| SLOs and alerts | The SLOs are measured, and their alerts reach whoever is on call | The dashboard and a test alert |
+| Runbooks | Every alert has a runbook that was tried | The runbooks and the game day's record |
+| Rollout and rollback | The rollout is staged, and a rollback was rehearsed | The flag or rings, and the rehearsal |
+| Dependencies and licenses | Dependencies are pinned and scanned, and their licenses allowed | The lockfile, the scan and the license report |
+| Secrets | Secrets live in a vault and are rotated; none is in the code or the logs | The vault's references and a secret scan |
+
+`ready:checklist` names each area without an item and each item without its proof or
+without a row in the report. In the report, a **Met** item needs its evidence; a **Partial**
+or **Missing** one needs its gap and either the issue that closes it (`#12` or its URL) or
+**Done when** (conditions someone can check, joined by `;`). The verdict must agree with the
+items: **Ready** only when every item is Met. Its note counts the items by status and the gaps
+to file. `ready:gaps` passes when both checks do and lists each gap that has no issue yet.
+
+**The playbook** (`proofkin playbook show readiness --set peer=alice --set folder=shop --set
+change="Wishlist"`):
+
+1. **fill**: the peer's model, following the `production-readiness` skill, reads the spec,
+   the design and the code and writes `ready/`, `verify=ready:requirements,ready:checklist`.
+2. **accept**: the owner (`approver`, you by default) accepts the package.
+3. **gaps**: on the filled package, `verify=ready:gaps`. Once it is done and its signed
+   evidence verified, the tracker (`proofkin tracker link`) files **an issue for each gap** listed: titled
+   `Readiness: <area>: <gap>`, a sub-issue of the run's issue, labeled `readiness`, in Todo
+   on the board, with the item, the gap and a **Done when** checklist, so it can be planned
+   like any other issue. The gaps step's issue lists the issues filed. A gap is filed once:
+   each issue carries a hidden marker, and a gap already filed under the run's issue is
+   skipped. Nothing is filed when the step may hold Microsoft 365 content; the run's problems
+   say so.
+
+#### The Documents view
+
+**Documents** (at the top of the web UI) shows a folder's Markdown documents with their
+Mermaid diagrams: `README.md`, then `spec/` (`SPEC.md` first), `design/` (architecture first),
+`review/` and `docs/`. It has a tree of the documents, search (Enter opens the first match,
+Escape clears) and a table of contents per document. The documents come from one of these:
+
+- **A run's result**: the documents its steps' patches created. A saved run's dialog offers
+  **Documents (n)** when it has some.
+- **A folder this agent shares**, read only. Each shared folder has a **Documents** button.
+- **A linked repository** at a branch or a pull request. In **Branch or pull request**, type a
+  branch's name or `#12`; empty means the branch it tracks. They are read through GitHub with
+  the profile's account. Each linked repository has a **Documents** button.
+
+It reads at most 400 documents and 2 MiB, and it doesn't follow symbolic links.
+
+**Diagrams.** Flowchart, sequence, class, ER, state and C4 diagrams are drawn, and so are use
+case diagrams written as flowcharts with actors (see below). Each diagram has:
+
+- a title: its `title:` or `accTitle:`, else its number and kind;
+- **Open large**, with **Zoom in**, **Zoom out** and **Actual size** (keys `+`, `-` and `0`;
+  Escape closes);
+- **Copy SVG** and **Copy Mermaid source**.
+
+Screen readers get its title, its `accDescr:` and its source. A diagram that doesn't parse
+shows Mermaid's error with its source under it.
+
+**Sandboxed.** The documents are drawn in the same kind of sandbox as previews:
+
+- an opaque origin with no network, under its own content security policy
+  (`crate::docs::DOCS_CSP`: scripts only from `/docs-sandbox/`, no connections, frames or
+  forms);
+- the page shows it in a frame with `sandbox="allow-scripts"`, and **Open in a new tab**
+  opens it on its own.
+
+`POST /api/documents` answers the sandbox's address and the documents' paths. The documents'
+text never reaches the page itself, except the findings of `review/ai-review.md` (see
+[Review documents with a model](#review-documents-with-a-model)), which the page shows as
+text to pick from: in the sandbox it is inert JSON data that
+[ui/docs-reader.js](ui/docs-reader.js) draws with [ui/markdown.js](ui/markdown.js), so
+markup stays text and links show their address as text. Mermaid, vendored in
+[vendor/mermaid/](vendor/mermaid/) (pinned, with its MIT license and how to update it in
+`VENDORED.md`), runs with `securityLevel: "strict"` and without HTML labels. The reader
+cleans its SVG again: no scripts, event handlers, frames, media or links out. A build without
+Mermaid's file shows each diagram's source and says why.
+
+The view follows the page's theme (light or dark) and docs/ux-guidelines.md:
+
+- every control is a button or a field, used from the keyboard;
+- a skip button goes to the document;
+- the current document is marked for screen readers;
+- the colors meet WCAG AA in both themes;
+- it respects reduced motion.
+
+**Use case diagrams.** Mermaid has no use case diagram type. Write one as a flowchart:
+
+```mermaid
+flowchart LR
+  M[Member]:::actor
+  subgraph app [Web app]
+    uc1([Add an item])
+    uc2([See my items])
+  end
+  M --> uc1
+  M --> uc2
+  classDef actor stroke-width:2px
+```
+
+Each actor is a node of class `actor` (`:::actor`, or `class M,A actor`). Each use case is a
+rounded node, and a link joins an actor to each use case it takes part in. `design:arch`
+accepts it and counts it in its note. It reports an actor that isn't linked to a use case.
+It says how to write one when it meets any of these:
+
+- a `usecaseDiagram` block;
+- another kind of diagram under a **Use case diagram** heading;
+- a flowchart without actors under that heading.
+
+A use case diagram doesn't count as the workflows' activity diagram. The design starter's
+`workflows.md` has one.
+
+#### Review documents with a model
+
+**Review with a model**, under the Documents view, starts the `review-docs` playbook on all
+the documents or the one you choose. Next you choose the peer and its folder (shared with
+edit access). The peer's model reads the documents with the code and `spec/SPEC.md`, using
+the `design-doc` and `code-review` skills. It writes `review/ai-review.md`:
+
+```markdown
+# Review of the documents
+
+Reviewed: spec/SPEC.md, design/architecture.md, design/workflows.md
+
+## Findings
+
+### F1: The component diagram has a Cache the code doesn't have
+- Severity: inconsistent
+- Where: design/architecture.md › Components
+- Change: document
+- Suggestion: Remove the Cache, or name the module that caches.
+
+## Diagrams
+
+- design/architecture.md: every component exists in src/, except the Cache (F1).
+```
+
+- **Severity**: `wrong`, `missing`, `inconsistent` (with the code or another document) or
+  `unclear`.
+- **Where**: the document's path, then `›` and its section.
+- **Change**: `document`, or `product` where the code should change instead.
+- **Diagrams**: a line per reviewed document with Mermaid diagrams, saying whether each
+  component and flow exists in the code. A missing or extra one is a finding too.
+
+The built-in check `review:findings` (`proofkin spec check review:findings`) proves the form:
+each finding has all four lines and a known severity, and is about a document the review
+read (unless the document is missing). It also needs every reviewed document with diagrams
+to appear under **Diagrams**. Its note counts the findings by severity. It is in the `all`
+group once `review/ai-review.md` exists. `proofkin design init` writes an example.
+
+**Findings beside their documents.** When the folder has a review, the Documents view shows
+each document's findings beside it: severity, place, suggestion and **Go to the section**.
+The tree counts them, and `review/ai-review.md` lists them all with **Open** buttons.
+
+**Improve.** Under the view, the findings are checkboxes (**Pick all** picks every one).
+**Improve…** fills in the `improve-docs` playbook in Plan mode with the picked findings and the
+checks of the documents they name (`design:*`, or `spec:*` for the spec), so you can check
+the plan before you start it:
+
+1. `ok`: your approval of the findings it names. Nothing changes before it; if you reject,
+   no later step runs.
+2. `improve`: the peer applies them, to the documents, or to the code (with a test) where a
+   finding says the product should change, under those checks.
+3. `ship`: a pull request.
+
+Run it on a folder shared with `--worktrees`, so the change lands on a branch.
+
+The controls work from the keyboard. A finding's text is set with `textContent`. Improve with
+nothing picked says so under the list and moves focus to the first finding.
 
 #### Rehearse the reviews first
 
@@ -4247,6 +4654,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `proofkin ui hosts add\|remove\|list <HOST> [--no-github-sign-in] --profile <NAME>` | none | Exact host names the web UI also answers at, such as a private Dev Tunnel's ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui github-app [<CLIENT_ID>\|--clear] --profile <NAME>` | none | The GitHub OAuth app tabs at those hosts sign in with (device flow, no secret); without an ID it prints the current one |
 | `proofkin ui github-users add\|remove\|list [<LOGIN>] --profile <NAME>` | the profile's own github.com account | GitHub accounts that may sign in there besides the profile's own |
+| `proofkin ui tunnel status\|setup\|start\|stop\|check\|replace\|remove [--yes] --profile <NAME>` | none | Through the running agent, as **Settings** › **Remote access** does: set up a private Dev Tunnel to the web UI and allow its host, host it as a supervised child process, check it end to end, replace one whose port the relay wedged, or remove it (replace and remove need `--yes`) ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
@@ -4256,7 +4664,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -4913,6 +5321,55 @@ First register a GitHub OAuth app for the sign-in, once per profile (or share on
 4. Copy its **Client ID**. Don't generate a client secret: the sign-in needs none, and asks
    for no scopes.
 
+Then let the agent make and run the tunnel: **Settings** › **Remote access (Dev Tunnel)** in
+the web UI on this computer, or `proofkin ui tunnel` on one without a browser:
+
+```powershell
+proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   # the app's Client ID
+proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel can be hosted again after a restart
+winget install Microsoft.devtunnel           # once (brew install --cask devtunnel on macOS; see https://aka.ms/devtunnels/cli)
+devtunnel user login -g                      # sign in to Dev Tunnels yourself: Proofkin never does
+proofkin ui tunnel setup --profile boss      # a private tunnel to the web UI's port, its host allowed
+proofkin ui tunnel start --profile boss      # hosts it and checks it; prints its address
+# open https://<the address it prints>/ on the other device and sign in with GitHub
+```
+
+- **Ready?** The card (and `proofkin ui tunnel status`) says whether the devtunnel CLI is
+  installed and signed in (`devtunnel user show`), with the command that fixes it, and what
+  the profile still needs first: a GitHub app (`proofkin ui github-app`) or an account that
+  may sign in (`proofkin ui github-users add`).
+- **Set up** runs `devtunnel create` (never with `--allow-anonymous`: the tunnel is private)
+  and `devtunnel port create <id> -p <port> --protocol http --host-header unchanged
+  --origin-header unchanged` for the web UI's port, then allows the tunnel's host with the
+  GitHub sign-in and shows its address. It doesn't host it yet.
+- **Start** runs `devtunnel host <id>` as a child process of the agent, starts it again when
+  it stops on its own (after 5 seconds, twice as long after each stop, up to 5 minutes), and
+  hosts it again whenever the agent starts, until **Stop**. Its output goes to
+  `devtunnel-host.log` in the profile's folder. Hosting it again after a restart needs the
+  same web UI port, so start the agent with `--ui-port`.
+- **Check** goes through the tunnel's relay as another device would, with a connect token
+  from `devtunnel token <id> --scopes connect`: the page loads, the API asks for a sign-in,
+  MCP is refused, and a live stream opens and carries an event (with a GitHub session made
+  for the check and ended after it). It runs on Start and every 10 minutes while the tunnel
+  is hosted; the card shows each part of the last result and its time, and the feed says
+  when the result changes. The token stays in the agent's memory for the check: it is never
+  logged, saved or shown.
+- **Replace** is offered when only the live stream fails, as when the relay wedged the
+  tunnel's port (see below): it makes a new private tunnel, allows its host, removes the old
+  host, stops and deletes the old tunnel, and shows the new address. `proofkin ui tunnel
+  replace --yes --profile boss` does the same.
+- **Remove** stops the tunnel, removes its host and deletes it (`proofkin ui tunnel remove
+  --yes --profile boss`). Replace and Remove ask first, naming the tunnel and host they
+  delete; the commands ask for `--yes`.
+
+These actions answer only this computer: the card works at `127.0.0.1` with the agent's
+link, and the API (`/api/tunnel…`) refuses every request through an allowed host, a
+tunnel's included, with `403`. `proofkin ui tunnel` asks the running agent the same way, so
+start the agent first. `PROOFKIN_DEVTUNNEL` in the agent's environment names another
+devtunnel program.
+
+To do it by hand instead, or with a tunnel you already have:
+
 ```powershell
 proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   # the app's Client ID
 proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel's host stays the same
@@ -4985,8 +5442,11 @@ Tunnels relay can stop passing one port's streams on while the agent answers the
 ([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)); restarting
 `devtunnel host`, re-creating the port or changing its timeout didn't help. To check, open
 the browser's developer tools on the tab (**Network**): its `GET /api/state` requests answer,
-but `GET /api/events` stays pending with no response headers. The fix is a new tunnel, or a
-new port on it, then the new host in and the old one out:
+but `GET /api/events` stays pending with no response headers. A tunnel the agent set up
+checks this itself: its check then passes the page, the sign-in and MCP but not the live
+stream, the feed says the relay wedged its port, and the card offers **Replace**
+(`proofkin ui tunnel replace --yes --profile boss`). For a tunnel made by hand, the fix is a
+new tunnel, or a new port on it, then the new host in and the old one out:
 
 ```powershell
 devtunnel create boss-ui-2
@@ -5022,7 +5482,9 @@ Use it safely:
   already signed in stay signed in.
 - **Sign out every tab** with `proofkin open --sign-out --profile boss`, for example after
   using a device you don't own. GitHub sign-ins end too.
-- **Remove the host when you're done**: `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
+- **Remove the host when you're done**: **Remove** on the Remote access card or
+  `proofkin ui tunnel remove --yes --profile boss` for a tunnel the agent set up; otherwise
+  `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
   --profile boss`, or **Remove** next to it under **This agent** › **Web UI**.
   `proofkin ui hosts list --profile boss` shows the hosts allowed.
 
@@ -6936,7 +7398,7 @@ table covers install, sign-in and connection errors.
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
 | Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
-| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
+| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one; for a tunnel set up under **Settings** › **Remote access**, its check says the relay wedged the port and **Replace** (`proofkin ui tunnel replace --yes`) does all of that. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
@@ -7023,8 +7485,11 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
+- [src/ready.rs](src/ready.rs), [design-starter/ready/](design-starter/ready) and [playbooks/readiness.plan](playbooks/readiness.plan): [production readiness](#production-readiness), the `ready:requirements`, `ready:checklist` and `ready:gaps` checks, and the gaps the tracker files as issues
+- [src/docs_review.rs](src/docs_review.rs), [playbooks/review-docs.plan](playbooks/review-docs.plan) and [playbooks/improve-docs.plan](playbooks/improve-docs.plan): [reviewing documents with a model](#review-documents-with-a-model), the `review:findings` check and improving from picked findings
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)
+- [src/docs.rs](src/docs.rs), [ui/docs.js](ui/docs.js), [ui/docs-reader.js](ui/docs-reader.js) and [ui/docs-reader.css](ui/docs-reader.css): [the Documents view](#the-documents-view): a run's, a shared folder's or a linked repository's Markdown documents and Mermaid diagrams, drawn in the sandbox
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
@@ -7050,6 +7515,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit; with `PROOFKIN_LIVE_WORKIQ_WRITES=1`, also a mail to your own address, a message in a Teams chat you name and your Teams status message, each read back and cleaned up (`--writes-only` for just those)
 - [tests/](tests/): multi-agent (iroh on localhost), allowlist, delegation-rights, bridge and credential-isolation tests; [tests/fixtures/echo_mcp.py](tests/fixtures/echo_mcp.py) is a tiny MCP server and [tests/fixtures/plugin/](tests/fixtures/plugin) a Claude Code style plugin (a skill, an MCP server, a hook that must never run), [tests/fixtures/speckit/](tests/fixtures/speckit) and [tests/fixtures/openspec/](tests/fixtures/openspec) a Spec Kit feature and an OpenSpec change for the tests; [tests/connect.rs](tests/connect.rs) drives the MCP and A2A endpoints like other agents do
 - [vendor/iroh/](vendor/iroh/): iroh 1.4.1 without its `cdylib` crate type (Windows GNU link fix)
+- [vendor/mermaid/](vendor/mermaid/): Mermaid for the Documents view, pinned, with its license and how to update it (`VENDORED.md`)
 
 ## License
 

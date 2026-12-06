@@ -643,6 +643,12 @@ function renderMe() {
               : "Preview prototype/index.html of this folder in a sandboxed tab",
             onclick: (e) => openPreview({ share: s.name }, e.currentTarget),
           }, s.preview === "review pack" ? "Preview review pack" : "Preview prototype") : null,
+          el("button", {
+            type: "button", class: "btn small link",
+            title: "Read this folder's Markdown documents and their diagrams, drawn in a sandbox",
+            "aria-label": `Documents of ${s.name}`,
+            onclick: (e) => docsView.open({ share: s.name }, e.currentTarget),
+          }, "Documents"),
           s.name === "data" ? null : el("div", { class: "share-team" },
             el("button", {
               type: "button", class: "btn small", "aria-label": `Editing task limit for ${s.name}`,
@@ -2162,8 +2168,10 @@ function stepRetryChoice(task, progress, runs) {
   if (task.plan == null) return null;
   if (task.status === "running") {
     const pr = progress?.pull?.url ?? task.pull?.url;
-    return task.pull_request && progress?.retry === true && pr
-      ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
+    if (!task.pull_request || !pr) return null;
+    // The boss left the merge to its owner, who may ask it to try again (#1132).
+    if (progress?.merge_left === true) return { kind: "merge", url: "/api/pr/merge", body: { pr } };
+    return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
   }
   if (task.status !== "failed" && task.status !== "cancelled") return null;
   const run = runs.find((r) => r.id === task.run);
@@ -2206,12 +2214,15 @@ function stepRetryNode(t, choice) {
   }
   if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
   const round = choice.kind === "round";
+  const merge = choice.kind === "merge";
   const busy = stepRetryRequests.has(stepRetryKey(t, choice));
-  const label = round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+  const label = merge ? (busy ? "Merging…" : "Try the merge again")
+    : round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+  const title = merge ? "Ask the boss to check the pull request and merge it again"
+    : round ? "Ask this pull request step to try another round" : "Resume the run this step is in";
   return el("div", { class: "task-actions" },
     el("button", {
-      type: "button", class: "btn small", disabled: busy,
-      title: round ? "Ask this pull request step to try another round" : "Resume the run this step is in",
+      type: "button", class: "btn small", disabled: busy, title,
       onclick: () => retryStep(t, choice),
     }, label),
     el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) }));
@@ -2255,6 +2266,55 @@ function progressParts(text) {
   }
   parts.push(text.slice(at));
   return parts.filter((p) => p !== "");
+}
+
+/** `ms` in words, as the CLI says it: "3.1 s", "12 s", "4 min 5 s", "12 min", "1 h 5 min". */
+function spanText(ms) {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)} s`;
+  const secs = Math.floor((ms + 500) / 1000);
+  if (secs < 60) return `${secs} s`;
+  if (secs < 600) return secs % 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs / 60} min`;
+  const mins = Math.floor((secs + 30) / 60);
+  const [h, m] = [Math.floor(mins / 60), mins % 60];
+  return h === 0 ? `${m} min` : m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+/** What a step's progress line says after its text, as of `now`: how long that has gone on
+ * (since the boss got the text) and, for a check, how long it usually takes on its member;
+ * past twice that and at least 10 min over it, a warning (#1109). Null without a time. */
+function progressTime(progress, now) {
+  if (progress?.since_ms == null) return null;
+  const elapsed = Math.max(0, now - progress.since_ms);
+  const usual = progress.usual;
+  if (!usual) return { text: ` for ${spanText(elapsed)}`, long: false };
+  const usually = `${usual.again ? "the whole check again, " : ""}usually ${spanText(usual.millis)} on ${usual.peer}`;
+  if (elapsed > 2 * usual.millis && elapsed - usual.millis >= 10 * 60_000) {
+    return { text: `longer than usual: ${spanText(elapsed)}, ${usually}`, long: true };
+  }
+  return { text: ` for ${spanText(elapsed)} · ${usually}`, long: false };
+}
+
+/** progressTime's words, kept up to date by the page's timer (see elapsedTicker). */
+function progressTimeNode(progress, now = Date.now()) {
+  const time = progressTime(progress, now);
+  if (!time) return null;
+  const usual = progress.usual;
+  const data = {
+    class: "progress-time", "data-since": progress.since_ms, "data-usual": usual?.millis,
+    "data-peer": usual?.peer, "data-again": usual?.again || null,
+  };
+  return time.long
+    ? el("span", data, " · ", el("span", { class: "long-run", text: time.text }))
+    : el("span", { ...data, text: time.text });
+}
+
+/** The progress a progressTimeNode shows, from its data. */
+function progressTimeOf(span) {
+  const { since, usual, peer, again } = span.dataset;
+  return {
+    since_ms: Number(since),
+    usual: usual === undefined ? null : { millis: Number(usual), peer, again: again !== undefined },
+  };
 }
 
 /** `node` with the pull requests a pull request step's result names as links: its words are
@@ -2381,7 +2441,8 @@ function taskNode(t, planGoing = false) {
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
-    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
+    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
+      progressTimeNode(t.progress)));
     // What the model is doing, only while one works: while the step waits, since when.
     if (status !== t.status) {
       if (t.waiting_since_ms) node.append(el("p", { class: "task-activity", text: `waiting since ${stamp(t.waiting_since_ms)}` }));
@@ -2416,7 +2477,34 @@ function taskNode(t, planGoing = false) {
     : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
     : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
     : null;
-  if (pauseOffer) node.append(el("div", { class: "task-actions" }, pauseButton(t.plan, t.step, pauseOffer)));
+  // Its owner holds its pull request's merge, and releases it; or every merge is held (#1125).
+  const mergeOpen = t.pull_request && t.plan && !t.for_peer && !t.finished_ms;
+  const mergeHeld = mergeOpen ? t.paused?.merge : null;
+  const allHeld = mergeOpen ? state.mergeFreeze : null;
+  if (mergeHeld) {
+    const since = `${mergeHeld.by} since ${stamp(mergeHeld.at_ms)}`;
+    node.append(el("p", { class: "task-meta merge-held" },
+      el("span", { class: "badge paused", text: "Merge held" }),
+      t.status === "running" && t.progress?.ready_pull_request
+        ? ` Ready, held by ${since}. The boss merges it once you release the hold.`
+        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`));
+  }
+  if (allHeld) {
+    node.append(el("p", { class: "task-meta merge-held" },
+      el("span", { class: "badge paused", text: "All merges held" }),
+      ` By ${allHeld.by} since ${stamp(allHeld.at_ms)}: the boss merges no pull request until they are released.`));
+  }
+  const holdOffer = !mergeOpen || !planGoing || !["running", "waiting"].includes(t.status) ? null
+    : mergeHeld ? { pause: false, label: "Release hold", busy: "Releasing…", title: "Let the boss merge it once it is ready, through the merge queue", merge: true }
+    : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
+  // A step that hasn't started moves to another peer or squad (#1050).
+  const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
+  if (pauseOffer || holdOffer || moveOffer) {
+    node.append(el("div", { class: "task-actions" },
+      pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
+      holdOffer ? pauseButton(t.plan, t.step, holdOffer) : null,
+      moveOffer ? moveStepButton(t) : null));
+  }
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
@@ -2586,7 +2674,7 @@ function planNode(planId, steps, plans = null) {
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const detail = [stepPause ? `paused by ${stepPause.by}` : null, review, redo?.note, s.status === "running" ? s.progress?.text : null]
           .filter(Boolean).join(" · ");
-        return el("button", {
+        const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
@@ -2595,6 +2683,10 @@ function planNode(planId, steps, plans = null) {
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
         el("span", { class: "chip-who", text: s.target }),
         chipText ? el("span", { class: "chip-review", text: chipText }) : null);
+        // A step that hasn't started moves from its chip too (#1050).
+        return !ended && !lead && typeof stepMovable === "function" && stepMovable(s)
+          ? el("span", { class: "step-chip-move" }, chip, moveStepButton(s, true))
+          : chip;
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
   // Its owner paused it (#1035): every step's card carries who and when.
@@ -2639,7 +2731,74 @@ function planNode(planId, steps, plans = null) {
   },
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
+    ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+}
+
+/** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting,
+ * and the running plans and open pull requests that change the same files, each with Run
+ * after it when the plan can wait for it. */
+function planWaitParts(planId, steps) {
+  const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
+  const waits = paused.waits ?? [];
+  const overlaps = paused.overlaps ?? [];
+  const parts = waits.map((w, i) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
+    `${w.text}.`,
+    i === waits.length - 1 ? waitButton(planId, null, {
+      label: "Start without waiting", busy: "Starting…",
+      title: "Start the plan's steps now, without waiting for what it waits for",
+    }) : null));
+  if (overlaps.length) {
+    parts.push(el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
+      ...overlaps.map((o) => el("li", { class: "task-meta" },
+        el("span", { class: "badge warn", text: "Overlap" }),
+        `${o.message}.`,
+        o.wait ? waitButton(planId, o.wait, {
+          label: "Run after it", busy: "Adding…",
+          title: `No step that hasn't started starts until ${o.wait} is done`,
+        }) : null))));
+  }
+  return parts;
+}
+
+/** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting): their
+ * button stays disabled and says so while the cards are drawn again. */
+const waitRequests = new Map();
+
+/** The button that has plan `planId` wait for `wait` (a `wait:` line's value), or, without
+ * one, start without waiting. */
+function waitButton(planId, wait, { label, busy, title }) {
+  const key = `${planId}:${wait ?? ""}`;
+  const going = waitRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-wait-for": key, title,
+    "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
+    disabled: going ? true : undefined,
+    onclick: () => setWait(planId, wait, busy),
+  }, going ?? label);
+}
+
+/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. */
+async function setWait(planId, wait, busy) {
+  const key = `${planId}:${wait ?? ""}`;
+  if (waitRequests.has(key)) return;
+  const refocus = () => document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+  waitRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const result = await api(`/api/plans/${planId}/waits`, wait
+      ? { method: "POST", body: JSON.stringify({ wait }) }
+      : { method: "DELETE" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    waitRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 /** Who paused a plan or a step and when, with what that means. */
@@ -2653,22 +2812,24 @@ function pausedLine(pause, means) {
  * button stays disabled and says so while the cards are drawn again. */
 const pauseRequests = new Map();
 
-/** The button that pauses or resumes plan `planId`, or its step `step`: `label` is what it
- * says, `title` what it does. */
-function pauseButton(planId, step, { pause, label, busy, title, stop = false }) {
-  const key = `${planId}:${step ?? ""}`;
+/** The button that pauses or resumes plan `planId`, or its step `step` (with `merge`, holds
+ * or releases the merge of its pull request, #1125): `label` is what it says, `title` what it
+ * does. */
+function pauseButton(planId, step, { pause, label, busy, title, stop = false, merge = false }) {
+  const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   const going = pauseRequests.get(key);
   return el("button", {
     type: "button", class: "btn small", "data-pause": key, title,
     "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
     disabled: going ? true : undefined,
-    onclick: () => setPause(planId, step, { pause, busy, stop }),
+    onclick: () => setPause(planId, step, { pause, busy, stop, merge }),
   }, stop ? icon(ICONS.stop) : null, going ?? label);
 }
 
-/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first). */
-async function setPause(planId, step, { pause, busy, stop }) {
-  const key = `${planId}:${step ?? ""}`;
+/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first); with
+ * `merge`, holds or releases its pull request's merge. */
+async function setPause(planId, step, { pause, busy, stop, merge = false }) {
+  const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   if (pauseRequests.has(key)) return;
   if (stop && !(await confirmDialog({
     title: `Stop step ${step}?`,
@@ -2681,9 +2842,10 @@ async function setPause(planId, step, { pause, busy, stop }) {
   renderTasks();
   refocus();
   try {
+    const action = merge ? (pause ? "hold" : "release") : pause ? "pause" : "resume";
     const path = step == null
-      ? `/api/plans/${planId}/${pause ? "pause" : "resume"}`
-      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${pause ? "pause" : "resume"}`;
+      ? `/api/plans/${planId}/${action}`
+      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${action}`;
     const result = await api(path, { method: "POST" });
     if (result.message) toast(result.message);
   } catch (err) {
@@ -2693,6 +2855,106 @@ async function setPause(planId, step, { pause, busy, stop }) {
     renderTasks();
     refocus();
   }
+}
+
+const MOVE_WAITING_PHASES = ["queued", "peer_paused", "reconnecting"];
+
+/** Whether plan step `t` can move to another peer or squad (#1050): it hasn't started (it
+ * waits, or its peer holds it for a free slot), and it is a step a model runs. */
+function stepMovable(t) {
+  if (!t.plan || t.step == null || t.for_peer || t.finished_ms) return false;
+  if (t.approval || t.team_step || t.availability || t.pull_request || t.workiq) return false;
+  return t.status === "waiting"
+    || (t.status === "running" && (!t.progress?.phase || MOVE_WAITING_PHASES.includes(t.progress.phase)));
+}
+
+/** Where plan step `t` goes now: `@peer` or `#squad`, without its folder. */
+function stepGoesTo(t) {
+  const who = t.target.split(":")[0];
+  return who.startsWith("#") || who.startsWith("@") ? who : `@${who}`;
+}
+
+/** The peers and squads plan step `t` could move to: connected peers that offer its folder,
+ * and squads, leaving out where it goes now. The server checks the rest. */
+function moveChoices(t) {
+  const colon = t.target.indexOf(":");
+  const folder = colon < 0 ? "" : t.target.slice(colon + 1);
+  const offers = (p) => !folder || folder === "data" || (p.shares ?? []).some((s) => s.name === folder);
+  const now = stepGoesTo(t);
+  const peers = state.peers.filter((p) => p.capabilities.length && offers(p))
+    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+  const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run it`]);
+  return [...peers, ...squads].filter(([value]) => value !== now);
+}
+
+const moveDialog = { task: null, opener: null, busy: false };
+
+/** The button that opens the Move dialog for plan step `t` (`chip`: the one beside its chip
+ * in the plan's graph). */
+function moveStepButton(t, chip = false) {
+  return el("button", {
+    type: "button", class: `btn small${chip ? " chip-move" : ""}`,
+    "data-move": `${chip ? "chip:" : ""}${t.plan}:${t.step}`,
+    title: "Send this step, which hasn't started, to another peer or squad",
+    "aria-label": `Move step ${t.step} to another peer or squad`,
+    onclick: (event) => openMoveDialog(t, event.currentTarget),
+  }, chip ? "Move…" : "Move to…");
+}
+
+function renderMoveSubmit() {
+  const submit = $("#move-submit");
+  submit.disabled = moveDialog.busy || !$("#move-to").value;
+  submit.textContent = moveDialog.busy ? "Moving…" : "Move step";
+}
+
+function openMoveDialog(t, opener) {
+  Object.assign(moveDialog, { task: t, opener, busy: false });
+  $("#move-h").textContent = `Move step ${t.step} of plan ${t.plan}`;
+  const choices = moveChoices(t);
+  const select = $("#move-to");
+  select.replaceChildren(...(choices.length
+    ? choices.map(([value, label]) => el("option", { value }, label))
+    : [el("option", { value: "" }, "No other peer or squad is connected")]));
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  $("#move-dialog").showModal();
+  select.focus();
+}
+
+async function submitMove(e) {
+  e.preventDefault();
+  const t = moveDialog.task;
+  const to = $("#move-to").value;
+  if (!t || !to || moveDialog.busy) return;
+  moveDialog.busy = true;
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  try {
+    const result = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`, {
+      method: "POST", body: JSON.stringify({ to }),
+    });
+    moveDialog.busy = false;
+    $("#move-dialog").close();
+    if (result.message) toast(result.message);
+  } catch (err) {
+    $("#move-error").textContent = err.message;
+  } finally {
+    moveDialog.busy = false;
+    if ($("#move-dialog").open) renderMoveSubmit();
+  }
+}
+
+function initMoveDialog() {
+  $("#move-form").addEventListener("submit", submitMove);
+  $("#move-cancel").addEventListener("click", () => $("#move-dialog").close());
+  $("#move-to").addEventListener("change", renderMoveSubmit);
+  // Back to the button that opened it, or the same button drawn again since.
+  $("#move-dialog").addEventListener("close", () => {
+    const opener = moveDialog.opener;
+    const key = opener?.getAttribute("data-move") ?? "";
+    const back = opener?.isConnected ? opener : document.querySelector(`[data-move="${CSS.escape(key)}"]`);
+    back?.focus();
+  });
 }
 
 function renderTasks() {
@@ -3516,6 +3778,92 @@ async function changeMergeQueueSetting() {
   }
 }
 
+// Every merge held until released (proofkin plans merge freeze, #1125): state.mergeFreeze is
+// who held them and since when, null when they aren't, undefined while it loads.
+let savingMergeFreeze = false;
+
+function renderMergeFreezeSetting() {
+  const button = $("#plan-merge-freeze");
+  const freeze = state.mergeFreeze;
+  button.disabled = savingMergeFreeze || freeze === undefined;
+  button.textContent = savingMergeFreeze ? (freeze ? "Releasing…" : "Holding…")
+    : freeze === undefined ? "Loading…" : freeze ? "Release all merges" : "Hold all merges";
+  $("#plan-merge-freeze-state").textContent = freeze
+    ? `All merges held by ${freeze.by} since ${stamp(freeze.at_ms)}. Releasing them keeps pull requests held one by one held.`
+    : "";
+}
+
+async function loadMergeFreezeSetting() {
+  try {
+    const { freeze } = await api("/api/plans/merge-freeze");
+    if (!savingMergeFreeze) state.mergeFreeze = freeze ?? null;
+    $("#plan-merge-freeze-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-freeze-error").textContent = err.message;
+  }
+  renderMergeFreezeSetting();
+  // The pull request steps' cards say every merge is held.
+  renderTasks();
+}
+
+async function changeMergeFreezeSetting() {
+  if (savingMergeFreeze) return;
+  savingMergeFreeze = true;
+  $("#plan-merge-freeze-error").textContent = "";
+  renderMergeFreezeSetting();
+  try {
+    const { freeze } = await api("/api/plans/merge-freeze", {
+      method: "PUT", body: JSON.stringify({ frozen: !state.mergeFreeze }),
+    });
+    state.mergeFreeze = freeze ?? null;
+  } catch (err) {
+    $("#plan-merge-freeze-error").textContent = err.message;
+  } finally {
+    savingMergeFreeze = false;
+    renderMergeFreezeSetting();
+    renderTasks();
+  }
+}
+
+// Whether pull request steps cancel CI on a head that conflicts with its base (#1145).
+let cancelCiEnabled;
+let savingCancelCi = false;
+
+function renderCancelCiSetting() {
+  const button = $("#plan-cancel-ci");
+  button.disabled = savingCancelCi || cancelCiEnabled === undefined;
+  button.textContent = savingCancelCi ? "Saving…" : cancelCiEnabled === undefined ? "Loading…"
+    : cancelCiEnabled ? "Leave CI running on conflicts" : "Cancel CI on conflicts";
+}
+
+async function loadCancelCiSetting() {
+  try {
+    const { enabled } = await api("/api/plans/cancel-ci-on-conflict");
+    if (!savingCancelCi) cancelCiEnabled = enabled;
+    $("#plan-cancel-ci-error").textContent = "";
+  } catch (err) {
+    $("#plan-cancel-ci-error").textContent = err.message;
+  }
+  renderCancelCiSetting();
+}
+
+async function changeCancelCiSetting() {
+  savingCancelCi = true;
+  $("#plan-cancel-ci-error").textContent = "";
+  renderCancelCiSetting();
+  try {
+    const { enabled } = await api("/api/plans/cancel-ci-on-conflict", {
+      method: "PUT", body: JSON.stringify({ enabled: !cancelCiEnabled }),
+    });
+    cancelCiEnabled = enabled;
+  } catch (err) {
+    $("#plan-cancel-ci-error").textContent = err.message;
+  } finally {
+    savingCancelCi = false;
+    renderCancelCiSetting();
+  }
+}
+
 // Where the checks a folder's pull request CI also runs go (proofkin plan checks).
 const CHECKS_PLACES = [
   { mode: "local", text: "On the worker", short: "on the worker",
@@ -3616,9 +3964,12 @@ const upgradePeersSetting = upgradeToggle("upgrade-peers", (enabled) =>
   `Turn ${enabled ? "off" : "on"} automatic peer upgrades`);
 const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
   enabled ? "Stop installing new releases when idle" : "Install new releases when idle");
+// Keep work off this machine (#1050): no squad, #any or fallback step goes to an agent here.
+const workOffSetting = upgradeToggle("work-off", (enabled) =>
+  enabled ? "Let work run on this machine" : "Keep work off this machine");
 
 function loadUpgradeSettings() {
-  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load()]);
+  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load()]);
 }
 
 let keepAwake;
@@ -4049,7 +4400,12 @@ async function openRun(id) {
     renderRunResume(id, run);
     $("#run-prototypes").replaceChildren(...(run.previews ?? []).map((p) =>
       el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ run: id, step: p.step }, e.currentTarget) },
-        `${previewText(p.label)} of step ${p.step}`)));
+        `${previewText(p.label)} of step ${p.step}`)),
+      run.documents ? el("button", {
+        type: "button", class: "btn small",
+        title: "Read the Markdown documents this run's steps wrote, with their diagrams, drawn in a sandbox",
+        onclick: (e) => docsView.open({ run: id }, e.currentTarget),
+      }, `Documents (${run.documents})`) : "");
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
     renderRunGraph(run.graph ?? []);
@@ -4313,6 +4669,21 @@ const PLAYBOOK_VAR_HELP = {
     list: "The knowledge topic holding the list proofkin release notes printed (save it with proofkin kb add)",
     approver: "Who accepts the release notes and the version",
   },
+  "review-docs": {
+    folder: "The peer's folder with the documents, the code and the spec",
+    docs: "What to review: all, or the documents' paths (for example design/architecture.md)",
+  },
+  "improve-docs": {
+    folder: "The peer's folder (shared with worktrees) with the documents: the pull request comes from it",
+    findings: "The findings to apply, as the Documents view filled them in",
+    checks: "The checks that must pass after the change (design:arch, spec:spec…)",
+    approver: "Who approves applying the findings: nothing changes before",
+  },
+  readiness: {
+    folder: "The peer's folder (shared with worktrees) with spec/, design/ and the code: ready/ is written there",
+    change: "The feature to judge for production, in a sentence",
+    approver: "Who accepts the readiness package: then each gap is filed as an issue",
+  },
 };
 
 /// The playbook picker's step: "pick" (the list and what each does) or "fill" (who and where).
@@ -4409,6 +4780,31 @@ function openPlaybookPicker() {
   $("#playbook-dialog").returnValue = "";
   $("#playbook-dialog").showModal();
   $("#playbook-choices input:checked")?.focus();
+}
+
+/// Opens playbook `name`'s fill step with `preset` values (a select keeps its own when it
+/// has no such option), in plan mode; `before` runs first (it closes the opener's dialog).
+/// Answers what stopped it, or null.
+function openPlaybookFill(name, preset = {}, { before } = {}) {
+  if (!playbooks.some((x) => x.name === name)) {
+    return playbooks.length ? `There is no playbook ${name} here.` : "The playbooks are still loading; try again in a moment.";
+  }
+  before?.();
+  if (state.mode !== "plan") document.querySelector('[data-mode="plan"]')?.click();
+  playbookPicker.name = name;
+  renderPlaybookVars(name);
+  for (const [key, value] of Object.entries(preset)) {
+    const field = $(`#pb-var-${key}`);
+    if (!field || value == null) continue;
+    if (field instanceof HTMLSelectElement && ![...field.querySelectorAll("option")].some((o) => o.value === value)) continue;
+    field.value = value;
+    field.dispatchEvent(new Event("change"));
+  }
+  setPlaybookStep("fill");
+  $("#playbook-dialog").returnValue = "";
+  $("#playbook-dialog").showModal();
+  $("#playbook-vars").querySelector("select, input")?.focus();
+  return null;
 }
 
 /// The values playbook `name` needs: peers, their folders and checks, approvers, squads.
@@ -5863,6 +6259,11 @@ async function loadGithub() {
         el("span", { class: "badge neutral", text: r.branch })),
       el("div", { class: "repo-actions" },
         el("button", { type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
+        el("button", {
+          type: "button", class: "btn small", "aria-label": `Documents of ${r.slug}`,
+          title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
+          onclick: (e) => docsView.open({ repo: r.name }, e.currentTarget),
+        }, "Documents"),
         el("button", { type: "button", class: "btn small danger", onclick: () => unlinkRepo(r) }, "Unlink")),
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
@@ -6968,6 +7369,21 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: its owner held or released a pull request's merge, or every merge (#1125).
+    if (e.merge_hold) {
+      const text = {
+        hold: `Merge held by ${e.by}`,
+        release: `Merge hold released by ${e.by}`,
+        freeze: `All merges held by ${e.by}`,
+        thaw: `All merges released by ${e.by}; pull requests held one by one stay held`,
+      }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${e.by}`;
+      const where = e.step ? ` · step ${e.step}${e.run ? ` of run ${e.run}` : ""}` : "";
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text }),
+        el("div", { class: "task-meta" }, `${stamp(e.ts_ms)}${where}`,
+          e.pull ? " · " : null, e.pull ? externalLink(e.pull, "pull request", "Its pull request on GitHub") : null)));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
@@ -7798,11 +8214,12 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
-    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null]);
+    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
+    typeof loadTunnel === "function" ? loadTunnel() : null]);
 }
 
 let events = null;
@@ -7960,6 +8377,8 @@ function applyEvent(msg) {
     loadDelegateSetting();
     loadMergeSetting();
     loadMergeQueueSetting();
+    loadMergeFreezeSetting();
+    loadCancelCiSetting();
     loadChecksSetting();
     loadUpgradeSettings();
   }
@@ -7975,6 +8394,7 @@ function applyEvent(msg) {
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
+  else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
     state.approvals = msg.approvals;
@@ -8242,8 +8662,11 @@ function init() {
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
+  $("#plan-merge-freeze").addEventListener("click", changeMergeFreezeSetting);
+  $("#plan-cancel-ci").addEventListener("click", changeCancelCiSetting);
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
+  $("#plan-work-off").addEventListener("click", workOffSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());
@@ -8312,12 +8735,14 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog", "#graph-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog"]) guardDialog($(id));
   initDevelop();
+  docsView.init();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();
   initResumeDialog();
+  initMoveDialog();
   $("#provider").addEventListener("change", renderTaskOptions);
   $("#target").addEventListener("change", () => { renderShareOptions(); renderModelOptions(); updateComposer(); });
   $("#share").addEventListener("change", () => { renderMcpOptions(); renderCheckOptions(); });
@@ -8356,6 +8781,9 @@ function init() {
     for (const span of document.querySelectorAll(".elapsed[data-start]")) {
       const so = duration(Date.now() - Number(span.dataset.start));
       span.textContent = span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`;
+    }
+    for (const span of document.querySelectorAll(".progress-time[data-since]")) {
+      span.replaceWith(progressTimeNode(progressTimeOf(span)));
     }
   }, 1000);
 

@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-HOLD-1125",
+      "area": "pull-requests",
+      "claim": "A pull request step's merge can be held: the step keeps its pull request ready, but the boss doesn't merge it and it leaves its repository's merge queue, so the pull requests after it move up. Released, it joins the queue again at the end and merges in its turn. The pull request gets one comment per change (\"Merge held by the owner\" / \"Hold released\"), not the merge comment counted. Holding and releasing over the web UI's API or `proofkin pr hold|release` needs a running pull request step: a step that isn't one is refused, and an unknown plan, step or pull request isn't found; refusals aren't audited.",
+      "tests": [
+        "pull_reviews::a_held_ready_pull_request_is_not_merged_and_once_released_merges_through_the_queue",
+        "ui::holding_a_merge_needs_a_running_pull_request_step"
+      ]
+    },
+    {
+      "id": "PR-MERGE-FREEZE-1125",
+      "area": "pull-requests",
+      "claim": "Holding every merge (`proofkin plans merge freeze|thaw`, PUT /api/plans/merge-freeze, Hold all merges in the Plans card) keeps every ready pull request from merging or joining the merge queue, without commenting on it. It is saved to the profile with who held it and when, is refused when already so, and freezes and thaws are audited. A thaw keeps pull requests held one by one held until each is released.",
+      "tests": [
+        "pull_reviews::a_merge_freeze_holds_every_pull_request_and_a_thaw_keeps_single_holds",
+        "ui::holding_all_merges_is_saved_to_the_profile_audited_and_released",
+        "lib::audit::merge_holds_are_read_back_as_merge_hold_records_and_said_in_words"
+      ]
+    },
+    {
+      "id": "PR-MERGE-HOLD-PLANNED-RESTART-1125",
+      "area": "pull-requests",
+      "claim": "`merge=hold` in plan text (the builder's Start with its merge held) is the other merge option of pull request steps only, and starts the step with its merge held, audited once by \"you (merge=hold)\". A hold is kept with the run's pauses: after the boss restarts the step is still held, with no second comment or audit record, and merge=hold doesn't hold again a step released before the restart. Released, it merges.",
+      "tests": [
+        "pull_reviews::merge_hold_in_plan_text_starts_held_survives_a_restart_and_is_audited_and_commented_once",
+        "ui::merge_hold_in_plan_text_starts_the_pull_request_step_held",
+        "lib::plan::a_planned_merge_hold_holds_once_and_merge_holds_are_kept_apart_from_pauses",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
+      "id": "UI-MERGE-HOLD-CARD-1125",
+      "area": "ui",
+      "claim": "A running pull request step's card offers Hold merge (Holding… while it asks) and, once held, Release hold, and says \"Ready, held by you since …\" or that it isn't ready yet. With every merge held, each open pull request step's card says \"All merges held\" by whom and since when. The Plans card's Hold all merges says what it does, Holding… while it saves, who held all merges since when, and a refusal inline in the server's words.",
+      "tests": [
+        "ui::the_pull_request_card_holds_and_releases_its_merge_and_the_plans_card_holds_all_merges"
+      ]
+    }
+  ]
+}

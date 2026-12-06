@@ -37,6 +37,33 @@ fn data_folder(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join("p2p-test-data").join(name)
 }
 
+/// The review of the documents the fake model writes (review-docs).
+const FAKE_REVIEW: &str = "# Wishlist: review of the documents\n\n\
+    Reviewed: spec/SPEC.md, design/architecture.md, design/workflows.md\n\n\
+    ## Findings\n\n\
+    ### F1: The decisions name no ADR for the rate limit\n\
+    - Severity: wrong\n\
+    - Where: design/architecture.md › Decisions\n\
+    - Change: document\n\
+    - Suggestion: Add the rate limit's decision.\n\n\
+    ### F2: The paging workflow doesn't say its page size\n\
+    - Severity: unclear\n\
+    - Where: design/workflows.md › See my items\n\
+    - Change: document\n\
+    - Suggestion: Say that a page holds 50 items.\n\n\
+    ### F3: Nothing answers the open question on due dates\n\
+    - Severity: missing\n\
+    - Where: spec/SPEC.md › Open questions\n\
+    - Change: product\n\
+    - Suggestion: Decide on due dates, and add them to the API if they stay.\n\n\
+    ## Diagrams\n\n\
+    - design/architecture.md: a component of its diagram has no code (F1).\n\
+    - design/workflows.md: the sequence diagram matches the code.\n\
+    - spec/SPEC.md: it has no diagrams.\n";
+
+/// What the fake model adds to a document it improves from the review (improve-docs).
+const IMPROVED: &str = "(improved from the review)";
+
 /// Echoes the prompt; "hang" never completes (and counts in `dropped` when its run
 /// is dropped, i.e. stopped), "fail" errors, "access" returns the access the agent
 /// granted the task and "where" the folder it runs in.
@@ -230,6 +257,40 @@ impl FakeExecutor {
                 std::fs::read_to_string(ctx.workspace.join("feature.txt")).unwrap_or_default();
             std::fs::write(ctx.workspace.join("changes.txt"), asked)?;
             return Ok(format!("changed it; its earlier work said {earlier:?}"));
+        }
+        // Reviewing the documents (the review-docs playbook), it writes its review; applying
+        // the review's findings (improve-docs), it changes the last line of each document a
+        // finding it was given is about.
+        if task
+            .prompt
+            .contains("Review these documents with the code and the spec:")
+        {
+            let review = ctx.workspace.join(proofkin::docs_review::REVIEW);
+            std::fs::create_dir_all(review.parent().unwrap())?;
+            std::fs::write(review, FAKE_REVIEW)?;
+            return Ok(format!(
+                "wrote {} with 3 findings",
+                proofkin::docs_review::REVIEW
+            ));
+        }
+        if let Some((_, findings)) = task
+            .prompt
+            .split_once("Apply these findings of the review of the documents: ")
+        {
+            let mut changed = Vec::new();
+            for doc in [
+                "design/architecture.md",
+                "design/workflows.md",
+                "spec/SPEC.md",
+            ] {
+                if findings.contains(&format!(", {doc} › ")) {
+                    let path = ctx.workspace.join(doc);
+                    let text = std::fs::read_to_string(&path)?;
+                    std::fs::write(&path, format!("{} {IMPROVED}\n", text.trim_end()))?;
+                    changed.push(doc);
+                }
+            }
+            return Ok(format!("applied the findings to {}", changed.join(", ")));
         }
         // "create <file>" as a plan step's own task (after the earlier steps' results).
         let own = task
@@ -5284,6 +5345,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         update_off: false,
         comments_off: false,
         ci_off: false,
+        ci_cancel_off: false,
         draft: false,
         retry_profile: None,
         takeover: None,
@@ -10597,7 +10659,10 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
         .into_iter()
         .filter_map(|record| match record {
             AuditRecord::Pause(record) => Some(record.event),
-            AuditRecord::Task(_) | AuditRecord::Control(_) | AuditRecord::StandIn(_) => None,
+            AuditRecord::Task(_)
+            | AuditRecord::Control(_)
+            | AuditRecord::StandIn(_)
+            | AuditRecord::MergeHold(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);
@@ -10680,6 +10745,233 @@ async fn named_and_squad_steps_wait_until_both_kinds_of_pause_clear() {
         states
             .values()
             .all(|state| matches!(state, StepState::Done { .. })),
+        "{states:?}"
+    );
+}
+
+/// The events of started agents, kept until the test ends.
+type Events = Vec<UnboundedReceiver<Event>>;
+
+/// Boss `boss` started and connected to `workers` (each trusting it), started; `w1` starts
+/// paused by its owner (as `profile`), and the boss sees it is.
+async fn boss_with_w1_paused(
+    profile: &Profile,
+    workers: Vec<Node>,
+    boss: Node,
+) -> (Agent, Vec<Agent>, Events) {
+    profile.set_paused(true).unwrap();
+    let (boss, boss_events) = boss.start().await;
+    let mut events = vec![boss_events];
+    let mut started = Vec::new();
+    for worker in workers {
+        let paused = worker.name == "w1";
+        let (worker, worker_events) = worker
+            .start_with(|config| {
+                if paused {
+                    config.pause_profile = Some(profile.clone());
+                }
+            })
+            .await;
+        boss.connect(worker.addr()).await.unwrap();
+        started.push(worker);
+        events.push(worker_events);
+    }
+    wait_for_peers(&boss, started.len()).await;
+    wait_until(|| {
+        boss.peers()
+            .iter()
+            .any(|peer| peer.name == "w1" && peer.pause().is_some())
+    })
+    .await;
+    (boss, started, events)
+}
+
+/// Move to… (#1050): a step pinned to a peer that waits there (here, paused by its owner)
+/// goes to the peer its owner moves it to, and the pull request step that opens its branch
+/// follows the branch to that peer, though the plan names the first.
+#[tokio::test]
+async fn a_waiting_step_moves_to_the_peer_chosen_and_its_pull_request_step_follows_the_branch() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "w1").unwrap();
+    let repos = [git_repo(), git_repo()];
+    let pulls = [
+        Arc::new(FakePulls::default()),
+        Arc::new(FakePulls::default()),
+    ];
+    let mut boss = Node::new("boss");
+    let mut workers = Vec::new();
+    for (i, name) in ["w1", "w2"].into_iter().enumerate() {
+        let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+        mutual(&mut worker, &mut boss);
+        worker
+            .shares
+            .add_with(
+                "app",
+                repos[i].path(),
+                Access::WorkspaceWrite,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        worker.shares.set_pull_requests("app", true, false).unwrap();
+        worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+        worker.pulls = Some(pulls[i].clone());
+        workers.push(worker);
+    }
+    let (boss, _workers, _events) = boss_with_w1_paused(&profile, workers, boss).await;
+    let plan = Plan::parse("impl @w1:app create feature.txt\nship after impl pr @w1:app").unwrap();
+    let ctx = RunContext::default();
+    let moves = ctx.moves.clone();
+    let merged = pulls[1].clone();
+    let states = timeout(
+        wait(),
+        run_plan_with(
+            &boss,
+            &SquadStore::default(),
+            &plan,
+            &ctx,
+            |id, state| match state {
+                StepState::WaitingForPeer { .. } if id == "impl" => {
+                    moves.move_step("impl", proofkin::plan::Target::Peer("w2".into()));
+                }
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } if id == "ship" && progress.text.starts_with("pull request #1 is open") => {
+                    merged.states.lock().unwrap().insert(1, "MERGED".into());
+                }
+                _ => {}
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["impl"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert!(
+        matches!(&states["ship"], StepState::Done { peer, verified: true, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert!(pulls[0].calls.lock().unwrap().is_empty());
+    assert_eq!(pulls[1].calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctx.moves.now(),
+        std::collections::BTreeMap::from([(
+            "impl".to_owned(),
+            proofkin::plan::Target::Peer("w2".into())
+        )])
+    );
+}
+
+/// A step pinned to a peer with a fallback (`@w1 or #any move-after=1`) waits there for its
+/// `move-after=` minutes (here a minute lasts 200 ms), then goes to its squad, as a
+/// held-back squad step does, and runs on a member that can take it.
+#[tokio::test]
+async fn a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "w1").unwrap();
+    let mut boss = Node::new("boss");
+    let mut workers = vec![
+        Node::new("w1").serving(vec![Provider::Copilot]),
+        Node::new("w2").serving(vec![Provider::Copilot]),
+    ];
+    for worker in &mut workers {
+        mutual(worker, &mut boss);
+    }
+    let (boss, _workers, _events) = boss_with_w1_paused(&profile, workers, boss).await;
+    let plan = Plan::parse("build @w1 or #any move-after=1 do it").unwrap();
+    let ctx = RunContext {
+        fallback_minute: Some(Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let mut waited = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                waited.push(progress.text.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(
+        waited.first().is_some_and(|w| w.contains("w1 to resume")),
+        "{waited:?}"
+    );
+    assert!(
+        matches!(&states["build"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert_eq!(
+        ctx.moves.now(),
+        std::collections::BTreeMap::from([(
+            "build".to_owned(),
+            proofkin::plan::Target::Squad("any".into())
+        )])
+    );
+}
+
+/// With work kept off the boss's machine (`proofkin machine work off`), a squad step never
+/// goes to an agent there, even when none elsewhere can run it: it waits, saying why, and
+/// goes there once work may run on it again. A step named for that agent still goes to it.
+#[tokio::test]
+async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
+    let own = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    boss.machine_home = Some(own.path().to_path_buf());
+    let mut here = Node::new("here").serving(vec![Provider::Copilot]);
+    here.machine_home = Some(own.path().to_path_buf());
+    mutual(&mut here, &mut boss);
+    let (boss, _be) = boss.start().await;
+    let (here, _he) = here.start().await;
+    boss.connect(here.addr()).await.unwrap();
+    wait_until(|| {
+        boss.peers()
+            .first()
+            .is_some_and(|peer| peer.machine.as_ref().map(|m| m.id.clone()) == boss.machine_id())
+    })
+    .await;
+    boss.set_work_off(true);
+    let squads = SquadStore::default();
+    let named = Plan::parse("work @here do it").unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &named, |_, _| {}))
+        .await
+        .unwrap();
+    assert!(matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"));
+
+    let (said, mut why) = mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            let plan = Plan::parse("work #any do it").unwrap();
+            run_plan(&boss, &squads, &plan, |_, state| {
+                if let StepState::WaitingForPeer { progress } = state {
+                    let _ = said.send(progress.text.clone());
+                }
+            })
+            .await
+        }
+    });
+    let waiting = timeout(wait(), why.recv()).await.unwrap().unwrap();
+    assert!(
+        waiting.contains("work is kept off this machine (here is on it)")
+            && waiting.contains("proofkin machine work on lets it run here"),
+        "{waiting}"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !run.is_finished(),
+        "it still waits: nothing went to the boss's machine"
+    );
+    boss.set_work_off(false);
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"),
         "{states:?}"
     );
 }
@@ -12868,4 +13160,298 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
     let error = refused(&states, "HR, Confidential");
     assert!(error.contains("--m365 Confidential,HR"), "{error}");
     let _ = helper;
+}
+
+/// A worker sharing a design package (the spec, the design documents and the starter's
+/// review of them) with boss, who may change it; both started and connected.
+async fn docs_review_nodes(
+    dir: &Path,
+) -> (
+    (Agent, UnboundedReceiver<Event>),
+    (Agent, UnboundedReceiver<Event>),
+) {
+    proofkin::spec::init(dir, "Wishlist", false).unwrap();
+    proofkin::design::init(dir, "Wishlist", false).unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with("docs", dir, Access::Full, Default::default(), false)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["docs"]);
+    let worker = worker.start().await;
+    let boss = boss.start().await;
+    boss.0.connect(worker.0.addr()).await.unwrap();
+    wait_for_peers(&boss.0, 1).await;
+    (worker, boss)
+}
+
+/// Playbook `name` filled in with `vars` (on worker's folder docs, approved by me).
+fn docs_playbook(name: &str, vars: &[(&str, &str)]) -> String {
+    let vars = [("peer", "worker"), ("folder", "docs"), ("approver", "me")]
+        .iter()
+        .chain(vars)
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    proofkin::playbooks::render(name, &vars).unwrap()
+}
+
+/// Plan `text` as a run sends it: each step's skills in front of its task.
+fn prepared(text: &str) -> Plan {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(dir.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(dir.path().join("skills"));
+    Plan::parse(text).unwrap().prepare(&kb, &skills).unwrap()
+}
+
+/// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step
+/// reads them with the code and the spec under the design-doc and code-review skills, and
+/// passes only once review/ai-review.md has the findings' form (review:findings). The review
+/// lists each finding's severity, where it is and its suggestion. The findings the owner
+/// picks make an improve-docs plan that names them (and not the others): an approval first,
+/// then the change under the checks of their documents, then a pull request.
+#[tokio::test]
+async fn a_fake_models_review_lists_its_findings_and_the_picked_ones_make_an_improve_plan() {
+    use proofkin::docs_review::{CHECK, IMPROVE_PLAYBOOK, REVIEW, REVIEW_PLAYBOOK, Severity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ((_worker, _we), (boss, _be)) = docs_review_nodes(dir.path()).await;
+    // The model writes the review: without it the check fails.
+    let review = dir.path().join(REVIEW);
+    std::fs::remove_file(&review).unwrap();
+    assert!(!proofkin::spec::run(CHECK, dir.path()).passed());
+
+    let plan = prepared(&docs_playbook(REVIEW_PLAYBOOK, &[("docs", "all")]));
+    let step = &plan.steps[0];
+    assert_eq!(step.checks, [CHECK]);
+    assert!(
+        step.prompt.contains("### Skill: design-doc")
+            && step.prompt.contains("### Skill: code-review")
+            && step
+                .prompt
+                .contains("Review these documents with the code and the spec: all"),
+        "{}",
+        step.prompt
+    );
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the review finished");
+    match &states["review"] {
+        StepState::Done {
+            output, verified, ..
+        } => {
+            assert!(*verified, "{output}");
+            assert!(output.contains("wrote review/ai-review.md"), "{output}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let report = proofkin::spec::run(CHECK, dir.path());
+    assert!(report.passed(), "{}", report.text());
+    assert!(
+        report
+            .text()
+            .contains("3 documents reviewed, 3 findings (1 wrong, 1 missing, 1 unclear)"),
+        "{}",
+        report.text()
+    );
+
+    // The review lists its findings.
+    let found = proofkin::docs_review::parse(&std::fs::read_to_string(&review).unwrap());
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    let listed: Vec<_> = found
+        .findings
+        .iter()
+        .map(|f| {
+            (
+                f.id.as_str(),
+                f.severity.map(Severity::name),
+                f.document.as_str(),
+                f.place.as_str(),
+                f.product,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "F1",
+                Some("wrong"),
+                "design/architecture.md",
+                "Decisions",
+                false
+            ),
+            (
+                "F2",
+                Some("unclear"),
+                "design/workflows.md",
+                "See my items",
+                false
+            ),
+            (
+                "F3",
+                Some("missing"),
+                "spec/SPEC.md",
+                "Open questions",
+                true
+            ),
+        ]
+    );
+    assert_eq!(
+        found.findings[2].suggestion,
+        "Decide on due dates, and add them to the API if they stay."
+    );
+
+    // The owner picks F1 and F3: the improve plan names them, and not F2.
+    let vars = proofkin::docs_review::improve_vars(&found.findings, &["F1", "F3"]).unwrap();
+    assert_eq!(vars["checks"], "design:arch,spec:spec");
+    let text = docs_playbook(
+        IMPROVE_PLAYBOOK,
+        &[
+            ("findings", vars["findings"].as_str()),
+            ("checks", vars["checks"].as_str()),
+        ],
+    );
+    let plan = prepared(&text);
+    let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["ok", "improve", "ship"]);
+    for step in &plan.steps[..2] {
+        assert!(
+            step.prompt.contains(&found.findings[0].named())
+                && step.prompt.contains(&found.findings[2].named()),
+            "{}",
+            step.prompt
+        );
+        assert!(!step.prompt.contains("F2 ("), "{}", step.prompt);
+    }
+    assert_eq!(plan.steps[1].after, ["ok"]);
+    assert_eq!(plan.steps[1].checks, ["design:arch", "spec:spec"]);
+    assert!(plan.steps[1].prompt.contains("### Skill: design-doc"));
+    assert!(
+        text.contains("\nship after improve pr @worker:docs "),
+        "{text}"
+    );
+    // None picked, or one the review doesn't have, makes no plan.
+    assert_eq!(
+        proofkin::docs_review::improve_vars(&found.findings, &[]).unwrap_err(),
+        "pick at least one finding to apply"
+    );
+    assert_eq!(
+        proofkin::docs_review::improve_vars(&found.findings, &["F9"]).unwrap_err(),
+        "the review has no finding F9"
+    );
+}
+
+/// Improving the documents from their review changes nothing without the owner's approval:
+/// rejected, the step that would change them (and the pull request after it) never runs
+/// and the folder stays as it was. Approved, the picked findings are applied to their
+/// documents only, the checks of those documents pass, and the run proves both claims.
+#[tokio::test]
+async fn improving_the_documents_from_their_review_changes_nothing_without_the_approval() {
+    use proofkin::docs_review::{IMPROVE_PLAYBOOK, REVIEW};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ((_worker, _we), (boss, _be)) = docs_review_nodes(dir.path()).await;
+    // The starter's review: F1 on the architecture, F2 on the workflows, F3 on the spec.
+    let found =
+        proofkin::docs_review::parse(&std::fs::read_to_string(dir.path().join(REVIEW)).unwrap());
+    let vars = proofkin::docs_review::improve_vars(&found.findings, &["F1", "F3"]).unwrap();
+    let text = docs_playbook(
+        IMPROVE_PLAYBOOK,
+        &[
+            ("findings", vars["findings"].as_str()),
+            ("checks", vars["checks"].as_str()),
+        ],
+    );
+    // The pull request needs GitHub: what comes before it is what this proves.
+    let text: String = text
+        .lines()
+        .filter(|l| !l.starts_with("ship "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let plan = prepared(&text);
+    let docs = [
+        "design/architecture.md",
+        "design/workflows.md",
+        "spec/SPEC.md",
+        REVIEW,
+    ];
+    let read_all = || docs.map(|d| std::fs::read_to_string(dir.path().join(d)).unwrap());
+    let before = read_all();
+    // You answer each approval as `approve` says; what it showed is kept.
+    let sign = |approve: bool| {
+        let shown = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (boss, seen) = (boss.clone(), shown.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                for a in boss.approvals() {
+                    seen.lock().unwrap().push(a.text.clone());
+                    let _ = boss.answer_approval(a.id, approve, "as shown").await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        (task, shown)
+    };
+    let squads = SquadStore::default();
+    let run = || timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}));
+
+    // Rejected: nothing changes.
+    let (signer, shown) = sign(false);
+    let states = run().await.expect("the plan finished");
+    signer.abort();
+    assert!(
+        !matches!(states["ok"], StepState::Done { .. }),
+        "{:?}",
+        states["ok"]
+    );
+    assert!(
+        matches!(states["improve"], StepState::Skipped { .. }),
+        "{:?}",
+        states["improve"]
+    );
+    assert_eq!(read_all(), before, "nothing changed without the approval");
+    let shown = shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(
+        shown[0].contains(&found.findings[0].named())
+            && shown[0].contains(&found.findings[2].named())
+            && !shown[0].contains("F2 ("),
+        "the approval shows the picked findings: {}",
+        shown[0]
+    );
+    let record = RunRecord::new("boss", "b", &text, &plan, &states, 0);
+    assert!(!record.passed());
+
+    // Approved: the picked findings change their documents, and their checks pass.
+    let (signer, _) = sign(true);
+    let states = run().await.expect("the plan finished");
+    signer.abort();
+    match &states["improve"] {
+        StepState::Done {
+            output, verified, ..
+        } => {
+            assert!(*verified, "{output}");
+            assert!(
+                output.contains("applied the findings to design/architecture.md, spec/SPEC.md"),
+                "{output}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let after = read_all();
+    assert!(after[0].trim_end().ends_with(IMPROVED), "{}", after[0]);
+    assert_eq!(after[1], before[1], "F2 wasn't picked");
+    assert!(after[2].trim_end().ends_with(IMPROVED), "{}", after[2]);
+    assert_eq!(after[3], before[3], "the review stays as it was");
+    for check in ["design:arch", "spec:spec"] {
+        let report = proofkin::spec::run(check, dir.path());
+        assert!(report.passed(), "{check}: {}", report.text());
+    }
+    let record = RunRecord::new("boss", "b", &text, &plan, &states, 0);
+    assert!(record.passed(), "{}", record.render_markdown());
 }
