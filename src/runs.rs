@@ -720,6 +720,7 @@ impl RunRecord {
             pr: false,
             availability: None,
             reviewers: None,
+            approvers: None,
             update_off: false,
             comments_off: false,
             ci_off: false,

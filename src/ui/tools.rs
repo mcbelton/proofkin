@@ -912,6 +912,22 @@ fn reviews_json(s: &Shared) -> Value {
         .reviews
         .iter()
         .map(|offer| {
+            let approve: serde_json::Map<String, Value> = offer
+                .requesters
+                .iter()
+                .filter_map(|name| {
+                    let policy = offer.approve_for(name)?;
+                    Some((
+                        name.clone(),
+                        json!({
+                            "mode": policy.mode.as_str(),
+                            "never": policy.never,
+                            "max_lines": policy.max_lines(),
+                            "per_hour": policy.per_hour(),
+                        }),
+                    ))
+                })
+                .collect();
             json!({
                 "repo": offer.repo,
                 "folder": offer.is_folder(),
@@ -919,6 +935,7 @@ fn reviews_json(s: &Shared) -> Value {
                 "engine": offer.engine.to_string(),
                 "engine_label": offer.engine.label(),
                 "model": offer.model,
+                "approve": approve,
             })
         })
         .collect();
@@ -939,6 +956,9 @@ fn reviews_json(s: &Shared) -> Value {
         "skills": skills.list().into_iter().map(|skill| skill.name).collect::<Vec<_>>(),
         "agents": skills.agents().into_iter().map(|agent| agent.name).collect::<Vec<_>>(),
         "serving": s.info.serving,
+        "never_approve": crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE,
+        "max_lines": crate::pulls::peer_approve::DEFAULT_MAX_LINES,
+        "per_hour": crate::pulls::peer_approve::DEFAULT_PER_HOUR,
     })
 }
 
@@ -958,16 +978,39 @@ pub(super) struct ReviewsBody {
     engine: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// `off`, `ask` or `auto` (#1128); absent keeps how it is.
+    #[serde(default)]
+    approve: Option<String>,
+    /// Never-approve globs added to the defaults.
+    #[serde(default)]
+    never_approve: Vec<String>,
+    #[serde(default)]
+    max_lines: Option<u32>,
+    #[serde(default)]
+    per_hour: Option<u32>,
 }
 
-/// Opts this agent in or out of reviewing a repository's pull requests for peers.
+/// Opts this agent in or out of reviewing a repository's pull requests for peers, and of
+/// approving them.
 pub(super) async fn set_reviews(
     State(s): State<AppState>,
     body: Result<Json<ReviewsBody>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    use crate::pulls::peer_approve::{ApproveMode, ApprovePolicy};
     let Json(body) = body.map_err(|_| {
         bad_request("send the repository, on, and the peers it reviews for (requesters)")
     })?;
+    let approve = body
+        .approve
+        .as_deref()
+        .map(ApproveMode::parse)
+        .transpose()
+        .map_err(err400)?;
+    if !body.on && approve.is_some_and(|mode| mode != ApproveMode::Off) {
+        return Err(bad_request(
+            "turning reviews off stops approving too: it approves only what it reviews",
+        ));
+    }
     let engine = body
         .engine
         .as_deref()
@@ -986,15 +1029,35 @@ pub(super) async fn set_reviews(
         .info
         .profile
         .update_shares(|shares| {
-            shares.set_reviews(&body.repo, body.on, &requesters, engine, body.model.clone())
+            shares.set_reviews(&body.repo, body.on, &requesters, engine, body.model.clone())?;
+            if let Some(mode) = approve.filter(|_| body.on) {
+                let policy = ApprovePolicy {
+                    mode,
+                    never: body
+                        .never_approve
+                        .iter()
+                        .map(|glob| glob.trim().to_owned())
+                        .filter(|glob| !glob.is_empty())
+                        .collect(),
+                    max_lines: body.max_lines,
+                    per_hour: body.per_hour,
+                };
+                shares.set_approve(&body.repo, &requesters, policy)?;
+            }
+            Ok(())
         })
         .map_err(err400)?;
     let (repo, who) = (body.repo.trim(), requesters.join(", "));
+    let approving = match approve.filter(|_| body.on) {
+        Some(ApproveMode::Off) => format!("; doesn't approve them for {who}"),
+        Some(mode) => format!("; {} for {who}", mode.describe()),
+        None => String::new(),
+    };
     shares_changed(
         &s,
         shares,
         if body.on {
-            format!("Reviews {repo}'s pull requests for {who}")
+            format!("Reviews {repo}'s pull requests for {who}{approving}")
         } else {
             format!("No longer reviews {repo}'s pull requests for {who}")
         },

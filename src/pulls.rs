@@ -27,6 +27,7 @@ pub(crate) mod ci;
 pub(crate) mod claims;
 mod copilot;
 pub(crate) mod maintenance;
+pub mod peer_approve;
 pub mod peer_review;
 pub mod retry;
 pub(crate) mod reviews;
@@ -160,6 +161,9 @@ pub struct PullRequestAsk {
     /// step doesn't say `merge=owner`): the step says so instead of leaving it to a person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub boss_merges: bool,
+    /// When people are asked for the approvals it lacks: after peers, or never (#1128).
+    #[serde(default, skip_serializing_if = "approvals::PeopleAsk::is_now")]
+    pub people: approvals::PeopleAsk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1365,6 +1369,7 @@ mod tests {
             retry_profile: None,
             takeover: None,
             boss_merges: false,
+            people: approvals::PeopleAsk::Now,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

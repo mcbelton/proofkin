@@ -756,7 +756,7 @@ function grammarCases() {
     "claims= | the claims the step's checks or sign-off prove",
   ]);
   assert.deepEqual(ids("a @bob:app "), ["verify=", "claims=", "skill=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq="]);
-  assert.deepEqual(ids("p after a pr @bob:app "), ["timeout=", "issue=", "delegate=", "reviewers=", "update=", "comments=", "ci=", "draft=", "merge="], "a pr step: only what it takes");
+  assert.deepEqual(ids("p after a pr @bob:app "), ["timeout=", "issue=", "delegate=", "reviewers=", "approvers=", "update=", "comments=", "ci=", "draft=", "merge="], "a pr step: only what it takes");
   assert.deepEqual(ids("ok after a approve @me "), ["claims=", "skill=", "mcp=", "timeout=", "issue=", "context=", "changes=", "delegate="]);
   assert.deepEqual(ids("l team #q:app "), ["claims=", "skill=", "timeout=", "issue=", "context=", "save=", "workiq=", "levels="]);
   assert.deepEqual(ids("w @workiq "), ["timeout=", "issue=", "apply=", "save=", "agent="]);

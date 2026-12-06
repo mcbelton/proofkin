@@ -77,6 +77,7 @@ use crate::workiq::notice::{Notifier, SignOff};
 
 pub mod merge_queue;
 mod merges;
+mod peer_approvals;
 mod peer_reviews;
 pub mod waits;
 
@@ -329,6 +330,10 @@ pub struct Step {
     /// who signed off before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
+    /// Who a pull request step asks for the approvals it lacks (`approvers=auto|ask|people|
+    /// none`, #1128): None is `auto` where peers offer to approve, else `people`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvers: Option<crate::pulls::peer_approve::Approvers>,
     /// Leave conflicts with the base branch for people to resolve (`update=off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_off: bool,
@@ -1767,7 +1772,7 @@ makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets yo
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
@@ -1776,7 +1781,10 @@ the member that commits the branch opens it. \
 review it (default: those who signed off before it). Peers that review the repository's pull \
 requests for you review it with their own GitHub account: those `reviewers=` names (a \
 `#squad` names its members), else one, a code owner of the changed paths if any, never the \
-one whose work it is while another can. `comments=off` leaves \
+one whose work it is while another can. `approvers=` says who is asked for the approvals \
+it lacks, code-owned paths first: `auto` (the default) asks peers that approve automatically \
+on their owners' conditions, then those that ask their owners, then people; `ask` only peers \
+that ask their owners, then people; `people` only people; `none` no one. `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
@@ -2072,6 +2080,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut model, mut effort) = (None, None);
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
+    let mut approvers = None;
     let (mut update_off, mut comments_off, mut draft) = (false, false, false);
     let mut ci_off = false;
     let mut merge_owner = false;
@@ -2110,6 +2119,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "ci"
                         | "draft"
                         | "merge"
+                        | "approvers"
                         | "move-after"
                 ) && !once.insert(key)
                 {
@@ -2230,6 +2240,17 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "reviewers" | "reviewer" => {
                         add(reviewers.get_or_insert_with(Vec::new), value);
+                    }
+                    "approvers" => {
+                        if !pr {
+                            bail!(
+                                "approvers= is for pull request steps (name after steps pr @peer:folder or #squad:folder)"
+                            );
+                        }
+                        let parsed = crate::pulls::peer_approve::Approvers::parse(value);
+                        approvers = Some(parsed.ok_or_else(|| {
+                            anyhow!("approvers= takes auto, ask, people or none, got {value:?}")
+                        })?);
                     }
                     "update" | "comments" | "ci" => {
                         if !pr {
@@ -2433,6 +2454,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         pr,
         availability,
         reviewers,
+        approvers,
         update_off,
         comments_off,
         ci_off,
@@ -4778,6 +4800,7 @@ pub(crate) fn pr_ask(
         retry_profile: None,
         takeover: None,
         boss_merges: false,
+        people: crate::pulls::approvals::PeopleAsk::Now,
     })
 }
 
@@ -5121,6 +5144,7 @@ pub fn run_pull_request(
         retry_profile: None,
         takeover: None,
         boss_merges: false,
+        people: crate::pulls::approvals::PeopleAsk::Now,
     };
     Ok((work, ask))
 }
@@ -7374,6 +7398,8 @@ pub(crate) async fn run_plan_reporting(
     let mut merges = merges::Merges::default();
     // Peers that review pull requests for this agent review the plan's (#1127).
     let mut peer_reviewing = peer_reviews::PeerReviews::default();
+    // Peers that approve pull requests for this agent approve the plan's (#1128).
+    let mut peer_approving = peer_approvals::PeerApprovals::default();
     let (approvals, approved) = tokio::sync::watch::channel(false);
     let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
@@ -8181,6 +8207,15 @@ pub(crate) async fn run_plan_reporting(
                                         })
                                     });
                                 task.title = Some(ask.title.clone());
+                                // People are asked for approvals after the peers that
+                                // approve for this boss, or never with approvers=none (#1128).
+                                let modes: Vec<crate::pulls::peer_approve::ApproveMode> = agent
+                                    .review_peers()
+                                    .into_iter()
+                                    .flat_map(|(_, _, infos)| infos)
+                                    .map(|info| info.approve_mode())
+                                    .collect();
+                                ask.people = peer_approvals::people_ask(step.approvers, &modes);
                                 task.pull_request = Some(Box::new(ask));
                                 task.record_pull_request_checks =
                                     record_pull_request_checks && plan.claims.is_empty();
@@ -8425,6 +8460,7 @@ pub(crate) async fn run_plan_reporting(
                 let step = &*routed_step;
                 merges.stop(&id);
                 peer_reviewing.stop(&id);
+                peer_approving.stop(&id);
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).
                 if result.as_ref().is_err_and(|e| e.is::<StepStopped>()) {
                     ctx.retro.moved(&id);
@@ -8611,6 +8647,13 @@ pub(crate) async fn run_plan_reporting(
                     on_update(&id, &states[&id], None);
                 }
             }
+            job = peer_approving.jobs.join_next(), if !peer_approving.jobs.is_empty() => {
+                if let Some(Ok(job)) = job
+                    && let Some(id) = peer_approving.complete(agent, ctx, &mut states, job)
+                {
+                    on_update(&id, &states[&id], None);
+                }
+            }
             Some((id, mut progress)) = progress_rx.recv() => {
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
@@ -8637,6 +8680,7 @@ pub(crate) async fn run_plan_reporting(
                     merges.show_note(&id, &mut progress);
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         peer_reviewing.observe(agent, ctx, plan, &states, step, &mut progress);
+                        peer_approving.observe(agent, ctx, plan, &states, step, &mut progress);
                     }
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         let before = match states.get(&id) {
@@ -8689,6 +8733,7 @@ pub(crate) async fn run_plan_reporting(
     }
     merges.finish().await;
     peer_reviewing.finish().await;
+    peer_approving.finish().await;
     for (id, state) in &states {
         if let StepState::Failed { error, .. } = state
             && !ctx.resume.finished.contains_key(id)
@@ -10926,6 +10971,45 @@ p after a pr @bob:app {option}"
                 )
                 .contains("draft= is for pull request steps")
             );
+        }
+    }
+
+    #[test]
+    fn approvers_say_who_a_pull_request_step_asks_to_approve() {
+        use crate::pulls::peer_approve::Approvers;
+        let pr = |options: &str| {
+            Plan::parse(&format!(
+                "a @bob:app do\np after a pr @bob:app {options} Go"
+            ))
+            .map(|plan| plan.steps[1].approvers)
+        };
+        assert_eq!(pr("").unwrap(), None);
+        for (text, approvers) in [
+            ("auto", Approvers::Auto),
+            ("ask", Approvers::Ask),
+            ("people", Approvers::People),
+            ("none", Approvers::Nobody),
+        ] {
+            assert_eq!(pr(&format!("approvers={text}")).unwrap(), Some(approvers));
+        }
+        assert!(Approvers::Auto.asks_peers() && Approvers::Ask.asks_peers());
+        assert!(!Approvers::People.asks_peers() && !Approvers::Nobody.asks_peers());
+        let err = |text: &str| Plan::parse(text).unwrap_err().to_string();
+        for (text, why) in [
+            (
+                "a @bob:app approvers=auto do",
+                "approvers= is for pull request steps",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app approvers=robots Go",
+                "approvers= takes auto, ask, people or none, got \"robots\"",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app approvers=ask approvers=auto Go",
+                "approvers= is given twice",
+            ),
+        ] {
+            assert!(err(text).contains(why), "{text}: {}", err(text));
         }
     }
 

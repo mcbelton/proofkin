@@ -439,6 +439,7 @@ impl ContinuedPull {
             retry_profile: None,
             takeover: Some(Box::new(self.request.clone())),
             boss_merges: false,
+            people: crate::pulls::approvals::PeopleAsk::Now,
         })
     }
 

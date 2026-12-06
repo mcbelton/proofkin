@@ -323,6 +323,17 @@ pub enum Message {
         request_id: u64,
         answer: Box<crate::pulls::peer_review::ReviewAnswer>,
     },
+    /// Asks the receiver to approve a pull request's head with its own GitHub account, under
+    /// its owner's approve mode (#1128); answered with `approve_answer`.
+    ApproveRequest {
+        request_id: u64,
+        ask: Box<crate::pulls::peer_approve::ApproveAsk>,
+    },
+    /// The outcome of an `approve_request`: the approval's link, or the condition that failed.
+    ApproveAnswer {
+        request_id: u64,
+        answer: Box<crate::pulls::peer_approve::ApproveAnswer>,
+    },
     /// The connection is closing deliberately, not waiting on a network recovery.
     Goodbye,
     /// A message type from a newer version; ignored so mixed versions keep working.
@@ -1344,6 +1355,10 @@ pub struct Progress {
     /// each review stands (#1127). Set by the boss.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_reviews: Vec<crate::pulls::peer_review::PeerReviewLine>,
+    /// For a pull request step: the peers asked to approve its pull request for the boss,
+    /// what each approves and how it stands (#1128). Set by the boss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_approvals: Vec<crate::pulls::peer_approve::PeerApprovalLine>,
 }
 
 /// How long a check usually takes a member: the median of its last passing runs there (see
