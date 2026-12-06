@@ -5206,12 +5206,19 @@ async fn change_merge_setting(
 #[serde(deny_unknown_fields)]
 struct PlanMergeQueueSetting {
     mode: crate::profile::PlanMergeQueue,
+    /// How many ready pull requests the strict queue tests together (#1174); kept if absent.
+    #[serde(default)]
+    batch: Option<u32>,
 }
 
-/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`).
+/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`), and
+/// how many the strict queue tests together.
 async fn merge_queue_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "mode": profile.config.plan_merge_queue })))
+    Ok(Json(json!({
+        "mode": profile.config.plan_merge_queue,
+        "batch": profile.config.merge_batch(),
+    })))
 }
 
 async fn change_merge_queue_setting(
@@ -5219,12 +5226,21 @@ async fn change_merge_queue_setting(
     body: Result<Json<PlanMergeQueueSetting>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    if let Some(batch) = setting.batch {
+        s.info
+            .profile
+            .set_plan_merge_queue_batch(batch)
+            .map_err(bad_request)?;
+    }
     s.info
         .profile
         .set_plan_merge_queue(setting.mode)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
-    Ok(Json(json!({ "mode": setting.mode })))
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "mode": setting.mode, "batch": profile.config.merge_batch() }),
+    ))
 }
 
 async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {

@@ -2469,6 +2469,13 @@ async fn left_to_owner(run: &MergePlan, tried: &str, said: &str) -> Progress {
 
 /// The boss's merge of the pull request: one audit record and one comment saying so.
 fn merged_once(f: &Fixture, profile: &Profile) {
+    merge_recorded_once(f, profile);
+    assert_eq!(f.calls("Merged").len(), 1, "merged once");
+}
+
+/// The plan recorded the boss's merge of its pull request once: one audit record and one
+/// comment saying so.
+fn merge_recorded_once(f: &Fixture, profile: &Profile) {
     let comments: Vec<Value> = f
         .calls("BossPullRequestUpdateComment")
         .into_iter()
@@ -2483,7 +2490,6 @@ fn merged_once(f: &Fixture, profile: &Profile) {
     let audits = AuditLog::read(&profile.audit_path(), 10).unwrap();
     assert_eq!(audits.len(), 1);
     assert!(audits[0].is_automatic_merge());
-    assert_eq!(f.calls("Merged").len(), 1, "merged once");
 }
 
 /// Issue #1132: GitHub refuses the boss's first merge with "Base branch was modified", which
@@ -2961,6 +2967,298 @@ fn with_the_merge_queue_off_the_boss_merges_a_ready_pull_request_once_its_ci_pas
                     .all(|p| p.merge_queue.is_none())
             );
             assert_eq!(queued(&profile), [5]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A workflow that runs CI on pull requests, and on pushes to main and to batch branches.
+const BATCH_CI: &str = concat!(
+    "name: CI\non:\n  pull_request:\n",
+    "  push:\n    branches: [main, 'proofkin/queue/**']\n",
+);
+
+/// Queues another plan's pull request `number` of acme/app, ready at `head` on its branch
+/// (see [`Fixture::other_pull`]), as its step `step` became ready: a batch may take it.
+fn queue_other_ready(profile: &Profile, number: u64, step: &str, head: &str) {
+    let url = format!("https://github.com/acme/app/pull/{number}");
+    let entry = merge_queue::Entry::new("github.com", "acme/app", number, &url, OTHER_RUN, step)
+        .with_head(head, &format!("p2p/other/{number}"));
+    merge_queue::join(&profile.merge_queue_path(), entry).unwrap();
+}
+
+impl Fixture {
+    /// Another plan's pull request `number` of acme/app, on branch `p2p/other/<number>`: main
+    /// with a file of its own. GitHub reports it open, clean and green. Returns its head.
+    fn other_pull(&mut self, number: u64) -> String {
+        let root = self.dir.path();
+        let work = root.join(format!("other-{number}"));
+        let origin = self.reviewer.origin.to_str().unwrap();
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--branch",
+                "main",
+                origin,
+                work.to_str().unwrap(),
+            ],
+        );
+        let file = format!("other-{number}.txt");
+        fs::write(work.join(&file), format!("The work of #{number}")).unwrap();
+        git(&work, &["add", "--", &file]);
+        git(
+            &work,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                &format!("The work of #{number}"),
+            ],
+        );
+        let branch = format!("p2p/other/{number}");
+        git(
+            &work,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+        );
+        self.state["pulls"][number.to_string().as_str()] = json!({ "branch": branch });
+        self.save();
+        git(&work, &["rev-parse", "HEAD"])
+    }
+
+    /// The heads the boss merged into each batch branch, in order.
+    fn batches(&self) -> BTreeMap<String, Vec<String>> {
+        let mut batches: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for merge in self.calls("BatchMerge") {
+            batches
+                .entry(merge["base"].as_str().unwrap().to_owned())
+                .or_default()
+                .push(merge["head"].as_str().unwrap().to_owned());
+        }
+        batches
+    }
+
+    /// The tree of `commit` in the origin.
+    fn tree(&self, commit: &str) -> String {
+        bare_git(
+            &self.reviewer.origin,
+            &["rev-parse", &format!("{commit}^{{tree}}")],
+        )
+    }
+
+    /// The head of batch branch `branch` once the boss built it: its last merge.
+    fn batch_head(&self, branch: &str) -> String {
+        let merges = self.calls("BatchMerge");
+        let last = merges
+            .iter()
+            .rfind(|merge| merge["base"] == branch)
+            .unwrap();
+        last["sha"].as_str().unwrap().to_owned()
+    }
+}
+
+/// Issue #1174: three ready pull requests of a repository whose CI runs on batch branches are
+/// tested together. The boss builds `proofkin/queue/1` from main with each merged in, in queue
+/// order, waits for CI on it once, and merges them in that order at the heads it tested, so
+/// main ends with the batch's tree; then the branch goes. Meanwhile the card says which batch
+/// the pull request is in, with which others, and for how long CI ran on it.
+#[test]
+fn a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run() {
+    with_fake_gh(
+        "a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["realMerges"] = json!(true);
+            f.state["workflows"] = json!({ "ci.yml": BATCH_CI });
+            // CI on the batch runs until the test says.
+            f.state["batchChecks"] = json!("PENDING");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let five = f.other_pull(5);
+            let nine = f.other_pull(9);
+            queue_other_ready(&profile, 5, "first", &five);
+            queue_other_ready(&profile, 9, "second", &nine);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says(
+                "in batch 3 of 3 with #5 and #9 · CI on the batch, under a minute so far",
+            )
+            .await;
+            wait_for("the boss to read CI on the batch", || {
+                !f.calls("BossBatchChecks").is_empty()
+            })
+            .await;
+            assert_eq!(f.calls("ReadWorkflows").len(), 1);
+            assert!(f.calls("MergeAttempt").is_empty(), "CI on the batch runs");
+            f.state["batchChecks"] = Value::Null;
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            // One batch with all three in queue order, and one CI run: on its head.
+            let tested = f.batch_head("proofkin/queue/1");
+            let all = vec![five.clone(), nine.clone(), f.signed.clone()];
+            assert_eq!(
+                f.batches(),
+                BTreeMap::from([("proofkin/queue/1".to_owned(), all)])
+            );
+            assert_eq!(f.calls("BatchBranch").len(), 1);
+            let checked = f.calls("BossBatchChecks");
+            assert!(checked.len() >= 2, "pending, then passed: {checked:?}");
+            assert!(checked.iter().all(|call| call["oid"] == tested.as_str()));
+            // Merged in that order, each at the head CI tested, without being brought up to
+            // date one at a time.
+            assert_eq!(
+                f.calls("MergeAttempt"),
+                [
+                    json!({"head": five, "number": 5}),
+                    json!({"head": nine, "number": 9}),
+                    json!({"head": f.signed}),
+                ]
+            );
+            assert_eq!(f.calls("Merged").len(), 3);
+            assert_eq!(f.head(), f.signed);
+            assert!(f.calls("BossCompare").is_empty());
+            assert!(f.calls("BossUpdateBranch").is_empty());
+            assert_eq!(f.tree("main"), f.tree(&tested), "main has the tested tree");
+            // The batch branch is gone, and the queue is empty.
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["for-each-ref", "refs/heads/proofkin"]),
+                ""
+            );
+            assert_eq!(
+                f.calls("BatchDelete").last(),
+                Some(&json!({"branch": "proofkin/queue/1", "existed": true}))
+            );
+            assert!(queued(&profile).is_empty());
+            // The plan recorded its own merge as it records one it made alone.
+            merge_recorded_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1174: a batch whose CI fails is split to find the pull request that breaks it. Its
+/// first half passes and merges; the one left goes alone, gets main merged in, and when CI
+/// fails on that merge, it leaves the queue for its CI-fix round.
+#[test]
+fn a_failing_batch_splits_so_the_others_merge_and_the_one_breaking_it_leaves_for_its_ci_fix() {
+    with_fake_gh(
+        "a_failing_batch_splits_so_the_others_merge_and_the_one_breaking_it_leaves_for_its_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            // CI passed on the signed head; on any other head it runs until the test says.
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["realMerges"] = json!(true);
+            f.state["workflows"] = json!({ "ci.yml": BATCH_CI });
+            // CI fails on a batch with this step's pull request in it.
+            f.state["batchFailWith"] = json!([f.signed]);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let five = f.other_pull(5);
+            let nine = f.other_pull(9);
+            queue_other_ready(&profile, 5, "first", &five);
+            queue_other_ready(&profile, 9, "second", &nine);
+            let run = f.queue_plan(&profile, "");
+            wait_for("the first half to merge", || f.calls("Merged").len() == 2).await;
+            let all = vec![five.clone(), nine.clone(), f.signed.clone()];
+            let half = vec![five.clone(), nine.clone()];
+            assert_eq!(
+                f.batches(),
+                BTreeMap::from([
+                    ("proofkin/queue/1".to_owned(), all),
+                    ("proofkin/queue/2".to_owned(), half),
+                ])
+            );
+            assert_eq!(
+                f.calls("Merged"),
+                [
+                    json!({"head": five, "number": 5}),
+                    json!({"head": nine, "number": 9}),
+                ]
+            );
+            let main = bare_git(&f.reviewer.origin, &["rev-parse", "main"]);
+            let passed = f.batch_head("proofkin/queue/2");
+            assert_eq!(
+                f.tree("main"),
+                f.tree(&passed),
+                "main has the tree CI passed on"
+            );
+            // Alone, it is behind main: its agent merges main in, and CI fails on the merge.
+            wait_for("the merge of main", || f.head() != f.signed).await;
+            let merge = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &merge]),
+                format!("{} {main}", f.signed)
+            );
+            f.fail_ci_here();
+            wait_for("the pull request to leave the queue", || {
+                queued(&profile).is_empty()
+            })
+            .await;
+            wait_for("the CI fix's push", || f.head() != merge).await;
+            assert_eq!(run.queue_shown(), None);
+            assert_eq!(
+                f.calls("MergeAttempt").len(),
+                2,
+                "only the first half merged"
+            );
+            assert_eq!(f.calls("BatchBranch").len(), 2);
+            // The owner merges it on GitHub.
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1174: when the repository's workflows don't run CI on pushes to batch branches, the
+/// boss builds no batch: its pull requests merge one at a time, and the card says why and
+/// what to add.
+#[test]
+fn without_ci_on_batch_branches_the_queue_keeps_one_at_a_time_and_says_why() {
+    with_fake_gh(
+        "without_ci_on_batch_branches_the_queue_keeps_one_at_a_time_and_says_why",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["workflows"] = json!({
+                "ci.yml": "name: CI\non:\n  pull_request:\n  push:\n    branches: [main]\n",
+            });
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let five = f.other_pull(5);
+            queue_other_ready(&profile, 5, "first", &five);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says(
+                "2nd in the merge queue for acme/app, after #5 · one at a time: CI doesn't run \
+                 on batch branches: add 'proofkin/queue/**' to the push branches of \
+                 .github/workflows/ci.yml",
+            )
+            .await;
+            f.wait_polls(2).await;
+            assert!(f.calls("BatchBranch").is_empty());
+            assert!(f.calls("MergeAttempt").is_empty(), "#5 goes first");
+            // #5 merged: this one goes alone, and the boss didn't read the workflows again.
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(f.calls("BatchBranch").is_empty());
+            assert_eq!(f.calls("ReadWorkflows").len(), 1);
+            assert!(queued(&profile).is_empty());
             f.shutdown().await;
         },
     );

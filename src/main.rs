@@ -2557,12 +2557,16 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// With automatic merges: merge ready plan pull requests one at a time per repository,
-    /// each once its CI ran on the latest base (strict, the default), or each as soon as
-    /// its CI passed (off).
+    /// With automatic merges: merge ready plan pull requests in turn per repository, each
+    /// once its CI ran on the latest base (strict, the default), or each as soon as its CI
+    /// passed (off). Strict tests up to --batch ready pull requests together in one CI run.
     MergeQueue {
         #[arg(value_enum)]
         setting: proofkin::profile::PlanMergeQueue,
+        /// How many ready pull requests of a repository the strict queue tests together on
+        /// a `proofkin/queue/<n>` branch (4 by default); 1 merges them one at a time.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        batch: Option<u32>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -7343,14 +7347,29 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
-        PlanCommand::MergeQueue { setting, profile } => {
+        PlanCommand::MergeQueue {
+            setting,
+            batch,
+            profile,
+        } => {
             let profile = Profile::open(&profile.name)?;
             profile.set_plan_merge_queue(setting)?;
+            if let Some(batch) = batch {
+                profile.set_plan_merge_queue_batch(batch)?;
+            }
+            let batch = profile.reload()?.config.merge_batch();
             let how = match setting {
+                proofkin::profile::PlanMergeQueue::Strict if batch > 1 => format!(
+                    "in turn per repository, up to {batch} tested together on the latest base \
+                     in one CI run"
+                ),
                 proofkin::profile::PlanMergeQueue::Strict => {
                     "one at a time per repository, each once its CI ran on the latest base"
+                        .to_owned()
                 }
-                proofkin::profile::PlanMergeQueue::Off => "each as soon as its CI passed",
+                proofkin::profile::PlanMergeQueue::Off => {
+                    "each as soon as its CI passed".to_owned()
+                }
             };
             println!(
                 "The boss's automatic merges for '{}' go {how}.",

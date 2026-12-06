@@ -8993,7 +8993,7 @@ pub(crate) async fn run_plan_reporting(
                 let original = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 let routed_step = routed(plan, original, &targets, &states);
                 let step = &*routed_step;
-                merges.stop(&id);
+                merges.stop(agent, ctx, &id);
                 peer_reviewing.stop(&id);
                 peer_approving.stop(&id);
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).

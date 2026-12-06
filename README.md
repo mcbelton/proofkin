@@ -1604,7 +1604,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
-| `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
+| `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
 | `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
@@ -2348,8 +2348,10 @@ merges and records them in the feed and audit log.
 
 ##### The merge queue
 
-With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
-time per repository, each tested on the latest main. It is strict by default; change it with
+With automatic merges on, the boss's **merge queue** merges ready pull requests in turn per
+repository, each tested on the latest main; when several are ready, it tests them together
+in batches, so a busy repository merges several per CI run (#1174). It is strict by
+default; change it with
 **One at a time (merge queue)** in Settings › Merging or with
 `proofkin plans merge-queue strict|off --profile boss`. On, each pull request is brought up
 to date with main and merges only after its CI passes again: slower, but two pull requests
@@ -2358,8 +2360,40 @@ requests that pass at the same time can conflict or break main.
 
 - A ready pull request (its plan's sign-offs approved, its CI passed) joins its
   repository's queue, in the order the pull requests became ready. The others wait while
-  the first one merges.
-- The first one merges only when its passing CI ran on a commit that contains the current
+  the first one merges, or while a batch is tested.
+- **Batches.** When two or more pull requests of a repository are ready, the boss tests up
+  to 4 of them together, from the front of the queue: it builds a branch
+  `proofkin/queue/<n>` from main with each one merged in, in queue order, and CI runs on it
+  once. If CI passes, the boss merges them in that order, each pinned to the head CI tested,
+  so main ends with exactly the tree CI tested; then it deletes the branch. Change the size
+  with `proofkin plans merge-queue strict --batch <n> --profile boss`; `--batch 1` keeps one
+  at a time. A pull request that conflicts with main or with those before it in the batch
+  takes its turn alone (below), and so does one GitHub refuses to merge, with those after
+  it; if a member's head changes or it leaves the queue, the batch stops and the others are
+  tested again.
+- **A failing batch is split.** If CI fails on a batch, the boss tests its first half, then
+  single pull requests, to find the one that breaks it: the others merge, and the one left
+  takes its turn alone, with main merged in and CI on the merge. When CI fails there, it
+  leaves the queue for its CI-fix round, as below.
+- **CI must run on batch branches.** The boss reads the repository's GitHub Actions
+  workflows. When none runs on pushes to `proofkin/queue/**`, it keeps one at a time and the
+  card says what to add, for example **2nd in the merge queue for acme/app, after #5 · one
+  at a time: CI doesn't run on batch branches: add 'proofkin/queue/\*\*' to the push
+  branches of .github/workflows/ci.yml**. For example:
+
+  ```yaml
+  on:
+    pull_request:
+    push:
+      branches: [main, 'proofkin/queue/**']
+  ```
+
+  The boss reads the workflows again every 10 minutes, so batches start once that is on
+  main. If CI still doesn't start on a batch branch within 10 minutes, the queue goes back
+  to one at a time and says so.
+- A pull request that takes its turn alone (no other is ready, CI doesn't run on batch
+  branches, or a batch split it out) merges only when its passing CI ran on a commit that
+  contains the current
   base branch (main). GitHub's pull request CI tests the head merged with main as main was
   when CI ran: a pull request that merged meanwhile can break the combination without a
   conflict. If main moved since, the boss asks the step's folder agent to merge main into
@@ -2379,7 +2413,10 @@ requests that pass at the same time can conflict or break main.
   leaves so the others go on. Each joins again at the end once ready. A step with
   `update=off` that is behind main is left to you.
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
-  queue for mcbelton/proofkin, after #1082**, and while main is merged in, what the queue
+  queue for mcbelton/proofkin, after #1082**, or the batch, for example **in batch 2 of 3
+  with #1159 and #1170 · CI on the batch, 4 min so far** (before CI: **the boss is building
+  the batch**; after: **CI passed on the batch; the boss merges it in order**), and while
+  main is merged in, what the queue
   waits for and since when, for example **1st in the merge queue for acme/app: waiting for
   CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it
   keeps its place**. The queue lives in the boss profile's
@@ -3631,13 +3668,15 @@ ship after ok pr @alice:shop
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
   or `merge=hold` (**Start with its merge held**) to start it with its merge
   [held](#what-the-boss-does-by-itself) until you release it.
-  With the merge queue on (the default), the boss merges one ready pull request at a time
-  per repository and first checks with GitHub that the ready head contains the base
-  branch's current commit; if not, it asks the folder's agent to merge the base in (or, if
-  the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
-  that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
-  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict"}` or
-  `{"mode": "off"}`.
+  With the merge queue on (the default), the boss merges ready pull requests in turn per
+  repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
+  when the repository's CI runs on those branches (#1174). A pull request that takes its
+  turn alone is first checked with GitHub: the ready head must contain the base branch's
+  current commit. If it doesn't, the boss asks the folder's agent to merge the base in (or,
+  if the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
+  that merge (see [the merge queue](#the-merge-queue)). The
+  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict", "batch": 4}`
+  or `{"mode": "off"}`; `batch` (1 or more, 1 merging one at a time) is kept when left out.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
   comments from people that the worker declined. It either replies with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
