@@ -3107,7 +3107,9 @@ The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
 the clone's config. A worker builds in its clone and worktrees with the Rust toolchain
 rustup picks there; if its checks fail while CI is green, see
-[A worker that can't build](docs/troubleshooting.md#a-worker-that-cant-build).
+[A worker that can't build](docs/troubleshooting.md#a-worker-that-cant-build); if they are
+slow on Windows, see
+[Faster builds on a Windows worker](docs/troubleshooting.md#faster-builds-on-a-windows-worker).
 
 ```powershell
 gh auth login                                           # once, if you haven't (or github login --new, below)
@@ -6091,9 +6093,13 @@ arrives. Keep timeouts that check absence or timing fixed, with a comment explai
 This section is about how Proofkin itself is built. To run EDD on your own projects with
 a team of agents, see [Evidence-driven development with agents](#evidence-driven-development-with-agents).
 
-Debug builds and tests omit dependency debug information to use less disk space and link faster.
-Proofkin's own code still has full debug information. To step into a dependency, restore its
-debug information for one build with `cargo build --config 'profile.dev.package."*".debug=true'`.
+Debug builds and tests keep only line tables for Proofkin's own code, so backtraces still name
+the file and line, and omit dependency debug information, to use less disk space and link
+faster. To step through code with its variables in a debugger, restore full debug information
+for one build with `cargo build --config 'profile.dev.debug=true' --config 'profile.dev.package."*".debug=true'`
+(`profile.test` for `cargo test`). To set up a Windows worker so this repository's checks run
+faster (a Defender exclusion, sccache, rust-lld), see
+[Faster builds on a Windows worker](docs/troubleshooting.md#faster-builds-on-a-windows-worker).
 
 Every behavior Proofkin promises is written down as a **claim** in
 [evidence/claims.json](evidence/claims.json), with the evidence that proves it: unit and
@@ -6147,9 +6153,9 @@ Workflow for a change:
 
 ## Troubleshooting
 
-For plan steps, resumes, pull requests, workers that can't build, slow work and plan check
-messages, see [docs/troubleshooting.md](docs/troubleshooting.md). This table covers
-install, sign-in and connection errors.
+For plan steps, resumes, pull requests, workers that can't build, slow Windows builds, slow
+work and plan check messages, see [docs/troubleshooting.md](docs/troubleshooting.md). This
+table covers install, sign-in and connection errors.
 
 | Symptom | Fix |
 | --- | --- |
@@ -6278,7 +6284,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
 - [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
-- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, and what each message means
+- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))

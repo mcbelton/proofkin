@@ -4409,6 +4409,23 @@
         "lib::plan::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
         "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings"
       ]
+    },
+    {
+      "id": "FASTBUILD-1",
+      "area": "evidence",
+      "claim": "Debug builds and tests (the dev and test profiles in Cargo.toml) build Proofkin's own code with line tables only and its dependencies with no debug information, so they link faster than with full debug information on every platform, and a backtrace in a test still names its file and line (issue #1052).",
+      "tests": [
+        "build_profiles::dev_and_test_profiles_keep_line_tables_for_proofkin_and_no_debug_info_for_dependencies",
+        "build_profiles::a_backtrace_in_a_test_names_its_file_and_line"
+      ]
+    },
+    {
+      "id": "FASTBUILD-2",
+      "area": "evidence",
+      "claim": "docs/troubleshooting.md, linked from its contents and from the README, says how to set up a Windows worker for faster builds: a Microsoft Defender exclusion for the worktrees, repositories and caches folders (Add-MpPreference -ExclusionPath); sccache through RUSTC_WRAPPER, shared by the machine's worktrees, checked with sccache --show-stats; the rust-lld linker for the MSVC toolchain, set as the linker rather than through RUSTFLAGS, which would replace the repository's own flags; and how to time a folder's check cold and warm, for Proofkin's repository its claims check (python scripts/evidence.py --no-gates) (issue #1052).",
+      "tests": [
+        "build_profiles::the_troubleshooting_guide_sets_up_a_faster_windows_worker_and_says_how_to_measure"
+      ]
     }
   ]
 }

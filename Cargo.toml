@@ -51,5 +51,17 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 # Same as iroh 1.4.1 without the cdylib crate type; see vendor/iroh/VENDORED.md.
 iroh = { path = "vendor/iroh" }
 
+# Debug builds and tests: line tables only for Proofkin's own code, so backtraces keep their
+# file and line, and no debug information for dependencies. Both link much faster than full
+# debug information (tests/build_profiles.rs).
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
 debug = false
