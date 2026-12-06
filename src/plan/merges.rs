@@ -10,9 +10,9 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::merge_queue::{self, Entry};
-use super::{Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
+use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
 use crate::agent::{Agent, Delivered};
-use crate::audit::{AuditEntry, AuditLog};
+use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{GithubCredentials, PlanMergeCheck, UnattendedPull};
 use crate::llm::{Access, LlmTask};
@@ -35,7 +35,13 @@ pub(super) struct Merges {
     pulls: HashMap<String, Pull>,
     pub(super) jobs: JoinSet<Attempt>,
     queue: Queue,
+    /// A ready pull request waits only because every merge is held: the plan then looks
+    /// at the profile every [`merge_queue::POLL`], to go on once they're released.
+    frozen_waiting: bool,
 }
+
+/// Who a step's `merge=hold` held its merge for (#1125).
+pub(super) const PLANNED_HOLD: &str = "you (merge=hold)";
 
 struct Pull {
     sent: SentStep,
@@ -157,6 +163,8 @@ enum AttemptKind {
         head: String,
         base: String,
     },
+    /// The pull request was told its merge is held or released.
+    Told,
 }
 
 /// What [`try_merge`] did.
@@ -216,6 +224,13 @@ impl Merges {
     /// looks at the queues every [`merge_queue::POLL`].
     pub(super) fn queued(&self) -> bool {
         self.pulls.values().any(|pull| pull.queued.is_some())
+    }
+
+    /// Whether the plan looks at the merge queues and the profile's merge freeze every
+    /// [`merge_queue::POLL`]: a ready pull request waits in a queue, or for every merge to
+    /// be released.
+    pub(super) fn polls(&self) -> bool {
+        self.frozen_waiting || self.queued()
     }
 
     /// Takes a queued pull request out of its queue when its step's progress shows it no
@@ -279,6 +294,12 @@ impl Merges {
             .collect();
         self.queue.refresh(&queued);
         let approved = all_approved(plan, states);
+        // Every merge held (#1125): ready pull requests leave their queues and wait.
+        let freeze = profile
+            .reload()
+            .ok()
+            .and_then(|p| p.config.plan_merge_freeze);
+        self.frozen_waiting = false;
         for step in &plan.steps {
             // A paused pull request step isn't reviewed or merged until resumed (#1035). It
             // waits for a person, so it leaves its merge queue and joins again once resumed.
@@ -302,6 +323,14 @@ impl Merges {
             else {
                 continue;
             };
+            tell_hold(
+                &mut self.jobs,
+                ctx,
+                profile,
+                &step.id,
+                pull.sent.task_id,
+                progress,
+            );
             if let Some(batch) = review_batch(plan, step, &pull.sent, progress)
                 && let Ok(current) = profile.reload()
                 && current.config.delegate_signoffs
@@ -346,6 +375,17 @@ impl Merges {
                         note,
                     }
                 });
+                continue;
+            }
+            // A held merge (#1125): the step keeps its pull request ready, and reviews of
+            // declines go on above; the boss doesn't merge it. It leaves its merge queue, and
+            // joins again at the end once released.
+            if ctx.pauses.merge_hold(&step.id).is_some() || freeze.is_some() {
+                self.frozen_waiting |= freeze.is_some() && ready(progress).is_some();
+                if pull.queued.take().is_some() {
+                    self.queue.leave(&[step.id.as_str()]);
+                    changed.push(step.id.clone());
+                }
                 continue;
             }
             let Some(ready) = ready(progress).filter(|_| !step.merge_owner && approved) else {
@@ -509,6 +549,9 @@ impl Merges {
             kind,
             note,
         } = attempt;
+        if matches!(kind, AttemptKind::Told) {
+            return None;
+        }
         let pull = self
             .pulls
             .get_mut(&step)
@@ -577,6 +620,7 @@ impl Merges {
                 keep(ctx, &step, &pull.sent);
                 applies
             }
+            AttemptKind::Told => false,
         };
         if !applies {
             return None;
@@ -639,6 +683,105 @@ fn keep(ctx: &RunContext, step: &str, sent: &SentStep) {
     if let Some(journal) = &ctx.journal {
         (journal.0)(step, sent);
     }
+}
+
+/// Audits that step `step`'s merge was held (or with `held` false, released) by `by`, and
+/// says so in the activity (#1125).
+pub(super) fn report_hold(
+    agent: &Agent,
+    profile: &Profile,
+    ctx: &RunContext,
+    step: &str,
+    held: bool,
+    by: &str,
+) {
+    agent.report_merge_hold(
+        profile,
+        &MergeHoldRecord {
+            ts_ms: merge_queue::now_ms(),
+            merge_hold: if held {
+                MergeHoldEvent::Hold
+            } else {
+                MergeHoldEvent::Release
+            },
+            by: by.to_owned(),
+            run: ctx.run_id.clone(),
+            step: Some(step.to_owned()),
+            pull: None,
+        },
+    );
+}
+
+/// What the boss comments on a pull request when its merge is held, and released.
+const HOLD_COMMENT: &str =
+    "Merge held by the owner: the Proofkin boss doesn't merge it until the hold is released.";
+const RELEASE_COMMENT: &str =
+    "Hold released: the Proofkin boss merges this pull request once it is ready.";
+
+/// Comments on step `step`'s pull request once per change of its merge hold (#1125): a
+/// pull request never held hears nothing. What it was told is kept with the run's pauses,
+/// so a restart doesn't comment again.
+fn tell_hold(
+    jobs: &mut JoinSet<Attempt>,
+    ctx: &RunContext,
+    profile: &Profile,
+    step: &str,
+    task: u64,
+    progress: &Progress,
+) {
+    let Some(pr) = progress.pull.clone().or_else(|| {
+        ready(progress).map(|ready| PullRef {
+            number: ready.number,
+            url: ready.url.clone(),
+        })
+    }) else {
+        return;
+    };
+    let held = ctx.pauses.merge_hold(step).is_some();
+    let told = ctx
+        .pauses
+        .merge_told(step)
+        .filter(|told| told.pull == pr.url);
+    if told.as_ref().map_or(!held, |told| told.held == held) {
+        return;
+    }
+    ctx.pauses.set_merge_told(
+        step,
+        HoldTold {
+            pull: pr.url.clone(),
+            held,
+        },
+    );
+    let Some((_, slug)) = pr.repository() else {
+        return;
+    };
+    let (profile, step) = (profile.clone(), step.to_owned());
+    jobs.spawn(async move {
+        let body = if held { HOLD_COMMENT } else { RELEASE_COMMENT };
+        let commented = async {
+            let creds = profile.github()?;
+            let data = reviews::confirmed(creds.pull_request_state(&slug, pr.number).await?)?;
+            let id = data["repository"]["pullRequest"]["id"]
+                .as_str()
+                .context("GitHub didn't name the pull request")?
+                .to_owned();
+            creds.comment_on_pull_request(&id, body).await
+        }
+        .await;
+        if let Err(error) = commented {
+            eprintln!(
+                "could not comment on pull request {} about its merge hold: {}",
+                pr.url,
+                waiting_reason(&error)
+            );
+        }
+        Attempt {
+            step,
+            task,
+            kind: AttemptKind::Told,
+            note: String::new(),
+        }
+    });
 }
 
 /// The step's entry in its repository's merge queue, if its folder's agent names the
@@ -1058,19 +1201,29 @@ pub(super) async fn watch_without_peer(
             let state = creds
                 .check_unattended_pull(host, slug, pr, &git.branch, commit)
                 .await?;
-            Ok::<_, anyhow::Error>((creds, state, current.config.plan_merge))
+            Ok::<_, anyhow::Error>((
+                creds,
+                state,
+                current.config.plan_merge,
+                current.config.plan_merge_freeze,
+            ))
         }
         .await;
         match checked {
-            Ok((creds, UnattendedPull::Merged, _)) => break (true, false, creds),
-            Ok((creds, UnattendedPull::Closed, _)) => break (false, false, creds),
-            Ok((_, UnattendedPull::Waiting(why), _)) => waiting(why.into(), Waiting::Github),
-            Ok((creds, UnattendedPull::Ready { id, ready }, mode)) => {
+            Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds),
+            Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds),
+            Ok((_, UnattendedPull::Waiting(why), ..)) => waiting(why.into(), Waiting::Github),
+            Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze)) => {
                 let approved = *approved.borrow();
                 if ctx.pauses.holds(&step.id) {
                     waiting(
                         "ready to merge; paused by the plan's owner until it is resumed".into(),
                         Waiting::Person,
+                    );
+                } else if let Some(hold) = ctx.pauses.merge_hold(&step.id).or(freeze) {
+                    waiting(
+                        format!("ready to merge; held by {} until released", hold.by),
+                        Waiting::Merge,
                     );
                 } else if step.merge_owner || mode == PlanMerge::Owner {
                     waiting("ready for you to merge".into(), Waiting::Merge);

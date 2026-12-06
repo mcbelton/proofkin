@@ -33,7 +33,10 @@
 //!   `review/ai-review.md`, its findings and the diagrams checked against the code, proven
 //!   by the built-in `review:findings` check (see [`crate::docs_review`]);
 //! - `improve-docs`: the findings picked in the Documents view applied after an approval,
-//!   to the documents or the code, under the design checks, then a pull request.
+//!   to the documents or the code, under the design checks, then a pull request;
+//! - `readiness`: a feature's production readiness in `ready/` (requirements, checklist,
+//!   report) proven by the built-in `ready:*` checks and approved, then an issue on the
+//!   tracker for each gap (see [`crate::ready`]).
 //!
 //! A profile also keeps playbooks of its own ([`Saved`], saved from the web UI's graph view):
 //! plans with `{{var}}` placeholders and a description, offered with the built-in ones.
@@ -124,6 +127,11 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         crate::docs_review::IMPROVE_PLAYBOOK,
         "Improve documents from their review: the findings you picked applied after your approval, to the documents or the code, under the design checks, then a pull request",
         include_str!("../playbooks/improve-docs.plan"),
+    ),
+    (
+        crate::ready::PLAYBOOK,
+        "Production readiness: requirements traced and measurable, a readiness checklist and its report filled from the spec, design and code, proven by ready:* checks and approved, then an issue for each gap",
+        include_str!("../playbooks/readiness.plan"),
     ),
 ];
 
@@ -290,6 +298,9 @@ pub fn outline_of(name: &str, text: &str, given: &BTreeMap<String, String>) -> R
             }
             if step.merge_owner {
                 line += ". You merge it.";
+            } else if step.merge_hold {
+                auto_merge = true;
+                line += ". Its merge starts held: the boss merges it once you release the hold.";
             } else {
                 auto_merge = true;
                 line += ". The boss merges it once its CI passes, with automatic merges on.";

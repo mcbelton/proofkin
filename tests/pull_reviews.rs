@@ -12,12 +12,13 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
-use proofkin::audit::AuditLog;
+use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent};
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
-    Journal, Plan, RunContext, SentStep, SquadStore, StepState, merge_queue, run_plan_with,
+    Journal, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState, merge_queue,
+    run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress, Waiting};
@@ -367,6 +368,10 @@ impl PullRequests for FastPulls {
         self.0.failed_check(share, number, head).await
     }
 
+    async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
+        self.0.cancel_ci(share, number, head).await
+    }
+
     async fn copilot_review(
         &self,
         share: &str,
@@ -582,6 +587,8 @@ struct Fixture {
     profile: Profile,
     draft: bool,
     ci_off: bool,
+    update_off: bool,
+    ci_cancel_off: bool,
     boss: Agent,
     boss_key: SecretKey,
     boss_events: mpsc::UnboundedReceiver<Event>,
@@ -801,6 +808,8 @@ impl Fixture {
             profile,
             draft: false,
             ci_off: false,
+            update_off: false,
+            ci_cancel_off: false,
             boss,
             boss_key,
             boss_events,
@@ -838,9 +847,10 @@ impl Fixture {
             title: "Signed work".into(),
             signoffs: Vec::new(),
             reviewers: Vec::new(),
-            update_off: false,
+            update_off: self.update_off,
             comments_off: self.mode == Mode::Off,
             ci_off: self.ci_off,
+            ci_cancel_off: self.ci_cancel_off,
             draft: self.draft,
             retry_profile: None,
             takeover: None,
@@ -1659,7 +1669,16 @@ impl Fixture {
     }
 
     async fn rebind_boss(&mut self, model: Arc<DeclineBoss>) {
-        let config = boss_config(self.boss_key.clone(), self.worker.id(), Some(model));
+        self.rebind_boss_with(Some(model)).await;
+    }
+
+    /// Binds the boss again, as when it restarts, without a model of its own.
+    async fn rebind_plain_boss(&mut self) {
+        self.rebind_boss_with(None).await;
+    }
+
+    async fn rebind_boss_with(&mut self, model: Option<Arc<dyn Executor>>) {
+        let config = boss_config(self.boss_key.clone(), self.worker.id(), model);
         let (boss, events) = Agent::bind(config).await.unwrap();
         boss.connect(self.worker.addr()).await.unwrap();
         self.boss = boss;
@@ -2551,6 +2570,447 @@ fn with_the_merge_queue_off_the_boss_merges_a_ready_pull_request_once_its_ci_pas
                     .all(|p| p.merge_queue.is_none())
             );
             assert_eq!(queued(&profile), [5]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// What the boss commented on the pull request about its merge holds (#1125), in order:
+/// not the comment it makes when it merges.
+fn hold_comments(f: &Fixture) -> Vec<String> {
+    f.calls("BossPullRequestUpdateComment")
+        .iter()
+        .map(|call| {
+            assert_eq!(call["id"], "PR_7");
+            call["body"].as_str().unwrap().to_owned()
+        })
+        .filter(|body| !body.contains("merged this pull request"))
+        .collect()
+}
+
+/// The merge holds and releases the profile's audit log records, in order.
+fn audited_holds(profile: &Profile) -> Vec<(MergeHoldEvent, String, Option<String>)> {
+    AuditLog::read_records(&profile.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::MergeHold(hold) => Some((hold.merge_hold, hold.by, hold.step)),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Fixture {
+    /// Runs [`Fixture::queue_plan`]'s plan with the run's pauses and merge holds `pauses`, and
+    /// `journal` keeping the pull request step's state.
+    fn held_plan(
+        &self,
+        profile: &Profile,
+        options: &str,
+        pauses: RunPauses,
+        journal: Journal,
+        sent: Option<SentStep>,
+    ) -> MergePlan {
+        let ship = format!("ship after impl pr @worker:app comments=off {options}");
+        let mut ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            merge_checks: self.merge_checks,
+            pauses,
+            journal: Some(journal),
+            ..RunContext::default()
+        };
+        if let Some(sent) = sent {
+            ctx.resume.sent.insert("ship".into(), sent);
+        }
+        self.run_merge_plan(&["track: off", "impl @worker:app Signed work", &ship], ctx)
+    }
+
+    /// Waits for the boss to have made `count` comments about merge holds.
+    async fn hold_commented(&self, count: usize) {
+        wait_for("the boss's comment on the merge hold", || {
+            hold_comments(self).len() >= count
+        })
+        .await;
+    }
+}
+
+#[test]
+fn a_held_ready_pull_request_is_not_merged_and_once_released_merges_through_the_queue() {
+    with_fake_gh(
+        "a_held_ready_pull_request_is_not_merged_and_once_released_merges_through_the_queue",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let pauses = RunPauses::default();
+            assert!(pauses.hold_merge("ship", "you"));
+            let (journal, _) = decline_journal();
+            let run = f.held_plan(&profile, "update=off ci=off", pauses.clone(), journal, None);
+            run.says("ready to merge").await;
+            f.hold_commented(1).await;
+            queue_other(&profile, 9, "third");
+            // Ready and held: it doesn't join the queue, and #9 is next after #5.
+            f.wait_polls(3).await;
+            assert_eq!(queued(&profile), [5, 9]);
+            unqueue_others(&profile, &["first"]);
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "a held pull request isn't merged"
+            );
+            assert_eq!(run.queue_shown(), None);
+            assert!(!run.task.is_finished());
+            // Released: it joins the queue at the end, after #9, and merges in its turn.
+            assert!(pauses.release_merge("ship"));
+            run.queue_says("2nd in the merge queue for acme/app, after #9")
+                .await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            unqueue_others(&profile, &["third"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            let comments = hold_comments(&f);
+            assert_eq!(comments.len(), 2, "one comment per change: {comments:?}");
+            assert!(comments[0].starts_with("Merge held by the owner"));
+            assert!(comments[1].starts_with("Hold released"));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The note a pull request step gives when it cancelled CI on `head` because it conflicts.
+fn cancelled_note(head: &str) -> String {
+    format!(
+        "CI on `{}` cancelled: the pull request conflicts with main",
+        &head[..7]
+    )
+}
+
+/// A GitHub Actions run of `event` on `head`, `status` as the REST API reports it.
+fn workflow_run(id: u64, head: &str, event: &str, status: &str) -> Value {
+    json!({ "id": id, "head_sha": head, "event": event, "status": status })
+}
+
+/// Issue #1145: when a pull request with running CI starts conflicting, its step cancels that
+/// head's queued and running `pull_request` runs once and says so in its progress and the
+/// `proofkin` status, resolves the conflict, and then waits for CI on the merge, starting no
+/// CI-fix round for the cancelled runs.
+#[test]
+fn a_conflicting_pull_request_has_its_running_ci_cancelled_once_then_waits_for_ci_on_the_merge() {
+    with_fake_gh(
+        "a_conflicting_pull_request_has_its_running_ci_cancelled_once_then_waits_for_ci_on_the_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            let signed = f.signed.clone();
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.state["runs"] = json!([
+                workflow_run(101, &signed, "pull_request", "in_progress"),
+                workflow_run(102, &signed, "pull_request", "queued"),
+                workflow_run(103, &signed, "pull_request", "completed"),
+            ]);
+            f.save();
+            let run = f.start();
+            f.wait_polls(2).await;
+            assert!(
+                f.calls("ListRuns").is_empty(),
+                "nothing conflicts yet, so CI keeps running"
+            );
+
+            let main = f.advance_main("README.md", "main moved\n");
+            f.state["conflict"] = json!({"head": signed, "base": main});
+            f.save();
+            wait_for("the conflict round's merge", || f.head() != signed).await;
+            let merged = f.head();
+            f.wait_polls(3).await;
+            // Only the old head's unfinished runs, once.
+            assert_eq!(f.calls("ListRuns"), [json!({"head": signed})]);
+            assert_eq!(
+                f.calls("CancelRun"),
+                [
+                    json!({"id": 101, "head": signed}),
+                    json!({"id": 102, "head": signed}),
+                ]
+            );
+            let note = cancelled_note(&signed);
+            assert!(
+                f.calls("CommitStatus").iter().any(|status| {
+                    status["commit"] == signed.as_str()
+                        && status["state"] == "pending"
+                        && status["description"] == note.as_str()
+                }),
+                "{:?}",
+                f.calls("CommitStatus")
+            );
+            // The cancelled runs aren't failures: no CI-fix round, on either head.
+            assert!(f.ci_comments().is_empty());
+            assert!(f.calls("FailedJobLog").is_empty());
+            let readme = bare_git(
+                &f.reviewer.origin,
+                &["show", &format!("{merged}:README.md")],
+            );
+            assert_eq!(readme, "valid merged");
+            let progress = f.finish(run, true).await;
+            let cancelled = progress
+                .iter()
+                .position(|p| p.text.contains(&note))
+                .unwrap_or_else(|| panic!("{note} missing from {progress:?}"));
+            let wait = format!("on `{}` (Merge main into {BRANCH})", &merged[..7]);
+            assert!(
+                progress[cancelled..]
+                    .iter()
+                    .any(|p| p.text.contains("GitHub's required reviews or checks")
+                        && p.text.contains(&wait)),
+                "{progress:?}"
+            );
+            assert!(
+                !progress
+                    .iter()
+                    .any(|p| p.text.contains("the model is fixing failed check"))
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_merge_freeze_holds_every_pull_request_and_a_thaw_keeps_single_holds() {
+    with_fake_gh(
+        "a_merge_freeze_holds_every_pull_request_and_a_thaw_keeps_single_holds",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let frozen = proofkin::plan::freeze_merges(&profile, true, "you").unwrap();
+            assert_eq!(frozen.unwrap().merge_hold, MergeHoldEvent::Freeze);
+            assert!(
+                proofkin::plan::freeze_merges(&profile, true, "you")
+                    .unwrap()
+                    .is_none(),
+                "already frozen"
+            );
+            let pauses = RunPauses::default();
+            let (journal, _) = decline_journal();
+            let run = f.held_plan(&profile, "update=off ci=off", pauses.clone(), journal, None);
+            run.says("ready to merge").await;
+            f.wait_polls(3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "frozen: nothing merges");
+            assert!(queued(&profile).is_empty());
+            assert!(hold_comments(&f).is_empty(), "a freeze makes no comment");
+            // Held on its own too, then thawed: its own hold stays.
+            assert!(pauses.hold_merge("ship", "you"));
+            f.hold_commented(1).await;
+            let thawed = proofkin::plan::freeze_merges(&profile, false, "you").unwrap();
+            assert_eq!(thawed.unwrap().merge_hold, MergeHoldEvent::Thaw);
+            assert!(profile.reload().unwrap().config.plan_merge_freeze.is_none());
+            f.wait_polls(4).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "the single hold stays");
+            assert!(pauses.merge_hold("ship").is_some());
+            assert!(pauses.release_merge("ship"));
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(hold_comments(&f).len(), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn merge_hold_in_plan_text_starts_held_survives_a_restart_and_is_audited_and_commented_once() {
+    with_fake_gh(
+        "merge_hold_in_plan_text_starts_held_survives_a_restart_and_is_audited_and_commented_once",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let pauses = RunPauses::default();
+            let (journal, sent) = decline_journal();
+            let options = "update=off ci=off merge=hold";
+            let run = f.held_plan(&profile, options, pauses.clone(), journal.clone(), None);
+            run.says("ready to merge").await;
+            f.hold_commented(1).await;
+            f.wait_polls(3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "merge=hold starts held");
+            assert!(queued(&profile).is_empty());
+            let hold = pauses.merge_hold("ship").unwrap();
+            assert_eq!(hold.by, "you (merge=hold)");
+            let held = (
+                MergeHoldEvent::Hold,
+                "you (merge=hold)".to_owned(),
+                Some("ship".to_owned()),
+            );
+            assert_eq!(audited_holds(&profile), std::slice::from_ref(&held));
+
+            // The boss restarts: the run comes back with its kept pauses and step.
+            let kept: proofkin::plan::Paused =
+                serde_json::from_str(&serde_json::to_string(&pauses.now()).unwrap()).unwrap();
+            let state = serde_json::to_string(&*sent.lock().unwrap()).unwrap();
+            f.boss.shutdown().await;
+            run.task.abort();
+            let stopped = timeout(TEST_WAIT, run.task).await.unwrap();
+            assert!(stopped.unwrap_err().is_cancelled());
+            f.rebind_plain_boss().await;
+            let pauses = RunPauses::new(kept);
+            let resumed = f.held_plan(
+                &profile,
+                options,
+                pauses.clone(),
+                journal,
+                Some(serde_json::from_str(&state).unwrap()),
+            );
+            f.wait_polls(6).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "still held after the restart"
+            );
+            assert_eq!(pauses.merge_hold("ship"), Some(hold));
+            assert_eq!(
+                hold_comments(&f).len(),
+                1,
+                "no second comment after the restart"
+            );
+            assert_eq!(
+                audited_holds(&profile),
+                [held],
+                "merge=hold holds once per run"
+            );
+            assert!(pauses.release_merge("ship"));
+            assert!(
+                matches!(resumed.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            let comments = hold_comments(&f);
+            assert_eq!(comments.len(), 2, "{comments:?}");
+            assert!(comments[1].starts_with("Hold released"));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1145: a failed check on a head that conflicts starts no CI-fix round while the step
+/// waits for a person to resolve the conflict (`update=off`); its running CI is still cancelled
+/// once. Once the conflict is resolved, the failure is fixed as before.
+#[test]
+fn a_failure_on_a_conflicting_head_starts_no_ci_fix_until_the_conflict_is_resolved() {
+    with_fake_gh(
+        "a_failure_on_a_conflicting_head_starts_no_ci_fix_until_the_conflict_is_resolved",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.update_off = true;
+            let signed = f.signed.clone();
+            f.fail_ci_here();
+            let main = bare_git(&f.reviewer.origin, &["rev-parse", "main"]);
+            f.state["conflict"] = json!({"head": signed, "base": main});
+            f.state["runs"] = json!([workflow_run(201, &signed, "pull_request", "in_progress")]);
+            f.save();
+            let run = f.start();
+            wait_for("the cancelled run", || !f.calls("CancelRun").is_empty()).await;
+            f.wait_polls(4).await;
+            assert!(f.ci_comments().is_empty());
+            assert!(f.calls("PullRequestFailedChecks").is_empty());
+            assert!(f.calls("FailedJobLog").is_empty());
+            assert_eq!(f.head(), signed);
+            assert_eq!(f.calls("ListRuns"), [json!({"head": signed})]);
+            assert_eq!(f.calls("CancelRun"), [json!({"id": 201, "head": signed})]);
+
+            // A person resolves the conflict: now the failure gets its CI-fix round.
+            f.state["conflict"] = json!(null);
+            f.save();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let progress = f.finish(run, true).await;
+            let at = |text: &str| {
+                progress
+                    .iter()
+                    .position(|p| p.text.contains(text))
+                    .unwrap_or_else(|| panic!("{text} missing from {progress:?}"))
+            };
+            let fix = at("the model is fixing failed check");
+            assert!(at(&cancelled_note(&signed)) < fix);
+            assert!(at("merge conflicts to be resolved") < fix);
+            assert_eq!(f.calls("CancelRun").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1145: a run someone else (a person or GitHub) cancelled on a head that doesn't
+/// conflict is handled as before: no CI-fix round and nothing cancelled; the step waits for the
+/// failed checks to be fixed.
+#[test]
+fn a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing() {
+    with_fake_gh(
+        "a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let signed = f.signed.clone();
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.state["checkHead"] = json!(signed);
+            f.state["ciRollup"] = json!("FAILURE");
+            f.state["checks"] = json!([{
+                "name": JOB, "status": "COMPLETED", "conclusion": "CANCELLED", "isRequired": true,
+            }]);
+            f.state["runs"] = json!([workflow_run(301, &signed, "pull_request", "completed")]);
+            f.save();
+            let run = f.start();
+            wait_for("GitHub's check contexts to be read", || {
+                !f.calls("PullRequestFailedChecks").is_empty()
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert!(f.ci_comments().is_empty());
+            assert!(f.calls("FailedJobLog").is_empty());
+            assert!(f.calls("ListRuns").is_empty());
+            assert!(f.calls("CancelRun").is_empty());
+            assert_eq!(f.head(), signed);
+            let progress = f.finish(run, false).await;
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.text.contains("failed GitHub checks to be fixed")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1145: with the boss's `plans cancel-ci-on-conflict off`, a plan's pull request step
+/// leaves a conflicting head's CI running: nothing is listed or cancelled.
+#[test]
+fn with_cancel_ci_on_conflict_off_a_conflicting_pull_requests_ci_is_not_cancelled() {
+    with_fake_gh(
+        "with_cancel_ci_on_conflict_off_a_conflicting_pull_requests_ci_is_not_cancelled",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let signed = f.signed.clone();
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            profile.set_plan_cancel_ci_on_conflict(false).unwrap();
+            let config = profile.reload().unwrap().config;
+            assert!(config.plan_cancel_ci_on_conflict_off);
+            let main = bare_git(&f.reviewer.origin, &["rev-parse", "main"]);
+            f.state["conflict"] = json!({"head": signed, "base": main});
+            f.state["runs"] = json!([workflow_run(401, &signed, "pull_request", "in_progress")]);
+            f.save();
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.says("merge conflicts to be resolved").await;
+            f.wait_polls(3).await;
+            assert!(f.calls("ListRuns").is_empty());
+            assert!(f.calls("CancelRun").is_empty());
+            assert!(f.calls("CommitStatus").iter().all(|status| {
+                !status["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cancelled")
+            }));
+            // A person resolves it: the boss merges as before.
+            f.state["conflict"] = json!(null);
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("CancelRun").is_empty());
             f.shutdown().await;
         },
     );

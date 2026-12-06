@@ -488,10 +488,11 @@ const planBuilder = (() => {
         ["draft", "on", "Open as a draft", "The step marks it ready for review once it can."],
         ["ci", "off", "Leave failing checks to a person", "The step keeps waiting but does not try to fix failing checks."],
         ["merge", "owner", "Leave merging to the owner", "The boss will not merge this pull request, even with automatic merges on."],
+        ["merge", "hold", "Start with its merge held", "The step keeps it ready, but the boss merges it only once you release the hold on its card (or with proofkin pr release)."],
         ["delegate", "off", "Leave declined comments to a person", "The boss will not review comments the worker declined, even with delegated sign-offs on."],
       ]) {
         const checked = planText.valuesOf(s, option)[0] === value;
-        const hintId = `${k}-${option}-hint`;
+        const hintId = `${k}-${option}-${value}-hint`;
         const toggle = el("input", { type: "checkbox", checked, "aria-describedby": hintId });
         toggle.addEventListener("change", () => {
           planText.setValues(s, option, toggle.checked ? value : null);

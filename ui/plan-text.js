@@ -90,7 +90,7 @@ const planText = (() => {
       comments: "comments=off leaves review comments to people",
       ci: "ci=off leaves failing checks to people",
       draft: "draft=on opens a draft, marked ready once checks and reviews allow it",
-      merge: "merge=owner leaves the merge to the owner",
+      merge: "merge=owner leaves the merge to the owner; merge=hold holds it until you release it",
       "move-after": "minutes a step waits on its peer before going to its fallback squad (or #squad)",
     },
     kinds: {
@@ -145,7 +145,7 @@ const planText = (() => {
     workiqOption: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it has no checks, claims, retries, skills, MCP servers, model, reasoning effort or search of its own.",
     workiqKind: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it can't be a sign-off or a team step.",
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
-    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on, merge=owner and delegate=off.",
+    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on, merge=owner or merge=hold, and delegate=off.",
     prTarget: "A pull request step needs the folder of a peer or squad (@peer:folder or #squad:folder).",
     availabilityTarget: "Choose a peer (@peer), not a folder, a squad, @me or @workiq.",
     availabilityText: "An availability step takes no options or task text.",
@@ -159,8 +159,8 @@ const planText = (() => {
     ciValue: "Use ci=off to leave failing checks to people.",
     draftOption: "Only a pull request step can open a draft (draft=on).",
     draftValue: "Use draft=on to open a draft pull request.",
-    mergeOption: "Only a pull request step can leave merging to the owner (merge=owner).",
-    mergeValue: "Use merge=owner to leave the merge to the owner.",
+    mergeOption: "Only a pull request step can leave merging to the owner (merge=owner) or hold its merge (merge=hold).",
+    mergeValue: "Use merge=owner to leave the merge to the owner, or merge=hold to hold it until you release it.",
     changesOption: "Only a sign-off says how often its approver may ask for changes (changes=).",
     moveAfterOption: "move-after= is for a step with a fallback squad (@peer:folder or #squad move-after=N).",
     fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
@@ -362,10 +362,10 @@ const planText = (() => {
       if (step.team && NOT_IN_TEAM.has(optionOf(part))) return { error: ERRORS.teamOption };
       if (step.pr && !IN_PR.has(optionOf(part))) return { error: ERRORS.prOption };
       if (!step.pr && optionOf(part) === "reviewers") return { error: ERRORS.reviewersOption };
-      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", "owner"]]) {
+      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", ["owner", "hold"]]]) {
         if (optionOf(part) !== option) continue;
         if (!step.pr) return { error: ERRORS[`${option}Option`] };
-        if (valueOf(part) !== value) return { error: ERRORS[`${option}Value`] };
+        if (![value].flat().includes(valueOf(part))) return { error: ERRORS[`${option}Value`] };
       }
       if (!step.approve && optionOf(part) === "changes") return { error: ERRORS.changesOption };
       if (!step.fallback && optionOf(part) === "move-after") return { error: ERRORS.moveAfterOption };
@@ -719,11 +719,11 @@ const planText = (() => {
       if (s.pr && s.target && !isPrTarget(s.target)) need("step", i, "target", ERRORS.prTarget);
       if (s.pr && s.options.some((o) => !IN_PR.has(optionOf(o)))) need("step", i, "target", ERRORS.prOption);
       if (!s.pr && valuesOf(s, "reviewers").length) need("step", i, "target", ERRORS.reviewersOption);
-      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", "owner"]]) {
+      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", ["owner", "hold"]]]) {
         const values = s.options.filter((o) => optionOf(o) === option).map(valueOf);
         if (!values.length) continue;
         if (!s.pr) need("step", i, "target", ERRORS[`${option}Option`]);
-        else if (values.some((v) => v !== value)) need("step", i, "target", ERRORS[`${option}Value`]);
+        else if (values.some((v) => ![value].flat().includes(v))) need("step", i, "target", ERRORS[`${option}Value`]);
       }
       if (!s.approve && valuesOf(s, "changes").length) need("step", i, "target", ERRORS.changesOption);
       if (!s.fallback && valuesOf(s, "move-after").length) need("step", i, "target", ERRORS.moveAfterOption);

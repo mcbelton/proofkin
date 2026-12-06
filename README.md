@@ -1034,6 +1034,9 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
+| `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
+| `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
+| `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
@@ -1720,6 +1723,32 @@ time per repository, each tested on the latest main. It is strict by default; ch
   minutes after being asked, the merge is left to you.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
   passed.
+
+**Holding merges.** You can say "not yet" to one pull request, or to every merge for a
+while, for example during a release (#1125):
+
+- **Hold one pull request.** Use **Hold merge** on a running pull request step's card, or run
+  `proofkin pr hold <number|url> --profile boss` (this needs the boss's web UI running). Add
+  `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
+  start it held. While held, the step keeps the pull request up to date and ready: conflicts,
+  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
+  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold**
+  (`proofkin pr release <number|url> --profile boss`) lets the boss merge it once ready,
+  through the merge queue. A hold is kept with the run, so it survives restarts of the boss
+  and of the step's agent; `merge=hold` holds the step once per run, so a released step
+  stays released after a restart.
+- **Hold every merge.** Use **Hold all merges** in the **Plans** card, or run
+  `proofkin plans merge freeze --profile boss`. No plan's pull request merges; each open pull
+  request step's card says **All merges held**, by whom and since when. **Release all merges**
+  (`proofkin plans merge thaw --profile boss`) ends that; pull requests held one by one stay
+  held. The settings API is `GET`/`PUT /api/plans/merge-freeze` with `{"frozen": true}`.
+- **The queue skips held pull requests.** A held pull request leaves its repository's merge
+  queue, and joins it again at the end once released and ready. A merge the boss already
+  started isn't stopped.
+- **Records.** Each hold and release, and each freeze and thaw, goes to the audit log and the
+  feed, with who did it. The pull request gets one comment per change of its own hold
+  (**Merge held by the owner** / **Hold released**), once even across restarts; a freeze
+  doesn't comment.
 
 Why a pull request waits: [Why is my pull request waiting in the merge
 queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)
@@ -2490,6 +2519,24 @@ ship after ok pr @alice:shop
   The signed work is still the earlier commit: the comment makes clear that the base
   update came after the sign-offs. Updating the branch doesn't itself merge the pull
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
+- **CI on a conflicting head is cancelled.** A head that conflicts can't merge: the
+  conflict round's merge replaces it, and CI runs again there. So when GitHub reports the
+  pull request conflicting (`mergeable` `CONFLICTING`), whether the step starts a conflict
+  round or waits for a person to resolve it (`update=off`), the folder's agent cancels
+  that head's queued and running GitHub Actions runs of the `pull_request` event, with the
+  step's GitHub credentials, once per head, so they don't hold runners other pull
+  requests' CI is waiting for. The step's progress and the pull request's `proofkin`
+  status say so, e.g. "CI on `177bed4` cancelled: the pull request conflicts with main".
+  Runs it cancelled aren't failures: no CI-fix round starts for them, and the step waits
+  for CI on the new head. While the pull request conflicts, no CI-fix round starts for a
+  failure on that head either: the conflict is resolved first, and CI runs again on the
+  result. A run a person or GitHub cancelled is treated as before: a cancelled check
+  isn't fixed, and the step waits for the failed checks to be fixed. The switch is the
+  boss's, on by default: `proofkin plans cancel-ci-on-conflict off --profile boss` (or
+  **Cancel CI on conflicts** in Settings, under GitHub) leaves the CI running, for a
+  repository whose required checks come from elsewhere; `on` turns it back on. The
+  settings API is `GET`/`PUT /api/plans/cancel-ci-on-conflict` with `{"enabled": true}`
+  or `{"enabled": false}`.
 - While it waits, the step reads GitHub review threads. It only acts on unresolved threads
   started by someone with write, maintain or admin access to the repository, or by Copilot's
   code reviewer. A thread is new if its latest comment is from one of those accounts and
@@ -2515,7 +2562,8 @@ ship after ok pr @alice:shop
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
-- If a required CI check fails on the pull request's current head, the folder's agent gives
+- If a required CI check fails on the pull request's current head, and that head doesn't
+  conflict with its base, the folder's agent gives
   its model the failed job's name and the last 200 lines of its GitHub Actions failure log
   (redacted, as external content) in a worktree of the pull request's branch. If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
@@ -2643,7 +2691,9 @@ ship after ok pr @alice:shop
   still running or GitHub still doesn't call the pull request clean and mergeable, for
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
-  builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+  builder's **Leave merging to the owner**) to always leave this step's merge to a person,
+  or `merge=hold` (**Start with its merge held**) to start it with its merge
+  [held](#what-the-boss-does-by-itself) until you release it.
   With the merge queue on (the default), the boss merges one ready pull request at a time
   per repository and first checks with GitHub that the ready head contains the base
   branch's current commit; if not, it asks the folder's agent to merge the base in and
@@ -2678,7 +2728,7 @@ ship after ok pr @alice:shop
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
-  `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. It needs edit access
+  `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. It needs edit access
   (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
@@ -2815,7 +2865,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
@@ -3125,6 +3175,7 @@ where, and the plan is filled in and checked.
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
 | `review-docs` | A model's review of documents (one, several or `all`), read with the code and the spec: `review/ai-review.md`, with findings (wrong, missing, inconsistent, unclear) that say where they are and suggest a change, and the diagrams checked against the code (`review:findings`). See [Review documents with a model](#review-documents-with-a-model) |
 | `improve-docs` | The findings of a review you picked, applied after your approval to the documents, or to the code where a finding says the product should change, under the design checks, then a pull request. See [Review documents with a model](#review-documents-with-a-model) |
+| `readiness` | A feature's production readiness in `ready/`: requirements traced to the spec's stories and measurable, a readiness checklist and a report of each item met with its evidence or its gap (`ready:requirements`, `ready:checklist`), your acceptance, then an issue on the tracker for each gap with its Done when (`ready:gaps`). See [Production readiness](#production-readiness) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
 | `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 | `develop-sdlc` | The flow Proofkin is developed with: the change its issue (`issue`, `#N` or `owner/repo#N`) asks for, made by a model step on the peer you choose (`peer`) under the quick checks (`quick`: `fmt`, `clippy`), reviewed by a squad (`reviewers`), then finished under all of CI's checks (`ci`); your acceptance; its pull request, which handles review comments, conflicts and CI rounds and is merged once its CI passes; and, once a batch of changes is in, your sign-off on the release (the `release` playbook). It shows as a graph and runs like any playbook |
@@ -3165,6 +3216,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `write-spec`, `api-contract`, `prototype-ux`, `spec-to-claims` | Spec-driven development: a testable spec, a REST API contract, a self-contained UX prototype, and claims from acceptance criteria |
 | `architecture-design`, `adr`, `data-design`, `threat-modeling`, `test-strategy`, `operability-design` | The design package: architecture and diagrams, decision records, data dictionary and flows, STRIDE threat model, test plan, operations plan |
 | `review-technical`, `review-product`, `review-leadership`, `review-customer` | The review pack, each in its audience's tone: technical, product (PM), leadership (LT) decks and the customer feedback document |
+| `production-readiness` | The readiness package: requirements traced and measurable, the readiness checklist, and a report of each item met with the evidence found, or its gap with an issue or a Done when |
 | `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
 | `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass ([docs/troubleshooting.md](docs/troubleshooting.md)) |
 
@@ -4282,8 +4334,8 @@ Start from a working example, or let agents write it:
 
 ```powershell
 proofkin spec init "Wishlist" --dir D:\src\shop
-proofkin design init "Wishlist" --dir D:\src\shop     # design/ and review/ starters that pass every check
-proofkin spec check design --dir D:\src\shop          # or: spec check (everything present), threats, review
+proofkin design init "Wishlist" --dir D:\src\shop     # design/, review/ and ready/ starters that pass every check
+proofkin spec check design --dir D:\src\shop          # or: spec check (everything present), threats, review, ready
 proofkin design render --dir D:\src\shop              # review/html/index.html: decks as slide shows, documents as pages
 npx @marp-team/marp-cli D:\src\shop\review\leadership.md --pptx   # a PowerPoint, if your reviewers want one
 proofkin playbook show design --set peer=alice --set folder=shop --set change="Wishlist" --set change_id=wish `
@@ -4318,6 +4370,72 @@ request (**Open review pack**), or from the step or saved run in the web UI:
 It is served in the same sandbox as prototypes. Decks and documents are rendered
 without their raw HTML, so a model's or a peer's Markdown can't run script. Shared
 folders with `design/` or `review/` offer **Preview review pack** too.
+
+#### Production readiness
+
+Before a feature ships, the `readiness` playbook judges whether it is ready for production
+and turns every gap into an issue ready to plan (#1046). **The readiness package** lives in
+`ready/`, next to `spec/` and `design/`; `proofkin design init` writes a starter that passes
+its checks.
+
+| File | What it holds | Checked by |
+| --- | --- | --- |
+| `requirements.md` | `## Functional requirements`: `FR-1` rows with Requirement, Traces (the user stories or acceptance criteria of `spec/SPEC.md` it comes from) and Measure (how it is proven). `## Non-functional requirements`: `NFR-1` rows with Category, Requirement, Target and Measure | `ready:requirements` |
+| `checklist.md` | `## Checklist`: `RC-1` rows with Area, Item and Proof (what would show it is done) | `ready:checklist` |
+| `report.md` | `## Verdict`: a line starting with **Ready**, **Ready with gaps** or **Not ready**. `## Items`: a row per checklist item with Status (Met, Partial or Missing), Evidence, Gap, Done when and Issue | `ready:checklist` |
+
+**How the requirements are proven** (`ready:requirements`):
+
+- Every functional requirement is **traced**: its Traces names stories (`US-1`) or criteria
+  (`AC-2`) that `spec/SPEC.md` has, and every story of the spec is traced by one.
+- Every requirement is **measurable**: a functional one says how it is proven; a
+  non-functional one has a Target with a number (99.9%, 300 ms, 0 findings, $200) and says
+  where it is measured.
+- The non-functional ones cover every category: security, privacy, reliability, performance,
+  scalability, observability, accessibility, compliance and cost.
+
+The check names each requirement that isn't traced or measurable, each story no requirement
+traces, each category none covers, and an id used twice.
+
+**The readiness checklist** needs an item for each of these areas. The report proves each
+one with evidence a reviewer can open:
+
+| Area | What it means | Evidence that makes it Met |
+| --- | --- | --- |
+| CI/CD | Every change is built, tested and deployed by a pipeline | The workflow file and a passing run |
+| Unit tests | The logic has unit tests, run on every change | The CI run's test report |
+| End-to-end tests | Each user story has an end-to-end test through the real UI and API | The e2e tests' names and a passing run |
+| Performance tests | The performance and scalability targets are proven under load | A load test's report against the NFR targets |
+| Threat mitigations | Every threat of `design/threat-model.md` is mitigated or accepted | The threat model: Met only if every threat's status is Mitigated or Accepted (the check reads it) |
+| Privacy and data retention | The privacy review is done, and data is kept only as long as it may be | The privacy sign-off and the retention job or policy |
+| Backups and recovery | Data is backed up, and a restore was tried within the recovery targets | A restore drill's record |
+| SLOs and alerts | The SLOs are measured, and their alerts reach whoever is on call | The dashboard and a test alert |
+| Runbooks | Every alert has a runbook that was tried | The runbooks and the game day's record |
+| Rollout and rollback | The rollout is staged, and a rollback was rehearsed | The flag or rings, and the rehearsal |
+| Dependencies and licenses | Dependencies are pinned and scanned, and their licenses allowed | The lockfile, the scan and the license report |
+| Secrets | Secrets live in a vault and are rotated; none is in the code or the logs | The vault's references and a secret scan |
+
+`ready:checklist` names each area without an item and each item without its proof or
+without a row in the report. In the report, a **Met** item needs its evidence; a **Partial**
+or **Missing** one needs its gap and either the issue that closes it (`#12` or its URL) or
+**Done when** (conditions someone can check, joined by `;`). The verdict must agree with the
+items: **Ready** only when every item is Met. Its note counts the items by status and the gaps
+to file. `ready:gaps` passes when both checks do and lists each gap that has no issue yet.
+
+**The playbook** (`proofkin playbook show readiness --set peer=alice --set folder=shop --set
+change="Wishlist"`):
+
+1. **fill**: the peer's model, following the `production-readiness` skill, reads the spec,
+   the design and the code and writes `ready/`, `verify=ready:requirements,ready:checklist`.
+2. **accept**: the owner (`approver`, you by default) accepts the package.
+3. **gaps**: on the filled package, `verify=ready:gaps`. Once it is done and its signed
+   evidence verified, the tracker (`proofkin tracker link`) files **an issue for each gap** listed: titled
+   `Readiness: <area>: <gap>`, a sub-issue of the run's issue, labeled `readiness`, in Todo
+   on the board, with the item, the gap and a **Done when** checklist, so it can be planned
+   like any other issue. The gaps step's issue lists the issues filed. A gap is filed once:
+   each issue carries a hidden marker, and a gap already filed under the run's issue is
+   skipped. Nothing is filed when the step may hold Microsoft 365 content; the run's problems
+   say so.
 
 #### The Documents view
 
@@ -7426,6 +7544,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
+- [src/ready.rs](src/ready.rs), [design-starter/ready/](design-starter/ready) and [playbooks/readiness.plan](playbooks/readiness.plan): [production readiness](#production-readiness), the `ready:requirements`, `ready:checklist` and `ready:gaps` checks, and the gaps the tracker files as issues
 - [src/docs_review.rs](src/docs_review.rs), [playbooks/review-docs.plan](playbooks/review-docs.plan) and [playbooks/improve-docs.plan](playbooks/improve-docs.plan): [reviewing documents with a model](#review-documents-with-a-model), the `review:findings` check and improving from picked findings
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)

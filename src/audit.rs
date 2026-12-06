@@ -333,6 +333,58 @@ pub struct StandInRecord {
     pub standin: crate::standin::Decision,
 }
 
+/// What changed about the boss's merges (#1125).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeHoldEvent {
+    /// One pull request step's merge was held.
+    Hold,
+    /// That hold was released.
+    Release,
+    /// Every merge was held.
+    Freeze,
+    /// That was ended; single holds stay.
+    Thaw,
+}
+
+/// That a pull request's merge, or every merge, was held or released, by whom, and where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHoldRecord {
+    pub ts_ms: u64,
+    pub merge_hold: MergeHoldEvent,
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// The pull request's URL, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<String>,
+}
+
+impl MergeHoldRecord {
+    /// The record in words, as the feed and `proofkin audit` say it.
+    pub fn text(&self) -> String {
+        let what = match self.merge_hold {
+            MergeHoldEvent::Hold => "Merge held",
+            MergeHoldEvent::Release => "Merge hold released",
+            MergeHoldEvent::Freeze => "All merges held",
+            MergeHoldEvent::Thaw => "All merges released (single holds stay)",
+        };
+        let mut text = format!("{what} by {}", self.by);
+        if let Some(step) = &self.step {
+            text.push_str(&format!(": step {step}"));
+            if let Some(run) = &self.run {
+                text.push_str(&format!(" of run {run}"));
+            }
+        }
+        if let Some(pull) = &self.pull {
+            text.push_str(&format!(" ({pull})"));
+        }
+        text
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AuditRecord {
@@ -340,6 +392,7 @@ pub enum AuditRecord {
     Pause(PauseRecord),
     Control(ControlRecord),
     StandIn(StandInRecord),
+    MergeHold(MergeHoldRecord),
 }
 
 impl AuditLog {
@@ -401,6 +454,11 @@ impl AuditLog {
                 .map_or(0, |d| d.as_millis() as u64),
             standin: decision,
         });
+    }
+
+    /// Notes a merge hold or release (see [`MergeHoldRecord`]).
+    pub fn record_merge_hold(&self, record: &MergeHoldRecord) {
+        self.append(record);
     }
 
     fn append(&self, entry: &impl Serialize) {
@@ -593,5 +651,48 @@ mod tests {
         );
         assert_eq!(totals[1].usage.premium_requests, Some(1.33));
         assert_eq!(totals[2].usage.premium_requests, None);
+    }
+
+    #[test]
+    fn merge_holds_are_read_back_as_merge_hold_records_and_said_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        log.record_pause(true);
+        let held = MergeHoldRecord {
+            ts_ms: 1,
+            merge_hold: MergeHoldEvent::Hold,
+            by: "you".into(),
+            run: Some("r1".into()),
+            step: Some("ship".into()),
+            pull: Some("https://github.com/o/r/pull/7".into()),
+        };
+        let thawed = MergeHoldRecord {
+            ts_ms: 2,
+            merge_hold: MergeHoldEvent::Thaw,
+            by: "you".into(),
+            run: None,
+            step: None,
+            pull: None,
+        };
+        log.record_merge_hold(&held);
+        log.record_merge_hold(&thawed);
+        let read: Vec<MergeHoldRecord> = AuditLog::read_records(log.path(), 10)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::MergeHold(hold) => Some(hold),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, [held.clone(), thawed.clone()]);
+        assert!(AuditLog::read(log.path(), 10).unwrap().is_empty());
+        assert_eq!(
+            held.text(),
+            "Merge held by you: step ship of run r1 (https://github.com/o/r/pull/7)"
+        );
+        assert_eq!(
+            thawed.text(),
+            "All merges released (single holds stay) by you"
+        );
     }
 }

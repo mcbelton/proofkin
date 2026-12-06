@@ -143,6 +143,12 @@ const SETTINGS = [
     value: ({ mergeQueue }) => (mergeQueue === undefined ? null : mergeQueue === "strict" ? "Strict" : "Off"),
   },
   {
+    id: "cancel-ci", section: "github", name: "Cancel CI on conflicts",
+    what: "When a plan's pull request conflicts with main, its step cancels the queued and running CI on that head, which can't merge.",
+    words: "cancel ci conflict runs actions workflow pull request pr 1145",
+    value: ({ cancelCi }) => (cancelCi === undefined ? null : cancelCi ? "On" : "Off"),
+  },
+  {
     id: "workiq", section: "workiq", name: "Work IQ",
     what: "The Microsoft 365 account for answers in chat and work context for plans, its daily budget, changes and where sign-off notices go.",
     words: "microsoft 365 m365 budget notices mail teams sign-off changes",
@@ -280,6 +286,7 @@ function settingsSnapshot() {
     delegate: read(() => delegateSetting),
     merge: read(() => mergeMode),
     mergeQueue: read(() => mergeQueueMode),
+    cancelCi: read(() => cancelCiEnabled),
     checks: read(() => checksMode),
     github: read(() => github),
     tracker: read(() => tracker),

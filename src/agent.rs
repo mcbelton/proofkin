@@ -849,6 +849,10 @@ pub enum Event {
     AutomaticMerge {
         text: String,
     },
+    /// A pull request's merge, or every merge, was held or released (#1125).
+    MergeHold {
+        text: String,
+    },
     /// The notice in Microsoft 365 of a sign-off that waits (titled `title`) couldn't be
     /// sent: why. It isn't sent again, and the sign-off still waits (docs/work-iq.md,
     /// section 7).
@@ -3492,6 +3496,18 @@ impl Agent {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
     }
 
+    /// Audits a merge hold or release and says it in the activity (#1125).
+    pub fn report_merge_hold(
+        &self,
+        profile: &crate::Profile,
+        record: &crate::audit::MergeHoldRecord,
+    ) {
+        crate::audit::AuditLog::new(profile.audit_path()).record_merge_hold(record);
+        let _ = self.inner.events.send(Event::MergeHold {
+            text: record.text(),
+        });
+    }
+
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the
     /// pull request of the step it runs as task `task_id`; false if it isn't connected.
     pub(crate) fn ask_pull_update(&self, peer: &str, task_id: u64) -> bool {
@@ -6054,6 +6070,8 @@ impl Inner {
         let mut copilot_done = None;
         let mut unasked_push = false;
         let mut tried: HashMap<(String, String), RetryRound> = HashMap::new();
+        // Heads whose CI this step cancelled, or tried to, because they conflicted.
+        let mut cancelled_heads: HashSet<String> = HashSet::new();
         let mut round_watch = None;
         let mut review_note = String::new();
         let mut ci_note = String::new();
@@ -6271,6 +6289,37 @@ impl Inner {
                 .as_ref()
                 .filter(|conflict| conflict.head_commit == head)
                 .or(requested.as_ref());
+            // The head GitHub says conflicts can't merge: a round's merge replaces it, and CI
+            // runs again there. Its runs would only hold runners until then (#1145).
+            let conflicting = now
+                .conflict
+                .as_ref()
+                .filter(|conflict| conflict.head_commit == head);
+            if let Some(conflicting) = conflicting
+                && !ask.ci_cancel_off
+                && cancelled_heads.insert(head.clone())
+            {
+                let short: String = head.chars().take(7).collect();
+                match pulls.cancel_ci(&share.name, opened.number, &head).await {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        let note = format!(
+                            "CI on `{short}` cancelled: the pull request conflicts with {}",
+                            conflicting.base
+                        );
+                        progress(&note);
+                        statuses.set(&head, CommitStatus::Pending, &note).await;
+                        last_wait.clear();
+                    }
+                    Err(error) => progress(
+                        &crate::redact::redact(&format!(
+                            "couldn't cancel CI on `{short}`, which conflicts with {}: {error:#}",
+                            conflicting.base
+                        ))
+                        .0,
+                    ),
+                }
+            }
             if !ask.update_off
                 && let Some(conflict) = conflict
             {
@@ -6379,8 +6428,10 @@ impl Inner {
             }
             let ci_stalled = rounds.ci_needs_person(&head);
             let mut ci_needs_person = false;
+            // While the head conflicts, resolving that comes first: CI runs again on the result.
             if pushed.is_none()
                 && !ask.ci_off
+                && conflicting.is_none()
                 && now.checks_pending_or_failed
                 && (rounds.can_fix_ci(&head) || ci_stalled)
             {
