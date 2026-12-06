@@ -20,7 +20,7 @@ const take = (name) => {
 const dollar = /^const \$ = .*$/m.exec(app);
 assert.ok(dollar, "app.js defines $");
 const helpers = [dollar[0], ...["el", "api", "shownStatus", "waitKind", "taskWait", "stepRetryChoice",
-  "stepRetryKey", "stepRetryNode", "taskNode", "planTitle", "planNode", "planWaitParts",
+  "stepRetryKey", "stepRetryNode", "taskNode", "planTitle", "planNode", "planWaitParts", "planIssueLinks",
   "pausedLine", "pauseButton", "renderTasks"].map(take)];
 
 // ---------- the page ----------
