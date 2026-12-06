@@ -12577,6 +12577,26 @@ fn pull_request_step_cards_say_whether_they_run_or_wait_and_since_when() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A step card's progress line says how long its text has gone on and, for a check, how long
+/// it usually takes on its member, the whole check again for the fails-without-the-change
+/// phase; past twice that and 10 minutes over, it warns in the warning style; without history
+/// only the elapsed time shows (tests/progress_time.test.cjs, run in node).
+#[test]
+fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/progress_time.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
 /// for entries from before merges were flagged (tests/audit_panel.test.cjs, run in node).
