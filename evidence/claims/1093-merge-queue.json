@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-ORDER-1093",
+      "area": "pull-requests",
+      "claim": "With automatic merges and the strict merge queue (the default), a ready pull request joins its repository's merge queue in the order the pull requests became ready, and the boss merges only the first one: the others wait, without the boss checking or merging them, until those before them merge. The queue is per repository, shared by the profile's plans in merge-queue.json, and drops entries whose plan stopped marking them seen. The plan card shows the place, such as \"2nd in the merge queue for acme/app, after #5\".",
+      "tests": [
+        "pull_reviews::ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready",
+        "lib::plan::merge_queue::pull_requests_queue_per_repository_in_the_order_they_joined",
+        "lib::plan::merge_queue::an_entry_its_boss_stopped_marking_seen_leaves_the_queue"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-LATEST-MAIN-1093",
+      "area": "pull-requests",
+      "claim": "The first pull request in the merge queue merges only when its passing CI ran on a commit that contains the current base branch, which the boss checks with GitHub's compare API. When main moved since, the boss asks the step's folder agent to merge main into the branch, as for a conflict; the card says main moved and that it keeps its place; the boss waits for CI on the merge commit and merges that head, while the pull requests after it wait.",
+      "tests": [
+        "pull_reviews::a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-NOT-BLOCKED-1093",
+      "area": "pull-requests",
+      "claim": "Nothing blocks the merge queue: a queued pull request whose CI fails leaves the queue for its CI-fix round, and one waiting for a person leaves it, so the pull requests after it move up; each joins again at the end of the queue once ready, and merges in its turn.",
+      "tests": [
+        "pull_reviews::a_pull_request_whose_ci_fails_leaves_the_merge_queue_and_joins_again_at_the_end",
+        "pull_reviews::a_pull_request_waiting_for_a_person_leaves_the_merge_queue_so_the_others_go_on"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-SETTING-1093",
+      "area": "pull-requests",
+      "claim": "The merge queue is a profile setting, strict by default: `proofkin plans merge-queue strict|off`, GET and PUT /api/plans/merge-queue, and a Merge queue setting in Settings (GitHub and the tracker) whose button says what it does, shows Saving… while it saves and shows a refusal inline. With `off` the boss merges a ready pull request as soon as its own CI passed, as before, without comparing it with main or waiting for other queued pull requests.",
+      "tests": [
+        "pull_reviews::with_the_merge_queue_off_the_boss_merges_a_ready_pull_request_once_its_ci_passed",
+        "ui::the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both_modes",
+        "ui::the_plan_card_shows_the_place_in_the_merge_queue"
+      ]
+    },
+    {
+      "id": "UI-MERGE-QUEUE-PLACE-1093",
+      "area": "ui",
+      "claim": "A running pull request step's card shows its place in the merge queue (for example \"2nd in the merge queue for acme/app, after #5\", or that main is being merged in while it keeps its place), and shows none once it left the queue or finished.",
+      "tests": [
+        "ui::the_plan_card_shows_the_place_in_the_merge_queue"
+      ]
+    }
+  ]
+}

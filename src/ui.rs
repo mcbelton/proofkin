@@ -1929,6 +1929,10 @@ async fn start_inner(
             get(merge_setting).put(change_merge_setting),
         )
         .route(
+            "/api/plans/merge-queue",
+            get(merge_queue_setting).put(change_merge_queue_setting),
+        )
+        .route(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
@@ -4256,6 +4260,31 @@ async fn change_merge_setting(
     s.info
         .profile
         .set_plan_merge(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "mode": setting.mode })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanMergeQueueSetting {
+    mode: crate::profile::PlanMergeQueue,
+}
+
+/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`).
+async fn merge_queue_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "mode": profile.config.plan_merge_queue })))
+}
+
+async fn change_merge_queue_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanMergeQueueSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_merge_queue(setting.mode)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "mode": setting.mode })))

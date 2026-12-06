@@ -836,6 +836,36 @@ impl GithubCredentials {
         Ok(())
     }
 
+    /// Whether `head` doesn't contain the current commit of the base branch `base`.
+    async fn base_missing(&self, slug: &str, base: &str, head: &str) -> Result<bool> {
+        if base.starts_with('-') || base.contains("..") || base.contains(['?', '#', ' ']) {
+            bail!("GitHub reported an unexpected base branch name");
+        }
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            &format!("repos/{slug}/compare/{base}...{head}?per_page=1"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the commit comparison")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub couldn't compare the pull request's head to its base branch: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let compared: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        let behind = compared["behind_by"]
+            .as_u64()
+            .context("GitHub's commit comparison didn't say how far behind the head is")?;
+        Ok(behind > 0)
+    }
+
     pub(crate) async fn check_review_pull(
         &self,
         slug: &str,
@@ -918,7 +948,9 @@ impl GithubCredentials {
     /// and returns its ID. It passes only once CI ran on the ready head and passed. Older
     /// agents report a head ready as soon as GitHub calls it clean, even before its CI
     /// starts, so this asks GitHub again every `wait.every`, for up to `wait.up_to`, while
-    /// the checks haven't started or finished.
+    /// the checks haven't started or finished. When `strict` (the merge queue), a head that
+    /// doesn't contain its base branch's current commit is reported behind: its CI didn't
+    /// test what merging it would make.
     pub(crate) async fn check_plan_merge(
         &self,
         host: &str,
@@ -926,7 +958,8 @@ impl GithubCredentials {
         branch: &str,
         ready: &ReadyPullRequest,
         wait: ChecksWait,
-    ) -> Result<String> {
+        strict: bool,
+    ) -> Result<PlanMergeCheck> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
         }
@@ -970,7 +1003,19 @@ impl GithubCredentials {
                 || pr["mergeStateStatus"].as_str() == Some("UNKNOWN");
             if verdict == ChecksVerdict::Passed && !pending && !unknown {
                 check_plan_pull_clean(pr)?;
-                return self.check_plan_review_threads(slug, pr, true).await;
+                let id = self.check_plan_review_threads(slug, pr, true).await?;
+                if strict {
+                    let base = pr["baseRefName"]
+                        .as_str()
+                        .filter(|base| !base.is_empty())
+                        .context("GitHub didn't report the pull request's base branch")?;
+                    if self.base_missing(slug, base, &ready.head).await? {
+                        return Ok(PlanMergeCheck::Behind {
+                            base: base.to_owned(),
+                        });
+                    }
+                }
+                return Ok(PlanMergeCheck::Ready(id));
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -1392,6 +1437,14 @@ pub(crate) enum UnattendedPull {
     Waiting(&'static str),
     Merged,
     Closed,
+}
+
+/// What the boss's check of a ready pull request found.
+pub(crate) enum PlanMergeCheck {
+    /// Its CI passed: the pull request's ID, to merge it.
+    Ready(String),
+    /// Its CI passed, but the head doesn't contain the base branch's current commit.
+    Behind { base: String },
 }
 
 fn full_commit_id(oid: &str) -> bool {

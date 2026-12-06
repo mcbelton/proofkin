@@ -5287,6 +5287,58 @@ async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes(
     server.stopped().await.unwrap();
 }
 
+/// Issue #1093: the Settings page's merge queue switch: strict by default, each mode saved to the
+/// profile, a bad one refused in the server's words.
+#[tokio::test]
+async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both_modes() {
+    use proofkin::profile::PlanMergeQueue;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-queue";
+    assert_eq!(page.call("GET", path, None).await.json()["mode"], "strict");
+    for (mode, expected) in [
+        ("off", PlanMergeQueue::Off),
+        ("strict", PlanMergeQueue::Strict),
+    ] {
+        let response = page.call("PUT", path, Some(json!({ "mode": mode }))).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["mode"], mode);
+        assert_eq!(profile.reload().unwrap().config.plan_merge_queue, expected);
+        assert_eq!(page.call("GET", path, None).await.json()["mode"], mode);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "mode": "sometimes" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_merge_queue,
+        PlanMergeQueue::Strict
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1093: a queued pull request's plan card shows its place in its repository's merge
+/// queue while it runs, and the Settings page's switch says what it does, "Saving…" while it
+/// saves, and a refusal inline (tests/merge_queue.test.cjs, run in node).
+#[test]
+fn the_plan_card_shows_the_place_in_the_merge_queue() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_queue.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge queue card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
 /// folder's pull request CI also runs go: local by default, each mode saved to the profile,
 /// a bad one refused.

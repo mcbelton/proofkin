@@ -2119,6 +2119,15 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// With automatic merges: merge ready plan pull requests one at a time per repository,
+    /// each once its CI ran on the latest base (strict, the default), or each as soon as
+    /// its CI passed (off).
+    MergeQueue {
+        #[arg(value_enum)]
+        setting: proofkin::profile::PlanMergeQueue,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Where the checks a folder's pull request CI also runs go (`share checks --ci`): on
     /// the worker (local), left to the pull request's CI (ci), or whichever typically
     /// finished faster (auto). A plan's `checks:` line overrides it.
@@ -6111,6 +6120,20 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
+        PlanCommand::MergeQueue { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            profile.set_plan_merge_queue(setting)?;
+            let how = match setting {
+                proofkin::profile::PlanMergeQueue::Strict => {
+                    "one at a time per repository, each once its CI ran on the latest base"
+                }
+                proofkin::profile::PlanMergeQueue::Off => "each as soon as its CI passed",
+            };
+            println!(
+                "The boss's automatic merges for '{}' go {how}.",
+                profile.name
+            );
+        }
         PlanCommand::Checks { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             profile.set_plan_checks(setting)?;
@@ -6848,10 +6871,20 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
         }
         RunsCommand::Show { id, profile } => {
             let profile = Profile::open(&profile.name)?;
-            print!(
-                "{}",
-                RunRecord::load(&profile.runs_dir(), &id)?.render_markdown()
-            );
+            // A running run's ready pull requests waiting for their turn to merge.
+            let places =
+                proofkin::plan::merge_queue::places_for_run(&profile.merge_queue_path(), &id);
+            match RunRecord::load(&profile.runs_dir(), &id) {
+                Ok(run) => print!("{}", run.render_markdown()),
+                Err(error) if places.is_empty() => return Err(error),
+                Err(_) => println!("Run {id} is still running."),
+            }
+            if !places.is_empty() {
+                println!("\nMerge queue:");
+                for (step, place) in places {
+                    println!("- step {step}: {place}");
+                }
+            }
         }
         RunsCommand::Verify {
             id,
