@@ -1102,10 +1102,10 @@ with `/ticket`.
 | Peers command | Description |
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
-| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
+| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the GitHub login its owner says it has: it is only shown, and flagged when it isn't the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); without it a login set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
 | `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default |
-| `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
+| `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), the GitHub account each proved and when (a typed login that disagrees is flagged), why one is paused until it proves its account again, and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
 | `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
 | `proofkin peers offline <name> [--now] --profile P` | Put a controlled peer on standby or stop a digital worker; finish accepted work first unless `--now` |
@@ -1114,7 +1114,10 @@ with `/ticket`.
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
-| `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
+| `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) the GitHub login an allowlisted peer's owner says it has, without changing its rights. It is only shown: pull request steps ask the account the peer proves |
+| `proofkin peers verify <name-or-id> --profile P` | Check that peer's GitHub account now through the running agent: a connected peer proves it again; for one that isn't connected, GitHub is asked whether it still finds the account it proved |
+| `proofkin peers mine [--add ACCOUNT] [--remove ACCOUNT] --profile P` | List or change your own GitHub accounts (`LOGIN` on github.com or `HOST/LOGIN`; a personal and an enterprise one, say): a peer that proves one of them is your own machine |
+| `proofkin github signing-key [--add] --profile P` | Show the SSH signing key P's agent proves its GitHub account with (made on first use); `--add` registers it to the account as a signing key (needs `proofkin github grant admin:ssh_signing_key`) |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
 | `proofkin invite [NAME] --profile P [--share FOLDER[=OWNER/REPO]] [--check NAME=COMMAND] [--model MODEL] [--effort LEVEL] [--expires TIME]` | Make a single-use invite and print its `proofkin join` command |
 | `proofkin invite --list --profile P` | Show invite names, status, and expiry, not their codes |
@@ -1212,6 +1215,65 @@ The tests:
 The enterprise-boundary and conditional-access refusals are recognized by their wording
 ("Enterprise Managed User", "outside … enterprise", "conditional access"). GitHub doesn't
 document an exact text for them.
+
+### Proven GitHub accounts
+
+A peer's name is your alias for its key, and a GitHub login typed for it is only what its
+owner says. So peers **prove** which GitHub account (host and login) their owner signs in
+with, and only proven accounts are used.
+
+```powershell
+proofkin github signing-key --add --profile alice   # once: register alice's agent's signing key
+proofkin peers mine --add octocat --add mycorp.ghe.com/octocat_corp --profile alice
+proofkin peers verify bob --profile alice           # check bob's account now
+```
+
+- **How.** When two agents connect, each sends the other a challenge. The other signs a text
+  naming both endpoint IDs, the challenge's nonce, the time and its account, with an SSH
+  signing key its owner registered to the account (`proofkin github signing-key`, kept in
+  the profile's secret store). The agent that asked fetches the account's signing keys from
+  GitHub (`GET /users/{login}/ssh_signing_keys`) and checks the signature, and asks GitHub
+  whether it still finds the account and whether it is suspended. No token is sent: each
+  agent asks GitHub with its own sign-in. The proof holds only for that pair of endpoint
+  IDs and for 5 minutes, so it can't be replayed to a third agent or kept for later.
+  Enterprise Managed Users, who can't create public content, can register signing keys.
+- **Shown apart.** `peers list`, the web UI's **Allowlist** and `/api/state` (`proven`:
+  host, login and `proven_ms`) show the proven account apart from the typed one. A typed
+  login that disagrees is flagged (`github_flagged`) and not used.
+- **Only proven accounts are used.** Pull request steps ask a peer to review, for its
+  sign-offs or `reviewers=`, only with the account it proved (at your own account's host
+  when you're signed in to GitHub); the plan check says who hasn't proven one. A peer that
+  reviews or approves pull requests for you
+  ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)) does so
+  only as the account it proved at the repository's host: an offer made as another login
+  isn't used, nor shown on its card.
+- **Your own accounts.** `proofkin peers mine` lists the GitHub accounts that are yours. A
+  peer that proves one of them is your own machine (`owners_own` in `/api/state`,
+  **yours** on the allowlist).
+- **Checked again.** A peer proves its account again on every reconnect and every day while
+  connected; for a peer that isn't connected, GitHub is asked every day whether it still
+  finds the account. When GitHub no longer finds the account, reports it suspended, or the
+  proof fails (or a peer that proved an account sends none), the peer is **paused until it
+  proves its account again**: it gets no tasks, shared folders, Microsoft 365 content,
+  factory agents, reviews, approvals, control or upgrades, though it can still connect and
+  chat. The reason goes to the feed and the audit log. Its grants are kept: **Change…** and
+  `peers allow` still edit them, and it gets them back when it proves its account again
+  (`peers resume` can't end this pause). A peer whose owner set up no signing key proves no
+  account, and nothing changes for it; nor does it when GitHub can't be reached.
+
+The claim `PEER-ACCOUNT-PROOF-1204` in
+[evidence/claims/1204-peer-accounts.json](evidence/claims/1204-peer-accounts.json) names the
+tests: `lib::account_proof::a_proof_for_the_pair_is_accepted`,
+`lib::account_proof::a_proof_for_another_endpoint_an_expired_one_or_one_not_made_by_the_account_is_refused`,
+`lib::account_proof::an_account_github_no_longer_finds_or_reports_suspended_is_refused`,
+`lib::account_proof::signatures_are_ssh_signatures_as_ssh_keygen_makes_them`,
+`lib::plan::a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review`,
+`lib::trust::a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own`,
+`lib::trust::a_peer_reviews_and_approves_only_as_the_account_it_proved`,
+`lib::trust::a_held_peer_has_no_grants_until_released_and_keeps_its_owners_edits_meanwhile`,
+`lib::trust::github_accounts_parse_only_plain_hosts_and_logins`,
+`lib::agent::peer_accounts::a_suspended_or_missing_account_pauses_the_peer_and_stops_its_shares`,
+`lib::agent::peer_accounts::a_peer_that_no_longer_proves_the_account_it_proved_is_paused`.
 
 ### Add a worker on another machine
 
@@ -2869,12 +2931,12 @@ ship after ok pr @alice:shop
   out. They are in the run's evidence too, which `proofkin runs verify` checks again.
 - The people who signed off are **asked to review** the pull request, by their GitHub
   accounts: yours (the account your profile's repositories use, `proofkin github login`)
-  for your own sign-offs, and for a peer's, the account your allowlist has for it (set
-  with `proofkin peers github carol <login>`, or **Change…** on the allowlist).
+  for your own sign-offs, and for a peer's, the account it proved to your agent
+  ([Proven GitHub accounts](#proven-github-accounts)); a login typed for it isn't used.
   `reviewers=` names others instead: `me`, a peer on your allowlist, a squad (`#reviewers`,
   its members) or any GitHub login (`reviewers=me,carol,#reviewers,octocat`, at most 10);
   `reviewers=none` asks no one. The plan check
-  warns about each one it can't ask, saying how to set the account. The folder's agent
+  warns about each one it can't ask, saying why. The folder's agent
   asks GitHub for each one when it opens the pull request (never again for one it opened
   before); GitHub only asks the repository's collaborators, and never the pull request's
   author (the agent's owner). The step's result says who was asked, and who wasn't and
@@ -2945,7 +3007,9 @@ ship after ok pr @alice:shop
   account; `--model` picks the model (empty: the peer's default).
 
   The peer tells each peer it allows which repositories it reviews, with what engine and
-  its GitHub login (its `proofkin github login`); never a token. The boss's Peers card
+  its GitHub login (its `proofkin github login`); never a token. The boss takes the login
+  only once the peer proved that account to it, and none from a peer paused until it proves
+  its account again ([Proven GitHub accounts](#proven-github-accounts)). The boss's Peers card
   badges such peers (**reviews PRs**, with the details in its title).
 
   When a `pr` step's pull request is open, the boss picks its reviewers among the peers
@@ -7571,6 +7635,14 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
+- A peer's GitHub account counts only once the peer proves it, and its proof holds only for
+  that pair of endpoint IDs, for 5 minutes ([Proven GitHub accounts](#proven-github-accounts)):
+  it signs a challenge naming both endpoint IDs with an SSH signing key registered to the
+  account, checked against the keys GitHub lists for it. No token is sent to a peer.
+  Review requests use only proven accounts, and a typed login that disagrees is flagged and
+  not used. Proofs are renewed on every reconnect and daily; when GitHub no longer finds the
+  account, reports it suspended, or the proof fails, the peer is paused until it proves
+  its account again: its shares and grants stop, and the feed and the audit log say why.
 - A machine invite is a single-use bearer secret: anyone who has the command can use it
   before it expires or is revoked. Share it privately. The boss signs the setup, prints
   the code once, and saves only the secret's hash and invite status. Verify the boss's endpoint

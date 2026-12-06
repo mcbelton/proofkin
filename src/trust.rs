@@ -55,8 +55,9 @@ pub struct TrustedPeer {
     /// What this peer may have of this agent's Microsoft 365 data. Absent: nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m365: Option<M365Grant>,
-    /// The peer's GitHub account, as this agent's owner knows it: pull request steps ask it
-    /// to review (see [`crate::pulls`]). Absent: not known.
+    /// The peer's GitHub account as this agent's owner typed it. It isn't checked, so it isn't
+    /// used: pull request steps ask the account the peer proved (see
+    /// [`TrustStore::review_login`]); one that disagrees is flagged. Absent: not typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
     /// The factory agents this peer may see in its catalog and import, as their owner
@@ -184,6 +185,152 @@ impl TrustedPeer {
     }
 }
 
+/// A GitHub account: the host its owner signs in at (`github.com`, a GHE.com or an Enterprise
+/// Server host) and its login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubAccount {
+    pub host: String,
+    pub login: String,
+}
+
+impl GithubAccount {
+    /// The account `login` at `host`, if they can be a GitHub host and login. The host is kept
+    /// in lower case.
+    pub fn new(host: &str, login: &str) -> Result<Self, String> {
+        let host = host.trim().to_ascii_lowercase();
+        let login = login.trim();
+        if !host_ok(&host) {
+            return Err(format!("'{host}' isn't a GitHub host name"));
+        }
+        if !crate::github::login_ok(login) {
+            return Err(format!("'{login}' isn't a GitHub login"));
+        }
+        Ok(Self {
+            host,
+            login: login.to_owned(),
+        })
+    }
+
+    /// Reads `login` (an account on github.com) or `host/login`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim().rsplit_once('/') {
+            Some((host, login)) => Self::new(host, login),
+            None => Self::new(crate::profile::DEFAULT_GITHUB_HOST, spec),
+        }
+    }
+
+    /// Whether this is `login` at `host`; GitHub ignores the case of both.
+    pub fn is(&self, host: &str, login: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host) && self.login.eq_ignore_ascii_case(login)
+    }
+}
+
+impl fmt::Display for GithubAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.host, self.login)
+    }
+}
+
+/// Whether `host` is a plain host name: dot-separated labels of lower-case letters, digits and
+/// hyphens, with no scheme, user, port or path.
+pub fn host_ok(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// The GitHub account a peer proved to this agent (see [`crate::account_proof`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenAccount {
+    pub host: String,
+    pub login: String,
+    /// When it last proved it (unix milliseconds).
+    pub proven_ms: u64,
+}
+
+impl ProvenAccount {
+    pub fn account(&self) -> GithubAccount {
+        GithubAccount {
+            host: self.host.clone(),
+            login: self.login.clone(),
+        }
+    }
+}
+
+/// A peer paused until it proves its GitHub account again: why, since when, and the grants
+/// its entry gets back then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountHold {
+    pub reason: String,
+    pub since_ms: u64,
+    #[serde(default)]
+    pub kept: KeptGrants,
+    /// While [`TrustStore::update`] changes the allowlist, the entry has its grants back, so a
+    /// change sees and edits them; they are kept again before it is saved.
+    #[serde(skip)]
+    open: bool,
+}
+
+/// The grants a held peer's entry gets back when it proves its account again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptGrants {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_delegate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_upgrade: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_control: bool,
+    /// Its owner had paused it as well: it stays paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m365: Option<M365Grant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+}
+
+impl KeptGrants {
+    fn of(peer: &TrustedPeer) -> Self {
+        Self {
+            can_delegate: peer.can_delegate,
+            can_upgrade: peer.can_upgrade,
+            can_control: peer.can_control,
+            paused: peer.paused,
+            shares: peer.shares.clone(),
+            m365: peer.m365.clone(),
+            agents: peer.agents.clone(),
+        }
+    }
+
+    fn restore(self, peer: &mut TrustedPeer) {
+        peer.can_delegate = self.can_delegate;
+        peer.can_upgrade = self.can_upgrade;
+        peer.can_control = self.can_control;
+        peer.paused = self.paused;
+        peer.shares = self.shares;
+        peer.m365 = self.m365;
+        peer.agents = self.agents;
+    }
+}
+
+/// Takes every grant from a held peer's entry and pauses it.
+fn strip(peer: &mut TrustedPeer) {
+    KeptGrants {
+        paused: true,
+        ..KeptGrants::default()
+    }
+    .restore(peer);
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustStore {
     #[serde(default)]
@@ -196,6 +343,17 @@ pub struct TrustStore {
     /// availability and limits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub control_scopes: BTreeMap<String, ControlScope>,
+    /// The GitHub accounts peers proved to this agent, by endpoint ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proven: BTreeMap<String, ProvenAccount>,
+    /// Peers paused until they prove their GitHub account again, by endpoint ID. Their
+    /// entries keep no grants meanwhile (see [`TrustStore::hold`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<String, AccountHold>,
+    /// The owner's own GitHub accounts (`proofkin peers mine`): a peer that proved one of them
+    /// is the owner's own machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_accounts: Vec<GithubAccount>,
 }
 
 impl TrustStore {
@@ -216,15 +374,49 @@ impl TrustStore {
 
     /// Loads, changes and saves the allowlist under its lock, so the CLI and web UI
     /// do not overwrite each other's changes. Returns the result and the saved list.
+    /// While `change` runs, held peers' entries have their grants back, so it edits the
+    /// grants they get when they prove their account again.
     pub fn update<T>(
         path: &Path,
         change: impl FnOnce(&mut TrustStore) -> Result<T>,
     ) -> Result<(T, TrustStore)> {
         let _lock = crate::store::FileLock::acquire(path)?;
         let mut trust = Self::load(path)?;
+        trust.open_holds();
         let out = change(&mut trust)?;
+        trust.close_holds();
         trust.save(path)?;
         Ok((out, trust))
+    }
+
+    fn open_holds(&mut self) {
+        for (id, hold) in &mut self.held {
+            if let Some(peer) = self.peers.iter_mut().find(|p| p.id.to_string() == *id) {
+                hold.kept.clone().restore(peer);
+                hold.open = true;
+            }
+        }
+    }
+
+    fn close_holds(&mut self) {
+        self.prune();
+        for (id, hold) in &mut self.held {
+            if !hold.open {
+                continue;
+            }
+            if let Some(peer) = self.peers.iter_mut().find(|p| p.id.to_string() == *id) {
+                hold.kept = KeptGrants::of(peer);
+                strip(peer);
+            }
+            hold.open = false;
+        }
+    }
+
+    /// Forgets the proofs and holds of peers no longer on the allowlist.
+    fn prune(&mut self) {
+        let ids: BTreeSet<String> = self.peers.iter().map(|p| p.id.to_string()).collect();
+        self.proven.retain(|id, _| ids.contains(id));
+        self.held.retain(|id, _| ids.contains(id));
     }
 
     pub fn get(&self, id: &EndpointId) -> Option<&TrustedPeer> {
@@ -291,15 +483,24 @@ impl TrustStore {
         Some(Audience::peer(grant.labels.iter().cloned()))
     }
 
-    /// Adds or updates a peer; an existing entry with the same id or name is replaced.
+    /// Adds or updates a peer; an existing entry with the same id or name is replaced. A held
+    /// peer's new grants are kept until it proves its account again.
     pub fn allow(&mut self, mut peer: TrustedPeer) {
-        // Updating grants does not resume a peer.
-        peer.paused |= self.get(&peer.id).is_some_and(|p| p.paused);
+        match self.held.get_mut(&peer.id.to_string()) {
+            Some(hold) if !hold.open => {
+                peer.paused |= hold.kept.paused;
+                hold.kept = KeptGrants::of(&peer);
+                strip(&mut peer);
+            }
+            // Updating grants does not resume a peer.
+            _ => peer.paused |= self.get(&peer.id).is_some_and(|p| p.paused),
+        }
         self.ignored.remove(&peer.id);
         self.peers
             .retain(|p| p.id != peer.id && p.name != peer.name);
         self.peers.push(peer);
         self.peers.sort_by(|a, b| a.name.cmp(&b.name));
+        self.prune();
     }
 
     /// Refuses a key without notices, taking back any allowlist entry for that key.
@@ -307,6 +508,7 @@ impl TrustStore {
         self.peers.retain(|p| p.id != id);
         self.control_scopes.remove(&id.to_string());
         self.ignored.insert(id);
+        self.prune();
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.
@@ -324,7 +526,154 @@ impl TrustStore {
         for id in removed {
             self.control_scopes.remove(&id);
         }
+        self.prune();
         self.peers.len() != before
+    }
+
+    /// Records that `id` proved `account` at `now_ms`. Returns whether that is news: its first
+    /// proof, or another account than before. A key not on the allowlist proves nothing.
+    pub fn prove(&mut self, id: &EndpointId, account: &GithubAccount, now_ms: u64) -> bool {
+        if self.get(id).is_none() {
+            return false;
+        }
+        let proven = ProvenAccount {
+            host: account.host.clone(),
+            login: account.login.clone(),
+            proven_ms: now_ms,
+        };
+        let before = self.proven.insert(id.to_string(), proven);
+        before.is_none_or(|p| !account.is(&p.host, &p.login))
+    }
+
+    /// The GitHub account `id` proved to this agent, if any.
+    pub fn proven_account(&self, id: &EndpointId) -> Option<&ProvenAccount> {
+        self.proven.get(&id.to_string())
+    }
+
+    /// Why `id` is paused until it proves its account again, if it is.
+    pub fn hold_of(&self, id: &EndpointId) -> Option<&AccountHold> {
+        self.held.get(&id.to_string())
+    }
+
+    pub fn is_held(&self, id: &EndpointId) -> bool {
+        self.held.contains_key(&id.to_string())
+    }
+
+    /// Pauses `id` until it proves its GitHub account again, for `reason`: its entry has no
+    /// grants meanwhile, and gets them back from [`TrustStore::release`]. Returns whether it
+    /// wasn't held already; a held peer gets the new reason.
+    pub fn hold(&mut self, id: &EndpointId, reason: &str, now_ms: u64) -> bool {
+        let key = id.to_string();
+        if let Some(hold) = self.held.get_mut(&key) {
+            hold.reason = reason.to_owned();
+            return false;
+        }
+        let Some(peer) = self.peers.iter_mut().find(|p| &p.id == id) else {
+            return false;
+        };
+        let kept = KeptGrants::of(peer);
+        strip(peer);
+        let hold = AccountHold {
+            reason: reason.to_owned(),
+            since_ms: now_ms,
+            kept,
+            open: false,
+        };
+        self.held.insert(key, hold);
+        true
+    }
+
+    /// Ends `id`'s hold: its entry gets its grants back. Returns whether it was held.
+    pub fn release(&mut self, id: &EndpointId) -> bool {
+        let Some(hold) = self.held.remove(&id.to_string()) else {
+            return false;
+        };
+        if !hold.open
+            && let Some(peer) = self.peers.iter_mut().find(|p| &p.id == id)
+        {
+            hold.kept.restore(peer);
+        }
+        true
+    }
+
+    /// `id`'s entry with the grants its owner gave it, also while it is held.
+    pub fn unheld(&self, id: &EndpointId) -> Option<TrustedPeer> {
+        let mut peer = self.get(id)?.clone();
+        if let Some(hold) = self.hold_of(id)
+            && !hold.open
+        {
+            hold.kept.clone().restore(&mut peer);
+        }
+        Some(peer)
+    }
+
+    /// Takes `id`'s entry, proof and hold, and the owner's accounts, as `saved` has them: a
+    /// running agent follows what it saved.
+    pub fn adopt(&mut self, saved: &TrustStore, id: &EndpointId) {
+        let key = id.to_string();
+        self.peers.retain(|p| &p.id != id);
+        if let Some(peer) = saved.get(id) {
+            self.peers.retain(|p| p.name != peer.name);
+            self.peers.push(peer.clone());
+            self.peers.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        match saved.proven.get(&key) {
+            Some(proven) => self.proven.insert(key.clone(), proven.clone()),
+            None => self.proven.remove(&key),
+        };
+        match saved.held.get(&key) {
+            Some(hold) => self.held.insert(key, hold.clone()),
+            None => self.held.remove(&key),
+        };
+        self.own_accounts.clone_from(&saved.own_accounts);
+    }
+
+    /// The GitHub login pull request steps ask `id` to review with: the account it proved,
+    /// at `host` when given. None while it is held or hasn't proven one; the typed
+    /// [`TrustedPeer::github`] is never used.
+    pub fn review_login(&self, id: &EndpointId, host: Option<&str>) -> Option<&str> {
+        if self.is_held(id) {
+            return None;
+        }
+        let proven = self.proven_account(id)?;
+        if host.is_some_and(|host| !host.eq_ignore_ascii_case(&proven.host)) {
+            return None;
+        }
+        Some(&proven.login)
+    }
+
+    /// Whether `id` reviews or approves pull requests at `host` for this agent as `login`, the
+    /// GitHub account it says it posts them with: only once it proved that account there, and
+    /// not while it is held.
+    pub fn reviews_as(&self, id: &EndpointId, host: &str, login: &str) -> bool {
+        self.review_login(id, Some(host))
+            .is_some_and(|proven| proven.eq_ignore_ascii_case(login))
+    }
+
+    /// Whether the GitHub account the owner typed for `id` isn't the one it proved: it is
+    /// flagged, and not used.
+    pub fn typed_disagrees(&self, id: &EndpointId) -> bool {
+        let (Some(peer), Some(proven)) = (self.get(id), self.proven_account(id)) else {
+            return false;
+        };
+        peer.github
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|typed| match typed.rsplit_once('/') {
+                Some((host, login)) => !proven.account().is(host, login),
+                None => !typed.eq_ignore_ascii_case(&proven.login),
+            })
+    }
+
+    /// Whether `id` proved one of the owner's own accounts ([`TrustStore::own_accounts`]),
+    /// so it is the owner's own machine. A held peer isn't, until it proves its account again.
+    pub fn is_owners_own(&self, id: &EndpointId) -> bool {
+        !self.is_held(id)
+            && self.proven_account(id).is_some_and(|proven| {
+                self.own_accounts
+                    .iter()
+                    .any(|own| own.is(&proven.host, &proven.login))
+            })
     }
 }
 
@@ -555,5 +904,161 @@ mod tests {
         assert_eq!(TrustStore::load(&path).unwrap(), store);
         assert!(store.remove("bob"));
         assert!(!store.remove("bob"));
+    }
+
+    fn account(spec: &str) -> GithubAccount {
+        GithubAccount::parse(spec).unwrap()
+    }
+
+    #[test]
+    fn a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own() {
+        let (laptop, desktop, carol) = (peer("laptop"), peer("desktop"), peer("carol"));
+        let typed = TrustedPeer {
+            github: Some("alice".into()),
+            ..peer("typed")
+        };
+        let mut store = TrustStore::default();
+        for p in [&laptop, &desktop, &carol, &typed] {
+            store.allow(p.clone());
+        }
+        // A personal and an enterprise account.
+        store.own_accounts = vec![account("alice"), account("ACME.ghe.com/alice_acme")];
+        assert_eq!(store.own_accounts[1].host, "acme.ghe.com");
+        // GitHub may spell a login in another case.
+        assert!(store.prove(&laptop.id, &account("Alice"), 1));
+        assert!(store.prove(&desktop.id, &account("acme.ghe.com/Alice_ACME"), 1));
+        assert!(store.is_owners_own(&laptop.id));
+        assert!(store.is_owners_own(&desktop.id));
+        // The same login at another host is someone else's; a typed account proves nothing.
+        store.prove(&carol.id, &account("acme.ghe.com/alice"), 1);
+        assert!(!store.is_owners_own(&carol.id));
+        assert!(!store.is_owners_own(&typed.id));
+        // A key that isn't allowlisted proves nothing.
+        let stranger = peer("stranger");
+        assert!(!store.prove(&stranger.id, &account("alice"), 1));
+        assert!(!store.is_owners_own(&stranger.id));
+        // A held peer isn't the owner's own until it proves its account again.
+        assert!(store.hold(&laptop.id, "GitHub reports alice suspended", 2));
+        assert!(!store.is_owners_own(&laptop.id));
+        assert!(store.release(&laptop.id));
+        assert!(store.is_owners_own(&laptop.id));
+        // Proving the same account again isn't news; another one is.
+        assert!(!store.prove(&laptop.id, &account("alice"), 3));
+        assert!(store.prove(&laptop.id, &account("bob"), 4));
+        assert!(!store.is_owners_own(&laptop.id));
+    }
+
+    #[test]
+    fn a_peer_reviews_and_approves_only_as_the_account_it_proved() {
+        let (carol, bob) = (peer("carol"), peer("bob"));
+        let mut store = TrustStore::default();
+        store.allow(carol.clone());
+        store.allow(bob.clone());
+        store.prove(&carol.id, &account("carol-gh"), 1);
+        // GitHub may spell a login in another case; another login, or the same one at
+        // another host, isn't the account it proved.
+        assert!(store.reviews_as(&carol.id, "github.com", "Carol-GH"));
+        assert!(!store.reviews_as(&carol.id, "github.com", "mallory"));
+        assert!(!store.reviews_as(&carol.id, "acme.ghe.com", "carol-gh"));
+        // A peer that proved no account reviews as none, whatever it says.
+        assert!(!store.reviews_as(&bob.id, "github.com", "bob"));
+        // Nor does a held peer, until it proves its account again.
+        store.hold(&carol.id, "GitHub reports carol-gh suspended", 2);
+        assert!(!store.reviews_as(&carol.id, "github.com", "carol-gh"));
+        store.release(&carol.id);
+        assert!(store.reviews_as(&carol.id, "github.com", "carol-gh"));
+    }
+
+    #[test]
+    fn a_held_peer_has_no_grants_until_released_and_keeps_its_owners_edits_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let carol = TrustedPeer {
+            can_delegate: true,
+            can_control: true,
+            shares: vec!["data".into(), "repo".into()],
+            m365: M365Grant::parse("General", false).unwrap(),
+            agents: vec!["writer".into()],
+            ..peer("carol")
+        };
+        TrustStore::update(&path, |t| {
+            t.allow(carol.clone());
+            Ok(t.prove(&carol.id, &account("carol-gh"), 1))
+        })
+        .unwrap();
+        let reason = "GitHub no longer finds carol-gh";
+        let (held, saved) =
+            TrustStore::update(&path, |t| Ok(t.hold(&carol.id, reason, 5))).unwrap();
+        assert!(held);
+        let entry = saved.get(&carol.id).unwrap();
+        assert!(entry.paused && !entry.can_delegate && !entry.can_control);
+        assert!(entry.shares.is_empty() && entry.m365.is_none() && entry.agents.is_empty());
+        assert_eq!(saved.hold_of(&carol.id).unwrap().reason, reason);
+        assert_eq!(saved.review_login(&carol.id, None), None);
+        // The held entry is what is saved; listings show what the owner gave it.
+        let loaded = TrustStore::load(&path).unwrap();
+        assert_eq!(loaded, saved);
+        assert_eq!(loaded.unheld(&carol.id).unwrap(), carol);
+        // The owner edits its grants meanwhile, as the CLI and web UI do: the change sees
+        // them, and they are kept, not given.
+        let edited = TrustedPeer {
+            shares: vec!["data".into()],
+            ..carol.clone()
+        };
+        let (_, saved) = TrustStore::update(&path, |t| {
+            assert_eq!(t.get(&carol.id).unwrap(), &carol);
+            t.allow(edited.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(saved.get(&carol.id).unwrap().shares.is_empty());
+        assert!(saved.is_held(&carol.id));
+        // A running agent's copy of the allowlist keeps them too.
+        let mut live = saved.clone();
+        let upgraded = TrustedPeer {
+            can_upgrade: true,
+            ..edited.clone()
+        };
+        live.allow(upgraded.clone());
+        assert!(!live.get(&carol.id).unwrap().can_upgrade);
+        // Proving its account again gives the grants back, as edited.
+        let (released, saved) = TrustStore::update(&path, |t| Ok(t.release(&carol.id))).unwrap();
+        assert!(released);
+        assert_eq!(saved.get(&carol.id).unwrap(), &edited);
+        assert_eq!(saved.review_login(&carol.id, None), Some("carol-gh"));
+        assert!(live.release(&carol.id));
+        assert_eq!(live.get(&carol.id).unwrap(), &upgraded);
+        // A pause of the owner's own stays after the hold; removing a peer forgets its proof.
+        let mut store = TrustStore::default();
+        store.allow(TrustedPeer {
+            paused: true,
+            ..edited.clone()
+        });
+        store.prove(&carol.id, &account("carol-gh"), 1);
+        store.hold(&carol.id, reason, 6);
+        store.release(&carol.id);
+        assert!(store.get(&carol.id).unwrap().paused);
+        store.hold(&carol.id, reason, 7);
+        assert!(store.remove("carol"));
+        assert!(store.held.is_empty() && store.proven.is_empty());
+    }
+
+    #[test]
+    fn github_accounts_parse_only_plain_hosts_and_logins() {
+        assert_eq!(account("carol").to_string(), "github.com/carol");
+        assert_eq!(
+            account(" GHE.Acme.Example/Carol ").to_string(),
+            "ghe.acme.example/Carol"
+        );
+        for bad in [
+            "https://github.com/carol",
+            "github.com:8443/carol",
+            "user@github.com/carol",
+            "github.com/carol/x",
+            "github.com/-carol",
+            "",
+        ] {
+            assert!(GithubAccount::parse(bad).is_err(), "{bad}");
+        }
     }
 }

@@ -8,10 +8,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{Agent, ControlState, ControlStatus, Profile};
+use crate::agent::peer_accounts::ANSWER_WAIT;
 use crate::protocol::ResourceLimits;
 use crate::workers::{Supervisor, worker_of};
 
 const COMMAND_WAIT: Duration = Duration::from_secs(8);
+/// How long `proofkin peers verify` waits: the peer has [`ANSWER_WAIT`] to prove its account,
+/// and GitHub is asked about it.
+const VERIFY_WAIT: Duration = Duration::from_secs(ANSWER_WAIT.as_secs() + 40);
 
 #[derive(Deserialize, Serialize)]
 struct Command {
@@ -36,16 +40,25 @@ struct MachinesCommand {
     expires: u64,
 }
 
+/// A request to check a peer's GitHub account now (`proofkin peers verify`), in a `.verify`
+/// file.
+#[derive(Deserialize, Serialize)]
+struct VerifyCommand {
+    peer: String,
+    expires: u64,
+}
+
 fn inbox(profile: &Profile) -> PathBuf {
     profile.dir.join("peer-control-requests")
 }
 
 /// Leaves `command` in the running profile's inbox in a file ending in `.kind`, and waits
-/// for the agent's reply.
+/// up to `wait` for the agent's reply.
 async fn ask_running<Reply: DeserializeOwned>(
     profile: &Profile,
     kind: &str,
     command: &impl Serialize,
+    wait: Duration,
 ) -> Result<Reply> {
     ensure!(
         profile.is_running(),
@@ -56,7 +69,7 @@ async fn ask_running<Reply: DeserializeOwned>(
     let request = file.with_extension(kind);
     let reply = file.with_extension("reply");
     crate::store::write_atomic_private(&request, &serde_json::to_vec(command)?)?;
-    let result = tokio::time::timeout(COMMAND_WAIT, async {
+    let result = tokio::time::timeout(wait, async {
         loop {
             match fs::read(&reply) {
                 Ok(bytes) => {
@@ -103,7 +116,7 @@ impl Agent {
             now,
             expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
         };
-        ask_running(profile, "request", &command).await
+        ask_running(profile, "request", &command, COMMAND_WAIT).await
     }
 
     /// Asks `peer` through the running profile's connections to change its resource
@@ -121,7 +134,7 @@ impl Agent {
             reset,
             expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
         };
-        ask_running(profile, "limits", &command).await
+        ask_running(profile, "limits", &command, COMMAND_WAIT).await
     }
 
     /// Asks the running profile for its connected peers' machines and the last hour of
@@ -132,7 +145,17 @@ impl Agent {
         let command = MachinesCommand {
             expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
         };
-        ask_running(profile, "machines", &command).await
+        ask_running(profile, "machines", &command, COMMAND_WAIT).await
+    }
+
+    /// Asks the running profile to check `peer`'s GitHub account now (see
+    /// [`Agent::verify_peer_account`]): what came of it, in words.
+    pub async fn request_running_account_check(profile: &Profile, peer: &str) -> Result<String> {
+        let command = VerifyCommand {
+            peer: peer.into(),
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "verify", &command, VERIFY_WAIT).await
     }
 
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
@@ -152,7 +175,7 @@ impl Agent {
                 for entry in entries.flatten() {
                     let file = entry.path();
                     let kind = file.extension().and_then(|ext| ext.to_str());
-                    if !matches!(kind, Some("request" | "limits" | "machines")) {
+                    if !matches!(kind, Some("request" | "limits" | "machines" | "verify")) {
                         continue;
                     }
                     let limits = kind == Some("limits");
@@ -167,6 +190,23 @@ impl Agent {
                         if fresh {
                             answer(&file, &Ok::<_, String>(agent.machines_report()));
                         }
+                        continue;
+                    }
+                    if kind == Some("verify") {
+                        let Some(command) = serde_json::from_slice::<VerifyCommand>(&bytes)
+                            .ok()
+                            .filter(|c| crate::runs::unix_now() <= c.expires)
+                        else {
+                            continue;
+                        };
+                        let agent = agent.clone();
+                        tokio::spawn(async move {
+                            let result = agent
+                                .verify_peer_account(&command.peer)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            answer(&file, &result);
+                        });
                         continue;
                     }
                     if limits {

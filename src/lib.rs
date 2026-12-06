@@ -4,6 +4,7 @@
 //! Claude Agent and Codex SDKs. Each agent uses its own provider instances and
 //! accounts (see [`profile`]).
 
+pub mod account_proof;
 pub mod agent;
 pub mod audit;
 pub mod auth;

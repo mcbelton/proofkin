@@ -346,6 +346,20 @@ pub enum Message {
         request_id: u64,
         answer: Box<crate::pulls::peer_approve::ApproveAnswer>,
     },
+    /// Asks the receiver to prove its owner's GitHub account for this pair of agents (#1204);
+    /// answered with `account_proof` naming the same nonce.
+    AccountChallenge {
+        nonce: String,
+    },
+    /// A signed proof of the sender's GitHub account for an `account_challenge`, or why it
+    /// has none. No token is sent (see [`crate::account_proof`]).
+    AccountProof {
+        nonce: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<Box<crate::account_proof::AccountProof>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// The connection is closing deliberately, not waiting on a network recovery.
     Goodbye,
     /// A message type from a newer version; ignored so mixed versions keep working.
