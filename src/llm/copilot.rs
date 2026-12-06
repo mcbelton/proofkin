@@ -322,9 +322,9 @@ impl CopilotBackend {
         Ok(offered)
     }
 
-    /// The reasoning efforts `model` supports (empty: none can be set), as the model
-    /// list says; `None` if the list doesn't have it (or can't be read).
-    async fn efforts_of(&self, model: &str) -> Option<Vec<String>> {
+    /// `model` as the model list says (its reasoning efforts and context windows); `None`
+    /// if the list doesn't have it (or can't be read).
+    async fn listed(&self, model: &str) -> Option<crate::models::Offered> {
         let cached = self.models.lock().await.clone();
         let models = match cached {
             Some(models) if models.iter().any(|m| m.id.eq_ignore_ascii_case(model)) => models,
@@ -334,7 +334,6 @@ impl CopilotBackend {
         models
             .into_iter()
             .find(|m| m.id.eq_ignore_ascii_case(model))
-            .map(|m| m.efforts)
     }
 
     /// Runs `task` in `workspace` with `access` (tools, permissions and sandbox follow
@@ -372,22 +371,37 @@ impl CopilotBackend {
             mcp: mcp.clone(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
+        // The model as the list says, when the task's effort or context window depends on it.
+        let listed = match &task.model {
+            Some(model) if task.effort.is_some() || task.context_window.is_some() => {
+                self.listed(model).await
+            }
+            _ => None,
+        };
         // Defaults and ordinary tasks still fit effort to the model. An explicit chat
         // choice must be taken unchanged or refused, including by the CLI itself.
         let mut effort = match (&task.effort, &task.model) {
             (Some(effort), Some(model)) => session_effort(
                 effort,
                 model,
-                self.efforts_of(model).await.as_deref(),
+                listed.as_ref().map(|m| m.efforts.as_slice()),
                 task.exact_effort,
             )?,
             (effort, _) => effort.clone(),
         };
+        // The context tier of the window it runs on, among the model's as the list gives
+        // them.
+        let mut tier = session_tier(task.context_window.as_deref(), listed.as_ref());
         let deny_paths = self.sandbox.denied_paths();
-        let options = |effort: Option<&str>| {
-            session_options(task, workspace, &policy, allowed, deny_paths, effort)
+        let options = |effort: Option<&str>, tier: Option<&crate::models::Window>| {
+            let tier = tier.map(|w| w.tier.as_str());
+            session_options(task, workspace, &policy, allowed, deny_paths, effort, tier)
         };
-        let session = match self.client.create_session(options(effort.as_deref())).await {
+        let session = match self
+            .client
+            .create_session(options(effort.as_deref(), tier.as_ref()))
+            .await
+        {
             Ok(session) => session,
             Err(e)
                 if !task.exact_effort
@@ -400,7 +414,19 @@ impl CopilotBackend {
                 );
                 effort = None;
                 self.client
-                    .create_session(options(None))
+                    .create_session(options(None, tier.as_ref()))
+                    .await
+                    .context("creating Copilot session")?
+            }
+            // A CLI that doesn't take the tier: the model's normal window.
+            Err(e) if tier.is_some() && format!("{e:#}").to_ascii_lowercase().contains("tier") => {
+                eprintln!(
+                    "  copilot: context tier {} refused ({e:#}); running on the model's normal window",
+                    tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
+                );
+                tier = None;
+                self.client
+                    .create_session(options(effort.as_deref(), None))
                     .await
                     .context("creating Copilot session")?
             }
@@ -409,16 +435,19 @@ impl CopilotBackend {
         let session = Arc::new(session);
         // Which models answer, and at what effort: the CLI says in a usage event after
         // each model call. And which of the model's checks it waits for, which the run's
-        // hour doesn't count.
+        // hour doesn't count. And the context window the session has, which it says as it
+        // goes.
         let models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let efforts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let checks = Arc::new(std::sync::Mutex::new(CheckCalls::default()));
+        let window = Arc::new(std::sync::Mutex::new(None::<u64>));
         let mut events = session.subscribe();
         if let Some(activity) = activity {
             activity.record(None, |_| {});
         }
         let _watcher = AbortTaskOnDrop(tokio::spawn({
             let (models, efforts, checks) = (models.clone(), efforts.clone(), checks.clone());
+            let window = window.clone();
             let activity = activity.cloned().zip(activity_workspace);
             async move {
                 let mut activity_events = ActivityEvents::default();
@@ -438,6 +467,11 @@ impl CopilotBackend {
                                 sub_agent,
                                 &event.data,
                             );
+                            if let Some(tokens) =
+                                session_window(&event.event_type, sub_agent, &event.data)
+                            {
+                                *window.lock().unwrap() = Some(tokens);
+                            }
                             checks.lock().unwrap().note(
                                 &event.event_type,
                                 &event.data,
@@ -489,6 +523,7 @@ impl CopilotBackend {
         };
         let mut used = models.lock().unwrap().clone();
         let mut used_efforts = efforts.lock().unwrap().clone();
+        let mut used_window = *window.lock().unwrap();
         if used.is_empty() && reply.is_ok() {
             // Missed while the subscription lagged: the session's history has them.
             if let Ok(history) = session.get_raw_events().await {
@@ -501,6 +536,7 @@ impl CopilotBackend {
                     let data = event.get("data").unwrap_or(&Value::Null);
                     add_usage_model(&mut used, kind, sub_agent, data);
                     add_usage_effort(&mut used_efforts, kind, sub_agent, data);
+                    used_window = session_window(kind, sub_agent, data).or(used_window);
                 }
             }
         }
@@ -517,19 +553,62 @@ impl CopilotBackend {
         } else {
             Some(used.join(", "))
         };
-        // The effort of the last model call, as the CLI says; else the one it was given.
+        // The effort of the last model call, as the CLI says; else the one it was given. The
+        // window it ran on, as the session says (else the list), goes in its usage too, so
+        // reports can tell runs on larger windows apart.
+        let context = window_used(tier.as_ref(), used_window);
+        let usage = usage.map(|usage| Usage {
+            context_window: context.as_ref().and_then(|c| c.tokens),
+            context_tier: context.as_ref().and_then(|c| c.tier.clone()),
+            ..usage
+        });
         Ok(Ran::new(text, model)
             .with_effort(used_efforts.pop().or(effort))
+            .with_context(context)
             .with_usage(usage))
     }
 }
 
+/// The context tier a task's session asks for: the one of `context`, the window the task
+/// runs on, among its model's tiers as the model list gives them (`listed`; see
+/// [`crate::models::pick_tier`]). None for a task that names no window, or a model listed
+/// without sized tiers (or not at all): it runs on the model's normal window.
+fn session_tier(
+    context: Option<&str>,
+    listed: Option<&crate::models::Offered>,
+) -> Option<crate::models::Window> {
+    let (context, listed) = context.zip(listed)?;
+    crate::models::pick_tier(&listed.windows, context).cloned()
+}
+
+/// The context window a session ran on: the tier it asked for (none: it asked for none)
+/// with that tier's window as the model list gives it, else the window the session `said`
+/// it has. None if neither is known.
+fn window_used(
+    tier: Option<&crate::models::Window>,
+    said: Option<u64>,
+) -> Option<crate::models::ContextUsed> {
+    let tokens = tier.and_then(|w| w.tokens).or(said);
+    crate::models::ContextUsed::of(tier.map(|w| w.tier.clone()), tokens)
+}
+
+/// The context window of the session's own agent (not a sub-agent's), in tokens, as a
+/// `session.usage_info` event says: the most tokens it holds before the CLI compacts it.
+fn session_window(kind: &str, sub_agent: bool, data: &Value) -> Option<u64> {
+    if kind != "session.usage_info" || sub_agent {
+        return None;
+    }
+    ["tokenLimit", "token_limit"]
+        .into_iter()
+        .find_map(|key| data.get(key)?.as_u64())
+}
+
 /// The options of a task's session in `dir`, under `policy` (its access, workspace and MCP
 /// servers), on its model (if it names one) out of `allowed` (empty: any), at `effort` (none:
-/// the model's own). It is offered the built-in tools of its access (none for a chat question)
-/// and the allowed tools of its MCP servers, and the policy decides every permission request.
-/// Shell commands at full access run in the OS sandbox (`deny_paths`: one that denies the
-/// credential stores).
+/// the model's own), on context tier `tier` (none: the model's own). It is offered the
+/// built-in tools of its access (none for a chat question) and the allowed tools of its MCP
+/// servers, and the policy decides every permission request. Shell commands at full access
+/// run in the OS sandbox (`deny_paths`: one that denies the credential stores).
 fn session_options(
     task: &LlmTask,
     dir: &Path,
@@ -537,6 +616,7 @@ fn session_options(
     allowed: &[String],
     deny_paths: bool,
     effort: Option<&str>,
+    tier: Option<&str>,
 ) -> CreateSessionOptions {
     let (access, mcp) = (policy.access, &policy.mcp);
     let mut tools = Vec::new();
@@ -586,8 +666,17 @@ fn session_options(
     if !allowed.is_empty() {
         options = options.with_policy(|p| p.with_allowed_models(allowed.iter().cloned()));
     }
-    if let Some(effort) = effort {
-        options = options.with_inference(|i| i.with_reasoning_effort(effort.to_owned()));
+    if effort.is_some() || tier.is_some() {
+        options = options.with_inference(|i| {
+            let i = match effort {
+                Some(effort) => i.with_reasoning_effort(effort.to_owned()),
+                None => i,
+            };
+            match tier {
+                Some(tier) => i.with_context_tier(tier.to_owned()),
+                None => i,
+            }
+        });
     }
     options
 }
@@ -611,7 +700,7 @@ fn session_usage(metrics: &UsageGetMetricsResult) -> Option<Usage> {
         output_tokens: Some(output),
         premium_requests: Some(metrics.total_premium_request_cost)
             .filter(|n| n.is_finite() && *n >= 0.0),
-        cost_usd: None,
+        ..Usage::default()
     })
 }
 
@@ -2718,7 +2807,7 @@ mod tests {
         task.model = Some("gpt-5.5".to_owned());
         let allowed = ["gpt-5.5".to_owned(), "claude-sonnet-5.5".to_owned()];
         let full = policy(Access::Full, false, &mcp);
-        let full = session_options(&task, dir.path(), &full, &allowed, true, Some("high"));
+        let full = session_options(&task, dir.path(), &full, &allowed, true, Some("high"), None);
         let mut tools = strings(available_tools(Access::Full));
         tools.extend(mcp_tool_allowlist(&mcp));
         assert_eq!(full.working_directory.as_deref(), Some(dir.path()));
@@ -2741,7 +2830,7 @@ mod tests {
         // and still none of the repository's.
         task.model = None;
         let read = policy(Access::ReadOnly, false, &none);
-        let read = session_options(&task, dir.path(), &read, &[], true, None);
+        let read = session_options(&task, dir.path(), &read, &[], true, None, None);
         assert_eq!(
             read.tools.available_tools,
             Some(strings(vec!["view", "glob", "grep"]))
@@ -2757,7 +2846,7 @@ mod tests {
 
         // Workspace write: patches are checked before they run, outside the OS sandbox.
         let write = policy(Access::WorkspaceWrite, false, &none);
-        let write = session_options(&task, dir.path(), &write, &[], true, None);
+        let write = session_options(&task, dir.path(), &write, &[], true, None, None);
         assert!(write.hooks.handlers.is_some());
         assert!(write.permissions.sandbox.is_none());
 
@@ -2765,7 +2854,7 @@ mod tests {
         // their results enveloped.
         task.question_only = true;
         let question = policy(Access::ReadOnly, true, &mcp);
-        let question = session_options(&task, dir.path(), &question, &[], true, None);
+        let question = session_options(&task, dir.path(), &question, &[], true, None, None);
         assert_eq!(
             question.tools.available_tools,
             Some(mcp_tool_allowlist(&mcp))
@@ -2891,9 +2980,89 @@ mod tests {
                 cached_input_tokens: Some(6_000),
                 output_tokens: Some(500),
                 premium_requests: Some(1.33),
-                cost_usd: None,
+                ..Usage::default()
             })
         );
+    }
+
+    /// Issue #1237: a Copilot session asks for the context tier with the largest window
+    /// its model offers, as the models list gives the tiers and their sizes (none assumed),
+    /// or, for `context=default`, the default tier (the normal one); a model listed without
+    /// tiers, or not listed, gets none. The window it ran on is the list's for the tier it
+    /// asked for, else the one the session says.
+    #[test]
+    fn copilot_sessions_ask_for_the_largest_context_tier_the_models_list_gives() {
+        let (dir, ws) = workspace();
+        let policy = Arc::new(AccessPolicy {
+            question_only: false,
+            access: Access::ReadOnly,
+            workspace: ws,
+            mcp: BTreeMap::new(),
+        });
+        let mut task = LlmTask::new(crate::llm::Provider::Copilot, "fix it");
+        task.model = Some("claude-opus-5.5".into());
+        let asks_for = |listed: Option<&crate::models::Offered>, context: Option<&str>| {
+            let tier = session_tier(context, listed);
+            let tier = tier.as_ref().map(|w| w.tier.as_str());
+            let options = session_options(&task, dir.path(), &policy, &[], true, None, tier);
+            options.inference.context_tier
+        };
+        // As the SDK lists it: the default tier's prompt budget in the model's token prices,
+        // the long-context tier's in its own, and the model's most output tokens.
+        let opus = crate::models::Offered::from_json(&json!({
+            "id": "claude-opus-5.5",
+            "capabilities": { "limits": { "max_output_tokens": 32000 } },
+            "billing": { "tokenPrices": {
+                "inputPrice": 5, "maxPromptTokens": 168000,
+                "longContext": { "inputPrice": 10, "maxPromptTokens": 968000 }
+            } }
+        }))
+        .unwrap();
+        let opus = Some(&opus);
+        assert_eq!(asks_for(opus, Some("max")).as_deref(), Some("long_context"));
+        assert_eq!(asks_for(opus, Some("default")).as_deref(), Some("default"));
+        assert_eq!(asks_for(opus, None), None, "no window asked for: the CLI's");
+        // Names and sizes are the list's, whatever they are.
+        let other = crate::models::Offered::from_json(&json!({
+            "id": "o9",
+            "billing": { "tokenPrices": {
+                "maxPromptTokens": 64000,
+                "hugeWindow": { "maxPromptTokens": 777777 }
+            } }
+        }))
+        .unwrap();
+        assert_eq!(
+            asks_for(Some(&other), Some("max")).as_deref(),
+            Some("huge_window")
+        );
+        // A model without tiers, or one the list doesn't have, asks for none.
+        let plain = crate::models::Offered::from_json(&json!({
+            "id": "gpt-5.5",
+            "capabilities": { "limits": { "max_context_window_tokens": 400000 } },
+            "billing": { "tokenPrices": { "maxPromptTokens": 272000 } }
+        }))
+        .unwrap();
+        assert_eq!(asks_for(Some(&plain), Some("max")), None);
+        assert_eq!(asks_for(Some(&plain), Some("default")), None);
+        assert_eq!(asks_for(None, Some("max")), None);
+
+        // The window it ran on: the list's for the tier it asked for, else as the session's
+        // own agent says it.
+        let long = session_tier(Some("max"), opus);
+        let used = window_used(long.as_ref(), Some(968_000)).unwrap();
+        assert_eq!(
+            (used.tier.as_deref(), used.tokens),
+            (Some("long_context"), Some(1_000_000))
+        );
+        assert_eq!(used.describe().as_deref(), Some("1M context"));
+        let info = |limit: u64| json!({ "tokenLimit": limit, "currentTokens": 10 });
+        let said = session_window("session.usage_info", false, &info(400_000));
+        assert_eq!(said, Some(400_000));
+        let plain_said = window_used(None, said).unwrap();
+        assert_eq!((plain_said.tier, plain_said.tokens), (None, Some(400_000)));
+        assert_eq!(session_window("session.usage_info", true, &info(5)), None);
+        assert_eq!(session_window("assistant.usage", false, &info(5)), None);
+        assert_eq!(window_used(None, None), None);
     }
 
     #[test]

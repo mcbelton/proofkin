@@ -359,6 +359,10 @@ impl PlanMergeQueue {
     }
 }
 
+/// How many ready pull requests of a repository the strict merge queue tests together in
+/// one batch when the profile doesn't say (#1174).
+pub const DEFAULT_MERGE_BATCH: u32 = 4;
+
 /// Where a plan step runs the checks its folder's pull request CI also runs (the folder's
 /// `ci_checks`), when the step's work goes to a pull request step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -482,6 +486,11 @@ pub struct ProfileConfig {
     /// Whether automatic merges wait their turn in each repository's merge queue.
     #[serde(default, skip_serializing_if = "PlanMergeQueue::is_strict")]
     pub plan_merge_queue: PlanMergeQueue,
+    /// How many ready pull requests of a repository the strict merge queue tests together
+    /// (`proofkin plans merge-queue strict --batch <n>`, #1174): none means
+    /// [`DEFAULT_MERGE_BATCH`]; 1 merges them one at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_merge_queue_batch: Option<u32>,
     /// Who held every merge of this profile's plan runs, and when (`proofkin plans merge
     /// freeze`, #1125): none merges until thawed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -599,6 +608,13 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
+    /// How many ready pull requests of a repository the strict merge queue tests together.
+    pub fn merge_batch(&self) -> u32 {
+        self.plan_merge_queue_batch
+            .unwrap_or(DEFAULT_MERGE_BATCH)
+            .max(1)
+    }
+
     /// The limits the agent works by: its owner's, with a controlling boss's changes.
     pub fn effective_limits(&self) -> crate::protocol::ResourceLimits {
         match &self.boss_limits {
@@ -1164,6 +1180,18 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_merge_queue = mode;
+        profile.write_config()
+    }
+
+    /// How many ready pull requests of a repository the strict merge queue tests together
+    /// in one batch (#1174); 1 merges them one at a time.
+    pub fn set_plan_merge_queue_batch(&self, size: u32) -> Result<()> {
+        if size == 0 {
+            bail!("a merge batch holds at least 1 pull request");
+        }
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_merge_queue_batch = (size != DEFAULT_MERGE_BATCH).then_some(size);
         profile.write_config()
     }
 

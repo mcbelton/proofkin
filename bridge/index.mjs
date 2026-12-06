@@ -3,12 +3,15 @@
 // Protocol: one JSON object per line.
 //   stdin : {"id":1,"provider":"claude"|"codex","prompt":"...","cwd":"...","access":"read-only"|"workspace-write"|"full","model":null,
 //            "effort":"minimal"|"low"|"medium"|"high"|"xhigh"|"max" (optional),
+//            "context":"max"|"default" (optional: the context window, see claudeLarger),
 //            "mcp":{"name":{"type":"stdio","command":"...","args":[],"env":{},"tools":[],"argRules":[]}}}  (mcp optional;
 //            argRules: the owner's rules on tool arguments, checked before each call, see argRefusal)
-//   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...}} or {"id":1,"ok":false,"error":"..."}
+//   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...},"context_window":1000000}
+//           or {"id":1,"ok":false,"error":"..."}
 //           (model: the model that answered, when the SDK says; effort: the effort it was given;
-//            usage: input_tokens (cached ones included), cached_input_tokens, output_tokens and
-//            cost_usd, each only when the SDK reports it)
+//            usage: input_tokens (cached ones included), cached_input_tokens, output_tokens,
+//            cost_usd and context_window, each only when the SDK reports it; context_window: the
+//            window the model ran on, in tokens, and context_tier its name, when the SDK says)
 //   stdin : {"id":2,"features":true} asks what this bridge can do: {"id":2,"ok":true,"text":"<FEATURES, space-separated>"}
 //           (a bridge from before the question answers ok:false, "unknown provider")
 // stdout is reserved for protocol lines; all logging goes to stderr.
@@ -341,12 +344,92 @@ export function claudeEffort(effort) {
   return effort === "minimal" ? "low" : ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined;
 }
 
+/** A whole count, or undefined. */
+const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : undefined);
+
+/** The context window a model the Claude Agent SDK lists reports, in tokens: the largest
+ * whole number under a key that names one (`contextWindow`, `context_window`...). */
+function listedWindow(entry) {
+  const windows = Object.entries(entry ?? {})
+    .filter(([key]) => key.toLowerCase().includes("context"))
+    .map(([, n]) => count(n))
+    .filter((n) => n > 0);
+  return windows.length > 0 ? Math.max(...windows) : undefined;
+}
+
+/**
+ * The model's largest context window among the models the Claude Agent SDK lists, when it
+ * is larger than the model's own: `{ value, window }`, with the name the SDK takes for it.
+ * Counted: the model's own entry and its variants (`model[...]`, as Claude Code names e.g.
+ * a model on a larger window), each only with the window it reports; the model itself on
+ * a tie. Undefined otherwise: the task runs on the model's normal window.
+ */
+export function claudeLarger(models, model) {
+  if (!model || !Array.isArray(models)) return undefined;
+  let best;
+  for (const entry of models) {
+    const value = entry?.value;
+    if (value !== model && !(typeof value === "string" && value.startsWith(`${model}[`))) continue;
+    const window = listedWindow(entry);
+    if (window === undefined) continue;
+    if (!best || window > best.window || (window === best.window && value === model)) {
+      best = { value, window };
+    }
+  }
+  return best?.value === model ? undefined : best;
+}
+
+/** A model's name without a variant's suffix (`model[1m]`): results say the window apart. */
+const baseModel = (name) => (typeof name === "string" ? name.replace(/\[[^\]]*\]$/, "") : name);
+
+/** The models the Claude Agent SDK offers, by SDK: asked once per bridge. */
+const claudeModelLists = new WeakMap();
+
+function claudeModels(query, cwd) {
+  if (!claudeModelLists.has(query)) claudeModelLists.set(query, listClaudeModels(query, cwd));
+  return claudeModelLists.get(query);
+}
+
+/** Asks the SDK which models it offers (its query's supportedModels()) with a query that
+ * sends no prompt, then stops it. Empty when the SDK can't say. */
+async function listClaudeModels(query, cwd) {
+  const stop = new AbortController();
+  const stopped = new Promise((done) => stop.signal.addEventListener("abort", done, { once: true }));
+  let timer;
+  try {
+    const probe = query({
+      prompt: (async function* () {
+        await stopped;
+      })(),
+      options: {
+        cwd, tools: [], settingSources: [], mcpServers: {}, strictMcpConfig: true, abortController: stop,
+      },
+    });
+    if (typeof probe?.supportedModels !== "function") return [];
+    const listed = Promise.resolve(probe.supportedModels());
+    listed.catch(() => {});
+    const late = new Promise((_, fail) => {
+      timer = setTimeout(() => fail(new Error("no answer in 20 seconds")), 20_000);
+    });
+    const models = await Promise.race([listed, late]);
+    return Array.isArray(models) ? models : [];
+  } catch (err) {
+    console.error(`  claude: the SDK didn't list its models (${err?.message ?? err}); tasks keep their normal context window`);
+    return [];
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+  }
+}
+
 export async function runClaude(
-  { prompt, cwd, model, effort, access, mcp, question_only, review_files },
+  { prompt, cwd, model, effort, context, access, mcp, question_only, review_files },
   abortController,
   { loadSdk = () => import("@anthropic-ai/claude-agent-sdk") } = {},
 ) {
   const { query } = await loadSdk();
+  // `max`: the model's largest window, where the SDK lists a larger one for it.
+  const larger = context === "max" && model ? claudeLarger(await claudeModels(query, cwd), model) : undefined;
   const servers = claudeMcp(mcp);
   const checkTransportTimeout = mcp?.["proofkin-checks"]?.timeout;
   const level = claudeEffort(effort);
@@ -379,7 +462,7 @@ export async function runClaude(
     prompt,
     options: {
       cwd,
-      model: model ?? undefined,
+      model: larger?.value ?? model ?? undefined,
       effort: level,
       // Deny anything not pre-approved; no user/project settings can widen it.
       permissionMode: "dontAsk",
@@ -411,12 +494,26 @@ export async function runClaude(
     const detail = result.result ?? (result.errors ?? []).join("; ");
     throw new Error(`Claude ${result.subtype}: ${detail}`);
   }
-  return { text: result.result, model: used ?? model ?? undefined, effort: level, usage: claudeUsage(result) };
+  const window = claudeWindow(result, used) ?? larger?.window;
+  const usage = claudeUsage(result);
+  return {
+    text: result.result,
+    model: baseModel(used ?? larger?.value ?? model ?? undefined),
+    effort: level,
+    usage: usage && window ? { ...usage, context_window: window } : usage,
+    context_window: window,
+  };
 }
 
-/** A whole count, or undefined. */
-const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : undefined);
-
+/** The context window a Claude query() ran on, in tokens, as its result reports it: the
+ * answering model's, else the largest of the models it called. */
+export function claudeWindow(result, model) {
+  const usage = result?.modelUsage ?? {};
+  const own = count(usage[model]?.contextWindow);
+  if (own > 0) return own;
+  const windows = Object.values(usage).map((m) => count(m?.contextWindow)).filter((n) => n > 0);
+  return windows.length > 0 ? Math.max(...windows) : undefined;
+}
 /** What a Claude query() used, from its result: the tokens of every model it called
  * (cache reads and writes are input too) and its cost estimate. None if it says nothing. */
 export function claudeUsage(result) {
@@ -658,6 +755,8 @@ export async function runCodex(request, abortController, {
     // Credentials live in this agent's own CODEX_HOME (set by proofkin), never the OS keyring.
     config: { cli_auth_credentials_store: "file" },
   });
+  // Codex runs each model on its own context window: its SDK takes none, so the task's
+  // `context` changes nothing here.
   const thread = codex.startThread({
     workingDirectory: cwd,
     model: model ?? undefined,
@@ -712,8 +811,10 @@ async function handle(line) {
     if (request.review_files && (access !== "read-only" || Object.keys(request.mcp ?? {}).length)) {
       throw new Error("sign-off reviews can only read files in their review folder");
     }
-    const { text, model, effort, usage } = await run(request, controller);
-    reply({ id, ok: true, text, model: model || undefined, effort: effort || undefined, usage });
+    const { text, model, effort, usage, context_window, context_tier } = await run(request, controller);
+    reply({
+      id, ok: true, text, model: model || undefined, effort: effort || undefined, usage, context_window, context_tier,
+    });
   } catch (err) {
     reply({ id, ok: false, error: controller.signal.aborted ? "cancelled" : String(err?.message ?? err) });
   } finally {

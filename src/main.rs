@@ -26,11 +26,11 @@ use proofkin::{
 const COMMANDS: &str = "\
 commands:
   <text>                                broadcast a chat message
-  /ask <provider> [--model <name>] [--effort <level>] <prompt>  run a task locally (provider: copilot|claude|codex; level: minimal|low|medium|high|xhigh|max)
+  /ask <provider> [--model <name>] [--effort <level>] [--context max|default] <prompt>  run a task locally (provider: copilot|claude|codex; level: minimal|low|medium|high|xhigh|max; context: the model's largest window, the default, or its normal one)
   /ask-m365 [agent=<id>] <question>     ask Microsoft 365 with your Work IQ sign-in; follow-ups keep the conversation
   /ask-m365 --new                       start a new Microsoft 365 conversation
   /ask-standin <question>               ask your connected peers' stand-ins in chat: each that answers replies to you alone
-  /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it; @#any: the least busy peer on your allowlist that can run it
+  /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] [--context max|default] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it; @#any: the least busy peer on your allowlist that can run it
   /tasks                                list your running tasks
   /cancel <n>                           cancel your running task n (the peer stops it too)
   /plan <file>                          run a plan: steps on peers (@name) or squads (#squad, or #any: any peer on your allowlist), in dependency order
@@ -1855,6 +1855,7 @@ enum ModelsCommand {
     #[command(after_help = "\
 examples:
   proofkin models default copilot claude-opus-5.5 --effort max --profile worker
+  proofkin models default copilot claude-opus-5.5 --context default --profile worker
   proofkin models default claude none --profile worker")]
     Default {
         #[arg(value_enum)]
@@ -1864,6 +1865,11 @@ examples:
         /// Also set the reasoning effort tasks work at (see `models effort`).
         #[arg(long)]
         effort: Option<String>,
+        /// Also set the context window tasks run on unless they ask for another: `max`, the
+        /// largest the model offers on its provider, `default`, the provider's normal one,
+        /// or `none` (the largest allowed: max unless only default is).
+        #[arg(long)]
+        context: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1882,26 +1888,38 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Set the models tasks may ask for (a comma-separated list, or `any`), and with
-    /// `--efforts` the reasoning efforts they may ask for. A task asking for another is
-    /// refused. With a list, tasks that name none run on the default, else the first in
-    /// the list; with efforts, at the default effort, else the least in the list.
+    /// Set the models tasks may ask for (a comma-separated list, or `any`), with
+    /// `--efforts` the reasoning efforts they may ask for, and with `--contexts` the context
+    /// windows. A task asking for another model or effort is refused; one asking for a
+    /// context window not allowed runs on the largest allowed, and its result says so. With
+    /// a list, tasks that name none run on the default, else the first in the list; with
+    /// efforts, at the default effort, else the least in the list.
     #[command(after_help = "\
 examples:
   proofkin models allow copilot claude-sonnet-5.5,gpt-5.5 --profile worker
   proofkin models allow copilot any --profile worker
   proofkin models allow copilot --efforts low,medium,high --profile worker
-  proofkin models allow copilot any --efforts any --profile worker")]
+  proofkin models allow copilot --contexts default --profile worker
+  proofkin models allow copilot any --efforts any --contexts any --profile worker")]
     Allow {
         #[arg(value_enum)]
         provider: Provider,
-        /// Model names, comma-separated, or `any` (left out with --efforts: unchanged).
-        #[arg(value_delimiter = ',', required_unless_present = "efforts")]
+        /// Model names, comma-separated, or `any` (left out with --efforts or --contexts:
+        /// unchanged).
+        #[arg(
+            value_delimiter = ',',
+            required_unless_present_any = ["efforts", "contexts"]
+        )]
         models: Vec<String>,
         /// The reasoning efforts tasks may ask for, comma-separated (minimal, low,
         /// medium, high, xhigh, max), or `any`.
         #[arg(long, value_delimiter = ',')]
         efforts: Option<Vec<String>>,
+        /// The context windows tasks may run on: `default`, the provider's normal window
+        /// only (larger ones can cost more), or `max` or `any`, up to the largest the model
+        /// offers.
+        #[arg(long, value_delimiter = ',')]
+        contexts: Option<Vec<String>>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2539,12 +2557,16 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// With automatic merges: merge ready plan pull requests one at a time per repository,
-    /// each once its CI ran on the latest base (strict, the default), or each as soon as
-    /// its CI passed (off).
+    /// With automatic merges: merge ready plan pull requests in turn per repository, each
+    /// once its CI ran on the latest base (strict, the default), or each as soon as its CI
+    /// passed (off). Strict tests up to --batch ready pull requests together in one CI run.
     MergeQueue {
         #[arg(value_enum)]
         setting: proofkin::profile::PlanMergeQueue,
+        /// How many ready pull requests of a repository the strict queue tests together on
+        /// a `proofkin/queue/<n>` branch (4 by default); 1 merges them one at a time.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        batch: Option<u32>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -6140,7 +6162,8 @@ fn unless_none(value: &str) -> Option<&str> {
 
 async fn run_models(command: ModelsCommand) -> Result<()> {
     use proofkin::models::{
-        choice, describe as describe_models, set_allowed, set_default, set_effort, set_efforts,
+        choice, describe as describe_models, describe_offered, set_allowed, set_context,
+        set_contexts, set_default, set_effort, set_efforts, unlisted_windows,
     };
     let apply_note = |profile: &Profile| {
         if profile.is_running() {
@@ -6180,6 +6203,9 @@ async fn run_models(command: ModelsCommand) -> Result<()> {
                             "minimal to max"
                         }
                     );
+                    if let Some(windows) = unlisted_windows(provider) {
+                        println!("  ({windows})");
+                    }
                     continue;
                 }
                 let offered =
@@ -6202,24 +6228,10 @@ async fn run_models(command: ModelsCommand) -> Result<()> {
                             "not allowed"
                         });
                     }
-                    let mut about = vec![m.name.clone()];
-                    about.extend(m.vendor.clone());
-                    about.extend(m.multiplier.as_ref().map(|x| format!("{x}x")));
-                    about.extend(m.policy.as_ref().map(|p| format!("policy: {p}")));
-                    if !m.efforts.is_empty() {
-                        about.push(format!(
-                            "reasoning {}{}",
-                            m.efforts.join("/"),
-                            m.default_effort
-                                .as_ref()
-                                .map(|e| format!(" (its own: {e})"))
-                                .unwrap_or_default()
-                        ));
-                    }
                     println!(
                         "  {:width$}  {}{}",
                         m.id,
-                        about.join(" · "),
+                        describe_offered(m),
                         if marks.is_empty() {
                             String::new()
                         } else {
@@ -6247,12 +6259,16 @@ async fn run_models(command: ModelsCommand) -> Result<()> {
             provider,
             model,
             effort,
+            context,
             profile,
         } => {
             let mut profile = Profile::open(&profile.name)?;
             set_default(&mut profile.config.models, provider, unless_none(&model))?;
             if let Some(effort) = &effort {
                 set_effort(&mut profile.config.models, provider, unless_none(effort))?;
+            }
+            if let Some(context) = &context {
+                set_context(&mut profile.config.models, provider, unless_none(context))?;
             }
             profile.save()?;
             println!(
@@ -6281,6 +6297,7 @@ async fn run_models(command: ModelsCommand) -> Result<()> {
             provider,
             models,
             efforts,
+            contexts,
             profile,
         } => {
             let mut profile = Profile::open(&profile.name)?;
@@ -6293,6 +6310,10 @@ async fn run_models(command: ModelsCommand) -> Result<()> {
             if let Some(efforts) = efforts {
                 let list = if any(&efforts) { Vec::new() } else { efforts };
                 set_efforts(&mut profile.config.models, provider, &list)?;
+            }
+            if let Some(contexts) = contexts {
+                let list = if any(&contexts) { Vec::new() } else { contexts };
+                set_contexts(&mut profile.config.models, provider, &list)?;
             }
             profile.save()?;
             println!(
@@ -7326,14 +7347,29 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
-        PlanCommand::MergeQueue { setting, profile } => {
+        PlanCommand::MergeQueue {
+            setting,
+            batch,
+            profile,
+        } => {
             let profile = Profile::open(&profile.name)?;
             profile.set_plan_merge_queue(setting)?;
+            if let Some(batch) = batch {
+                profile.set_plan_merge_queue_batch(batch)?;
+            }
+            let batch = profile.reload()?.config.merge_batch();
             let how = match setting {
+                proofkin::profile::PlanMergeQueue::Strict if batch > 1 => format!(
+                    "in turn per repository, up to {batch} tested together on the latest base \
+                     in one CI run"
+                ),
                 proofkin::profile::PlanMergeQueue::Strict => {
                     "one at a time per repository, each once its CI ran on the latest base"
+                        .to_owned()
                 }
-                proofkin::profile::PlanMergeQueue::Off => "each as soon as its CI passed",
+                proofkin::profile::PlanMergeQueue::Off => {
+                    "each as soon as its CI passed".to_owned()
+                }
             };
             println!(
                 "The boss's automatic merges for '{}' go {how}.",
@@ -11677,10 +11713,13 @@ async fn ask_m365(
     Ok(())
 }
 
-/// Parses `<provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>`.
+/// Parses `<provider>[@peer[:folder]] [--model <name>] [--effort <level>]
+/// [--context <window>] <prompt>`.
 fn parse_task(rest: &str) -> Result<(LlmTask, Option<String>)> {
-    const USAGE: &str =
-        "usage: <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>";
+    const USAGE: &str = concat!(
+        "usage: <provider>[@peer[:folder]] [--model <name>] [--effort <level>] ",
+        "[--context max|default] <prompt>"
+    );
     let (target, mut prompt) = rest.trim().split_once(' ').context(USAGE)?;
     let (provider, peer) = match target.split_once('@') {
         Some((provider, peer)) => (provider, Some(peer)),
@@ -11691,34 +11730,47 @@ fn parse_task(rest: &str) -> Result<(LlmTask, Option<String>)> {
         None => (None, None),
     };
     let provider = Provider::from_str(provider, true).map_err(|e| anyhow!("{e}"))?;
-    // `--model <name>` and `--effort <level>` right after the target pick them.
-    let (mut model, mut effort) = (None, None);
+    // `--model <name>`, `--effort <level>` and `--context <window>` right after the target
+    // pick them.
+    let (mut model, mut effort, mut context) = (None, None, None);
     loop {
         let start = prompt.trim_start();
         let (flag, after) = match (
             start.strip_prefix("--model"),
             start.strip_prefix("--effort"),
+            start.strip_prefix("--context"),
         ) {
-            (Some(after), _) => ("--model", after),
-            (_, Some(after)) => ("--effort", after),
+            (Some(after), _, _) => ("--model", after),
+            (_, Some(after), _) => ("--effort", after),
+            (_, _, Some(after)) => ("--context", after),
             _ => break,
         };
         if !after.starts_with(char::is_whitespace) {
             bail!("{USAGE}");
         }
         let (value, rest) = after.trim_start().split_once(' ').context(USAGE)?;
-        if flag == "--model" {
-            if model.is_some() {
-                bail!("--model is given twice");
+        match flag {
+            "--model" => {
+                if model.is_some() {
+                    bail!("--model is given twice");
+                }
+                proofkin::models::check_name(value)?;
+                model = Some(value.to_owned());
             }
-            proofkin::models::check_name(value)?;
-            model = Some(value.to_owned());
-        } else {
-            if effort.is_some() {
-                bail!("--effort is given twice");
+            "--effort" => {
+                if effort.is_some() {
+                    bail!("--effort is given twice");
+                }
+                proofkin::models::check_effort(value)?;
+                effort = Some(value.to_ascii_lowercase());
             }
-            proofkin::models::check_effort(value)?;
-            effort = Some(value.to_ascii_lowercase());
+            _ => {
+                if context.is_some() {
+                    bail!("--context is given twice");
+                }
+                proofkin::models::check_context(value)?;
+                context = Some(value.to_ascii_lowercase());
+            }
         }
         prompt = rest;
     }
@@ -11728,6 +11780,7 @@ fn parse_task(rest: &str) -> Result<(LlmTask, Option<String>)> {
     let mut task = LlmTask::new(provider, prompt.trim());
     task.model = model;
     task.effort = effort;
+    task.context_window = context;
     task.title = Some(proofkin::llm::title_of(prompt.trim()));
     if let Some(share) = share {
         task = task.in_share(share);
@@ -12155,6 +12208,27 @@ mod tests {
     }
 
     #[test]
+    fn ask_and_delegate_take_a_context_window_like_effort() {
+        let (task, peer) = parse_task("copilot@w --context MAX --effort low Fix it").unwrap();
+        assert_eq!(task.context_window.as_deref(), Some("max"));
+        assert_eq!(task.effort.as_deref(), Some("low"));
+        assert_eq!(peer.as_deref(), Some("w"));
+        assert_eq!(task.prompt, "Fix it");
+        let (task, _) = parse_task("claude --context default Explain it").unwrap();
+        assert_eq!(task.context_window.as_deref(), Some("default"));
+        let (task, _) = parse_task("codex Explain --context in the README").unwrap();
+        assert_eq!(task.context_window, None);
+        for bad in [
+            "copilot --context huge Do it",
+            "copilot --context max --context default Do it",
+            "copilot --context max",
+            "copilot --contextmax Do it",
+        ] {
+            assert!(parse_task(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn runs_verify_takes_a_folder_alone_or_an_id_with_a_profile() {
         let parse = |args: &[&str]| Cli::try_parse_from([&["proofkin"], args].concat()).is_ok();
         assert!(parse(&["runs", "verify", "--dir", "some/run"]));
@@ -12252,5 +12326,31 @@ mod tests {
             Some((list(&["any"]), Some(list(&["any"]))))
         );
         assert_eq!(allow(&[]), None, "models, efforts or both");
+    }
+
+    #[test]
+    fn models_default_and_allow_take_context_windows_like_efforts() {
+        let parse = |args: &[&str]| {
+            let args = [&["proofkin", "models"], args, &["--profile", "w"]].concat();
+            match Cli::try_parse_from(args) {
+                Ok(Cli {
+                    command: Some(Command::Models(command)),
+                    ..
+                }) => Some(command),
+                _ => None,
+            }
+        };
+        let contexts = match parse(&["allow", "claude", "--contexts", "default"]) {
+            Some(ModelsCommand::Allow {
+                models, contexts, ..
+            }) if models.is_empty() => contexts,
+            _ => None,
+        };
+        assert_eq!(contexts, Some(vec!["default".to_owned()]));
+        let context = match parse(&["default", "copilot", "m", "--context", "max"]) {
+            Some(ModelsCommand::Default { context, .. }) => context,
+            _ => None,
+        };
+        assert_eq!(context.as_deref(), Some("max"));
     }
 }

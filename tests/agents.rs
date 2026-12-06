@@ -68,6 +68,16 @@ const FAKE_REVIEW: &str = "# Wishlist: review of the documents\n\n\
 /// What the fake model adds to a document it improves from the review (improve-docs).
 const IMPROVED: &str = "(improved from the review)";
 
+/// The context tiers the fake provider lists for every model ("report-window").
+fn fake_windows() -> Vec<proofkin::models::Window> {
+    [("standard", 200_000), ("long", 1_000_000)]
+        .map(|(tier, tokens)| proofkin::models::Window {
+            tier: tier.into(),
+            tokens: Some(tokens),
+        })
+        .to_vec()
+}
+
 /// Echoes the prompt; "hang" never completes (and counts in `dropped` when its run
 /// is dropped, i.e. stopped), "fail" errors, "access" returns the access the agent
 /// granted the task and "where" the folder it runs in.
@@ -101,8 +111,19 @@ impl Executor for FakeExecutor {
         });
         // "report-usage": a provider that reports what each run used.
         let usage = task.prompt.contains("report-usage").then(fake_usage);
+        // "report-window": a provider that lists a normal and a larger context tier for
+        // every model, runs on the one the task's window picks, and says which.
+        let context = if task.prompt.contains("report-window") {
+            let windows = fake_windows();
+            let asked = task.context_window.as_deref().unwrap_or("max");
+            let tier = proofkin::models::pick_tier(&windows, asked).unwrap();
+            proofkin::models::ContextUsed::of(Some(tier.tier.clone()), tier.tokens)
+        } else {
+            None
+        };
         Ok(Ran::new(self.answer(task, ctx).await?, model)
             .with_effort(task.effort.clone())
+            .with_context(context)
             .with_usage(usage))
     }
 
@@ -158,6 +179,7 @@ impl Executor for FakeExecutor {
             policy: policy.map(Into::into),
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: efforts.first().map(|e| e.to_string()),
+            windows: Vec::new(),
         };
         Ok(match provider {
             Provider::Copilot => vec![
@@ -1087,6 +1109,8 @@ fn fake_usage() -> Usage {
         output_tokens: Some(50),
         premium_requests: Some(1.0),
         cost_usd: None,
+        context_window: None,
+        context_tier: None,
     }
 }
 
@@ -1319,6 +1343,79 @@ async fn tasks_work_at_the_owners_reasoning_effort_unless_they_ask_for_another()
     );
 }
 
+/// A task runs on the largest context window its model offers unless it asks for the
+/// provider's normal one, as the provider says it, and its card and signed output name
+/// it. A worker whose owner allows only the normal window (`--contexts default`) runs a
+/// task asking for max on that one, and says so; a name that isn't a window is refused.
+#[tokio::test]
+async fn tasks_run_on_the_largest_context_window_their_worker_allows_and_say_which() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let ask = |context: Option<&str>| {
+        let mut task = LlmTask::new(Provider::Copilot, "report-window");
+        task.context_window = context.map(str::to_owned);
+        task
+    };
+    let plain = boss
+        .delegate_verified(worker.id(), ask(None))
+        .await
+        .unwrap();
+    assert!(plain.ok && plain.verified, "{plain:?}");
+    assert_eq!(plain.model.as_deref(), Some("fake-big (1M context)"));
+    assert!(
+        plain
+            .output
+            .ends_with("\n---\n**Model** `fake-big` (copilot), 1M context\n"),
+        "{}",
+        plain.output
+    );
+    let normal = boss
+        .delegate_verified(worker.id(), ask(Some("default")))
+        .await
+        .unwrap();
+    assert_eq!(normal.model.as_deref(), Some("fake-big (200K context)"));
+
+    // Its owner allows only the normal window: a task asking for max runs on it.
+    let mut models = worker.models();
+    proofkin::models::set_contexts(&mut models, Provider::Copilot, &["default".into()]).unwrap();
+    worker.set_models(models);
+    let limited = boss
+        .delegate_verified(worker.id(), ask(Some("max")))
+        .await
+        .unwrap();
+    assert!(limited.ok && limited.verified, "{limited:?}");
+    let said = "200K context, max context not allowed here";
+    assert_eq!(
+        limited.model.as_deref(),
+        Some(format!("fake-big ({said})").as_str())
+    );
+    assert!(
+        limited
+            .output
+            .ends_with(&format!("**Model** `fake-big` (copilot), {said}\n")),
+        "{}",
+        limited.output
+    );
+    let mut odd = LlmTask::new(Provider::Copilot, "hello");
+    odd.context_window = Some("huge".into());
+    let refused = boss.delegate_verified(worker.id(), odd).await.unwrap();
+    assert!(refused.refused && !refused.ok, "{refused:?}");
+    assert!(
+        refused
+            .output
+            .starts_with("worker refused the task: \"huge\" isn't a context window"),
+        "{}",
+        refused.output
+    );
+}
+
 #[tokio::test]
 async fn plan_defaults_reach_the_worker_and_its_signed_result() {
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
@@ -1425,12 +1522,14 @@ async fn model_changes_reach_connected_peers_at_once() {
     next_matching(&mut boss_events, |e| matches!(e, Event::PeerModels { .. })).await;
     assert_eq!(boss.peers()[0].offers[&Provider::Copilot].len(), 2);
 
-    // Its owner allows only fake-small, at high or max reasoning (max unless asked).
+    // Its owner allows only fake-small, at high or max reasoning (max unless asked), on
+    // the provider's normal context window.
     let mut models = proofkin::models::Models::new();
     let only = proofkin::models::ModelChoice {
         allowed: vec!["fake-small".into()],
         effort: Some("max".into()),
         efforts: vec!["high".into(), "max".into()],
+        contexts: vec!["default".into()],
         ..Default::default()
     };
     proofkin::models::set_choice(&mut models, Provider::Copilot, &only).unwrap();
@@ -14258,6 +14357,81 @@ fn prepared(text: &str) -> Plan {
     let kb = proofkin::knowledge::KnowledgeBase::new(dir.path().join("kb"));
     let skills = proofkin::skills::Skills::new(dir.path().join("skills"));
     Plan::parse(text).unwrap().prepare(&kb, &skills).unwrap()
+}
+
+/// The skill a folder's owner saved (Learn this repository) goes with the plan steps in that
+/// folder by default: first among their instructions, and named by its hash in their signed
+/// output. A step with `skill=` follows its own skill instead, and a step in another folder
+/// gets none.
+#[tokio::test]
+async fn a_saved_folder_skill_goes_with_plan_steps_in_its_folder_and_skill_overrides_it() {
+    let (app, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add("app", app.path(), Access::ReadOnly)
+        .unwrap();
+    worker
+        .shares
+        .add("other", other.path(), Access::ReadOnly)
+        .unwrap();
+    let skill =
+        proofkin::repo_skill::FolderSkill::new("Run `make test` before you finish.").unwrap();
+    worker.shares.set_skill("app", Some(skill.clone())).unwrap();
+    worker.grant("boss", Access::ReadOnly, &["data", "app", "other"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = prepared(
+        "plain @worker:app Tell me about it\n\
+         reviewed @worker:app skill=code-review Review it\n\
+         elsewhere @worker:other Tell me about that",
+    );
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    let plain = done_output(&states, "plain");
+    assert!(
+        plain.contains(
+            "copilot did: Follow these instructions:\n\n\
+             ### Skill: the repository's conventions (folder app)\n\
+             Run `make test` before you finish.\n\n---\nTell me about it"
+        ),
+        "{plain}"
+    );
+    assert!(
+        plain.contains(&format!(
+            "Tell me about it\n\n---\n{}",
+            skill.summary_line("app").trim_end()
+        )),
+        "{plain}"
+    );
+
+    let reviewed = done_output(&states, "reviewed");
+    assert!(
+        reviewed.contains("copilot did: Follow these instructions:")
+            && reviewed.contains("### Skill: code-review")
+            && reviewed.contains("Review it"),
+        "{reviewed}"
+    );
+    assert!(!reviewed.contains("make test"), "{reviewed}");
+    assert!(!reviewed.contains("(folder app)"), "{reviewed}");
+    assert!(!reviewed.contains("**Skill**"), "{reviewed}");
+
+    let elsewhere = done_output(&states, "elsewhere");
+    assert!(
+        elsewhere.contains("copilot did: Tell me about that"),
+        "{elsewhere}"
+    );
+    assert!(!elsewhere.contains("### Skill:"), "{elsewhere}");
+    assert!(!elsewhere.contains("**Skill**"), "{elsewhere}");
 }
 
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step

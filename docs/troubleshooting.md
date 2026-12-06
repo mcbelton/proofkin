@@ -469,14 +469,17 @@ CI catches most of these; a review catches the rest.
 ## Why is my pull request waiting in the merge queue?
 
 With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
-pull requests one at a time per repository, each tested on the latest main (the strict
-merge queue, the default). A pull request's CI tests its head merged with main as main was
+pull requests in turn per repository, each tested on the latest main, up to 4 together in a
+batch (the strict merge queue, the default). A pull request's CI tests its head merged with
+main as main was
 when CI ran; another pull request merging meanwhile can break that combination without a
 conflict. The plan card and `proofkin runs show <id> --profile boss` say where it is:
 
 | The card says | Why it waits | What to do |
 | --- | --- | --- |
 | **2nd in the merge queue for acme/app, after #1082** | The pull requests before it merge first, in the order they became ready | Nothing. Each takes one CI run, plus one more if main moved |
+| **in batch 2 of 3 with #1159 and #1170 · CI on the batch, 4 min so far** | It is tested together with the others on a `proofkin/queue/<n>` branch: main with each merged in, in queue order, with one CI run | Nothing. If CI passes, they merge in that order; if it fails, the batch is split to find the one that breaks it, which leaves the queue for its CI-fix round while the others merge |
+| **2nd in the merge queue for acme/app, after #5 · one at a time: CI doesn't run on batch branches: add 'proofkin/queue/\*\*' to the push branches of .github/workflows/ci.yml** | The repository's workflows don't run CI on pushes to batch branches, so its pull requests aren't tested together | Add what it names to the workflow on main; the boss reads the workflows again every 10 minutes |
 | **1st in the merge queue for acme/app: waiting for its agent to merge main in, and for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: main moved since its CI ran** | Its passing CI ran on an older main, so GitHub's **Ready to merge** doesn't say the merge still builds. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again. The line below says since when | Nothing, unless CI fails; the other pull requests wait meanwhile |
 | **1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it keeps its place …** | The folder's agent can't merge main in: it runs a release older than v0.53.0, isn't connected, or didn't push within 5 minutes. The boss merged main in through GitHub's **Update branch** (a merge commit) instead, and CI runs again | Nothing, unless CI fails or runs longer than an hour; then it leaves the queue |
 | No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), CI on its update ran longer than an hour, or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
@@ -490,7 +493,9 @@ its entries are dropped after 5 minutes without being marked seen.
 
 To merge each ready pull request as soon as its own CI passed, as before, turn the queue off
 with **Merge queue** in Settings (GitHub and the tracker) or with
-`proofkin plans merge-queue off --profile boss` (`strict` turns it back on).
+`proofkin plans merge-queue off --profile boss` (`strict` turns it back on). To keep the
+queue to one pull request at a time, run
+`proofkin plans merge-queue strict --batch 1 --profile boss`.
 
 ## Slow work and overload
 

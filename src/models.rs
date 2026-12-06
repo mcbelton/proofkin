@@ -1,9 +1,10 @@
 //! Which models an agent's providers run (see `proofkin models`): per provider, the
 //! profile's default model, used when a task names none, the models tasks may ask for,
 //! the reasoning effort tasks work at unless they ask for another, and the efforts they
-//! may ask for. Peers learn them from the agent's hello (and whenever they change), with
-//! the models its account offers that they may ask for ([`for_peers`]), so they can
-//! offer exactly those.
+//! may ask for, and likewise the context window tasks run on and the windows they may ask
+//! for. Peers learn them from the agent's hello (and whenever they change), with the
+//! models its account offers that they may ask for ([`for_peers`]), so they can offer
+//! exactly those.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +16,13 @@ use crate::llm::Provider;
 /// Reasoning efforts, least to most: what Copilot, the Claude Agent SDK and Codex call
 /// them. A model takes the ones it supports (see [`fit_effort`]).
 pub const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Context windows a task may run on, largest first: `max`, the largest window the model
+/// it runs on offers on its provider (what tasks run on unless their worker's owner says
+/// otherwise), and `default`, the provider's normal window. What they are for a model is
+/// learned from its provider when the task runs (see [`Window`] and [`pick_tier`]), never
+/// assumed: windows vary by model and by provider.
+pub const CONTEXTS: &[&str] = &["max", "default"];
 
 /// A provider's models, as the profile's owner set them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +41,14 @@ pub struct ModelChoice {
     /// The reasoning efforts tasks may ask for, least to most; empty: any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    /// The context window tasks that ask for none run on (one of [`CONTEXTS`]; none: the
+    /// largest allowed, `max` unless only `default` is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// The context windows tasks may ask for, largest first; empty: any. The provider's
+    /// normal window (`default`) is always allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<String>,
 }
 
 /// Every provider's models, as kept in `profile.json` and sent to peers.
@@ -44,6 +60,8 @@ impl ModelChoice {
             && self.allowed.is_empty()
             && self.effort.is_none()
             && self.efforts.is_empty()
+            && self.context.is_none()
+            && self.contexts.is_empty()
     }
 
     /// Whether a task may ask for `model` (names compare without case).
@@ -102,6 +120,70 @@ impl ModelChoice {
                 .or_else(|| self.efforts.first().cloned())),
         }
     }
+
+    /// Whether a task may run on context window `context` (any case). The provider's
+    /// normal window always may.
+    pub fn allows_context(&self, context: &str) -> bool {
+        let context = context.trim();
+        let listed = |c: &String| c.eq_ignore_ascii_case(context);
+        context.eq_ignore_ascii_case("default")
+            || self.contexts.is_empty()
+            || self.contexts.iter().any(listed)
+    }
+
+    /// The largest context window a task may run on here.
+    pub fn largest_context(&self) -> &'static str {
+        CONTEXTS
+            .iter()
+            .copied()
+            .find(|c| self.allows_context(c))
+            .unwrap_or("default")
+    }
+
+    /// The context window a task that asked for `asked` runs on, with the one it asked for
+    /// when that isn't allowed here: it then runs on the largest allowed, and says so.
+    /// Asking for none: the default, else the largest allowed. Only a name that isn't a
+    /// context window is an error.
+    pub fn pick_context(&self, asked: Option<&str>) -> Result<(String, Option<String>)> {
+        match asked.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(context) => {
+                check_context(context)?;
+                let context = context.to_ascii_lowercase();
+                if self.allows_context(&context) {
+                    Ok((context, None))
+                } else {
+                    Ok((self.largest_context().to_owned(), Some(context)))
+                }
+            }
+            None => {
+                let default = self.context.as_deref().filter(|c| self.allows_context(c));
+                let context = default.unwrap_or_else(|| self.largest_context());
+                Ok((context.to_ascii_lowercase(), None))
+            }
+        }
+    }
+}
+
+/// Whether `word` names a context window (one of [`CONTEXTS`], any case): what tells
+/// `context=max` and `context=default` on a plan step from knowledge topics.
+pub fn is_context(word: &str) -> bool {
+    context_rank(word.trim()).is_some()
+}
+
+/// Checks a context window's name: one of [`CONTEXTS`] (in any case).
+pub fn check_context(context: &str) -> Result<()> {
+    if !is_context(context) {
+        bail!(
+            "{context:?} isn't a context window: use one of {}",
+            CONTEXTS.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Where `name` stands among [`CONTEXTS`], largest first.
+fn context_rank(name: &str) -> Option<usize> {
+    CONTEXTS.iter().position(|c| c.eq_ignore_ascii_case(name))
 }
 
 /// Checks a reasoning effort's name: one of [`EFFORTS`] (in any case).
@@ -148,10 +230,232 @@ pub fn fit_effort(effort: &str, supported: &[String]) -> Option<String> {
 /// effort it worked at, e.g. `claude-opus-5.5 (max reasoning)`. Only characters model
 /// names use, so every version of Proofkin shows it as it is.
 pub fn with_effort(model: Option<String>, effort: Option<&str>) -> Option<String> {
-    match (model, effort.map(str::trim).filter(|e| !e.is_empty())) {
-        (Some(model), Some(effort)) => Some(format!("{model} ({effort} reasoning)")),
-        (None, Some(effort)) => Some(format!("{effort} reasoning")),
-        (model, None) => model,
+    shown_model(model, effort, None)
+}
+
+/// What a result names as the model that did the work: the model, the reasoning effort
+/// it worked at and the context window it ran on, as far as they are known, e.g.
+/// `claude-opus-5.5 (max reasoning, 1M context)` (see [`ContextUsed::describe`]).
+pub fn shown_model(
+    model: Option<String>,
+    effort: Option<&str>,
+    context: Option<&ContextUsed>,
+) -> Option<String> {
+    let effort = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| format!("{e} reasoning"));
+    let parts: Vec<String> = effort
+        .into_iter()
+        .chain(context.and_then(ContextUsed::describe))
+        .collect();
+    if parts.is_empty() {
+        return model;
+    }
+    let parts = parts.join(", ");
+    Some(match model {
+        Some(model) => format!("{model} ({parts})"),
+        None => parts,
+    })
+}
+
+/// A context window a provider offers for a model, as it says: the tier's name (Copilot
+/// lists e.g. `default` and `long_context`) and its size in tokens, when it gives that.
+/// A model's windows are listed with its normal one first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+/// The most tiers kept for a model, and the largest window believed.
+const MAX_TIERS: usize = 10;
+const MAX_WINDOW_TOKENS: u64 = 100_000_000;
+
+/// A window's size, if it is one to believe.
+fn believed(tokens: Option<u64>) -> Option<u64> {
+    tokens.filter(|n| (1..=MAX_WINDOW_TOKENS).contains(n))
+}
+
+/// Whether a tier's name is one to keep and show: letters, digits and `-_.`.
+fn is_tier_name(tier: &str) -> bool {
+    !tier.is_empty()
+        && tier.len() <= 40
+        && tier
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// The tier a task that runs on context window `context` asks for among `windows`, as
+/// its provider listed them, the normal window first: for `max` the largest (the first
+/// listed of equal ones), for `default` the normal one. None for a model with one window
+/// or none (it has no tier to choose), or whose tiers' sizes the provider didn't all give
+/// (none can be told the largest): the provider then picks the window.
+pub fn pick_tier<'a>(windows: &'a [Window], context: &str) -> Option<&'a Window> {
+    if windows.len() < 2 || windows.iter().any(|w| w.tokens.is_none()) {
+        return None;
+    }
+    if context.trim().eq_ignore_ascii_case("default") {
+        windows.first()
+    } else {
+        windows.iter().rev().max_by_key(|w| w.tokens)
+    }
+}
+
+/// The context window a task ran on, as far as its provider says: the tier it asked for
+/// (Copilot's), the window's size in tokens, and the window the task asked for when its
+/// worker doesn't allow that one (it ran on the largest allowed instead).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+impl ContextUsed {
+    /// The window and tier, if either is known (none otherwise).
+    pub fn of(tier: Option<String>, tokens: Option<u64>) -> Option<Self> {
+        let tier = tier.filter(|t| is_tier_name(t));
+        let tokens = believed(tokens);
+        if tier.is_none() && tokens.is_none() {
+            return None;
+        }
+        Some(Self {
+            tier,
+            tokens,
+            refused: None,
+        })
+    }
+
+    /// `used`, saying the task asked for `refused`, a window its worker doesn't allow
+    /// (none: it asked for one allowed).
+    pub fn with_refused(used: Option<Self>, refused: Option<String>) -> Option<Self> {
+        match refused {
+            Some(refused) => Some(Self {
+                refused: Some(refused),
+                ..used.unwrap_or_default()
+            }),
+            None => used,
+        }
+    }
+
+    /// In words, for the model a result names: `1M context`, `long_context context tier`
+    /// when its size isn't known, and with the window the task asked for when its worker
+    /// refused it: `200K context, max context not allowed here`. None if it says nothing.
+    pub fn describe(&self) -> Option<String> {
+        let window = match (self.tokens, &self.tier) {
+            (Some(tokens), _) => Some(format!("{} context", short_tokens(tokens))),
+            (None, Some(tier)) => Some(format!("{tier} context tier")),
+            (None, None) => None,
+        };
+        let refused = self
+            .refused
+            .as_deref()
+            .filter(|c| is_context(c))
+            .map(|c| format!("{} context not allowed here", c.to_ascii_lowercase()));
+        match (window, refused) {
+            (Some(window), Some(refused)) => Some(format!("{window}, {refused}")),
+            (None, Some(refused)) => Some(format!("normal context, {refused}")),
+            (window, None) => window,
+        }
+    }
+}
+
+/// A token count as people say it: `1M`, `1.5M`, `200K`; the exact count, its thousands
+/// separated, below a thousand or when it isn't a whole number of tenths.
+pub fn short_tokens(tokens: u64) -> String {
+    let (size, unit) = if tokens >= 1_000_000 {
+        (1_000_000, "M")
+    } else {
+        (1_000, "K")
+    };
+    let tenth = size / 10;
+    if tokens < size || !tokens.is_multiple_of(tenth) {
+        return crate::llm::thousands(tokens);
+    }
+    let tenths = tokens / tenth;
+    if tenths.is_multiple_of(10) {
+        format!("{}{unit}", tenths / 10)
+    } else {
+        format!("{}.{}{unit}", tenths / 10, tenths % 10)
+    }
+}
+
+/// A model's context windows as its provider listed them, for `proofkin models list`,
+/// marking the one `max` runs on when there are several: `context: default 200,000
+/// tokens, long_context 1,000,000 tokens (max)`, or `context: 400,000 tokens` for a model
+/// with one. None when it listed none.
+pub fn describe_windows(windows: &[Window]) -> Option<String> {
+    if let [only] = windows {
+        let size = only
+            .tokens
+            .map(|n| format!("{} tokens", crate::llm::thousands(n)));
+        return Some(format!(
+            "context: {}",
+            size.unwrap_or_else(|| only.tier.clone())
+        ));
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let max = pick_tier(windows, "max");
+    let listed: Vec<String> = windows
+        .iter()
+        .map(|w| {
+            let size = w
+                .tokens
+                .map(|n| format!(" {} tokens", crate::llm::thousands(n)))
+                .unwrap_or_default();
+            let mark = if max.is_some_and(|m| m.tier == w.tier) {
+                " (max)"
+            } else {
+                ""
+            };
+            format!("{}{size}{mark}", w.tier)
+        })
+        .collect();
+    Some(format!("context: {}", listed.join(", ")))
+}
+
+/// What `proofkin models list` says of a model its provider offers, as the provider gives
+/// it: its name, vendor, cost, policy, reasoning efforts and context windows, e.g.
+/// `Claude Opus 5.5 · Anthropic · 3x · context: default 200,000 tokens, long_context
+/// 1,000,000 tokens (max)`.
+pub fn describe_offered(m: &Offered) -> String {
+    let mut about = vec![m.name.clone()];
+    about.extend(m.vendor.clone());
+    about.extend(m.multiplier.as_ref().map(|x| format!("{x}x")));
+    about.extend(m.policy.as_ref().map(|p| format!("policy: {p}")));
+    if !m.efforts.is_empty() {
+        about.push(format!(
+            "reasoning {}{}",
+            m.efforts.join("/"),
+            m.default_effort
+                .as_ref()
+                .map(|e| format!(" (its own: {e})"))
+                .unwrap_or_default()
+        ));
+    }
+    about.extend(describe_windows(&m.windows));
+    about.join(" · ")
+}
+
+/// Where `proofkin models list` says a provider gives its models' context windows when it
+/// has no list of them to show (none: Copilot's list gives each model's).
+pub fn unlisted_windows(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Copilot => None,
+        Provider::Claude => Some(
+            "context windows: its SDK says each model's as a task runs; max runs on a larger \
+             one where the SDK lists one for the model, else on the model's normal window",
+        ),
+        Provider::Codex => {
+            Some("context windows: each model runs on its own; its SDK lets no task choose another")
+        }
     }
 }
 
@@ -189,7 +493,18 @@ pub fn describe(choice: &ModelChoice) -> String {
             choice.efforts.join(", ")
         )
     };
-    format!("{default}; {allowed}; {effort}; {efforts}")
+    let context = match choice.pick_context(None) {
+        Ok((context, _)) if context == "default" => {
+            "tasks that ask for no context window run on the provider's normal one (default)"
+        }
+        _ => "tasks that ask for no context window run on the largest the model offers (max)",
+    };
+    let contexts = if choice.allows_context("max") {
+        "any context window may be asked for"
+    } else {
+        "only the default context window may be asked for"
+    };
+    format!("{default}; {allowed}; {effort}; {efforts}; {context}; {contexts}")
 }
 
 /// Checks a model's name: letters, digits and `-._:/@+`, at most 100 characters.
@@ -297,8 +612,61 @@ pub fn set_efforts(models: &mut Models, provider: Provider, efforts: &[String]) 
     Ok(())
 }
 
+/// Sets the context window `provider`'s tasks run on unless they ask for another
+/// (`None`: the largest allowed). It must be allowed.
+pub fn set_context(models: &mut Models, provider: Provider, context: Option<&str>) -> Result<()> {
+    let mut choice = choice(models, provider);
+    choice.context = match context.map(str::trim) {
+        Some(context) => {
+            check_context(context)?;
+            if !choice.allows_context(context) {
+                bail!(
+                    "{context} isn't one of {provider}'s allowed context windows ({}): allow it first",
+                    choice.contexts.join(", ")
+                );
+            }
+            Some(context.to_ascii_lowercase())
+        }
+        None => None,
+    };
+    store(models, provider, choice);
+    Ok(())
+}
+
+/// Sets the context windows tasks may ask `provider` for (empty, or all of them: any),
+/// kept largest first. The provider's normal window (`default`) is always one of them,
+/// and the default context window, if set, must be.
+pub fn set_contexts(models: &mut Models, provider: Provider, names: &[String]) -> Result<()> {
+    let mut choice = choice(models, provider);
+    let mut list: Vec<String> = Vec::new();
+    for context in names.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        check_context(context)?;
+        let context = context.to_ascii_lowercase();
+        if !list.contains(&context) {
+            list.push(context);
+        }
+    }
+    if !list.is_empty() && !list.iter().any(|c| c == "default") {
+        list.push("default".to_owned());
+    }
+    list.sort_by_key(|c| context_rank(c));
+    if list.len() == CONTEXTS.len() {
+        list.clear();
+    }
+    choice.contexts = list;
+    if let Some(context) = &choice.context
+        && !choice.allows_context(context)
+    {
+        bail!(
+            "{provider}'s default context window {context} isn't in that list: add it, or change the default first"
+        );
+    }
+    store(models, provider, choice);
+    Ok(())
+}
+
 /// Sets all of `provider`'s models at once (as the web UI's Models dialog does): the
-/// names and efforts must be well-formed, and the defaults allowed.
+/// names, efforts and context windows must be well-formed, and the defaults allowed.
 pub fn set_choice(models: &mut Models, provider: Provider, choice: &ModelChoice) -> Result<()> {
     fn given(value: &Option<String>) -> Option<&str> {
         value.as_deref().map(str::trim).filter(|v| !v.is_empty())
@@ -306,8 +674,10 @@ pub fn set_choice(models: &mut Models, provider: Provider, choice: &ModelChoice)
     let mut set = Models::new();
     set_allowed(&mut set, provider, &choice.allowed)?;
     set_efforts(&mut set, provider, &choice.efforts)?;
+    set_contexts(&mut set, provider, &choice.contexts)?;
     set_default(&mut set, provider, given(&choice.default))?;
     set_effort(&mut set, provider, given(&choice.effort))?;
+    set_context(&mut set, provider, given(&choice.context))?;
     match set.remove(&provider) {
         Some(choice) => models.insert(provider, choice),
         None => models.remove(&provider),
@@ -344,6 +714,10 @@ pub struct Offered {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// The context windows it offers, as the provider lists them (none: it doesn't say,
+    /// and the model runs on its normal window).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<Window>,
 }
 
 /// The models each provider offers an agent's account.
@@ -442,6 +816,7 @@ impl Offered {
                 .get("defaultReasoningEffort")
                 .and_then(text)
                 .filter(|e| e.len() <= 20 && e.chars().all(|c| c.is_ascii_alphanumeric())),
+            windows: windows_of(model),
             id,
         })
     }
@@ -481,8 +856,105 @@ impl Offered {
             .map(|e| e.to_ascii_lowercase())
             .filter(|e| efforts.contains(e));
         self.efforts = efforts;
+        let mut windows: Vec<Window> = Vec::new();
+        for mut window in self.windows {
+            window.tokens = believed(window.tokens);
+            let seen = windows
+                .iter()
+                .any(|w| w.tier.eq_ignore_ascii_case(&window.tier));
+            if is_tier_name(&window.tier) && !seen {
+                windows.push(window);
+            }
+        }
+        windows.truncate(MAX_TIERS);
+        self.windows = windows;
         Some(self)
     }
+}
+
+/// Squashes a name for comparing its spellings: `long_context`, `longContext` and
+/// `long-context` are all `longcontext`.
+fn squash(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// `value`'s field `name`, however the SDK spells it (camelCase or snake_case).
+fn field<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    let name = squash(name);
+    value
+        .as_object()?
+        .iter()
+        .find(|(key, _)| squash(key) == name)
+        .map(|(_, v)| v)
+}
+
+/// A context tier's name as sessions take it, from its key among a model's token prices:
+/// `longContext` is `long_context`.
+fn tier_name(key: &str) -> String {
+    let mut name = String::new();
+    for c in key.chars() {
+        if c.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(c.to_ascii_lowercase());
+    }
+    name
+}
+
+/// The context windows the Copilot SDK lists for a model, the normal one first. Copilot
+/// models carry their context tiers in their token prices: the prices' own prompt budget
+/// is the `default` tier's (the model's normal window), and each tier priced apart in them
+/// has its own (`longContext`: the `long_context` tier). A provider without prices names
+/// its tiers in `supportedContextTiers` instead, without their sizes. A tier's window is
+/// its prompt budget plus the model's most output tokens, as the SDK defines it. A model
+/// without tiers has its one window, when the list gives its size. Nothing here assumes a
+/// tier's size, nor a name the list doesn't give.
+fn windows_of(model: &serde_json::Value) -> Vec<Window> {
+    let prices = field(model, "billing").and_then(|b| field(b, "tokenPrices"));
+    let limits = field(model, "capabilities").and_then(|c| field(c, "limits"));
+    let count = |value: Option<&serde_json::Value>, name: &str| {
+        value.and_then(|v| field(v, name))?.as_u64()
+    };
+    let output = count(limits, "maxOutputTokens").unwrap_or(0);
+    let window = |budget: Option<u64>| believed(budget?.checked_add(output));
+    let mut windows = Vec::new();
+    let budget = count(prices, "maxPromptTokens").or_else(|| count(limits, "maxPromptTokens"));
+    let normal = window(budget).or_else(|| believed(count(limits, "maxContextWindowTokens")));
+    if normal.is_some() {
+        windows.push(Window {
+            tier: "default".to_owned(),
+            tokens: normal,
+        });
+    }
+    let priced = prices
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten();
+    for (key, tier) in priced.filter(|(_, tier)| field(tier, "maxPromptTokens").is_some()) {
+        windows.push(Window {
+            tier: tier_name(key),
+            tokens: window(count(Some(tier), "maxPromptTokens")),
+        });
+    }
+    let named = field(model, "supportedContextTiers").and_then(serde_json::Value::as_array);
+    for tier in named
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !windows.iter().any(|w| squash(&w.tier) == squash(tier)) {
+            windows.push(Window {
+                tier: tier.to_owned(),
+                tokens: None,
+            });
+        }
+    }
+    windows.retain(|w| is_tier_name(&w.tier));
+    windows.truncate(MAX_TIERS);
+    windows
 }
 
 /// What peers learn of the models `offered` to an agent's account for a provider whose
@@ -730,6 +1202,7 @@ mod tests {
             allowed: vec!["gpt-5.5".into(), "claude-opus-5.5".into()],
             effort: Some("high".into()),
             efforts: vec!["max".into(), "high".into()],
+            ..Default::default()
         };
         set_choice(&mut models, Provider::Copilot, &wanted).unwrap();
         assert_eq!(
@@ -739,6 +1212,7 @@ mod tests {
                 allowed: vec!["gpt-5.5".into(), "claude-opus-5.5".into()],
                 effort: Some("high".into()),
                 efforts: vec!["high".into(), "max".into()],
+                ..Default::default()
             }
         );
         let refused = ModelChoice {
@@ -828,5 +1302,261 @@ mod tests {
         };
         let odd = for_peers(&[odd], &ModelChoice::default()).remove(0);
         assert_eq!((odd.multiplier, odd.vendor), (None, None));
+    }
+
+    #[test]
+    fn a_task_runs_on_the_largest_context_window_allowed_unless_it_asks_for_another() {
+        let any = ModelChoice::default();
+        let picked =
+            |choice: &ModelChoice, asked: Option<&str>| choice.pick_context(asked).unwrap();
+        let ran_on =
+            |context: &str, refused: Option<&str>| (context.to_owned(), refused.map(str::to_owned));
+        assert_eq!(picked(&any, None), ran_on("max", None), "max by default");
+        assert_eq!(picked(&any, Some(" Default ")), ran_on("default", None));
+        assert_eq!(
+            any.pick_context(Some("huge")).unwrap_err().to_string(),
+            "\"huge\" isn't a context window: use one of max, default"
+        );
+        assert!(is_context("MAX") && is_context("default") && !is_context("api"));
+        // A worker that allows only the normal window runs a task that asks for max on it,
+        // and says it refused max.
+        let mut models = Models::new();
+        set_contexts(&mut models, Provider::Copilot, &["DEFAULT".into()]).unwrap();
+        let only = choice(&models, Provider::Copilot);
+        assert_eq!(only.contexts, ["default"]);
+        assert_eq!(picked(&only, Some("max")), ran_on("default", Some("max")));
+        assert_eq!(picked(&only, None), ran_on("default", None));
+        assert!(describe(&only).contains("only the default context window may be asked for"));
+        assert!(describe(&any).contains("run on the largest the model offers (max)"));
+        // The default must be allowed, and the list keep it.
+        let err = set_context(&mut models, Provider::Copilot, Some("max")).unwrap_err();
+        assert!(err.to_string().contains("allow it first"), "{err}");
+        assert!(set_contexts(&mut models, Provider::Copilot, &["turbo".into()]).is_err());
+        // Allowing max allows every window: any.
+        set_contexts(&mut models, Provider::Copilot, &["max".into()]).unwrap();
+        assert!(choice(&models, Provider::Copilot).contexts.is_empty());
+        set_context(&mut models, Provider::Copilot, Some("Max")).unwrap();
+        let err = set_contexts(&mut models, Provider::Copilot, &["default".into()]).unwrap_err();
+        assert!(
+            err.to_string().contains("change the default first"),
+            "{err}"
+        );
+        // A profile's default applies to tasks that ask for none.
+        set_context(&mut models, Provider::Copilot, Some("default")).unwrap();
+        let normal = choice(&models, Provider::Copilot);
+        assert_eq!(picked(&normal, None), ran_on("default", None));
+        assert_eq!(picked(&normal, Some("max")), ran_on("max", None));
+        let json = serde_json::to_string(&models).unwrap();
+        assert_eq!(json, r#"{"copilot":{"context":"default"}}"#);
+        // The Models dialog's settings carry them, checked as a whole.
+        let wanted = ModelChoice {
+            contexts: vec!["default".into()],
+            context: Some("default".into()),
+            ..Default::default()
+        };
+        set_choice(&mut models, Provider::Claude, &wanted).unwrap();
+        assert_eq!(models[&Provider::Claude], wanted);
+        let refused = ModelChoice {
+            context: Some("max".into()),
+            ..wanted
+        };
+        assert!(set_choice(&mut models, Provider::Claude, &refused).is_err());
+        set_context(&mut models, Provider::Copilot, None).unwrap();
+        assert!(!models.contains_key(&Provider::Copilot), "unset, it leaves");
+    }
+
+    #[test]
+    fn copilot_context_windows_come_from_its_models_list_not_from_constants() {
+        // As Copilot lists a model with tiers: the default tier's prompt budget in its token
+        // prices, a long-context tier's in its own, and the model's most output tokens. A
+        // window is a tier's budget and the output, and the largest the one with the most
+        // tokens.
+        let listed = serde_json::json!({
+            "id": "claude-opus-5.5",
+            "capabilities": { "limits": {
+                "max_context_window_tokens": 200000,
+                "max_prompt_tokens": 168000,
+                "max_output_tokens": 32000
+            } },
+            "billing": { "multiplier": 3, "tokenPrices": {
+                "batchSize": 1000, "inputPrice": 5, "maxPromptTokens": 168000,
+                "longContext": { "inputPrice": 10, "maxPromptTokens": 968000 }
+            } }
+        });
+        let opus = Offered::from_json(&listed).unwrap();
+        let window = |tier: &str, tokens: u64| Window {
+            tier: tier.into(),
+            tokens: Some(tokens),
+        };
+        assert_eq!(
+            opus.windows,
+            [
+                window("default", 200_000),
+                window("long_context", 1_000_000)
+            ]
+        );
+        assert_eq!(pick_tier(&opus.windows, "max"), Some(&opus.windows[1]));
+        assert_eq!(pick_tier(&opus.windows, "default"), Some(&opus.windows[0]));
+        assert_eq!(
+            describe_windows(&opus.windows).as_deref(),
+            Some("context: default 200,000 tokens, long_context 1,000,000 tokens (max)")
+        );
+        // Names and sizes are the list's, whatever they are.
+        let odd = serde_json::json!({
+            "id": "o9",
+            "capabilities": { "limits": { "maxPromptTokens": 64000 } },
+            "billing": { "token_prices": {
+                "hugeWindow": { "max_prompt_tokens": 777777 },
+                "promo": { "inputPrice": 1 }
+            } }
+        });
+        let odd = Offered::from_json(&odd).unwrap();
+        assert_eq!(
+            odd.windows,
+            [window("default", 64_000), window("huge_window", 777_777)]
+        );
+        assert_eq!(pick_tier(&odd.windows, "max").unwrap().tier, "huge_window");
+        assert_eq!(pick_tier(&odd.windows, "default").unwrap().tier, "default");
+        // A model without tiers has its one window, and a task on it asks for none.
+        let plain = serde_json::json!({
+            "id": "gpt-5.5",
+            "capabilities": { "limits": { "max_context_window_tokens": 400000 } }
+        });
+        let plain = Offered::from_json(&plain).unwrap();
+        assert_eq!(plain.windows, [window("default", 400_000)]);
+        assert_eq!(pick_tier(&plain.windows, "max"), None);
+        assert_eq!(
+            describe_windows(&plain.windows).as_deref(),
+            Some("context: 400,000 tokens")
+        );
+        // A model the list doesn't describe lists none: it keeps its normal window.
+        let bare = Offered::from_json(&serde_json::json!({ "id": "m" })).unwrap();
+        assert!(bare.windows.is_empty());
+        assert_eq!(describe_windows(&bare.windows), None);
+        // Tiers named without sizes are listed, but none is assumed the largest.
+        let unsized_tiers = Offered::from_json(&serde_json::json!({
+            "id": "m", "supportedContextTiers": ["a", "b"]
+        }))
+        .unwrap();
+        assert_eq!(unsized_tiers.windows.len(), 2);
+        assert_eq!(pick_tier(&unsized_tiers.windows, "max"), None);
+        assert_eq!(
+            describe_windows(&unsized_tiers.windows).as_deref(),
+            Some("context: a, b")
+        );
+        // Peers learn them cleaned: once each, sizes that make sense.
+        let said = Offered {
+            windows: vec![
+                window("default", 200_000),
+                window("DEFAULT", 1),
+                window("bad tier", 5),
+                window("long_context", u64::MAX),
+            ],
+            ..opus
+        };
+        let kept = for_peers(&[said], &ModelChoice::default()).remove(0);
+        assert_eq!(
+            kept.windows,
+            [
+                window("default", 200_000),
+                Window {
+                    tier: "long_context".into(),
+                    tokens: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn models_list_shows_each_models_context_windows_per_provider() {
+        let opus = Offered::from_json(&serde_json::json!({
+            "id": "claude-opus-5.5",
+            "name": "Claude Opus 5.5",
+            "vendor": "Anthropic",
+            "supportedReasoningEfforts": ["low", "high"],
+            "defaultReasoningEffort": "high",
+            "capabilities": { "limits": { "max_output_tokens": 32000 } },
+            "billing": { "multiplier": 3, "tokenPrices": {
+                "maxPromptTokens": 168000,
+                "longContext": { "maxPromptTokens": 968000 }
+            } }
+        }))
+        .unwrap();
+        assert_eq!(
+            describe_offered(&opus),
+            "Claude Opus 5.5 · Anthropic · 3x · reasoning low/high (its own: high) · \
+             context: default 200,000 tokens, long_context 1,000,000 tokens (max)"
+        );
+        let plain = Offered::from_json(&serde_json::json!({
+            "id": "gpt-5.5",
+            "capabilities": { "limits": { "max_context_window_tokens": 400000 } }
+        }))
+        .unwrap();
+        assert_eq!(
+            describe_offered(&plain),
+            "gpt-5.5 · context: 400,000 tokens"
+        );
+        let bare = Offered::from_json(&serde_json::json!({ "id": "m" })).unwrap();
+        assert_eq!(describe_offered(&bare), "m", "no window it doesn't list");
+        // Claude's and Codex's SDKs have no list of windows: the list says where they
+        // come from instead.
+        assert_eq!(unlisted_windows(Provider::Copilot), None);
+        for provider in [Provider::Claude, Provider::Codex] {
+            let note = unlisted_windows(provider).unwrap();
+            assert!(note.starts_with("context windows: "), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_result_names_the_context_window_its_model_ran_on() {
+        assert_eq!(short_tokens(1_000_000), "1M");
+        assert_eq!(short_tokens(1_500_000), "1.5M");
+        assert_eq!(short_tokens(200_000), "200K");
+        assert_eq!(short_tokens(168_000), "168K");
+        assert_eq!(short_tokens(127_805), "127,805");
+        assert_eq!(short_tokens(999), "999");
+        let long = ContextUsed::of(Some("long_context".into()), Some(1_000_000)).unwrap();
+        let shown = shown_model(Some("claude-opus-5.5".into()), Some("max"), Some(&long));
+        assert_eq!(
+            shown.as_deref(),
+            Some("claude-opus-5.5 (max reasoning, 1M context)")
+        );
+        assert_eq!(
+            crate::llm::clean_model(shown.as_deref().unwrap()),
+            shown.unwrap()
+        );
+        let tier_only = ContextUsed::of(Some("long_context".into()), None).unwrap();
+        assert_eq!(
+            shown_model(Some("m".into()), None, Some(&tier_only)).as_deref(),
+            Some("m (long_context context tier)")
+        );
+        // A window the worker refused is named with the one the task ran on.
+        let refused = ContextUsed {
+            refused: Some("max".into()),
+            ..ContextUsed::of(None, Some(200_000)).unwrap()
+        };
+        assert_eq!(
+            shown_model(Some("m".into()), Some("high"), Some(&refused)).as_deref(),
+            Some("m (high reasoning, 200K context, max context not allowed here)")
+        );
+        let unknown = ContextUsed {
+            refused: Some("max".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unknown.describe().as_deref(),
+            Some("normal context, max context not allowed here")
+        );
+        // Saying nothing, it changes nothing.
+        assert_eq!(ContextUsed::of(Some("bad tier".into()), Some(0)), None);
+        let nothing = ContextUsed::default();
+        assert_eq!(
+            shown_model(Some("m".into()), Some("low"), Some(&nothing)).as_deref(),
+            Some("m (low reasoning)")
+        );
+        assert_eq!(
+            shown_model(Some("m".into()), None, None).as_deref(),
+            Some("m")
+        );
     }
 }

@@ -1235,6 +1235,7 @@ pub(crate) mod tests {
                 allowed: vec!["gpt-6-sol".into(), "claude-sonnet-5.5".into()],
                 effort: None,
                 efforts: vec!["low".into(), "medium".into(), "high".into()],
+                ..Default::default()
             },
         );
         Catalog {

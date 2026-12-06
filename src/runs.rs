@@ -717,6 +717,7 @@ impl RunRecord {
             workiq: Vec::new(),
             model: task.model.clone(),
             effort: task.effort.clone(),
+            context_window: task.context_window.clone(),
             pr: false,
             availability: None,
             reviewers: None,
@@ -756,6 +757,9 @@ impl RunRecord {
         if let Some(effort) = &task.effort {
             text += &format!(" effort={effort}");
         }
+        if let Some(window) = &task.context_window {
+            text += &format!(" context={window}");
+        }
         text += &format!(" {prompt}");
         let plan = Plan {
             claims,
@@ -768,6 +772,7 @@ impl RunRecord {
             resume_off: false,
             model: None,
             effort: None,
+            context_window: None,
             kind: None,
             about: None,
             checks: None,

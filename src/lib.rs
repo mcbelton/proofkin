@@ -59,6 +59,7 @@ pub mod release_publish;
 pub mod render;
 pub mod repo_access;
 pub mod repo_new;
+pub mod repo_skill;
 pub mod resources;
 pub mod resume;
 pub mod retro;

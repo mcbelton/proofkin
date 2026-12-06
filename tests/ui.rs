@@ -1701,6 +1701,7 @@ async fn model_chat_page(
             ],
             effort: Some("low".into()),
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            ..Default::default()
         },
     );
     let (agent, events) = Agent::bind(config).await.unwrap();
@@ -6046,6 +6047,43 @@ async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both
         profile.reload().unwrap().config.plan_merge_queue,
         PlanMergeQueue::Strict
     );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #1174: the strict merge queue tests up to 4 ready pull requests together by default;
+/// the API sets the batch size (1 keeps one at a time), keeps it when only the mode changes,
+/// and refuses 0 in the server's words.
+#[tokio::test]
+async fn the_merge_queue_batch_size_defaults_to_4_and_persists_through_the_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-queue";
+    let saved = || profile.reload().unwrap().config.merge_batch();
+    assert_eq!(page.call("GET", path, None).await.json()["batch"], 4);
+    assert_eq!(saved(), 4);
+    let two = json!({ "mode": "strict", "batch": 2 });
+    let response = page.call("PUT", path, Some(two)).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["batch"], 2);
+    assert_eq!(saved(), 2);
+    // Changing only the mode keeps the size.
+    let off = page.call("PUT", path, Some(json!({ "mode": "off" }))).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json()["batch"], 2);
+    assert_eq!(page.call("GET", path, None).await.json()["batch"], 2);
+    let one = json!({ "mode": "strict", "batch": 1 });
+    let response = page.call("PUT", path, Some(one)).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json(), json!({ "mode": "strict", "batch": 1 }));
+    assert_eq!(saved(), 1);
+    let none = json!({ "mode": "strict", "batch": 0 });
+    let invalid = page.call("PUT", path, Some(none)).await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    let error = invalid.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("at least 1"), "{error}");
+    assert_eq!(saved(), 1);
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
 }
@@ -13641,6 +13679,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/develop.js",
         "/docs.js",
         "/idea.js",
+        "/repo-skill.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -23478,4 +23517,352 @@ fn the_remote_access_card_shows_each_state_and_offers_replace_for_a_wedged_tunne
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A model that drafts a repository's skill when asked for one (`(draft N)` in the Nth), keeping
+/// each draft's prompt and whether it ran read-only in an empty folder; it echoes other tasks.
+#[derive(Default)]
+struct RepoReader {
+    drafts: Mutex<Vec<(String, bool)>>,
+}
+
+impl RepoReader {
+    fn drafts(&self) -> Vec<(String, bool)> {
+        self.drafts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Executor for RepoReader {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if !task.prompt.contains("## How to write the skill") {
+            return Ok(Ran::new(format!("echo: {}", task.prompt), None));
+        }
+        let empty = std::fs::read_dir(&ctx.workspace)?.next().is_none();
+        let n = {
+            let mut drafts = self.drafts.lock().unwrap();
+            drafts.push((task.prompt.clone(), ctx.access == Access::ReadOnly && empty));
+            drafts.len()
+        };
+        Ok(Ran::new(
+            format!(
+                "Here it is.\n\n````markdown\n## Building and testing\nRun `make test` (draft {n}).\n````\n"
+            ),
+            None,
+        ))
+    }
+}
+
+/// What `owner`'s agent answers `boss`'s task in its folder app, whose step follows `skills`.
+async fn app_task_output(boss: &Agent, owner: &Agent, skills: &[&str]) -> String {
+    let mut task = LlmTask::new(Provider::Copilot, "Tell me about it").in_share("app");
+    task.skills = skills.iter().map(|s| (*s).to_owned()).collect();
+    let done = boss.delegate_verified(owner.id(), task).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    done.output
+}
+
+/// Learn this repository: the profile's model drafts a skill for a linked repository from its
+/// docs and build files only (not its code), read-only in an empty folder. The draft is kept
+/// for its owner to review and never used: the folder's tasks get no skill until the owner
+/// saves one. The skill saved, as its owner edited it, goes with the folder's tasks, named by
+/// its hash in their signed output, unless a task's step follows skills of its own (`skill=`).
+/// Draft again starts from the saved skill, which stays in use until its owner saves again; a
+/// draft can be discarded; the skill can also be committed as AGENTS.md on a new branch; an
+/// empty skill is refused in the server's words; and Stop using takes it off the tasks.
+#[tokio::test]
+async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::repo_skill::FolderSkill;
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(
+        repo.path().join("README.md"),
+        "# App\nRun `make test` before you push.\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("Makefile"), "test:\n\tcargo test\n").unwrap();
+    std::fs::create_dir(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/main.rs"), "// SOURCE-CODE\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "app",
+        ],
+    );
+    let dir = home.path().join("owner");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("profile.json"),
+        r#"{"copilot": {"source": "token", "host": "github.com"}}"#,
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let ((), shares) = profile
+        .update_shares(|shares| shares.add("app", repo.path(), Access::ReadOnly).map(|_| ()))
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: shares.get("app").unwrap().path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+
+    let reader = Arc::new(RepoReader::default());
+    let executor: Arc<dyn Executor> = reader.clone();
+    let boss_key = SecretKey::generate();
+    let mut config = AgentConfig::new("owner", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        boss_key.public(),
+        Access::ReadOnly,
+    ));
+    config.shares = shares;
+    config.executor = Some(executor.clone());
+    let (owner, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        owner.clone(),
+        events,
+        info,
+        Some(executor),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let page = ChatPage {
+        agent: owner.clone(),
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.into(),
+    };
+    let mut config = AgentConfig::new("boss", boss_key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config
+        .trust
+        .allow(signoff_peer_with("owner", owner.id(), Access::ReadOnly));
+    let (boss, _boss_events) = Agent::bind(config).await.unwrap();
+    boss.connect(owner.addr()).await.unwrap();
+    tokio::time::timeout(wait(), async {
+        while boss.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss sees the owner's agent");
+    let skill_of = |answer: &Value| answer["saved"]["text"].as_str().map(str::to_owned);
+
+    // Nothing drafted or saved yet; a folder that isn't a linked repository has no skill.
+    let shown = page.call("GET", "/api/repos/app/skill", None).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(
+        shown.json(),
+        json!({ "name": "app", "saved": null, "draft": null })
+    );
+    let unknown = page.call("GET", "/api/repos/nope/skill", None).await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    assert!(unknown.json()["error"].is_string(), "{}", unknown.body);
+
+    // The model reads the README and the Makefile, not the code, read-only in an empty folder.
+    let drafted = page
+        .call("POST", "/api/repos/app/skill/draft", Some(json!({})))
+        .await;
+    assert_eq!(drafted.status, 200, "{}", drafted.body);
+    let drafted = drafted.json();
+    assert_eq!(drafted["draft"]["files"], json!(["README.md", "Makefile"]));
+    assert_eq!(
+        drafted["draft"]["text"],
+        "## Building and testing\nRun `make test` (draft 1)."
+    );
+    assert_eq!(drafted["saved"], Value::Null);
+    let drafts = reader.drafts();
+    assert_eq!(drafts.len(), 1);
+    let (prompt, read_only) = &drafts[0];
+    assert!(*read_only, "the draft ran read-only in an empty folder");
+    assert!(
+        prompt.contains("### README.md\n")
+            && prompt.contains("Run `make test` before you push.")
+            && prompt.contains("### Makefile\n")
+            && prompt.contains("### The folder layout"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("SOURCE-CODE"), "{prompt}");
+    assert!(!prompt.contains("### src/main.rs"), "{prompt}");
+
+    // An unsaved draft is never used: the folder's tasks get no skill.
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.starts_with("echo: Tell me about it"), "{output}");
+    assert!(!output.contains("make test"), "{output}");
+    assert!(!output.contains("**Skill**"), "{output}");
+    let kept = page.call("GET", "/api/repos/app/skill", None).await.json();
+    assert_eq!(kept["draft"]["text"], drafted["draft"]["text"]);
+    assert_eq!(kept["saved"], Value::Null);
+    assert!(
+        profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .skill
+            .is_none(),
+        "a draft isn't kept with the share"
+    );
+
+    // Saved as its owner edited it: it goes with the folder's tasks, unless their step follows
+    // skills of its own.
+    let text = "## Building and testing\nRun `make check` before you finish.";
+    let saved = page
+        .call(
+            "PUT",
+            "/api/repos/app/skill",
+            Some(json!({ "text": format!("\n{text}\n\n") })),
+        )
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    assert_eq!(skill_of(&saved).as_deref(), Some(text));
+    assert_eq!(saved["draft"], Value::Null);
+    assert_eq!(saved["branch"], Value::Null);
+    assert_eq!(
+        profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .skill
+            .as_ref()
+            .map(|s| s.text.as_str()),
+        Some(text)
+    );
+    let summary = FolderSkill::new(text).unwrap().summary_line("app");
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(
+        output.contains(&format!(
+            "echo: Follow these instructions:\n\n\
+             ### Skill: the repository's conventions (folder app)\n{text}\n\n---\nTell me about it"
+        )),
+        "{output}"
+    );
+    assert!(output.contains(summary.trim_end()), "{output}");
+    let own = app_task_output(&boss, &owner, &["code-review"]).await;
+    assert!(own.starts_with("echo: Tell me about it"), "{own}");
+    assert!(
+        !own.contains("make check") && !own.contains("**Skill**"),
+        "{own}"
+    );
+
+    // Draft again starts from the saved skill, which stays in use until its owner saves again.
+    let again = page
+        .call("POST", "/api/repos/app/skill/draft", Some(json!({})))
+        .await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    let again = again.json();
+    assert_eq!(again["draft"]["refresh"], true);
+    assert_eq!(
+        again["draft"]["text"],
+        "## Building and testing\nRun `make test` (draft 2)."
+    );
+    assert_eq!(skill_of(&again).as_deref(), Some(text));
+    let drafts = reader.drafts();
+    let (prompt, read_only) = &drafts[1];
+    assert!(*read_only);
+    assert!(
+        prompt.contains("### The skill its owner saved before") && prompt.contains(text),
+        "{prompt}"
+    );
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.contains(text), "{output}");
+    assert!(!output.contains("(draft 2)"), "{output}");
+    let discarded = page
+        .call("DELETE", "/api/repos/app/skill/draft", None)
+        .await;
+    assert_eq!(discarded.status, 200, "{}", discarded.body);
+    let discarded = discarded.json();
+    assert_eq!(discarded["draft"], Value::Null);
+    assert_eq!(skill_of(&discarded).as_deref(), Some(text));
+
+    // Also committed as AGENTS.md, on a new branch for a pull request.
+    let committed = page
+        .call(
+            "PUT",
+            "/api/repos/app/skill",
+            Some(json!({ "text": text, "agents_md": true })),
+        )
+        .await;
+    assert_eq!(committed.status, 200, "{}", committed.body);
+    let committed = committed.json();
+    let branch = committed["branch"].as_str().unwrap().to_owned();
+    assert!(branch.starts_with("p2p/owner/agents-md-"), "{branch}");
+    assert_eq!(committed["saved"]["agents_md"], branch.as_str());
+    assert_eq!(committed["unchanged"], false);
+    let shown = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["show", &format!("{branch}:AGENTS.md")])
+        .output()
+        .unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout).replace("\r\n", "\n"),
+        format!("{text}\n")
+    );
+
+    // An empty skill is refused in the server's words, and keeps the one saved.
+    let empty = page
+        .call(
+            "PUT",
+            "/api/repos/app/skill",
+            Some(json!({ "text": "  \n" })),
+        )
+        .await;
+    assert_eq!(empty.status, 400, "{}", empty.body);
+    assert_eq!(
+        empty.json()["error"],
+        "the skill is empty: write it, or stop using it"
+    );
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.contains(text), "{output}");
+
+    // Stop using: the folder's tasks get no skill again.
+    let stopped = page.call("DELETE", "/api/repos/app/skill", None).await;
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(stopped.json()["saved"], Value::Null);
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.starts_with("echo: Tell me about it"), "{output}");
+    assert!(!output.contains("**Skill**"), "{output}");
+    boss.shutdown().await;
+    owner.shutdown().await;
 }

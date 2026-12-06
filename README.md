@@ -551,26 +551,31 @@ proofkin auth logout workiq --profile me   # removes the Work IQ account and its
 Unless a task names a model, each provider runs on its own default (Copilot's is whatever
 the CLI picks for the account). A profile's owner chooses, per provider, the **default
 model**, **which models tasks may ask for** (one or more, or any the account offers), the
-**reasoning effort** tasks work at and **which efforts they may ask for**. Peers then pick
+**reasoning effort** tasks work at and **which efforts they may ask for**, and the
+**context window** tasks run on and **which windows they may run on**. Peers then pick
 only from those. In the web UI, **Models…** on the This agent card does it: the models the
 account offers, by vendor, with their cost multiplier and the reasoning levels each
 supports, to tick (Claude and Codex don't list theirs: name them), and the levels to tick.
-Each digital worker has its own **Models…** in the Digital workers list. Or from the CLI:
+Each digital worker has its own **Models…** in the Digital workers list. Or from the CLI
+(context windows only from the CLI: **Models…** keeps them as they are):
 
 ```powershell
-proofkin models list --profile worker1                     # Copilot lists the models the account may use, with their efforts
+proofkin models list --profile worker1                     # Copilot lists the models the account may use, with their efforts and context windows
 proofkin models allow copilot claude-sonnet-5.5,gpt-6-sol --profile worker1
 proofkin models allow copilot --efforts low,medium,high --profile worker1   # only these reasoning levels
+proofkin models allow copilot --contexts default --profile worker1   # only the provider's normal context window
 proofkin models default copilot claude-sonnet-5.5 --profile worker1
 proofkin models default copilot claude-opus-5.5 --effort max --profile worker1
+proofkin models default copilot claude-opus-5.5 --context default --profile worker1   # the normal window unless a task asks for max
 proofkin models effort copilot high --profile worker1      # minimal, low, medium, high, xhigh or max
 proofkin models default copilot none --profile worker1     # back to the provider's own
 proofkin models effort copilot none --profile worker1      # back to the model's own effort
-proofkin models allow copilot any --efforts any --profile worker1   # any model and level again
+proofkin models allow copilot any --efforts any --contexts any --profile worker1   # any model, level and window again
 ```
 
-A default must be one of the allowed models, and the default effort one of the allowed
-efforts. With a list and no default, tasks that name none run on the first model in the
+A default must be one of the allowed models, the default effort one of the allowed
+efforts, and the default context window one of the allowed windows. With a list and no
+default, tasks that name none run on the first model in the
 list (a provider's own default may not be allowed) and at the least effort in the list. A
 task asking for another model or effort is refused, naming the ones allowed, so a squad
 step can go to another member (squad steps, and *Any peer* tasks, that name a model or an
@@ -589,19 +594,68 @@ shows which): a model that supports fewer levels takes the nearest it supports b
 one asked for, and one that supports none runs at its own. Claude takes `low` to `max`
 (`minimal` is `low`); Codex takes them all.
 
+**Context window** is how much a model holds at once: the task's prompt, what it read and
+the conversation so far. A long task that outgrows it is compacted or cut. Windows vary by
+model and by provider, so Proofkin never assumes their sizes or names: it learns them from
+the provider when the task runs, for the model the task runs on (after a
+[fallback](#the-agent-factory) to another model, that one's). A task runs on `max`, the
+largest window its model offers on its provider, unless it, its plan or its worker's
+owner says otherwise; `default` is the provider's normal window. Larger windows can cost
+more.
+
+- **Copilot** lists each model's context tiers with their windows and prices, and
+  `models list` shows them in tokens, e.g. `context: default 200,000 tokens, long_context
+  1,000,000 tokens (max)` for a model that offers a larger window at a higher price. A task
+  on `max` asks its session for the tier with the largest window, and on `default` for the
+  normal one. A model with one window, or with tiers whose sizes the list doesn't give,
+  gets no tier: the CLI runs it as it would without Proofkin.
+- **Claude**: on `max`, the bridge asks the Claude Agent SDK which models it offers (once
+  per bridge), and runs the task on a variant of its model with a larger window where the
+  SDK lists one with its size (as Claude Code names them, e.g. `model[1m]`). Otherwise the
+  model runs on its normal window. The window a run had is the one the SDK's result reports,
+  and the result names the model without the variant's suffix, e.g.
+  `claude-opus-5.5 (1M context)`.
+- **Codex** runs each model on its own window: its SDK takes none, so `max` and `default`
+  change nothing there.
+
+A model its provider doesn't describe keeps its normal window, and so does a task that
+names no model on a worker without a default model (no model to look up). The worker's
+owner can refuse the larger windows, per provider:
+`proofkin models allow <provider> --contexts default` allows only the normal one, and
+`max` or `any` allows up to the largest again. A task asking for a window its worker
+doesn't allow isn't refused: it runs on the largest one allowed, and its result says so,
+e.g. `claude-opus-5.5 (200K context, max context not allowed here)`. Only a name that
+isn't a window is refused. With `--context max` or `--context default`,
+`proofkin models default <provider> <model>` sets the window tasks that ask for none run
+on (`--context none`: the largest allowed).
+Tests: `lib::models::copilot_context_windows_come_from_its_models_list_not_from_constants`,
+`lib::models::models_list_shows_each_models_context_windows_per_provider`,
+`lib::llm::copilot::copilot_sessions_ask_for_the_largest_context_tier_the_models_list_gives`,
+`bridge::claude_and_codex_ask_for_a_larger_context_window_only_where_their_sdk_offers_one`,
+`agents::tasks_run_on_the_largest_context_window_their_worker_allows_and_say_which`,
+`deploy::a_task_that_falls_back_to_another_model_runs_on_the_context_window_resolved_for_it`,
+`lib::plan::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics`
+and `bin::ask_and_delegate_take_a_context_window_like_effort`.
+
 A task picks its model and effort with `model=` and `effort=` in a plan step,
 `/ask` and `/delegate --model <name> --effort <level>`, the **Model** and **Reasoning**
 fields of the web UI's Run task form and plan builder, or the `model` and `effort`
-arguments of the MCP and A2A `delegate`. Each plan step uses its own settings first,
-then the plan's `model:` and `effort:` for any it doesn't set. Without those, it uses
+arguments of the MCP and A2A `delegate`, and its context window with `context=max` or
+`context=default` in a plan step and `/ask` and `/delegate --context max|default`. Each
+plan step uses its own settings first, then the plan's `model:`, `effort:` and `context:`
+for any it doesn't set. Without those, it uses
 its named agent's model if set, then its peer's defaults. The web UI lists what the chosen
 peer lets you pick: the models it allows, or all its account offers when it allows any (by
 vendor, with their cost multiplier; a name typed by hand only for a peer that lists none,
 such as Claude, Codex or an older version), and the levels it allows that the chosen model
 supports, its defaults selected (the default level as the model takes it). For *Any peer*
 or a squad it lists what their peers allow together. The result names the model that did
-the work and its effort, e.g. `claude-opus-5.5 (max reasoning)`, and so does the signed
-output.
+the work, its effort and the context window it ran on, as its provider says it, e.g.
+`claude-opus-5.5 (max reasoning, 1M context)`, and so does the signed output's model line
+(`` **Model** `claude-opus-5.5` (copilot), max reasoning, 1M context ``). The task's usage
+records the window in tokens and Copilot's tier, so cost reports can tell runs on larger
+windows apart (see [audit log](#audit-log); test
+`lib::llm::a_tasks_usage_records_the_context_window_and_tier_it_ran_on`).
 
 ### Example: two workers on two accounts
 
@@ -1543,14 +1597,14 @@ In terminal 2, once `+ worker` appears:
 | --- | --- |
 | `<text>` | Broadcast a chat message |
 | `/ask-standin <question>` | Ask your peers' [stand-ins](#stand-in) a question in chat; each peer whose chat allowlist has you answers back to you only (see **Peers and agents ask the stand-in**) |
-| `/ask <provider> [--model <name>] [--effort <level>] <prompt>` | Run a task locally (needs `--providers`), on that model and [reasoning effort](#models) if given |
-| `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
+| `/ask <provider> [--model <name>] [--effort <level>] [--context max\|default] <prompt>` | Run a task locally (needs `--providers`), on that model, [reasoning effort](#models) and [context window](#models) if given |
+| `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] [--context max\|default] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default), `--effort` a reasoning effort it allows, and `--context` a context window (`max`, the default unless the peer's owner says otherwise: the largest the model offers on its provider; `default`: the provider's normal one; a window the peer doesn't allow runs on the largest it allows, and the result says so). `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
-| `proofkin plans merge-queue strict\|off --profile P` | With automatic merges on, merge ready pull requests one at a time per repository, each tested on the latest main ([the merge queue](#what-the-boss-does-by-itself), the default), or as soon as each one's CI passed (`off`) |
+| `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
 | `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
@@ -1625,7 +1679,9 @@ refused, in the profile's `audit.jsonl`: peer name and key, provider (or `team` 
 of on the peer's side (a step of one of its runs, or one of its tasks). The prompt is **not**
 stored, only its SHA-256 and length. The log also keeps what the work used, as its provider
 reported it: tokens (input, the cached part, output), Copilot
-premium requests and the Claude Agent SDK's cost estimate. A provider that reports nothing
+premium requests, the Claude Agent SDK's cost estimate, and the context window the work ran
+on (its size in tokens, and Copilot's tier, e.g. `1,000,000-token context window
+(long_context)`). A provider that reports nothing
 records nothing, not zero. The requester gets it with the result, and the web UI shows it
 on the finished task.
 
@@ -2292,8 +2348,10 @@ merges and records them in the feed and audit log.
 
 ##### The merge queue
 
-With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
-time per repository, each tested on the latest main. It is strict by default; change it with
+With automatic merges on, the boss's **merge queue** merges ready pull requests in turn per
+repository, each tested on the latest main; when several are ready, it tests them together
+in batches, so a busy repository merges several per CI run (#1174). It is strict by
+default; change it with
 **One at a time (merge queue)** in Settings › Merging or with
 `proofkin plans merge-queue strict|off --profile boss`. On, each pull request is brought up
 to date with main and merges only after its CI passes again: slower, but two pull requests
@@ -2302,8 +2360,40 @@ requests that pass at the same time can conflict or break main.
 
 - A ready pull request (its plan's sign-offs approved, its CI passed) joins its
   repository's queue, in the order the pull requests became ready. The others wait while
-  the first one merges.
-- The first one merges only when its passing CI ran on a commit that contains the current
+  the first one merges, or while a batch is tested.
+- **Batches.** When two or more pull requests of a repository are ready, the boss tests up
+  to 4 of them together, from the front of the queue: it builds a branch
+  `proofkin/queue/<n>` from main with each one merged in, in queue order, and CI runs on it
+  once. If CI passes, the boss merges them in that order, each pinned to the head CI tested,
+  so main ends with exactly the tree CI tested; then it deletes the branch. Change the size
+  with `proofkin plans merge-queue strict --batch <n> --profile boss`; `--batch 1` keeps one
+  at a time. A pull request that conflicts with main or with those before it in the batch
+  takes its turn alone (below), and so does one GitHub refuses to merge, with those after
+  it; if a member's head changes or it leaves the queue, the batch stops and the others are
+  tested again.
+- **A failing batch is split.** If CI fails on a batch, the boss tests its first half, then
+  single pull requests, to find the one that breaks it: the others merge, and the one left
+  takes its turn alone, with main merged in and CI on the merge. When CI fails there, it
+  leaves the queue for its CI-fix round, as below.
+- **CI must run on batch branches.** The boss reads the repository's GitHub Actions
+  workflows. When none runs on pushes to `proofkin/queue/**`, it keeps one at a time and the
+  card says what to add, for example **2nd in the merge queue for acme/app, after #5 · one
+  at a time: CI doesn't run on batch branches: add 'proofkin/queue/\*\*' to the push
+  branches of .github/workflows/ci.yml**. For example:
+
+  ```yaml
+  on:
+    pull_request:
+    push:
+      branches: [main, 'proofkin/queue/**']
+  ```
+
+  The boss reads the workflows again every 10 minutes, so batches start once that is on
+  main. If CI still doesn't start on a batch branch within 10 minutes, the queue goes back
+  to one at a time and says so.
+- A pull request that takes its turn alone (no other is ready, CI doesn't run on batch
+  branches, or a batch split it out) merges only when its passing CI ran on a commit that
+  contains the current
   base branch (main). GitHub's pull request CI tests the head merged with main as main was
   when CI ran: a pull request that merged meanwhile can break the combination without a
   conflict. If main moved since, the boss asks the step's folder agent to merge main into
@@ -2323,7 +2413,10 @@ requests that pass at the same time can conflict or break main.
   leaves so the others go on. Each joins again at the end once ready. A step with
   `update=off` that is behind main is left to you.
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
-  queue for mcbelton/proofkin, after #1082**, and while main is merged in, what the queue
+  queue for mcbelton/proofkin, after #1082**, or the batch, for example **in batch 2 of 3
+  with #1159 and #1170 · CI on the batch, 4 min so far** (before CI: **the boss is building
+  the batch**; after: **CI passed on the batch; the boss merges it in order**), and while
+  main is merged in, what the queue
   waits for and since when, for example **1st in the merge queue for acme/app: waiting for
   CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it
   keeps its place**. The queue lives in the boss profile's
@@ -3575,13 +3668,15 @@ ship after ok pr @alice:shop
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
   or `merge=hold` (**Start with its merge held**) to start it with its merge
   [held](#what-the-boss-does-by-itself) until you release it.
-  With the merge queue on (the default), the boss merges one ready pull request at a time
-  per repository and first checks with GitHub that the ready head contains the base
-  branch's current commit; if not, it asks the folder's agent to merge the base in (or, if
-  the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
-  that merge (see [the merge queue](#what-the-boss-does-by-itself)). The
-  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict"}` or
-  `{"mode": "off"}`.
+  With the merge queue on (the default), the boss merges ready pull requests in turn per
+  repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
+  when the repository's CI runs on those branches (#1174). A pull request that takes its
+  turn alone is first checked with GitHub: the ready head must contain the base branch's
+  current commit. If it doesn't, the boss asks the folder's agent to merge the base in (or,
+  if the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
+  that merge (see [the merge queue](#the-merge-queue)). The
+  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict", "batch": 4}`
+  or `{"mode": "off"}`; `batch` (1 or more, 1 merging one at a time) is kept when left out.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
   comments from people that the worker declined. It either replies with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
@@ -3783,12 +3878,13 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `checks: local`, `ci` or `auto` | Says where steps whose work goes to a `pr` step run the checks their folder's pull request CI also runs: on the worker, [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster. Overrides the profile's `plan checks`. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
+| `context: max` or `context: default` | Sets the context window for model steps that don't have `context=max` or `context=default`: `max`, the largest the step's model offers on its provider, or `default`, the provider's normal one (see [Models](#models)). It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 | `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
 
 Use each of these lines at most once, except `wait:`, which a plan may have several of.
-`model:` and `effort:` don't apply to sign-offs,
+`model:`, `effort:` and `context:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice or one a step's peer doesn't allow. Comments (`//`) stay out of the run, so say
 what a plan is for with `about:`:
@@ -3815,7 +3911,8 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
 | `model=name` | The model the step runs on, e.g. `model=claude-sonnet-5.5` (otherwise the plan's model, the named agent's, or the peer's default). The peer refuses a model its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it (see [Models](#models)). Not on sign-offs, team steps or `@workiq` steps. |
 | `effort=level` | The reasoning effort its model works at: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (otherwise the plan's effort or the peer's default; a model that supports fewer takes the nearest below, see [Models](#models)). The peer refuses an effort its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it. Not on sign-offs, team steps or `@workiq` steps. |
-| `context=a,b` / `save=topic` | Puts knowledge base topics in the prompt / saves the step's verified result as a topic |
+| `context=max` / `context=default` | The context window its model runs on: `max`, the largest the model it runs on offers on its provider (after a fallback, that model's), or `default`, the provider's normal one (otherwise the plan's `context:`, else the peer's default, else `max`; see [Models](#models)). A peer whose owner doesn't allow the window runs the step on the largest it allows, and the result says so. One window per step. Not on sign-offs, pull request steps, team steps or `@workiq` steps. |
+| `context=a,b` / `save=topic` | Puts knowledge base topics in the prompt / saves the step's verified result as a topic. Among `context=`'s items, `max` and `default` (any case) name the context window and every other item is a topic, so `context=max,arch` does both; a topic named `max` or `default` is put in only by `context=all`. |
 | `mcp=a,b` | Lets the model use those MCP servers the folder's owner offers you (see [MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)) |
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
@@ -4189,7 +4286,10 @@ proofkin skill import .\skills\changelog --profile boss                         
 
 In the web UI, **Plugins & tools › Skills** adds a skill (pasted, or loaded from a
 `SKILL.md`) and lists yours, those of your plugins and the built-in ones. Skills also come
-in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together).
+in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together). A linked
+repository's folder can have a skill of its own, drafted from its docs and build files and
+reviewed by you, that its tasks follow unless their step names skills: see
+[Learn this repository](#learn-this-repository).
 
 #### Agents
 
@@ -4393,7 +4493,9 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
   release before (or stops the worker). It keeps to its **budgets** before any model call:
   tasks a day, attempts and a timeout; a task over them is refused and says why.
   If a provider fails, the task continues on the next eligible model that passed the release's
-  evaluation, and its result and audit say which model failed, why, and which did the work.
+  evaluation, on the context window resolved for that model and allowed for its provider (see
+  [Models](#models)), and its result and audit say which model failed, why, and which did the
+  work.
 - Its tasks' audit entries name the release (`fin-analyst@1.2.0`), the attempts and checks,
   and what refused them, never their text: `factory metrics` and the **Agents** section of
   `proofkin ops report` count them by release.
@@ -4647,6 +4749,43 @@ would make (`plan`) and makes nothing. With `grant` (allowlisted peers' names), 
 the folder with them, but another person's peer only if the GitHub account it proved can read
 the new repository (see
 [Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)).
+
+#### Learn this repository
+
+A newly linked repository's tasks start without knowing how it is laid out, built and
+checked. **Learn this repository**, on each repository of the GitHub card (and offered
+right after **Link repo**), has your profile's model draft a **skill** for it, for you to
+review:
+
+- **What it reads.** Proofkin reads only `AGENTS.md`, `.github/copilot-instructions.md`, its
+  contributing guide (`CONTRIBUTING` at its top, in `.github/` or in `docs/`), its README,
+  the build files at its top (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, a
+  `Makefile`, …), its CI files (`.github/workflows/*.yml`, `.gitlab-ci.yml`, …) and the names
+  in its folder layout, three levels deep, and gives them to the model, which runs read-only
+  in an empty folder and is told to run nothing. No other file is opened, so not its code or
+  its other docs; the layout leaves out `.git` and names folders of builds, dependencies and
+  caches without their content. Links aren't followed, secrets in what it reads are
+  redacted, and it reads at most 24 KB of a file and 120 KB in all. The dialog lists the
+  files it read.
+- **What it drafts:** the layout, how to build and test, the conventions and what not to
+  touch, in Markdown (at most 64 KB).
+- **Nothing uses a draft.** You review and edit it, then **Save the skill**: it is kept
+  with the folder's share. **Also commit it as AGENTS.md on a new branch** commits it too,
+  on a `p2p/<profile>/agents-md-…` branch that shows with the task branches, for
+  **Open PR**. A draft waits in the profile (`repo-skills/<folder>.draft.json`) until you
+  save or discard it; the activity and the audit record each draft (its prompt's hash, not
+  its text).
+- **Used by default.** Once saved, every model task in the folder, plan steps included,
+  gets the skill first among its instructions
+  (`### Skill: the repository's conventions (folder shop)`), and the worker's signed
+  output names it by its hash (``**Skill** for folder `shop`, saved by its owner: SHA-256
+  `1a2b3c4d5e6f…` ``). A step that names skills of its own (`skill=`, or its `agent=`'s)
+  follows those instead; chat questions and lead turns don't get it.
+- **Draft again** drafts from the saved skill and the files as they are now. While you
+  review and edit, the dialog shows the changes from the saved skill as a diff, and the
+  saved skill stays in use until you save. **Discard the draft** drops a draft; **Stop
+  using the skill** takes the skill off the folder's tasks. Unlinking the repository removes
+  its folder's share, and the skill and the draft with it.
 
 #### When a task branch is done with
 
@@ -5081,7 +5220,9 @@ proofkin release publish v1.3.0 --notes notes.md --repo acme/shop --sha 1a2b3c4 
 
 - A step with `save=topic` stores its result there. Only verified results are stored, with
   the run and peer they came from.
-- A step with `context=a,b` (or `context=all`) gets those topics in its prompt.
+- A step with `context=a,b` (or `context=all`) gets those topics in its prompt. `max` and
+  `default` among them name the step's [context window](#models) instead, so a topic with
+  either name is put in only by `context=all`.
 
 So reverse-engineered architecture, risks, designs and insights build up across runs.
 
@@ -8871,6 +9012,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
 - [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
+- [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
 - [src/workiq/](src/workiq): the Work IQ MCP client (streamable HTTP, JSON or SSE replies, session renewal, cached `tools/list`, typed `retrieve`, `ask`, `fetch`, `fetch_blob` and `list_agents` calls, classified `WorkIqError`s with a fix and the request ids, and safe retries: one token refresh on 401, throttling waited for, transient failures of read tools backed off, changes never sent again) behind a `Transport` trait, and the content policy (`content.rs`: only `allowed` results, label allowlist per audience, redaction, size cap, envelope), the gateway (`gateway.rs`: a task's own MCP address on 127.0.0.1 for `mcp=workiq`, with a bearer that ends with the task), and spec documents (`document.rs`: a Word, Markdown or text document on SharePoint or OneDrive by its link, for `spec import --from`); see [docs/work-iq.md](docs/work-iq.md)
@@ -8880,8 +9022,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [Dockerfile](Dockerfile), [deploy/](deploy): the container image, and the compose file with Caddy for TLS that runs it on a VPS ([docs/vps.md](docs/vps.md))
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
-- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill, saving) and its offer after linking
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds

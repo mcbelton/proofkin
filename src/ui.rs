@@ -54,6 +54,7 @@ mod invites;
 mod models;
 mod proxy;
 mod releases;
+mod repo_skill;
 mod retro;
 mod sessions;
 mod sharing;
@@ -100,6 +101,7 @@ const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
 const IDEA_JS: &str = include_str!("../ui/idea.js");
+const REPO_SKILL_JS: &str = include_str!("../ui/repo-skill.js");
 /// The Documents view's reader and Mermaid, served only to the documents sandbox (see
 /// [`crate::docs`]).
 const DOCS_READER_JS: &str = include_str!("../ui/docs-reader.js");
@@ -2406,6 +2408,16 @@ async fn start_inner(
             get(repo_branches).delete(delete_task_branch),
         )
         .route(
+            "/api/repos/{name}/skill",
+            get(repo_skill::get_skill)
+                .put(repo_skill::save_skill)
+                .delete(repo_skill::remove_skill),
+        )
+        .route(
+            "/api/repos/{name}/skill/draft",
+            post(repo_skill::draft_skill).delete(repo_skill::discard_draft),
+        )
+        .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),
         )
@@ -2756,6 +2768,10 @@ async fn start_inner(
         .route(
             "/idea.js",
             get(|| async { asset("text/javascript; charset=utf-8", IDEA_JS) }),
+        )
+        .route(
+            "/repo-skill.js",
+            get(|| async { asset("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
         )
         // Outside the token check: the documents sandbox loads them, and they hold no
         // secrets (see crate::docs).
@@ -5207,12 +5223,19 @@ async fn change_merge_setting(
 #[serde(deny_unknown_fields)]
 struct PlanMergeQueueSetting {
     mode: crate::profile::PlanMergeQueue,
+    /// How many ready pull requests the strict queue tests together (#1174); kept if absent.
+    #[serde(default)]
+    batch: Option<u32>,
 }
 
-/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`).
+/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`), and
+/// how many the strict queue tests together.
 async fn merge_queue_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "mode": profile.config.plan_merge_queue })))
+    Ok(Json(json!({
+        "mode": profile.config.plan_merge_queue,
+        "batch": profile.config.merge_batch(),
+    })))
 }
 
 async fn change_merge_queue_setting(
@@ -5220,12 +5243,21 @@ async fn change_merge_queue_setting(
     body: Result<Json<PlanMergeQueueSetting>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    if let Some(batch) = setting.batch {
+        s.info
+            .profile
+            .set_plan_merge_queue_batch(batch)
+            .map_err(bad_request)?;
+    }
     s.info
         .profile
         .set_plan_merge_queue(setting.mode)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
-    Ok(Json(json!({ "mode": setting.mode })))
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "mode": setting.mode, "batch": profile.config.merge_batch() }),
+    ))
 }
 
 async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -8030,14 +8062,23 @@ async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError
         .await
         .unwrap_or_default();
     let mut repos = Vec::new();
+    let shares = profile.shares().ok();
     for repo in RepoStore::load(&profile.repos_path())
         .map_err(internal)?
         .repos
     {
         let branches = task_branches(&repo).await.unwrap_or_default();
+        // Learn this repository: whether its owner saved a skill for it, or has a draft to
+        // review.
+        let skill = shares
+            .as_ref()
+            .and_then(|shares| shares.get(&repo.name))
+            .is_some_and(|share| share.skill.is_some());
+        let skill_draft = crate::repo_skill::has_draft(&profile.dir, &repo.name);
         repos.push(json!({
             "name": repo.name, "slug": repo.slug, "host": repo.host, "branch": repo.branch,
             "path": repo.path.display().to_string(), "branches": branches,
+            "skill": skill, "skill_draft": skill_draft,
         }));
     }
     Ok(Json(json!({
