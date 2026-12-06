@@ -2967,25 +2967,34 @@ function taskNode(t, planGoing = false) {
     : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
     : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
     : null;
-  // Its owner holds its pull request's merge, and releases it; or every merge is held (#1125).
+  // Its owner holds its pull request's merge, and releases it from the notice of the hold,
+  // after asking (#1125, #1198); or every merge is held.
   const mergeOpen = t.pull_request && t.plan && !t.for_peer && !t.finished_ms;
   const mergeHeld = mergeOpen ? t.paused?.merge : null;
   const allHeld = mergeOpen ? state.mergeFreeze : null;
+  const mergeGoing = mergeOpen && planGoing && ["running", "waiting"].includes(t.status);
   if (mergeHeld) {
     const since = `${mergeHeld.by} since ${stamp(mergeHeld.at_ms)}`;
+    const releasing = mergeGoing && mergeReleases.has(`${t.plan}:${t.step}`);
     node.append(el("p", { class: "task-meta merge-held" },
       el("span", { class: "badge paused", text: "Merge held" }),
       t.status === "running" && t.progress?.ready_pull_request
         ? ` Ready, held by ${since}. The boss merges it once you release the hold.`
-        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`));
+        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`,
+      mergeGoing ? el("button", {
+        type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
+        title: "Asks first: the boss then merges it as soon as it's ready",
+        "aria-label": `${releasing ? "Releasing" : "Release"} the hold on step ${t.step}`,
+        disabled: releasing || undefined,
+        onclick: () => releaseMergeHold(t),
+      }, releasing ? "Releasing…" : "Release hold…") : null));
   }
   if (allHeld) {
     node.append(el("p", { class: "task-meta merge-held" },
       el("span", { class: "badge paused", text: "All merges held" }),
       ` By ${allHeld.by} since ${stamp(allHeld.at_ms)}: the boss merges no pull request until they are released.`));
   }
-  const holdOffer = !mergeOpen || !planGoing || !["running", "waiting"].includes(t.status) ? null
-    : mergeHeld ? { pause: false, label: "Release hold", busy: "Releasing…", title: "Let the boss merge it once it is ready, through the merge queue", merge: true }
+  const holdOffer = !mergeGoing || mergeHeld ? null
     : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
   // A step that hasn't started moves to another peer or squad (#1050).
   const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
@@ -3448,6 +3457,8 @@ function initMoveDialog() {
 }
 
 function renderTasks() {
+  // The Merging card in Settings says which pull requests wait and which are held (#1198).
+  if (typeof renderMergeCard === "function") renderMergeCard();
   const list = $("#task-list");
   // Its checkbox keeps focus when the list is drawn again (it is, on every update).
   const focusedPick = taskClearFocused(list);
@@ -4197,14 +4208,29 @@ async function changeDelegateSetting() {
   }
 }
 
+// The Merging card (#1198): three switches that show their state, and the pull requests held
+// one by one with Release… on each.
 let mergeMode;
 let savingMerge = false;
 
+/** Shows switch `#id` on or off (aria-checked) and its state line `#id-state`: `text`, else On
+ * or Off; `busy` while it saves. It is disabled while it saves, loads or is `blocked`. */
+function renderMergeSwitch(id, { on, saving, busy = "Saving…", blocked = false, text }) {
+  const button = $(`#${id}`);
+  if (!button) return;
+  button.disabled = saving || on === undefined || blocked;
+  button.setAttribute("aria-checked", String(Boolean(on)));
+  const said = saving ? busy : on === undefined ? "Loading…" : text ?? (on ? "On" : "Off");
+  const line = $(`#${id}-state`);
+  if (line.textContent !== said) line.textContent = said;
+}
+
 function renderMergeSetting() {
-  const button = $("#plan-merge");
-  button.disabled = savingMerge || mergeMode === undefined;
-  button.textContent = savingMerge ? "Saving…" : mergeMode === undefined ? "Loading…"
-    : mergeMode === "auto" ? "Turn off automatic merges" : "Turn on automatic merges";
+  renderMergeSwitch("plan-merge", {
+    on: mergeMode === undefined ? undefined : mergeMode === "auto", saving: savingMerge,
+  });
+  // The merge queue works only with automatic merges.
+  renderMergeQueueSetting();
 }
 
 async function loadMergeSetting() {
@@ -4219,6 +4245,7 @@ async function loadMergeSetting() {
 }
 
 async function changeMergeSetting() {
+  if (savingMerge || mergeMode === undefined) return;
   savingMerge = true;
   $("#plan-merge-error").textContent = "";
   renderMergeSetting();
@@ -4235,15 +4262,22 @@ async function changeMergeSetting() {
   }
 }
 
-// With automatic merges: whether ready pull requests take turns per repository.
+// With automatic merges: whether ready pull requests take turns per repository (#1093).
 let mergeQueueMode;
 let savingMergeQueue = false;
 
 function renderMergeQueueSetting() {
-  const button = $("#plan-merge-queue");
-  button.disabled = savingMergeQueue || mergeQueueMode === undefined;
-  button.textContent = savingMergeQueue ? "Saving…" : mergeQueueMode === undefined ? "Loading…"
-    : mergeQueueMode === "strict" ? "Turn off the merge queue" : "Turn on the merge queue";
+  const manual = mergeMode !== undefined && mergeMode !== "auto";
+  renderMergeSwitch("plan-merge-queue", {
+    on: mergeQueueMode === undefined ? undefined : mergeQueueMode === "strict",
+    saving: savingMergeQueue, blocked: mergeMode === undefined || manual,
+  });
+  const why = $("#plan-merge-queue-why");
+  if (why) {
+    why.textContent = manual
+      ? "Not used while automatic merges are off: you merge pull requests on GitHub. Turn on Merge pull requests automatically to change it."
+      : "";
+  }
 }
 
 async function loadMergeQueueSetting() {
@@ -4258,6 +4292,7 @@ async function loadMergeQueueSetting() {
 }
 
 async function changeMergeQueueSetting() {
+  if (savingMergeQueue || mergeQueueMode === undefined || mergeMode !== "auto") return;
   savingMergeQueue = true;
   $("#plan-merge-queue-error").textContent = "";
   renderMergeQueueSetting();
@@ -4278,15 +4313,21 @@ async function changeMergeQueueSetting() {
 // who held them and since when, null when they aren't, undefined while it loads.
 let savingMergeFreeze = false;
 
+/** How many of your plans' pull requests are ready to merge and wait, as /api/state says. */
+function mergeReadyCount() {
+  return (state.tasks ?? []).filter((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms
+    && t.status === "running" && t.progress?.ready_pull_request).length;
+}
+
 function renderMergeFreezeSetting() {
-  const button = $("#plan-merge-freeze");
   const freeze = state.mergeFreeze;
-  button.disabled = savingMergeFreeze || freeze === undefined;
-  button.textContent = savingMergeFreeze ? (freeze ? "Releasing…" : "Holding…")
-    : freeze === undefined ? "Loading…" : freeze ? "Release all merges" : "Hold all merges";
-  $("#plan-merge-freeze-state").textContent = freeze
-    ? `All merges held by ${freeze.by} since ${stamp(freeze.at_ms)}. Releasing them keeps pull requests held one by one held.`
-    : "";
+  renderMergeSwitch("plan-merge-freeze", {
+    on: freeze === undefined ? undefined : Boolean(freeze), saving: savingMergeFreeze,
+    busy: freeze ? "Releasing…" : "Holding…",
+    text: freeze
+      ? `On: held by ${freeze.by} since ${stamp(freeze.at_ms)} · ${mergeReadyCount()} ready and waiting`
+      : "Off",
+  });
 }
 
 async function loadMergeFreezeSetting() {
@@ -4302,14 +4343,27 @@ async function loadMergeFreezeSetting() {
   renderTasks();
 }
 
+/** Holds every merge, or releases them after asking: the boss then merges each ready one. */
 async function changeMergeFreezeSetting() {
-  if (savingMergeFreeze) return;
+  if (savingMergeFreeze || state.mergeFreeze === undefined) return;
+  const frozen = !state.mergeFreeze;
+  if (!frozen) {
+    const ready = mergeReadyCount();
+    const now = ready === 1 ? " 1 is ready now." : ready ? ` ${ready} are ready now.` : "";
+    if (!(await confirmDialog({
+      title: "Release all merges?",
+      body: `The boss merges each pull request as soon as it's ready: CI passed and sign-offs approved.${now} Pull requests held one by one stay held.`,
+      confirm: "Release all merges",
+      focusFallback: () => $("#plan-merge-freeze"),
+    }))) return;
+    if (savingMergeFreeze || !state.mergeFreeze) return;
+  }
   savingMergeFreeze = true;
   $("#plan-merge-freeze-error").textContent = "";
   renderMergeFreezeSetting();
   try {
     const { freeze } = await api("/api/plans/merge-freeze", {
-      method: "PUT", body: JSON.stringify({ frozen: !state.mergeFreeze }),
+      method: "PUT", body: JSON.stringify({ frozen, from: "web_ui" }),
     });
     state.mergeFreeze = freeze ?? null;
   } catch (err) {
@@ -4318,6 +4372,102 @@ async function changeMergeFreezeSetting() {
     savingMergeFreeze = false;
     renderMergeFreezeSetting();
     renderTasks();
+  }
+}
+
+/** Releases of a step's merge hold under way, by `plan:step`: their buttons stay disabled and
+ * say so while the cards are drawn again. */
+const mergeReleases = new Set();
+let mergeHoldsError = "";
+
+/** Your plans' pull request steps whose merge is held one by one (#1125), as /api/state says. */
+function mergeHeldSteps() {
+  const seen = new Set();
+  return (state.tasks ?? []).filter((t) => {
+    if (!t.pull_request || !t.plan || t.for_peer || t.finished_ms || !t.paused?.merge) return false;
+    const key = `${t.plan}:${t.step}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** What a step's held pull request is called: `#7`, or the step's pull request before it has one. */
+function mergeHoldName(t) {
+  const pull = t.progress?.pull;
+  return pull ? `#${pull.number}` : `step ${t.step}'s pull request`;
+}
+
+/** A held pull request in the Merging card: the pull request (linked), its plan and step, who
+ * held it and when, and Release…. */
+function mergeHoldRow(t) {
+  const key = `${t.plan}:${t.step}`;
+  const pull = t.progress?.pull;
+  const hold = t.paused.merge;
+  const going = mergeReleases.has(key);
+  return el("li", { class: "merge-hold" },
+    el("p", {},
+      pull ? externalLink(pull.url, `#${pull.number}`, `Pull request #${pull.number}`) : `Step ${t.step}'s pull request`,
+      ` · plan ${t.plan}, step ${t.step}`),
+    el("p", { class: "muted small", text: `Held by ${hold.by} · ${stamp(hold.at_ms)}` }),
+    el("button", {
+      type: "button", class: "btn small", "data-release-hold": key,
+      "aria-label": `${going ? "Releasing" : "Release"} the hold on ${mergeHoldName(t)}`,
+      disabled: going || undefined,
+      onclick: () => releaseMergeHold(t, { inline: true }),
+    }, going ? "Releasing…" : "Release…"));
+}
+
+function renderMergeHolds() {
+  const list = $("#plan-merge-holds");
+  if (!list) return;
+  const held = mergeHeldSteps();
+  // The Release… button that has focus keeps it when the list is drawn again.
+  const focused = document.activeElement?.closest?.("[data-release-hold]");
+  const key = focused && list.contains(focused) ? focused.getAttribute("data-release-hold") : null;
+  list.replaceChildren(...(held.length ? held.map(mergeHoldRow)
+    : [el("li", { class: "muted small", text: "None held. To hold one, use Hold merge on its step's card in Tasks." })]));
+  if (key) list.querySelector(`[data-release-hold="${CSS.escape(key)}"]`)?.focus();
+  $("#plan-merge-holds-error").textContent = mergeHoldsError;
+}
+
+/** Draws again what the Merging card says of the tasks: how many wait, and which are held. */
+function renderMergeCard() {
+  renderMergeFreezeSetting();
+  renderMergeHolds();
+}
+
+/** Releases the hold on plan step `t`'s merge after asking (#1198), from the Merging card's
+ * list (`inline`: an error shows there) or the step's card (in a toast). */
+async function releaseMergeHold(t, { inline = false } = {}) {
+  const key = `${t.plan}:${t.step}`;
+  if (mergeReleases.has(key)) return;
+  const mark = inline ? "data-release-hold" : "data-release-step";
+  const button = () => document.querySelector(`[${mark}="${CSS.escape(key)}"]`);
+  const holdButton = () => document.querySelector(`[data-pause="${CSS.escape(`${key}:merge`)}"]`);
+  const all = state.mergeFreeze
+    ? " All merges are held now too: it waits until you release them." : "";
+  if (!(await confirmDialog({
+    title: `Release the hold on ${mergeHoldName(t)}?`,
+    body: `The boss merges it as soon as it's ready: CI passed and sign-offs approved.${all}`,
+    confirm: "Release hold",
+    focusFallback: () => button() ?? (inline ? $("#plan-merge-holds-h") : holdButton()),
+  }))) return;
+  if (mergeReleases.has(key)) return;
+  mergeReleases.add(key);
+  if (inline) mergeHoldsError = "";
+  renderTasks();
+  try {
+    const path = `/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/release`;
+    const result = await api(path, { method: "POST" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    if (inline) mergeHoldsError = err.message;
+    else toast(err.message, "error");
+  } finally {
+    mergeReleases.delete(key);
+    renderTasks();
+    (button() ?? (inline ? $("#plan-merge-holds-h") : holdButton()))?.focus();
   }
 }
 
@@ -8660,12 +8810,15 @@ async function loadAudit() {
     }
     // Not a task: its owner held or released a pull request's merge, or every merge (#1125).
     if (e.merge_hold) {
+      // Where it came from (#1198).
+      const from = { web_ui: " from the web UI", command_line: " from the command line", api: " from the API" }[e.from] ?? "";
+      const by = `${e.by}${from}`;
       const text = {
-        hold: `Merge held by ${e.by}`,
-        release: `Merge hold released by ${e.by}`,
-        freeze: `All merges held by ${e.by}`,
-        thaw: `All merges released by ${e.by}; pull requests held one by one stay held`,
-      }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${e.by}`;
+        hold: `Merge held by ${by}`,
+        release: `Merge hold released by ${by}`,
+        freeze: `All merges held by ${by}`,
+        thaw: `All merges released by ${by}; pull requests held one by one stay held`,
+      }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${by}`;
       const where = e.step ? ` · step ${e.step}${e.run ? ` of run ${e.run}` : ""}` : "";
       list.append(el("li", { class: "audit-item" },
         el("span", { class: "task-title", text }),

@@ -149,16 +149,15 @@ const SETTINGS = [
     value: ({ tracker }) => tracker && (tracker.linked ? `Issues in ${tracker.tracker?.repo}` : "Not linked"),
   },
   {
-    id: "merge", section: "github", name: "Automatic merges",
-    what: "Lets the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.",
-    words: "merge pull request pr",
-    value: ({ merge }) => (merge === undefined ? null : merge === "auto" ? "On" : "Off"),
-  },
-  {
-    id: "merge-queue", section: "github", name: "Merge queue",
-    what: "With automatic merges, merges ready pull requests one at a time per repository, in the order they became ready, each only once its CI ran on the latest main.",
-    words: "merge queue strict order main ci pull request pr 1093",
-    value: ({ mergeQueue }) => (mergeQueue === undefined ? null : mergeQueue === "strict" ? "Strict" : "Off"),
+    id: "merge", section: "github", name: "Merging",
+    what: "Whether the boss merges your plans' pull requests, one at a time or as soon as CI passes, holding them all for a release, and the pull requests held one by one.",
+    words: "merge automatic merges pull request pr merge queue one at a time strict order main ci hold all merges held release freeze thaw 1093 1125 1198",
+    value: ({ merge, mergeQueue, mergeFreeze }) => {
+      if (merge === undefined) return null;
+      const how = merge !== "auto" ? "Off"
+        : mergeQueue === undefined ? "On" : mergeQueue === "strict" ? "On, one at a time" : "On, as soon as CI passes";
+      return mergeFreeze ? `${how} · all held` : how;
+    },
   },
   {
     id: "cancel-ci", section: "github", name: "Cancel CI on conflicts",
@@ -307,6 +306,7 @@ function settingsSnapshot() {
     peerReviews: read(() => peerReviews),
     merge: read(() => mergeMode),
     mergeQueue: read(() => mergeQueueMode),
+    mergeFreeze: read(() => state.mergeFreeze),
     cancelCi: read(() => cancelCiEnabled),
     checks: read(() => checksMode),
     github: read(() => github),

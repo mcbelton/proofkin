@@ -6018,7 +6018,7 @@ impl RunPauses {
 
 /// Holds every merge of `profile`'s plan runs for `by`, or with `frozen` false releases them
 /// (#1125; merges held one by one stay held): the record to audit, or none if it already was
-/// so.
+/// so. The caller sets where it came from (`from`, #1198).
 pub fn freeze_merges(
     profile: &crate::profile::Profile,
     frozen: bool,
@@ -6035,6 +6035,7 @@ pub fn freeze_merges(
             crate::audit::MergeHoldEvent::Thaw
         },
         by: by.to_owned(),
+        from: None,
         run: None,
         step: None,
         pull: None,

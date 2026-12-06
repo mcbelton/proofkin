@@ -1,5 +1,5 @@
 // A queued pull request's plan card shows its place in its repository's merge queue, and the
-// Settings page turns the merge queue on or off (#1093).
+// Merging card's switch turns the merge queue on or off (#1093, #1198).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -90,17 +90,24 @@ assert.equal(byClass(card(step(ready())), "merge-queue"), undefined);
 assert.equal(byClass(card(step(ready({ merge_queue: place }), { status: "done" })), "merge-queue"),
   undefined);
 
-// The Settings page's Merge queue switch.
+// The Merging card's One at a time (merge queue) switch (#1093, #1198): it shows its state,
+// and is disabled, saying why, while automatic merges are off.
+const control = (attrs = {}) => ({
+  textContent: "", disabled: true, attrs,
+  setAttribute(name, value) { this.attrs[name] = value; },
+});
 const page = {
-  "#plan-merge-queue": { disabled: true, textContent: "Loading..." },
-  "#plan-merge-queue-error": { textContent: "" },
+  "#plan-merge-queue": control({ "aria-checked": "false" }),
+  "#plan-merge-queue-state": control(),
+  "#plan-merge-queue-why": control(),
+  "#plan-merge-queue-error": control(),
 };
 const calls = [];
 let answer = async () => ({ mode: "strict" });
 const setting = vm.runInNewContext(
-  ["let mergeQueueMode;", "let savingMergeQueue = false;",
-    ...["renderMergeQueueSetting", "loadMergeQueueSetting", "changeMergeQueueSetting"].map(declaration),
-    "({ load: loadMergeQueueSetting, change: changeMergeQueueSetting })"].join(eol), {
+  ["let mergeMode = \"auto\";", "let mergeQueueMode;", "let savingMergeQueue = false;",
+    ...["renderMergeSwitch", "renderMergeQueueSetting", "loadMergeQueueSetting", "changeMergeQueueSetting"].map(declaration),
+    "({ load: loadMergeQueueSetting, change: changeMergeQueueSetting, render: renderMergeQueueSetting, manual: () => { mergeMode = \"owner\"; } })"].join(eol), {
     $: (selector) => page[selector],
     api: (url, options) => {
       calls.push({ url, options });
@@ -110,23 +117,26 @@ const setting = vm.runInNewContext(
 
 (async () => {
   const button = page["#plan-merge-queue"];
+  const state = page["#plan-merge-queue-state"];
   const error = page["#plan-merge-queue-error"];
   await setting.load();
   assert.equal(calls[0].url, "/api/plans/merge-queue");
-  assert.equal(button.textContent, "Turn off the merge queue");
+  assert.equal(button.attrs["aria-checked"], "true");
+  assert.equal(state.textContent, "On");
   assert.equal(button.disabled, false);
 
-  // While it saves, the button is disabled and says so.
+  // While it saves, the switch is disabled and says so.
   let release;
   answer = () => new Promise((resolve) => { release = resolve; });
   const saving = setting.change();
-  assert.equal(button.textContent, "Saving…");
+  assert.equal(state.textContent, "Saving…");
   assert.equal(button.disabled, true);
   assert.equal(calls.at(-1).options.method, "PUT");
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { mode: "off" });
   release({ mode: "off" });
   await saving;
-  assert.equal(button.textContent, "Turn on the merge queue");
+  assert.equal(button.attrs["aria-checked"], "false");
+  assert.equal(state.textContent, "Off");
   assert.equal(button.disabled, false);
 
   // A refusal shows inline in the server's words; the setting stays as it was.
@@ -134,9 +144,18 @@ const setting = vm.runInNewContext(
   await setting.change();
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { mode: "strict" });
   assert.equal(error.textContent, "profile 'boss' is busy");
-  assert.equal(button.textContent, "Turn on the merge queue");
+  assert.equal(button.attrs["aria-checked"], "false");
 
-  console.log("ok: the plan card shows the place in the merge queue; Settings turns the queue on or off");
+  // With automatic merges off it does nothing: disabled, and it says why.
+  setting.manual();
+  setting.render();
+  assert.equal(button.disabled, true);
+  assert.match(page["#plan-merge-queue-why"].textContent, /^Not used while automatic merges are off/);
+  const asked = calls.length;
+  await setting.change();
+  assert.equal(calls.length, asked, "a disabled switch changes nothing");
+
+  console.log("ok: the plan card shows the place in the merge queue; the Merging card's switch turns the queue on or off");
 })().catch((error) => {
   console.error(error);
   process.exit(1);

@@ -12,7 +12,7 @@
     {
       "id": "PR-MERGE-FREEZE-1125",
       "area": "pull-requests",
-      "claim": "Holding every merge (`proofkin plans merge freeze|thaw`, PUT /api/plans/merge-freeze, Hold all merges in the Plans card) keeps every ready pull request from merging or joining the merge queue, without commenting on it. It is saved to the profile with who held it and when, is refused when already so, and freezes and thaws are audited. A thaw keeps pull requests held one by one held until each is released.",
+      "claim": "Holding every merge (`proofkin plans merge freeze|thaw`, PUT /api/plans/merge-freeze, Hold all merges in Settings › Merging) keeps every ready pull request from merging or joining the merge queue, without commenting on it. It is saved to the profile with who held it and when, is refused when already so, and freezes and thaws are audited. A thaw keeps pull requests held one by one held until each is released.",
       "tests": [
         "pull_reviews::a_merge_freeze_holds_every_pull_request_and_a_thaw_keeps_single_holds",
         "ui::holding_all_merges_is_saved_to_the_profile_audited_and_released",
@@ -33,9 +33,9 @@
     {
       "id": "UI-MERGE-HOLD-CARD-1125",
       "area": "ui",
-      "claim": "A running pull request step's card offers Hold merge (Holding… while it asks) and, once held, Release hold, and says \"Ready, held by you since …\" or that it isn't ready yet. With every merge held, each open pull request step's card says \"All merges held\" by whom and since when. The Plans card's Hold all merges says what it does, Holding… while it saves, who held all merges since when, and a refusal inline in the server's words.",
+      "claim": "A running pull request step's card offers Hold merge (Holding… while it asks) next to Pause step and, once held, says \"Ready, held by you since …\" or that it isn't ready yet, with Release hold… in that notice rather than in Hold merge's place: it asks first, and Cancel releases nothing (#1198). With every merge held, each open pull request step's card says \"All merges held\" by whom and since when.",
       "tests": [
-        "ui::the_pull_request_card_holds_and_releases_its_merge_and_the_plans_card_holds_all_merges"
+        "ui::a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking"
       ]
     }
   ]

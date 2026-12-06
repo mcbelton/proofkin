@@ -6752,7 +6752,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                         println!("{message}");
                         return Ok(());
                     }
-                    let Some(record) = proofkin::plan::freeze_merges(&profile, frozen, "you")?
+                    let Some(mut record) = proofkin::plan::freeze_merges(&profile, frozen, "you")?
                     else {
                         bail!(if frozen {
                             "every merge is already held"
@@ -6760,6 +6760,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                             "merges aren't all held"
                         });
                     };
+                    record.from = Some(proofkin::audit::MergeHoldFrom::CommandLine);
                     AuditLog::new(profile.audit_path()).record_merge_hold(&record);
                     if frozen {
                         println!(
