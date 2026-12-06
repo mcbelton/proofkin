@@ -1,0 +1,50 @@
+{
+  "claims": [
+    {
+      "id": "BATCH-1174",
+      "area": "pull-requests",
+      "claim": "With the strict merge queue, when two or more pull requests of a repository are ready and its CI runs on batch branches, the boss builds a batch from the front of the queue: a `proofkin/queue/<n>` branch from main with each pull request merged in, in queue order. CI runs on it once; when it passes, the boss merges the pull requests in that order, each pinned to the head CI tested there, so main ends with exactly the tree CI tested, and then it deletes the branch. Each plan records its own pull request's merge once, as it records a merge the boss made alone. A batch stops, and its pull requests are tested again, when a member that didn't merge yet leaves the queue or gets a new head.",
+      "tests": [
+        "pull_reviews::a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run",
+        "lib::plan::merge_queue::a_batch_stops_when_a_member_that_did_not_merge_yet_changes"
+      ]
+    },
+    {
+      "id": "SPLIT-1174",
+      "area": "pull-requests",
+      "claim": "A batch whose CI fails is split to find the pull request that breaks it: the boss tests its first half, then single pull requests. The halves that pass merge; the one left takes its turn alone, with main merged in and CI on the merge, and when CI fails there it leaves the queue for its CI-fix round, while the others merged.",
+      "tests": [
+        "pull_reviews::a_failing_batch_splits_so_the_others_merge_and_the_one_breaking_it_leaves_for_its_ci_fix",
+        "lib::plan::merge_queue::a_failed_batch_is_split_in_halves_then_single_pull_requests"
+      ]
+    },
+    {
+      "id": "TRIGGER-1174",
+      "area": "pull-requests",
+      "claim": "Before its first batch in a repository, the boss reads the repository's GitHub Actions workflows: when none runs on pushes to `proofkin/queue/**` (no push trigger, or branch filters that leave batch branches out), it builds no batch and keeps one at a time, and the card says why and what to add to which workflow. It reads them again after 10 minutes, not on every turn.",
+      "tests": [
+        "pull_reviews::without_ci_on_batch_branches_the_queue_keeps_one_at_a_time_and_says_why",
+        "lib::plan::merge_queue::without_ci_on_batch_branches_the_queue_goes_one_at_a_time",
+        "lib::github::ci_on_batch_branches_is_read_from_the_workflows_push_filters"
+      ]
+    },
+    {
+      "id": "SIZE-1174",
+      "area": "pull-requests",
+      "claim": "A batch takes up to the profile's batch size from the front of its repository's queue: 4 by default, set with `proofkin plans merge-queue strict --batch <n>` or `batch` in GET and PUT /api/plans/merge-queue, where 1 keeps one at a time, a PUT without it keeps the size, and 0 is refused in the server's words.",
+      "tests": [
+        "ui::the_merge_queue_batch_size_defaults_to_4_and_persists_through_the_api",
+        "lib::plan::merge_queue::a_batch_takes_up_to_the_batch_size_from_the_front_of_its_queue"
+      ]
+    },
+    {
+      "id": "CARD-1174",
+      "area": "ui",
+      "claim": "While its pull request is in a batch, a pull request step's card shows the batch instead of its place: its place in the batch, the others in it and what the batch waits for, such as \"in batch 2 of 3 with #1159 and #1170 · CI on the batch, 4 min so far\", or that the boss builds the batch or merges it in order.",
+      "tests": [
+        "lib::plan::merge_queue::the_card_shows_the_batch_its_place_and_how_long_ci_ran_on_it",
+        "pull_reviews::a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run"
+      ]
+    }
+  ]
+}

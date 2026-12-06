@@ -6048,6 +6048,43 @@ async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both
     server.stopped().await.unwrap();
 }
 
+/// Issue #1174: the strict merge queue tests up to 4 ready pull requests together by default;
+/// the API sets the batch size (1 keeps one at a time), keeps it when only the mode changes,
+/// and refuses 0 in the server's words.
+#[tokio::test]
+async fn the_merge_queue_batch_size_defaults_to_4_and_persists_through_the_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-queue";
+    let saved = || profile.reload().unwrap().config.merge_batch();
+    assert_eq!(page.call("GET", path, None).await.json()["batch"], 4);
+    assert_eq!(saved(), 4);
+    let two = json!({ "mode": "strict", "batch": 2 });
+    let response = page.call("PUT", path, Some(two)).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["batch"], 2);
+    assert_eq!(saved(), 2);
+    // Changing only the mode keeps the size.
+    let off = page.call("PUT", path, Some(json!({ "mode": "off" }))).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json()["batch"], 2);
+    assert_eq!(page.call("GET", path, None).await.json()["batch"], 2);
+    let one = json!({ "mode": "strict", "batch": 1 });
+    let response = page.call("PUT", path, Some(one)).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json(), json!({ "mode": "strict", "batch": 1 }));
+    assert_eq!(saved(), 1);
+    let none = json!({ "mode": "strict", "batch": 0 });
+    let invalid = page.call("PUT", path, Some(none)).await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    let error = invalid.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("at least 1"), "{error}");
+    assert_eq!(saved(), 1);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// Issue #1145: the Settings page's switch for cancelling a conflicting pull request's CI: on
 /// by default, each value saved to the profile, a bad body refused in the server's words.
 #[tokio::test]
