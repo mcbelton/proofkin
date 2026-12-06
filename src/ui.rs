@@ -39,6 +39,7 @@ use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
 use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
 use crate::workiq::notice::Notifier;
 
+mod capacity;
 mod chat;
 mod checks;
 mod connect;
@@ -685,6 +686,9 @@ struct Shared {
     tunnel: tunnel::Tunnel,
     /// The flows from an idea (#1047, see [`ideas`]).
     ideas: crate::idea::Ideas,
+    /// The boss's capacity reviews and its latest proposal for each peer (#1114, see
+    /// [`capacity`]).
+    capacity: capacity::Reviews,
 }
 
 #[derive(Clone)]
@@ -1010,6 +1014,7 @@ impl Shared {
             let note = crate::telemetry::upgrade_note(peer.version.as_deref());
             entry["check_costs"] = json!(history.costs(&peer.name));
             entry["telemetry_note"] = json!(note);
+            entry["capacity_proposal"] = self.capacity.shown(&peer.name);
         }
         let listed = |names: &[&str]| -> Vec<Value> {
             names
@@ -1789,6 +1794,7 @@ async fn start_inner(
         develop: develop::Leads::default(),
         tunnel: tunnel::Tunnel::new(),
         ideas,
+        capacity: capacity::Reviews::default(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1824,6 +1830,7 @@ async fn start_inner(
     develop::follow::resume(&shared);
     develop::after::watch(&shared);
     watch_workers(&shared);
+    capacity::watch(&shared);
     releases::start(&shared);
 
     let pump = shared.clone();
@@ -2105,6 +2112,11 @@ async fn start_inner(
         .route("/api/peers/{id}/limits", post(request_peer_limits))
         .route("/api/limits", get(get_own_limits).post(change_own_limits))
         .route("/api/limits/reset-boss", post(reset_boss_limits))
+        .route("/api/limits/proposals/apply", post(apply_limit_proposal))
+        .route(
+            "/api/limits/proposals/dismiss",
+            post(dismiss_limit_proposal),
+        )
         .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan_route))
         .route("/api/ideas", get(ideas::list).post(ideas::create))
@@ -2131,6 +2143,10 @@ async fn start_inner(
         .route(
             "/api/plans/work-off",
             get(work_off_setting).put(change_work_off_setting),
+        )
+        .route(
+            "/api/plans/auto-limits",
+            get(auto_limits_setting).put(change_auto_limits_setting),
         )
         .route(
             "/api/plans/delegate",
@@ -4578,7 +4594,78 @@ fn own_limits_json(s: &AppState) -> Result<Value, ApiError> {
         "ranges_summary": config.limit_ranges.summary(),
         "bounds": bounds,
         "boss": boss,
+        "proposals": limit_proposals_json(s),
     }))
+}
+
+/// The proposals controlling bosses sent for this agent's limits (#1114), each with its
+/// evidence and the change in words.
+fn limit_proposals_json(s: &AppState) -> Vec<Value> {
+    s.agent
+        .limit_proposals()
+        .into_iter()
+        .map(|received| {
+            json!({
+                "from": received.from,
+                "at_ms": received.at_ms,
+                "text": received.proposal.text,
+                "evidence": received.proposal.evidence,
+                "changed": received.proposal.limits.changed(),
+                "limits": received.proposal.limits,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalBody {
+    from: String,
+}
+
+/// The owner applies a boss's proposal for this agent's limits as their own change.
+async fn apply_limit_proposal(
+    State(s): State<AppState>,
+    Json(body): Json<ProposalBody>,
+) -> Result<Json<Value>, ApiError> {
+    let received = s.agent.take_limit_proposal(&body.from).ok_or_else(|| {
+        bad_request(format!(
+            "no proposal from {} for this agent's limits (it was applied or dismissed)",
+            body.from
+        ))
+    })?;
+    let limits = received.proposal.limits;
+    let profile = &s.info.profile;
+    if let Err(error) = profile.update_limits(&limits, false) {
+        s.agent.restore_limit_proposal(received);
+        return Err(bad_request(error));
+    }
+    crate::audit::AuditLog::new(profile.audit_path()).record_limits(crate::audit::LimitsRecord {
+        ts_ms: 0,
+        limits_by: profile.name.clone(),
+        requester: None,
+        limits,
+        ranges: Default::default(),
+        reset: false,
+    });
+    s.system(
+        "info",
+        format!(
+            "Applied {}'s proposal for this agent's limits: {}",
+            received.from,
+            limits.changed().join(", ")
+        ),
+    );
+    own_limits_json(&s).map(Json)
+}
+
+/// The owner dismisses a boss's proposal for this agent's limits.
+async fn dismiss_limit_proposal(
+    State(s): State<AppState>,
+    Json(body): Json<ProposalBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.agent.take_limit_proposal(&body.from);
+    own_limits_json(&s).map(Json)
 }
 
 async fn get_own_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -4788,6 +4875,25 @@ async fn change_work_off_setting(
         .set_work_off(setting.enabled)
         .map_err(bad_request)?;
     s.agent.set_work_off(setting.enabled);
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+/// Whether this boss applies its own capacity proposals for its peers' limits, within
+/// their owners' ranges, or only offers them to the owners (#1114). Off by default.
+async fn auto_limits_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.plan_auto_limits })))
+}
+
+async fn change_auto_limits_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_plan_auto_limits(setting.enabled)
+        .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "enabled": setting.enabled })))
 }

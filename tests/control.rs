@@ -553,6 +553,79 @@ async fn a_boss_sets_limits_only_within_the_owners_ranges_and_the_owners_change_
     mesh.stop().await;
 }
 
+/// Issue #1114: the boss's capacity proposal is applied by the boss only with automatic limits
+/// on and within the owner's ranges; out of range, or with automatic limits off, nothing is
+/// applied and the proposal, with its evidence, goes to the peer for its owner to apply.
+#[tokio::test]
+async fn a_capacity_proposal_is_applied_within_range_with_automatic_limits_and_offered_otherwise() {
+    use proofkin::capacity::{self, LimitProposal};
+    let mesh = Mesh::new().await;
+    let ranges = LimitRanges {
+        tasks_max: Some(4),
+        ..LimitRanges::default()
+    };
+    mesh.profile.update_limit_ranges(&ranges, false).unwrap();
+    // The boss checks a proposal against the ranges the peer last reported with its machine.
+    until("the owner's range at the boss", || {
+        let peers = mesh.boss.peers();
+        let machine = peers.first().and_then(|peer| peer.machine.as_ref());
+        machine.is_none_or(|machine| {
+            machine
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.bounds.tasks_max == 4)
+        })
+    })
+    .await;
+    let tasks = |n| ResourceLimits {
+        tasks: Some(n),
+        ..ResourceLimits::default()
+    };
+    let proposal = |n| LimitProposal {
+        peer: "worker".into(),
+        limits: tasks(n),
+        text: format!("suggest worker run {n} tasks at once"),
+        evidence: vec!["worker's tasks waited in 8 of 10 looks".into()],
+    };
+    let effective = || mesh.profile.reload().unwrap().config.effective_limits();
+    let received = || {
+        let proposals = mesh.worker.limit_proposals();
+        proposals
+            .first()
+            .map(|r| (r.from.clone(), r.proposal.clone()))
+    };
+
+    // Off (the default): nothing is applied; the owner gets it.
+    let off = capacity::act(&mesh.boss, &proposal(3), false).await;
+    let why = "automatic limits are off".to_owned();
+    assert_eq!(off, capacity::Outcome::Offered { why });
+    until("the proposal at the worker", || received().is_some()).await;
+    assert_eq!(received(), Some(("boss".to_owned(), proposal(3))));
+    assert_eq!(effective(), ResourceLimits::default(), "nothing applied");
+
+    // On and within the owner's range: the boss applies it.
+    let on = capacity::act(&mesh.boss, &proposal(3), true).await;
+    assert_eq!(on, capacity::Outcome::Applied);
+    assert_eq!(effective(), tasks(3));
+
+    // On but over the owner's maximum: not applied; it goes to the owner with why.
+    let over = capacity::act(&mesh.boss, &proposal(6), true).await;
+    let capacity::Outcome::Offered { why } = over else {
+        panic!("offered to the owner: {over:?}");
+    };
+    assert!(why.contains("maximum of 4"), "{why}");
+    until("the newer proposal at the worker", || {
+        received().is_some_and(|(_, p)| p.limits == tasks(6))
+    })
+    .await;
+    assert_eq!(
+        effective(),
+        tasks(3),
+        "the boss's change within range stays"
+    );
+    mesh.stop().await;
+}
+
 /// Issue #1107: a grant for availability only lets the boss set the peer's availability and
 /// refuses its limit changes; one for limits only does the opposite. The boss learns what
 /// the grant covers.

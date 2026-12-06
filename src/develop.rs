@@ -1123,6 +1123,20 @@ mod tests {
     }
 
     #[test]
+    fn the_lead_is_told_to_read_capacity_prefer_squads_stagger_heavy_steps_and_say_why() {
+        let text = instructions();
+        for said in [
+            "`capacity`",
+            "Prefer a squad (`#squad:folder`) to a",
+            "pinned peer unless the plan needs one machine",
+            "Stagger heavy steps",
+            "Say in the plan's `about:` why work goes where it does",
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+    }
+
+    #[test]
     fn a_session_is_kept_in_an_owner_only_file_and_listed_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let store = Sessions::in_dir(dir.path().join("develop"));

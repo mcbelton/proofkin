@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -81,6 +81,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             limits: _,
             refused: _,
         }
+        | Message::CapacityProposal { proposal: _ }
         | Message::Load {
             running: _,
             queued: _,
@@ -112,6 +113,9 @@ pub(super) struct Controls {
     limits_asked: Mutex<HashMap<(EndpointId, u64), LimitsReply>>,
     reports: Mutex<HashMap<EndpointId, (u64, ControlStatus)>>,
     workers: Mutex<Weak<Supervisor>>,
+    /// Controlling bosses' latest proposals for this agent's limits, by the boss's name
+    /// (#1114), for its owner to apply or dismiss.
+    proposals: Mutex<BTreeMap<String, crate::capacity::Received>>,
 }
 
 type LimitsReply = oneshot::Sender<std::result::Result<ResourceLimits, String>>;
@@ -175,6 +179,7 @@ impl Controls {
             limits_asked: Mutex::default(),
             reports: Mutex::default(),
             workers: Mutex::default(),
+            proposals: Mutex::default(),
         }
     }
 
@@ -375,6 +380,48 @@ impl Agent {
             Ok(Ok(result)) => result.map_err(anyhow::Error::msg),
             _ => bail!("{name} did not answer (an older release doesn't take limits requests)"),
         }
+    }
+
+    /// Sends `proposal` for its limits to `peer`, whose owner may apply it on its own page
+    /// (#1114). A peer that doesn't let this agent control it drops it.
+    pub fn send_limit_proposal(
+        &self,
+        peer: &str,
+        proposal: &crate::capacity::LimitProposal,
+    ) -> Result<()> {
+        let peers = self.inner.peers.lock().unwrap();
+        let handle = peers
+            .values()
+            .find(|handle| handle.name == peer)
+            .with_context(|| format!("{peer} is not connected"))?;
+        ensure!(
+            handle.can_control,
+            "{} does not allow control from this agent",
+            handle.name
+        );
+        handle
+            .tx
+            .send(Message::CapacityProposal {
+                proposal: Box::new(proposal.clone()),
+            })
+            .map_err(|_| anyhow::anyhow!("connection to {} closed", handle.name))
+    }
+
+    /// The proposals for this agent's limits its controlling bosses sent, latest per boss.
+    pub fn limit_proposals(&self) -> Vec<crate::capacity::Received> {
+        let proposals = self.inner.controls.proposals.lock().unwrap();
+        proposals.values().cloned().collect()
+    }
+
+    /// Takes the proposal `from` sent, if it is still there.
+    pub fn take_limit_proposal(&self, from: &str) -> Option<crate::capacity::Received> {
+        self.inner.controls.proposals.lock().unwrap().remove(from)
+    }
+
+    /// Puts back a proposal taken to apply that couldn't be, unless a newer one came.
+    pub fn restore_limit_proposal(&self, received: crate::capacity::Received) {
+        let mut proposals = self.inner.controls.proposals.lock().unwrap();
+        proposals.entry(received.from.clone()).or_insert(received);
     }
 }
 
@@ -988,6 +1035,44 @@ impl Inner {
         };
         let _ = self.events.send(Event::PeerControl { warn, text });
         let _ = reply.send(result);
+    }
+
+    /// A controlling boss's [`Message::CapacityProposal`]: kept, its latest per boss, for
+    /// this agent's owner to apply or dismiss in This agent › Limits. One from a peer this
+    /// agent doesn't let control it, or with limits that aren't valid, is dropped.
+    pub(super) fn receive_limit_proposal(
+        &self,
+        peer: EndpointId,
+        conn_id: u64,
+        proposal: crate::capacity::LimitProposal,
+    ) {
+        let Some(name) = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .filter(|handle| handle.conn_id == conn_id)
+            .map(|handle| handle.name.clone())
+        else {
+            return;
+        };
+        if !self.allows_peer_control(&peer) || proposal.limits.validate().is_err() {
+            return;
+        }
+        let proposal = proposal.bounded();
+        let text = format!(
+            "{name} suggests a change to this agent's limits: {}. Apply it in This agent › Limits",
+            proposal.text
+        );
+        self.controls.proposals.lock().unwrap().insert(
+            name.clone(),
+            crate::capacity::Received {
+                from: name,
+                at_ms: crate::check_history::now_ms(),
+                proposal,
+            },
+        );
+        let _ = self.events.send(Event::PeerControl { warn: true, text });
     }
 
     fn advance_drain(self: &Arc<Self>, drain: &mut Option<Drain>) {

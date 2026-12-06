@@ -10683,6 +10683,9 @@ async fn run_connection(
                 Message::LimitsStatus { request_id, limits, refused } => {
                     inner.limits_status(peer_id, request_id, limits, refused);
                 }
+                Message::CapacityProposal { proposal } => {
+                    inner.receive_limit_proposal(peer_id, conn_id, *proposal);
+                }
                 Message::TaskRequest {
                     task_id,
                     task,

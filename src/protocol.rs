@@ -287,6 +287,11 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
+    /// A controlling boss's proposal to change this agent's limits, with its evidence
+    /// (#1114), for its owner to apply on its own page. Boxed to keep [`Message`] small.
+    CapacityProposal {
+        proposal: Box<crate::capacity::LimitProposal>,
+    },
     /// A lead turn's model calls one of its lead's tools (a JSON-RPC `method` such as
     /// `tools/call`, with its `params`); the requester runs it under the session's rules
     /// and answers with `lead_reply`. Sent by the worker running `task_id`.

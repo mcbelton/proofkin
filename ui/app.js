@@ -1202,7 +1202,7 @@ function peerMachineGroups(peers, history = {}, nowMs = 0) {
   return unknown
     ? [...known, {
       id: null, title: "Machine not reported", stats: [], warnings: [], charts: [],
-      costs: machineCosts(unknown), notes: machineNotes(unknown), peers: unknown,
+      costs: machineCosts(unknown), notes: machineNotes(unknown), proposals: machineProposals(unknown), peers: unknown,
     }]
     : known;
 }
@@ -1238,8 +1238,35 @@ function machineGroup(id, peers, samples = [], nowMs = 0) {
   const warnings = [...new Set(reports.flatMap(machineWarnings))];
   return {
     id, title: `Machine ${id.slice(0, 8)}`, stats, warnings, charts: machineCharts(samples, nowMs),
-    costs: machineCosts(peers), notes: machineNotes(peers), peers,
+    costs: machineCosts(peers), notes: machineNotes(peers), proposals: machineProposals(peers), peers,
   };
+}
+
+/** The boss's latest capacity proposal for each of `peers` (#1114), as its review left it:
+ * what it suggests, its evidence, the limits it changes and what became of it. */
+function machineProposals(peers) {
+  return peers.filter((p) => p.capacity_proposal).map((p) => {
+    const proposal = p.capacity_proposal;
+    const status = {
+      applied: `Applied within ${p.name}'s owner's ranges`,
+      offered: `Sent to ${p.name}'s owner to apply on its own page: ${proposal.why}`,
+      kept: `Not sent: ${proposal.why}`,
+    }[proposal.status] ?? proposal.why ?? "";
+    return {
+      peer: p.name, text: proposal.text, evidence: proposal.evidence ?? [], changed: proposal.changed ?? [],
+      at_ms: proposal.at_ms, status: proposal.status, said: status,
+    };
+  });
+}
+
+/** A capacity proposal on its machine's card: what the boss proposes for which peer, the
+ * evidence it saw, the limits it changes, when, and what became of it. */
+function machineProposal(proposal) {
+  return el("div", { class: "machine-proposal", role: "group", "aria-label": `Capacity proposal for ${proposal.peer}` },
+    el("span", { class: "small", text: `Capacity proposal for ${proposal.peer}: ${proposal.text}` }),
+    el("ul", { class: "small limit-evidence", "aria-label": "Evidence" }, proposal.evidence.map((text) => el("li", { text }))),
+    el("span", { class: "muted small", text: `Changes ${proposal.changed.join(", ")} · ${stamp(proposal.at_ms)}` }),
+    el("span", { class: proposal.status === "applied" ? "badge ok" : "badge warn", text: proposal.said }));
 }
 
 /** A machine's last hour before `nowMs` as small charts of processor use, memory in use and
@@ -1363,7 +1390,8 @@ function machineGroupRow(group) {
       el("span", { class: "muted small", text: "Typical check costs (median of the last 5 passing runs):" }),
       el("ul", { class: "machine-cost-list" }, costs.map((text) => el("li", { text })))) : null,
     notes.length ? el("div", { class: "machine-notes" },
-      notes.map((text) => el("span", { class: "muted small", text }))) : null);
+      notes.map((text) => el("span", { class: "muted small", text }))) : null,
+    (group.proposals ?? []).map(machineProposal));
 }
 
 /** One of a machine's charts: its name, a bar for each two minutes of the last hour (a gap
@@ -4340,9 +4368,13 @@ const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
 // Keep work off this machine (#1050): no squad, #any or fallback step goes to an agent here.
 const workOffSetting = upgradeToggle("work-off", (enabled) =>
   enabled ? "Let work run on this machine" : "Keep work off this machine");
+// Automatic limits (#1114): the boss applies its capacity proposals within the owners' ranges.
+const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
+  enabled ? "Only propose limits" : "Apply limits within the owners' ranges");
 
 function loadUpgradeSettings() {
-  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load()]);
+  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load(),
+    autoLimitsSetting.load()]);
 }
 
 let keepAwake;
@@ -4556,7 +4588,45 @@ function renderAgentLimits(info, reset = false) {
   const lines = agentLimitsBossLines(info);
   $("#agent-limits-boss").hidden = !lines.length;
   $("#agent-limits-boss-list").replaceChildren(...lines.map((text) => el("li", { text })));
+  const proposals = info.proposals ?? [];
+  $("#agent-limits-proposals").hidden = !proposals.length;
+  $("#agent-limits-proposal-list").replaceChildren(...proposals.map(limitProposalItem));
   renderAgentLimitsControls();
+}
+
+/** A boss's proposal for this agent's limits (#1114): what it saw and suggests, its evidence,
+ * and Dismiss and Apply (which makes the change the owner's own limits). */
+function limitProposalItem(proposal) {
+  const error = el("p", { class: "form-error", role: "alert" });
+  const dismiss = el("button", { type: "button", class: "btn small", text: "Dismiss" });
+  const apply = el("button", { type: "button", class: "btn small primary", text: "Apply" });
+  const send = (action, button, busy) => async () => {
+    if (button.disabled) return;
+    error.textContent = "";
+    dismiss.disabled = apply.disabled = true;
+    const label = button.textContent;
+    button.textContent = busy;
+    try {
+      renderAgentLimits(await api(`/api/limits/proposals/${action}`, {
+        method: "POST", body: JSON.stringify({ from: proposal.from }),
+      }));
+      if (action === "apply") toast(`Applied ${proposal.from}'s proposal: ${proposal.changed.join(", ")}`);
+      if (focusLost()) $("#agent-limits-save").focus();
+    } catch (err) {
+      error.textContent = err.message;
+      dismiss.disabled = apply.disabled = false;
+      button.textContent = label;
+    }
+  };
+  dismiss.addEventListener("click", send("dismiss", dismiss, "Dismissing…"));
+  apply.addEventListener("click", send("apply", apply, "Applying…"));
+  return el("li", { class: "limit-proposal" },
+    el("p", { class: "small", text: `${proposal.from} proposes: ${proposal.text}` }),
+    el("ul", { class: "small limit-evidence", "aria-label": "Evidence" },
+      (proposal.evidence ?? []).map((text) => el("li", { text }))),
+    el("p", { class: "muted small", text: `Apply sets ${proposal.changed.join(", ")} · proposed ${stamp(proposal.at_ms)}` }),
+    error,
+    el("div", { class: "form-actions" }, dismiss, apply));
 }
 
 function renderAgentLimitsControls() {
@@ -9765,6 +9835,7 @@ function init() {
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);
+  $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

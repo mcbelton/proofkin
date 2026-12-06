@@ -224,6 +224,24 @@ fn modern(method: &str, mut params: Value) -> String {
     rpc(method, params)
 }
 
+/// Asserts the only text in `value` (its strings, not its keys) is among `names`: a
+/// capacity answer has numbers, and no paths or names besides the peers' and squads'.
+fn assert_only_names(value: &Value, names: &[&str]) {
+    fn strings<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => found.push(text),
+            Value::Array(items) => items.iter().for_each(|item| strings(item, found)),
+            Value::Object(map) => map.values().for_each(|item| strings(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    strings(value, &mut found);
+    for text in found {
+        assert!(names.contains(&text), "{text:?} in {value}");
+    }
+}
+
 /// The home both tests use: the environment is set once, before any thread reads it.
 fn shared_home() -> &'static Path {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
@@ -406,6 +424,7 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
         names,
         [
             "list_peers",
+            "capacity",
             "delegate",
             "get_task",
             "cancel_task",
@@ -430,6 +449,58 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
         peers["result"]["structuredContent"]["peers"][0]["providers"],
         json!(["copilot"])
     );
+    // Each peer's capacity, in numbers and no names beyond the peers' (#1114).
+    let capacity = &peers["result"]["structuredContent"]["peers"][0]["capacity"];
+    let keys: Vec<&str> = capacity
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "checks",
+            "last_hour",
+            "load",
+            "machine",
+            "name",
+            "paused",
+            "room"
+        ],
+        "{capacity}"
+    );
+    assert_only_names(capacity, &["worker"]);
+    let capacity_of = |arguments: Value| async move {
+        mcp(
+            vec![],
+            rpc(
+                "tools/call",
+                json!({ "name": "capacity", "arguments": arguments }),
+            ),
+        )
+        .await
+        .json()
+    };
+    let one = capacity_of(json!({ "peer": "worker" })).await;
+    let one = &one["result"]["structuredContent"];
+    assert_eq!(one["peer"]["name"], "worker", "{one}");
+    assert!(one["peer"]["room"]["now"].is_boolean(), "{one}");
+    assert_only_names(one, &["worker"]);
+    let squad = capacity_of(json!({ "squad": "#any" })).await;
+    let squad = &squad["result"]["structuredContent"]["squad"];
+    assert_eq!(squad["name"], "#any", "{squad}");
+    assert_eq!(squad["members"][0]["name"], "worker");
+    assert_eq!(squad["offline"], json!([]));
+    assert_only_names(squad, &["#any", "worker"]);
+    for wrong in [
+        json!({}),
+        json!({ "peer": "nobody" }),
+        json!({ "squad": "#none" }),
+    ] {
+        let refused = capacity_of(wrong.clone()).await;
+        assert_eq!(refused["result"]["isError"], true, "{wrong}: {refused}");
+    }
     let delegated = mcp(
         vec![],
         rpc(

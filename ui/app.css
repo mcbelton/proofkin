@@ -671,6 +671,13 @@ textarea { resize: vertical; }
 .list .machine-cost-list li { display: list-item; padding: 0; border-radius: 0; overflow-wrap: anywhere; }
 .list .machine-cost-list li:hover { background: none; }
 .machine-notes { display: flex; flex-direction: column; margin-top: 4px; }
+/* The boss's capacity proposal for a peer on its machine (#1114), and on This agent › Limits. */
+.machine-proposal { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-top: 6px; }
+.list .limit-evidence, .limit-evidence { margin: 2px 0; padding-left: 18px; }
+.list .limit-evidence li { display: list-item; padding: 0; border-radius: 0; overflow-wrap: anywhere; }
+.list .limit-evidence li:hover { background: none; }
+.limit-proposals { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.limit-proposal { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
 /* A peer's folders whose Rust toolchain will fail their checks, then where the fix is. */
 .peer-toolchain { display: flex; flex-direction: column; gap: 2px; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }

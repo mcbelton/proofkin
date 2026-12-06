@@ -72,6 +72,12 @@ const SETTINGS = [
     value: ({ workOff }) => settingsOnOff(workOff),
   },
   {
+    id: "auto-limits", section: "agent", name: "Automatic limits",
+    what: "The boss reviews its peers' machines hourly and under pressure and proposes limits with its evidence; when on, it applies a proposal within the peer owner's ranges itself. Off by default: the peer's owner applies it.",
+    words: "plans capacity limits machine pressure proposal review boss automatic 1114",
+    value: ({ autoLimits }) => settingsOnOff(autoLimits),
+  },
+  {
     id: "delegate", section: "agent", name: "Delegated sign-offs",
     what: "Lets the boss's model review and answer your plan sign-offs. You can still answer first; Microsoft 365 changes always need you.",
     words: "plans approve approval boss",
@@ -296,6 +302,7 @@ function settingsSnapshot() {
     upgradePeers: read(() => upgradePeersSetting.enabled()),
     autoResume: read(() => autoResumeEnabled),
     workOff: read(() => workOffSetting.enabled()),
+    autoLimits: read(() => autoLimitsSetting.enabled()),
     delegate: read(() => delegateSetting),
     peerReviews: read(() => peerReviews),
     merge: read(() => mergeMode),

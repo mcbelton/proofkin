@@ -38,9 +38,9 @@ pub const CHART_COLUMNS: usize = 30;
 /// The floors and the ceiling a sample is past.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Crossed {
-    memory: bool,
-    disk: bool,
-    cpu: bool,
+    pub(crate) memory: bool,
+    pub(crate) disk: bool,
+    pub(crate) cpu: bool,
 }
 
 /// Which of the floors and the ceiling `sample` is past, by the agent's own `limits` or the

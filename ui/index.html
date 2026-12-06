@@ -581,6 +581,10 @@
               <p class="muted small">A boss you let control this agent changed these, within your ranges. Saving your own limits replaces its changes.</p>
               <button type="button" class="btn small" id="agent-limits-reset-boss">Reset to my values</button>
             </div>
+            <div id="agent-limits-proposals" hidden>
+              <p class="muted small">A boss you let control this agent proposes these from what it saw of this machine. Apply one to make it your own limits.</p>
+              <ul class="limit-proposals" id="agent-limits-proposal-list"></ul>
+            </div>
             <form id="agent-limits-form" novalidate>
               <fieldset class="field">
                 <legend>Your limits</legend>
@@ -664,6 +668,13 @@
             <button type="button" class="btn small" id="plan-work-off" aria-describedby="plan-work-off-hint" disabled>Loading...</button>
             <p class="muted small setting-what" id="plan-work-off-hint">Off by default. When on, no squad, #any or fallback step goes to an agent on this machine, even when no other member can run it: such a step waits and says why. Steps that name a peer here still run here.</p>
             <p class="form-error" id="plan-work-off-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-auto-limits-h" data-setting="auto-limits">
+            <div class="card-head"><h3 id="setting-auto-limits-h">Automatic limits</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-auto-limits" aria-describedby="plan-auto-limits-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-auto-limits-hint">Off by default. The boss reviews its peers' machines every hour and when one stays under pressure, and proposes limits with its evidence on the machine's card. When on, it applies a proposal itself if it is within the peer owner's ranges; otherwise, and whenever this is off, the peer's owner applies it on their own page.</p>
+            <p class="form-error" id="plan-auto-limits-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-delegate-h" data-setting="delegate">
             <div class="card-head"><h3 id="setting-delegate-h">Delegated sign-offs</h3></div>

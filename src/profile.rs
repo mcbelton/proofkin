@@ -480,6 +480,10 @@ pub struct ProfileConfig {
     /// when no member elsewhere can run it; such a step waits and says why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_off: bool,
+    /// Let the boss apply its own proposals for its peers' limits, within their owners'
+    /// ranges (the Plans card's "Automatic limits", #1114); off, it only proposes them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_auto_limits: bool,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1085,6 +1089,15 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.work_off = off;
+        profile.write_config()
+    }
+
+    /// Lets the boss apply its proposals for its peers' limits itself, within their
+    /// owners' ranges, or only propose them (see [`ProfileConfig::plan_auto_limits`]).
+    pub fn set_plan_auto_limits(&self, on: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_auto_limits = on;
         profile.write_config()
     }
 
