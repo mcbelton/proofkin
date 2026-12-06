@@ -1507,6 +1507,49 @@ impl Recipients {
         self.trust.audience_for(id, &self.workers)
     }
 
+    /// The peers `steps` would run on that are another person's (#1213), by their allowlist
+    /// names, sorted: a peer a step names, or a member of a squad one names (`#any`: every
+    /// peer on the allowlist), unless it is one of the owner's digital workers or the
+    /// allowlist gives it the owner's own GitHub account (`github`). A peer the allowlist
+    /// gives no GitHub account counts as another person's. A name not on the allowlist runs
+    /// nothing here, and `@me` is this agent.
+    pub fn others_peers<'a>(
+        &self,
+        steps: impl IntoIterator<Item = &'a Step>,
+        squads: &SquadStore,
+    ) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for step in steps {
+            match &step.target {
+                Target::Peer(name) => {
+                    names.insert(name.clone());
+                }
+                Target::Squad(name) if squads.is_any(name) => {
+                    names.extend(self.trust.peers.iter().map(|p| p.name.clone()));
+                }
+                Target::Squad(name) => {
+                    if let Some(squad) = squads.get(name) {
+                        names.extend(squad.members.iter().cloned());
+                    }
+                }
+                Target::Workiq => {}
+            }
+        }
+        let own = |login: &str| {
+            self.github
+                .as_deref()
+                .is_some_and(|own| own.eq_ignore_ascii_case(login))
+        };
+        names
+            .into_iter()
+            .filter(|name| {
+                self.trust.get_by_name(name).is_some_and(|peer| {
+                    !self.workers.contains(&peer.id) && !peer.github.as_deref().is_some_and(own)
+                })
+            })
+            .collect()
+    }
+
     /// [`Recipients::refusal`] for a step whose content is Microsoft 365 `labels`, with
     /// `labels` empty when none are known (yet): then only the grant itself is needed.
     pub fn refusal_for_labels(
@@ -5111,6 +5154,7 @@ pub(crate) fn pr_ask(
         takeover: None,
         boss_merges: false,
         people: crate::pulls::approvals::PeopleAsk::Now,
+        requester_github: None,
     })
 }
 
@@ -5455,6 +5499,7 @@ pub fn run_pull_request(
         takeover: None,
         boss_merges: false,
         people: crate::pulls::approvals::PeopleAsk::Now,
+        requester_github: recipients.github.clone(),
     };
     Ok((work, ask))
 }
@@ -8523,6 +8568,13 @@ pub(crate) async fn run_plan_reporting(
                                 }
                                 // Its prompt is the pull request's: no work context in it.
                                 task.context.clear();
+                                // Its review rounds act on comments from the GitHub account
+                                // this boss's owner (and its model) answers with (#1213).
+                                ask.requester_github = ctx
+                                    .owner_profile
+                                    .as_ref()
+                                    .and_then(|profile| profile.reload().ok()?.github_user())
+                                    .or_else(|| ctx.recipients.github.clone());
                                 // The peer says who merges it: this boss (as `Merges` does,
                                 // with `plan_merge auto`), unless the step leaves it to its owner.
                                 ask.boss_merges = !step.merge_owner
@@ -15034,5 +15086,65 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn a_peer_is_another_persons_unless_it_is_a_digital_worker_or_on_the_owners_github() {
+        use crate::trust::TrustedPeer;
+        let peer = |name: &str, github: Option<&str>| TrustedPeer {
+            name: name.to_owned(),
+            id: iroh::SecretKey::generate().public(),
+            addrs: Default::default(),
+            can_delegate: false,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 5,
+            access: Access::ReadOnly,
+            shares: Vec::new(),
+            m365: None,
+            github: github.map(str::to_owned),
+            agents: Vec::new(),
+        };
+        let mut trust = TrustStore::default();
+        for p in [
+            peer("laptop", Some("Alice")),
+            peer("carol", Some("carol")),
+            peer("dave", None),
+            peer("helper", None),
+        ] {
+            trust.allow(p);
+        }
+        let helper = trust.get_by_name("helper").unwrap().id;
+        let mut recipients = Recipients::new(trust, vec![helper]);
+        recipients.github = Some("alice".into());
+        let mut squads = SquadStore::default();
+        squads
+            .set("mine", vec!["laptop".into(), "helper".into()])
+            .unwrap();
+        squads
+            .set("mixed", vec!["laptop".into(), "dave".into()])
+            .unwrap();
+        let others = |recipients: &Recipients, text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            recipients.others_peers(&plan.steps, &squads)
+        };
+
+        // The owner's own: this agent, a peer on their GitHub account (without case), their
+        // digital worker and a squad of those; a peer not on the allowlist runs nothing here.
+        assert!(
+            others(
+                &recipients,
+                "a approve @me Ship it\nb @laptop do\nc @helper do\nd #mine do\ne @gone do\n\
+                 f @workiq find it"
+            )
+            .is_empty()
+        );
+        // Another person's: on another GitHub account, or on none the allowlist knows.
+        assert_eq!(others(&recipients, "a @carol do\nb @laptop do"), ["carol"]);
+        assert_eq!(others(&recipients, "a #mixed do"), ["dave"]);
+        assert_eq!(others(&recipients, "a #any do"), ["carol", "dave"]);
+        recipients.github = None;
+        assert_eq!(others(&recipients, "a @laptop do"), ["laptop"]);
     }
 }

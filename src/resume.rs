@@ -440,6 +440,7 @@ impl ContinuedPull {
             takeover: Some(Box::new(self.request.clone())),
             boss_merges: false,
             people: crate::pulls::approvals::PeopleAsk::Now,
+            requester_github: None,
         })
     }
 

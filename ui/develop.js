@@ -711,6 +711,7 @@ function developApprovalNode(approval, session) {
   } else if (DEVELOP_RELEASE_TOOLS.has(approval.tool)) {
     what.push(...developReleaseNodes(approval.tool, args, waiting, head, id));
   }
+  if (approval.why) what.push(el("p", { class: "muted small", text: approval.why }));
   const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
     el("h3", { id: `${head}-h`, tabindex: "-1" },
       waiting ? "Waiting for your approval: " : approval.state === "approved" ? "Approved: " : "Rejected: ",

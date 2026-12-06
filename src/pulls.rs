@@ -164,6 +164,10 @@ pub struct PullRequestAsk {
     /// When people are asked for the approvals it lacks: after peers, or never (#1128).
     #[serde(default, skip_serializing_if = "approvals::PeopleAsk::is_now")]
     pub people: approvals::PeopleAsk,
+    /// The GitHub account of the person who asks for it, as their agent knows it: its
+    /// review rounds act on that account's comments (#1213). Older bosses don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_github: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1370,6 +1374,7 @@ mod tests {
             takeover: None,
             boss_merges: false,
             people: approvals::PeopleAsk::Now,
+            requester_github: None,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())
