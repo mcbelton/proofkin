@@ -367,7 +367,7 @@
             <button type="button" class="btn small" id="develop-new">New session</button>
             <button type="button" class="btn small danger" id="develop-delete" aria-haspopup="dialog" hidden>Delete session…</button>
           </div>
-          <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, and files issues and runs plans for you. The latest 20 sessions are kept.</p>
+          <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, files issues, runs and resumes plans, and reviews pull requests for you. The latest 20 sessions are kept.</p>
           <fieldset class="develop-group" id="develop-lead">
             <legend>Lead</legend>
             <div class="develop-fields">
@@ -403,8 +403,14 @@
             <legend>Changes</legend>
             <label class="check"><input type="radio" name="develop-mode" value="ask_first" checked aria-describedby="develop-mode-hint"> Ask me first</label>
             <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
-            <p class="muted small" id="develop-mode-hint">Filing issues, running plans and cancelling tasks. Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once; each change is in the activity and the audit log.</p>
+            <p class="muted small" id="develop-mode-hint">Filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once; each change is in the activity and the audit log.</p>
             <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
+          </fieldset>
+          <fieldset class="develop-group develop-follow" id="develop-follow" hidden>
+            <legend>Follow-through</legend>
+            <button type="button" class="btn small" id="develop-follow-toggle" aria-describedby="develop-follow-hint">Pause follow-through</button>
+            <p class="muted small" id="develop-follow-hint">The lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes: what happens is gathered for 2 minutes, and it wakes at most 12 times an hour.</p>
+            <p class="muted small" id="develop-follow-now" aria-live="polite"></p>
           </fieldset>
           <div class="develop-made" id="develop-made" hidden>
             <h3 id="develop-made-h">What it made</h3>
@@ -512,6 +518,14 @@
         </div>
         <p class="muted small">Your answer is signed with this agent's key and becomes evidence in the requester's run.</p>
         <ol class="task-list" id="approvals-list"></ol>
+      </section>
+      <section id="develop-after" class="develop-after-panel" aria-labelledby="develop-after-h" hidden>
+        <div class="card-head panel-head">
+          <h2 id="develop-after-h">Waiting to start</h2>
+          <span class="count" id="develop-after-count"></span>
+        </div>
+        <p class="muted small">Plans a lead session kept to run once an issue closes as completed or a pull request merges. If the issue closes as not planned or the pull request closes unmerged, the plan doesn't start and the lead hears so.</p>
+        <ol class="task-list" id="develop-after-list"></ol>
       </section>
       <section aria-labelledby="tasks-h">
         <div class="card-head panel-head">

@@ -4383,6 +4383,50 @@
       ]
     },
     {
+      "id": "LEAD-11",
+      "area": "lead sessions",
+      "claim": "A lead session wakes on what it made, through the agent's own event flow with no polling (issue #969): it follows the plans it ran (and runs resumed from them), their steps and pull requests, the issues it filed and the issues its runs are tracked on. A pull request opened, its CI failed or passed, a maintenance round finished, a step failed, timed out (also when the machine stopped it for time) or was cancelled, an automatic resume, a plan's end with its verdict and a followed issue closed are each told once; a run the session didn't start wakes nothing. Events are gathered for 2 minutes, then wake the lead once with all of them as an event message, given to the model as external content under its own heading, followed by the lead's answer. A session wakes at most 12 times an hour: past that, events wait until the hour allows. Pausing follow-through (POST /api/develop/sessions/{id}/follow) drops what waits and wakes nothing until resumed; an unknown session is a 404. What waits and the wakes are kept in the session's file, so a restart wakes the lead with them once.",
+      "tests": [
+        "lib::develop::follow_through_gathers_events_for_two_minutes_and_tells_each_once",
+        "lib::develop::follow_through_wakes_the_lead_at_most_twelve_times_an_hour",
+        "lib::develop::a_paused_session_keeps_no_events_and_never_wakes",
+        "lib::develop::follow_through_is_kept_with_the_session_and_its_wake_is_external_content",
+        "lib::ui::develop::follow::a_step_the_machine_stopped_for_time_is_told_as_timed_out",
+        "lib::ui::develop::a_lead_wakes_on_its_own_when_the_plan_it_ran_is_cancelled_and_ends",
+        "lib::ui::develop::each_kind_of_event_on_what_a_session_made_wakes_its_lead_once_with_all_of_them",
+        "lib::ui::develop::a_lead_woken_twelve_times_in_the_last_hour_waits_for_the_hour_to_pass",
+        "lib::ui::develop::a_paused_session_keeps_nothing_and_wakes_again_once_resumed",
+        "lib::ui::develop::what_happened_before_a_restart_wakes_the_lead_after_it_and_is_told_once"
+      ]
+    },
+    {
+      "id": "LEAD-12",
+      "area": "web ui",
+      "claim": "The Develop tab shows an open session's follow-through: what it follows (its plans and issues), how many events wait and when the lead wakes with them (after its turn, once the owner answers, or noting the hourly limit), and Pause follow-through / Resume follow-through, which says Pausing… or Resuming… while it is saved and shows a refusal in the agent's words. Each wake is a What happened row in the conversation, each event with its kind and how many earlier ones were left out, followed by the lead's answer.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "LEAD-13",
+      "area": "lead sessions",
+      "claim": "A lead has four more tools, each a change that waits for the owner's approval while its session asks first and is made at once (in the activity and the audit log) while it acts on its own (issue #969). review_pull_request posts a review through the profile's GitHub account on a pull request of the session's repository (or one it names): a plain comment or a request for changes, with comments on lines (a path relative to the repository, a line or a range of lines, a side) as review threads; asking to approve is refused, and it never merges. resume_run is Resume… (POST /api/runs/{id}/resume): each failed step runs again, where the plan put it or on another peer or squad (on), or sends its work back, with an optional note; the session follows the new run. cancel_retry cancels the automatic resume a stopped run has coming, refused when none is coming or the run is still going. run_plan_after keeps a plan, checked as run_plan checks it, that starts once an issue closes as completed or a pull request merges (at once if it already did, refused if it closed otherwise); kept plans are in the profile's develop/waiting.json, so a restart keeps them, and they are checked when the tracker sees issues close and every 2 minutes. When the issue closes as not planned or the pull request closes unmerged, or the owner cancels it (DELETE /api/develop/waiting/{id}, 404 for none), the plan doesn't start and the session wakes hearing why; when it starts, the session wakes with its plan and run and follows it. The state tool lists the automatic resumes coming and the kept plans. Tested against a fake GitHub and tracker.",
+      "tests": [
+        "lib::ui::develop::a_review_is_posted_with_line_threads_once_approved_and_never_approves",
+        "lib::ui::develop::a_lead_cancels_an_automatic_resume_and_resumes_the_run_as_resume_does",
+        "lib::ui::develop::a_plan_kept_for_an_issue_starts_when_it_closes_as_completed_even_after_a_restart",
+        "lib::ui::develop::a_kept_plan_whose_item_closes_otherwise_or_is_cancelled_doesnt_start_and_says_so"
+      ]
+    },
+    {
+      "id": "LEAD-14",
+      "area": "web ui",
+      "claim": "The Develop tab's approval cards say what each new lead tool would do: run_plan_after the issue or pull request it waits for, its plan and the plan's check (with no Edit plan); resume_run how each step goes on and its note; cancel_retry the run whose automatic resume it cancels; review_pull_request the pull request, a comment or a request for changes, its body and each comment on lines, noting that a lead never approves or merges. What happened names a kept plan that started or won't. Tasks shows the kept plans under Waiting to start, loaded with the page and on each change: what each waits for, its plan's size, the session that kept it, when, its plan, any failed check, and Cancel, which says Cancelling… while it runs (also when redrawn), shows a refusal inline in the agent's words with focus kept on it, and once done removes the plan and moves focus to the next one.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
       "id": "MACHINE-RESOURCES-1",
       "area": "squads",
       "claim": "A worker's machine report adds its resources as numbers only, never paths or host names, measured at most every 30 seconds: logical processors, processor use averaged over a minute, total and available memory, free and total space on the volume of the Proofkin home and on each other volume holding the agent's worktrees, and the size of its worktrees with their build caches (measured at most every 10 minutes). The fields are optional: an older agent parses a report with them, and a report without them parses and shows as 'resources not reported' in the web UI's Peers list and /peers. A peer's task doesn't start while available memory is under the memory floor (the larger of 10% of total and 2 GiB) or free disk under the disk floor (the larger of 10% and 10 GiB); a check that needs a check slot waits for the same floors and while the processors are over 90% busy over a minute. Each waits next in line saying why in its live progress ('waiting for memory: 1.4 GiB available, the floor is 2 GiB'), and starts when that clears. Waits that hold no slot (pull request steps waiting for GitHub, sign-offs, team waits) are not held back (issue #977).",

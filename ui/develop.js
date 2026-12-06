@@ -1,8 +1,10 @@
-// The composer's Develop tab (#968): lead sessions on this agent. The owner talks to a lead,
-// a model that reads a repository's code and the board through the lead tools, answers, and
-// files issues, runs plans and cancels tasks; while its session asks first, each change waits
-// for the owner's approval on a card in the conversation (Approve, Reject with a note, or
-// Edit a plan in the plan editor, whose Run approves it).
+// The composer's Develop tab (#968, #969): lead sessions on this agent. The owner talks to a
+// lead, a model that reads a repository's code and the board through the lead tools, answers,
+// and files issues, runs, resumes and keeps plans, cancels tasks and automatic resumes, and
+// reviews pull requests; while its session asks first, each change waits for the owner's
+// approval on a card in the conversation (Approve, Reject with a note, or Edit a plan in the
+// plan editor, whose Run approves it). Tasks shows the plans leads keep to run after an issue
+// or a pull request, under Waiting to start, each with Cancel.
 // Loaded before app.js; it uses app.js's helpers ($, el, api, stamp, toast…) once the page
 // has started: initDevelop() is called from app.js's init().
 "use strict";
@@ -37,18 +39,49 @@ const developState = {
   // The feed's messages as drawn: their keys, and what each was drawn from.
   drawn: new Map(),
   drawnSession: null,
+  // A pause or resume of the open session's follow-through is being saved: "pausing" or "resuming".
+  following: null,
   // A plan request being edited in the plan editor: its id, its session, the composer's own
   // text (back when the editor closes) and the button that opened it.
   editing: null,
+  // The plans leads kept with run_plan_after (Tasks › Waiting to start), the ids of those
+  // being cancelled, and the latest load (drops answers a later one overtook).
+  waiting: [],
+  cancellingWaiting: new Set(),
+  waitingErrors: new Map(),
+  waitingSeq: 0,
 };
 
-const DEVELOP_TOOLS = { file_issue: "File an issue", run_plan: "Run a plan", cancel_task: "Cancel a task" };
+const DEVELOP_TOOLS = {
+  file_issue: "File an issue", run_plan: "Run a plan", cancel_task: "Cancel a task",
+  run_plan_after: "Run a plan after an issue or pull request", resume_run: "Resume a run",
+  cancel_retry: "Cancel an automatic resume", review_pull_request: "Review a pull request",
+};
 const DEVELOP_ENDED = { failed: "Failed", cancelled: "Cancelled", timed_out: "Timed out" };
+const DEVELOP_EVENTS = {
+  pull_opened: "Pull request opened", ci_failed: "CI failed", ci_passed: "CI passed",
+  round_finished: "Maintenance round finished", step_failed: "Step failed", step_timed_out: "Step timed out",
+  step_cancelled: "Step cancelled", auto_resumed: "Resumed on its own", plan_done: "Plan ended", issue_closed: "Issue closed",
+  plan_started: "Waiting plan started", plan_not_started: "Waiting plan not started",
+};
 const DEVELOP_NO_CODEX = "a lead reads through the lead tools, which Codex tasks can't use here";
 const DEVELOP_HINT_HERE = "A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.";
 const developHintOn = (peer) => `A folder ${peer} shares with this agent that is linked to a repository. The lead runs on ${peer} and reads its clone of the folder, read-only, as a task there does; its tool calls run on this agent, which asks you first as the session says and keeps the session's budgets.`;
 
 // ---------- what the page shows, worked out ----------
+
+/** When a plan kept with run_plan_after starts, from the lead's arguments. */
+function developAfterWords(args) {
+  const repo = args.repo ? args.repo : "";
+  if (args.pull_request != null) return `Starts once pull request ${repo}#${args.pull_request} merges.`;
+  return `Starts once issue ${repo}#${args.issue ?? ""} closes as completed.`;
+}
+
+/** How resume_run resumes a step: Resume…'s own choices. */
+function developResumeWords(go) {
+  if (go?.how === "send_back") return "its result goes back to the model steps that made its work, then it runs again";
+  return go?.on ? `run again on ${go.on}` : "run again where the plan put it";
+}
 
 /** The folders a lead may read: those this agent shares that are linked to a repository
  * (GitHub › linked repositories), the tracker's repository first choice, else the first. */
@@ -200,6 +233,27 @@ function developSessionWords(session) {
   ].filter(Boolean).join(" · ");
 }
 
+/** What the open session's follow-through does now, in plain words. */
+function developFollowWords(session) {
+  const follow = session?.follow;
+  if (!follow) return "";
+  if (follow.paused) return "Paused: what happens to what this session made doesn't wake the lead.";
+  const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  const followed = [follow.plans ? count(follow.plans, "plan") : null, follow.issues ? count(follow.issues, "issue") : null]
+    .filter(Boolean);
+  const words = [followed.length
+    ? `Following ${followed.join(" and ")}.`
+    : "Nothing to follow yet: the plans it runs and the issues it files are followed."];
+  if (follow.pending) {
+    const when = session.waiting ? "once you answer its request"
+      : session.turn ? "after its current turn"
+        : follow.wake_ms ? `at ${stamp(follow.wake_ms)}` : "soon";
+    words.push(`${count(follow.pending, "event")} wait${follow.pending === 1 ? "s" : ""}: the lead wakes with them ${when}`
+      + `${follow.held ? " (it woke 12 times in the last hour)" : ""}.`);
+  }
+  return words.join(" ");
+}
+
 /** A message's key in the feed: the same message keeps it as the session grows (or drops its
  * oldest messages). */
 function developKeys(messages) {
@@ -271,6 +325,10 @@ function developShow(session) {
 /** A live update: a session changed (a message, a turn's start or end, an answer), a turn's
  * status moved on, a session was deleted, or the budgets changed. */
 function onDevelopEvent(msg) {
+  if (msg.waiting) {
+    loadDevelopAfter();
+    return;
+  }
   if (msg.turn) {
     if (developState.open?.id === msg.session && !msg.deleted) {
       developState.open.turn = msg.turn;
@@ -286,6 +344,7 @@ function onDevelopEvent(msg) {
 function renderDevelop() {
   renderDevelopSessions();
   renderDevelopLead();
+  renderDevelopFollow();
   renderDevelopMade();
   renderDevelopTurn();
   renderDevelopUsage();
@@ -369,6 +428,19 @@ function developRenderModels() {
   const local = where === "local";
   developState.picker?.render(developAgents(where), provider, local,
     local && Boolean(state.me?.model_lists?.listing?.includes(provider)));
+}
+
+/** The open session's follow-through: what it follows and when the lead wakes, and Pause. */
+function renderDevelopFollow() {
+  const session = developState.open;
+  $("#develop-follow").hidden = !session?.follow;
+  if (!session?.follow) return;
+  const toggle = $("#develop-follow-toggle");
+  const busy = developState.following;
+  developSetText(toggle, busy === "pausing" ? "Pausing…" : busy === "resuming" ? "Resuming…"
+    : session.follow.paused ? "Resume follow-through" : "Pause follow-through");
+  toggle.disabled = Boolean(busy);
+  developSetText($("#develop-follow-now"), developFollowWords(session));
 }
 
 /** Chips for the issues the session filed (to GitHub, with their state) and the plans it ran
@@ -497,6 +569,7 @@ function renderDevelopFeed() {
 }
 
 function developMessageNode(m, session) {
+  if (m.role === "event") return developEventNode(m);
   const mine = m.role === "owner";
   const meta = el("div", { class: "meta" }, mine ? "You" : "Lead", " · ", el("time", { text: stamp(m.at_ms) }),
     m.model ? ` · ${m.model}` : null, m.usage ? ` · ${usageText(m.usage)}` : null);
@@ -507,6 +580,20 @@ function developMessageNode(m, session) {
       el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", chatRefs())),
       m.tools?.length ? developToolsNode(m) : null,
       m.approval ? developApprovalNode(m.approval, session) : null));
+}
+
+/** What happened to what the session made, which woke the lead: each event with its kind. */
+function developEventNode(m) {
+  const lines = (m.text ?? "").split("\n").filter(Boolean).map((line) => line.replace(/^- /, ""));
+  const leftOut = lines.at(-1)?.match(/^\(\d+ earlier events? (?:was|were) left out\)$/) ? lines.at(-1) : null;
+  const events = m.events?.length
+    ? [...m.events.map((e) => el("li", {}, el("span", { class: "develop-event-kind", text: DEVELOP_EVENTS[e.kind] ?? e.kind }),
+      ": ", e.text)), leftOut ? el("li", { class: "muted", text: leftOut }) : null]
+    : lines.map((line) => el("li", { text: line }));
+  return el("div", { class: "msg develop-msg develop-event" },
+    el("div", { class: "msg-body" },
+      el("div", { class: "meta" }, "What happened · ", el("time", { text: stamp(m.at_ms) })),
+      el("ul", { class: "develop-events", "aria-label": "What happened to what this session made" }, ...events)));
 }
 
 /** The lead tools a turn called (or, on the owner's answer, the change made), folded. */
@@ -548,6 +635,38 @@ function developApprovalNode(approval, session) {
     what.push(el("p", {}, `Cancel task ${args.task_id}`,
       document.querySelector(`[data-task="${args.task_id}"]`)
         ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(args.task_id) }, "Show it in Tasks")] : null));
+  } else if (approval.tool === "run_plan_after") {
+    what.push(el("p", { text: developAfterWords(args) }));
+    what.push(el("pre", { class: "develop-plan mono", "aria-label": "The plan", tabindex: "0", text: args.plan ?? "" }));
+    if (waiting) {
+      const box = el("div", { class: "plan-problems", id: `${head}-check`, role: "status" });
+      developCheckNode(id, args.plan ?? "", box);
+      what.push(box);
+    }
+  } else if (approval.tool === "resume_run") {
+    const steps = Object.entries(args.steps ?? {});
+    what.push(el("p", { text: `Resume run ${args.run ?? ""}, as Resume… does: a new plan of its unfinished steps.` }));
+    if (steps.length) {
+      what.push(el("ul", { class: "develop-resume-steps", "aria-label": "How each step goes on" }, ...steps.map(([step, go]) => el("li", {},
+        el("strong", { class: "mono", text: step }), `: ${developResumeWords(go)}`))));
+    }
+    if (args.note) what.push(el("p", { class: "small" }, el("strong", { text: "Its note for the work sent back: " }), args.note));
+  } else if (approval.tool === "cancel_retry") {
+    what.push(el("p", { text: `Cancel the automatic resume of run ${args.run ?? ""}: it won't be resumed on its own.` }));
+  } else if (approval.tool === "review_pull_request") {
+    const where = `${args.repo ? args.repo : ""}#${args.number ?? ""}`;
+    const comments = Array.isArray(args.comments) ? args.comments : [];
+    what.push(el("dl", { class: "develop-facts" },
+      el("dt", { text: "Pull request" }), el("dd", { text: where }),
+      el("dt", { text: "Review" }), el("dd", { text: args.event === "request_changes" ? "Request changes" : "Comment" }),
+      el("dt", { text: "On lines" }), el("dd", { text: `${comments.length} comment${comments.length === 1 ? "" : "s"}` })));
+    if (args.body) what.push(el("div", { class: "develop-issue-body" }, markdownShown.note(args.body)));
+    if (comments.length) {
+      what.push(el("ol", { class: "develop-review-comments", "aria-label": "Comments on lines" }, ...comments.map((c) => el("li", {},
+        el("span", { class: "mono", text: `${c?.path ?? ""}:${c?.start_line ? `${c.start_line}-` : ""}${c?.line ?? ""}` }),
+        el("div", { class: "develop-issue-body" }, markdownShown.note(c?.body ?? ""))))));
+    }
+    what.push(el("p", { class: "muted small", text: "Posted through this profile's GitHub account. A lead never approves or merges a pull request." }));
   }
   const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
     el("h3", { id: `${head}-h`, tabindex: "-1" },
@@ -794,6 +913,93 @@ async function developSetMode(mode) {
   }
 }
 
+/** Pause follow-through (nothing that happens wakes the lead, and what waits is dropped) or
+ * Resume it, saved at once for the open session. */
+async function developToggleFollow() {
+  const session = developState.open;
+  if (!session?.follow || developState.following) return;
+  const paused = !session.follow.paused;
+  developState.following = paused ? "pausing" : "resuming";
+  $("#develop-error").textContent = "";
+  renderDevelopFollow();
+  try {
+    developShow(await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/follow`, {
+      method: "POST", body: JSON.stringify({ paused }),
+    }));
+    toast(paused ? "Follow-through paused" : "Follow-through resumed");
+  } catch (err) {
+    $("#develop-error").textContent = err.message;
+  } finally {
+    developState.following = null;
+    renderDevelopFollow();
+  }
+}
+
+// ---------- plans waiting to start (Tasks) ----------
+
+/** Loads the plans leads kept with run_plan_after: Tasks shows them under Waiting to start. */
+async function loadDevelopAfter() {
+  const seq = ++developState.waitingSeq;
+  try {
+    const { waiting } = await api("/api/develop/waiting");
+    if (seq !== developState.waitingSeq) return;
+    developState.waiting = waiting ?? [];
+    renderDevelopAfter();
+  } catch (err) {
+    if (seq === developState.waitingSeq && !authLost) toast(err.message, "error");
+  }
+}
+
+function renderDevelopAfter() {
+  const waiting = developState.waiting;
+  $("#develop-after").hidden = !waiting.length;
+  $("#develop-after-count").textContent = waiting.length || "";
+  $("#develop-after-list").replaceChildren(...waiting.map(developWaitingNode));
+}
+
+/** A kept plan: what it waits for, the session that kept it, the plan, and Cancel. */
+function developWaitingNode(w) {
+  const head = `develop-after-${w.id}`;
+  const cancelling = developState.cancellingWaiting.has(w.id);
+  const cancel = el("button", {
+    type: "button", class: "btn small danger", id: `${head}-cancel`, disabled: cancelling,
+    "aria-describedby": `${head}-h`, onclick: () => developCancelWaiting(w.id),
+  }, cancelling ? "Cancelling…" : "Cancel");
+  return el("li", { class: "task develop-waiting", id: head },
+    el("div", { class: "task-top" },
+      el("span", { class: "task-title", id: `${head}-h`, text: `Runs once ${w.waits_for}` }),
+      el("span", { class: "status waiting", text: "Waiting" })),
+    el("p", { class: "task-meta" },
+      `${w.summary} · kept by the lead session “${w.session_title || "Untitled"}” · `,
+      el("time", { text: stamp(w.created_ms) })),
+    w.problem ? el("p", { class: "warn-text small", text: `Its last check failed: ${w.problem}` }) : null,
+    el("details", {}, el("summary", { text: "The plan" }),
+      el("pre", { class: "develop-plan mono", tabindex: "0", "aria-label": "The plan", text: w.plan ?? "" })),
+    el("p", { class: "form-error", id: `${head}-error`, role: "alert", text: developState.waitingErrors.get(w.id) ?? "" }),
+    el("div", { class: "task-actions" }, cancel));
+}
+
+/** Cancels a kept plan: it won't start, and its lead hears so. */
+async function developCancelWaiting(id) {
+  if (developState.cancellingWaiting.has(id)) return;
+  developState.cancellingWaiting.add(id);
+  developState.waitingErrors.delete(id);
+  renderDevelopAfter();
+  try {
+    await api(`/api/develop/waiting/${encodeURIComponent(id)}`, { method: "DELETE" });
+    developState.waiting = developState.waiting.filter((w) => w.id !== id);
+    toast("The waiting plan is cancelled: it won't start");
+  } catch (err) {
+    developState.waitingErrors.set(id, err.message);
+  } finally {
+    developState.cancellingWaiting.delete(id);
+    renderDevelopAfter();
+  }
+  // Focus stays on Cancel; once the plan is gone, it goes to the next one's, or to Tasks.
+  const again = $(`#develop-after-${id}-cancel`);
+  (again ?? $("#develop-after-list .task-actions button") ?? $("#tasks-h")).focus();
+}
+
 // ---------- the composer ----------
 
 /** Shows the Develop pane, its conversation and its text box while the tab is chosen; returns
@@ -852,6 +1058,7 @@ function initDevelop() {
   });
   $("#develop-delete").addEventListener("click", developDelete);
   $("#develop-cancel").addEventListener("click", developCancel);
+  $("#develop-follow-toggle").addEventListener("click", developToggleFollow);
   for (const id of ["#develop-provider", "#develop-where"]) {
     $(id).addEventListener("change", () => {
       renderDevelopLead();
