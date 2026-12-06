@@ -792,6 +792,29 @@ impl Worktree {
         Ok(Some(PendingMerge { conflicts, tree }))
     }
 
+    /// Brings a pull request worktree up to date with the fetched base commit, as GitHub's
+    /// CI builds the head merged into its base: commits Git's merge on the head and starts
+    /// the worktree's work from it. `None`: the head already has the base, or the merge
+    /// conflicts and is left for a conflict update (the worktree stays at the head).
+    pub(crate) async fn merge_base_first(
+        &mut self,
+        base: &str,
+        message: &str,
+    ) -> Result<Option<String>> {
+        let Some(merge) = self.merge_base(base).await? else {
+            return Ok(None);
+        };
+        if !merge.conflicts.is_empty() {
+            git(&self.path, &self.hooks, &["merge", "--abort"]).await?;
+            return Ok(None);
+        }
+        let commit = self.commit_merge(&merge.tree, base, message).await?;
+        // The workspace already holds the merged files; this ends the merge on its commit.
+        git(&self.path, &self.hooks, &["reset", "-q", &commit]).await?;
+        self.base.clone_from(&commit);
+        Ok(Some(commit))
+    }
+
     /// Stages the resolution on top of Git's merge rather than taking the model's index.
     pub(crate) async fn stage_resolution(&self, merge: &PendingMerge) -> Result<Vec<Markers>> {
         git(&self.path, &self.hooks, &["read-tree", &merge.tree]).await?;

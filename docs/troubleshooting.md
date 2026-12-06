@@ -313,7 +313,7 @@ as `proofkin <proofkin@localhost>`, with these subjects:
 | --- | --- |
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
-| `Merge <base> into <branch>` | A conflict update |
+| `Merge <base> into <branch>` | A conflict update, or a CI fix or review round on a head behind its base |
 
 List them:
 
