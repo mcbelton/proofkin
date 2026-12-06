@@ -40,6 +40,42 @@ jobs:
         if: always()
         run: test -f target/evidence/report.md && cat target/evidence/report.md >> "$GITHUB_STEP_SUMMARY"
 
+  # The same evidence step on Windows, so Windows-only failures (paths, line endings, file
+  # locks, the scheduler) show on every pull request, not only on Windows workers.
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
+      - name: Evidence (gates, tests, claims)
+        timeout-minutes: 50
+        run: python scripts/evidence.py
+      - name: Show test failures
+        if: failure() || cancelled()
+        run: tail -n 120 target/evidence/logs/test.log || true
+      - name: Upload evidence report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidence-report-windows
+          # Not target/evidence/cargo-target: the test executables evidence.py builds there.
+          path: |
+            target/evidence/report.*
+            target/evidence/logs/
+      - name: Evidence summary
+        if: always()
+        run: test -f target/evidence/report.md && cat target/evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+
   # The container image (Dockerfile, docs/vps.md): built, smoke-tested, never pushed here.
   image:
     runs-on: ubuntu-latest

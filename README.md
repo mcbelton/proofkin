@@ -360,7 +360,7 @@ git tag v0.1.1; git push origin v0.1.1
 ```
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs fmt, clippy and the tests on every push,
-and builds and smoke-tests the container image.
+on Linux and on Windows, and builds and smoke-tests the container image.
 
 ## Accounts and profiles
 

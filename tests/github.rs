@@ -50,9 +50,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// Commits `text` as `file` in repository `dir`, whatever line-ending settings the machine's
+/// git has (Git for Windows' `core.autocrlf` with `core.safecrlf` refuses an LF file).
 fn commit(dir: &Path, file: &str, text: &str, message: &str) {
     std::fs::write(dir.join(file), text).unwrap();
-    git(dir, &["add", "-A"]);
+    git(dir, &["-c", "core.safecrlf=false", "add", "-A"]);
     git(
         dir,
         &[

@@ -507,10 +507,11 @@ fn resolve_conflicts(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Commits `text` as `file` in repository `dir`.
+/// Commits `text` as `file` in repository `dir`, whatever line-ending settings the machine's
+/// git has (Git for Windows' `core.autocrlf` with `core.safecrlf` refuses an LF file).
 fn commit_file(dir: &std::path::Path, file: &str, text: &str) {
     std::fs::write(dir.join(file), text).unwrap();
-    git(dir, &["add", "-A"]);
+    git(dir, &["-c", "core.safecrlf=false", "add", "-A"]);
     git(
         dir,
         &[

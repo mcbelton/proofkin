@@ -114,7 +114,9 @@ exit /b 1
 :done
 echo done>first-finished
 ",
-            "first.cmd",
+            // Explicitly in the check's folder: with NoDefaultCurrentDirectoryInExePath set (as
+            // on some workers), cmd doesn't look for a bare `first.cmd` there.
+            r".\first.cmd",
         )
     } else {
         (
@@ -139,7 +141,11 @@ echo done >first-finished
     }
     let mut first = TaskChecks::start(home.path(), first_work.path(), first_cmd);
     first.run(1).await;
-    wait_for_file(&first_work.path().join("first-started")).await;
+    let first_started = first_work.path().join("first-started");
+    tokio::select! {
+        () = wait_for_file(&first_started) => {}
+        reply = first.reply() => panic!("the first check ended before it started: {reply}"),
+    }
 
     let mut second = TaskChecks::start(
         home.path(),

@@ -67,7 +67,10 @@ fn exercise(platform: Platform, entry: &str) -> (String, Vec<Vec<String>>, Strin
     let path = if entry == "service-task.xml" {
         profile.dir.join(entry)
     } else {
-        home.path().join(entry)
+        // Joined part by part, so the path has the platform's own separators throughout.
+        entry
+            .split('/')
+            .fold(home.path().to_path_buf(), |path, part| path.join(part))
     };
     let shell_path = std::env::join_paths([home.path().join("shell tools")]).unwrap();
     for port in ["7420", "7421"] {

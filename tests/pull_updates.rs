@@ -2804,6 +2804,10 @@ async fn run_case(gh: &Path, case: Case) {
 
         let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
         tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+        // The boss's key is in its secrets folder (the profile was opened outside the
+        // default home); with this home as default, the CLI would use the OS credential
+        // store where there is one (Windows) and get another identity.
+        tokio::process::Command::env(&mut cli, "PROOFKIN_SECRET_STORE", "file");
         let child = cli
             .args([
                 "pr",
@@ -2819,20 +2823,30 @@ async fn run_case(gh: &Path, case: Case) {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        wait_for(case, "the resumed step to update its original PR", || {
-            commented() == 2
-        })
-        .await;
+        // Its output is read while it runs: if it ends before the update, the test says why
+        // at once instead of waiting out the update.
+        let mut answer = tokio::spawn(child.wait_with_output());
+        tokio::select! {
+            biased;
+            () = wait_for(case, "the resumed step to update its original PR", || {
+                commented() == 2
+            }) => {}
+            ended = &mut answer => {
+                let out = ended.unwrap().unwrap();
+                panic!(
+                    "pr retry ended before updating the PR: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+        }
         let retried = bare_git(&origin, &["rev-parse", BRANCH]);
         assert_eq!(
             bare_git(&origin, &["show", "-s", "--format=%P", &retried]),
             format!("{signed} {base}")
         );
         reply(gh, "MERGED", "UNKNOWN", &base, &retried);
-        let answer = timeout(wait(), child.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
+        let answer = timeout(wait(), answer).await.unwrap().unwrap().unwrap();
         assert!(
             answer.status.success(),
             "{}",
@@ -2877,6 +2891,7 @@ async fn run_case(gh: &Path, case: Case) {
         } else {
             let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
             tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+            tokio::process::Command::env(&mut cli, "PROOFKIN_SECRET_STORE", "file");
             let answer = cli
                 .args(["pr", "retry", "7", "--profile", "boss"])
                 .output()

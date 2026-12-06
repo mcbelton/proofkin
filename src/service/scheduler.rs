@@ -153,11 +153,14 @@ impl Scheduler {
             Platform::Windows(_) => profile.dir.join("service-task.xml"),
             Platform::Linux => self
                 .home
-                .join(".config/systemd/user")
+                .join(".config")
+                .join("systemd")
+                .join("user")
                 .join(self.name(profile)),
             Platform::Mac(_) => self
                 .home
-                .join("Library/LaunchAgents")
+                .join("Library")
+                .join("LaunchAgents")
                 .join(format!("{}.plist", self.name(profile))),
         }
     }
