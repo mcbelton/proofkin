@@ -79,7 +79,7 @@ name or number that changes.
 | `waiting for GitHub checks on `abc1234` (Fix CI: `test`)` | The fix was pushed; the boss waits for CI on that commit. | Wait. |
 | `CI needs a person: `test`` | The fix failed, or the rounds are used up. The boss also commented on the pull request. | Fix it yourself, or **Try again** on the card (`POST /api/pr/retry`). |
 | `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
-| `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
+| `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
 | `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
@@ -337,6 +337,7 @@ as `proofkin <proofkin@localhost>`, with these subjects:
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
 | `Merge <base> into <branch>` | A conflict update, or a CI fix or review round on a head behind its base |
+| `Fix the merge of <base> into <branch>` | A conflict update whose merge failed its checks: the fix on top of the merge |
 
 List them:
 

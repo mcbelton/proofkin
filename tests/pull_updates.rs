@@ -81,9 +81,21 @@ enum Case {
     WrongReportedRepo,
     WrongSavedRepo,
     LegacyReceipt,
+    /// The resolution passes only with a fix commit after the merge, in a file outside it.
+    FixCommit,
+    /// The fix commit after the merge still fails the checks.
+    FixFails,
+    /// The resolution changes a file outside the conflicts; its fix fails the checks.
+    OutsideFails,
+    /// Both sides only added claims to `evidence/claims.json`, with a clashing id.
+    Claims,
 }
 
 impl Case {
+    fn fixes_merge(self) -> bool {
+        matches!(self, Self::FixCommit | Self::FixFails | Self::OutsideFails)
+    }
+
     fn reviews(self) -> bool {
         matches!(self, Self::ReviewBaseline | Self::ReviewRegression)
     }
@@ -164,6 +176,37 @@ impl Executor for Resolver {
             )?;
             return Ok(Ran::new("Reason: fixed the failed check", None));
         }
+        if task
+            .prompt
+            .contains("## Fix a merge that breaks the pull request")
+        {
+            // A resolution that changed files outside the conflicts goes to its fix unchecked.
+            assert_eq!(
+                task.prompt.contains("### Check `both-intents`"),
+                self.case != Case::OutsideFails || n > 1
+            );
+            assert!(task.prompt.contains("Fix the cause in any file"));
+            assert_eq!(
+                task.prompt.contains("also changed `helper.txt`"),
+                self.case == Case::OutsideFails
+            );
+            let readme = ctx.workspace.join("README.md");
+            let helper = ctx.workspace.join("helper.txt");
+            match self.case {
+                Case::FixCommit => fs::write(helper, "name\nci_checks\n")?,
+                Case::FixFails | Case::OutsideFails => fs::write(helper, "name\nwrong\n")?,
+                Case::CheckFailure => fs::write(readme, readme_with("still not fixed", "last"))?,
+                Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => fs::write(
+                    readme,
+                    readme_with("broken-lib::merge::keeps_theirs", "last"),
+                )?,
+                case => panic!("no fix commit for {case:?}"),
+            }
+            return Ok(Ran::new(
+                "Reason: named the field main added",
+                Some("fake-model".into()),
+            ));
+        }
         assert!(
             task.prompt
                 .contains("## Merge conflicts with the repository")
@@ -187,7 +230,12 @@ impl Executor for Resolver {
             );
         }
         match self.case {
-            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => {
+            Case::Resolved
+            | Case::StaleBase
+            | Case::StatusRefused
+            | Case::Retargeted
+            | Case::FixCommit
+            | Case::FixFails => {
                 fs::write(readme, readme_with("both intents", "last"))?;
                 if self.case == Case::Retargeted {
                     let path = self.gh.join("answer.json");
@@ -196,10 +244,11 @@ impl Executor for Resolver {
                     fs::write(path, reply.to_string())?;
                 }
             }
+            Case::OutsideFails => {
+                fs::write(readme, readme_with("both intents", "last"))?;
+                fs::write(ctx.workspace.join("helper.txt"), "name\nedited\n")?;
+            }
             Case::CheckFailure => {
-                if n == 1 {
-                    assert!(task.prompt.contains("both-intents"));
-                }
                 fs::write(readme, readme_with("not fixed", "last"))?;
             }
             Case::CheckTimeout => {
@@ -209,7 +258,6 @@ impl Executor for Resolver {
             Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
                 let text = match n {
                     0 => "broken-lib::merge::keeps_ours",
-                    1 => "broken-lib::merge::keeps_theirs",
                     _ => "both intents",
                 };
                 fs::write(readme, readme_with(text, "last"))?;
@@ -384,6 +432,14 @@ fn commit(dir: &Path, path: &str, text: &str, subject: &str) {
 
 fn readme_with(first: &str, last: &str) -> String {
     format!("{first}\nline two\nline three\n{last}\n")
+}
+
+fn claims_with(claims: &[(&str, &str)]) -> String {
+    let claims: Vec<Value> = claims
+        .iter()
+        .map(|(id, claim)| json!({"id": id, "claim": claim, "tests": []}))
+        .collect();
+    serde_json::to_string_pretty(&json!({ "claims": claims })).unwrap() + "\n"
 }
 
 fn pull_reply(state: &str, mergeable: &str, base: &str, head: &str) -> Value {
@@ -661,6 +717,38 @@ fn pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_perso
             Case::NoModel,
             Case::Retargeted,
         ],
+    );
+}
+
+#[test]
+fn a_merge_whose_checks_fail_after_resolving_gets_a_fix_commit_pushed_with_it() {
+    with_fake_gh(
+        "a_merge_whose_checks_fail_after_resolving_gets_a_fix_commit_pushed_with_it",
+        &[Case::FixCommit],
+    );
+}
+
+#[test]
+fn a_fix_commit_that_still_fails_its_checks_waits_for_a_person_naming_the_check() {
+    with_fake_gh(
+        "a_fix_commit_that_still_fails_its_checks_waits_for_a_person_naming_the_check",
+        &[Case::FixFails],
+    );
+}
+
+#[test]
+fn the_wait_after_a_failed_merge_fix_names_files_outside_the_conflicts_and_the_check() {
+    with_fake_gh(
+        "the_wait_after_a_failed_merge_fix_names_files_outside_the_conflicts_and_the_check",
+        &[Case::OutsideFails],
+    );
+}
+
+#[test]
+fn a_claims_conflict_where_both_sides_only_added_claims_resolves_without_a_model() {
+    with_fake_gh(
+        "a_claims_conflict_where_both_sides_only_added_claims_resolves_without_a_model",
+        &[Case::Claims],
     );
 }
 
@@ -2141,6 +2229,17 @@ fn test_pulls(home: &Path, clone: &Path, case: Case) -> (Arc<FastPulls>, PathBuf
 async fn run_case(gh: &Path, case: Case) {
     let temp = tempfile::tempdir().unwrap();
     let (origin, seed, clone) = local_clones(temp.path());
+    if case == Case::Claims {
+        fs::create_dir_all(seed.join("evidence")).unwrap();
+        commit(
+            &seed,
+            "evidence/claims.json",
+            &claims_with(&[("AC-1", "the first claim")]),
+            "Add claims",
+        );
+        git(&seed, &["push", "-q", "origin", "main"]);
+        git(&clone, &["pull", "-q", "--ff-only", "origin", "main"]);
+    }
     let initial = git(&clone, &["rev-parse", "HEAD"]);
     let logged_ci_check;
     let check = match case {
@@ -2153,6 +2252,17 @@ async fn run_case(gh: &Path, case: Case) {
             );
             logged_ci_check.as_str()
         }
+        Case::FixCommit | Case::FixFails | Case::OutsideFails => concat!(
+            r#"node -e "const fs = require('fs');"#,
+            "const lines = function (path) { return fs.existsSync(path) ? ",
+            "fs.readFileSync(path, 'utf8').split(String.fromCharCode(10))",
+            ".map(function (line) { return line.trim(); }) : []; };",
+            "const helper = lines('helper.txt');",
+            "const missing = lines('share.txt').filter(function (field) { ",
+            "return field && !helper.includes(field); });",
+            "if (!fs.readFileSync('README.md', 'utf8').startsWith('both intents') ",
+            r#"|| missing.length) process.exitCode = 1;""#,
+        ),
         Case::ReviewRegression if cfg!(windows) => r#"findstr /c:"ours" README.md"#,
         Case::ReviewRegression => "grep -F 'ours' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
@@ -2173,6 +2283,19 @@ async fn run_case(gh: &Path, case: Case) {
         .await
         .unwrap();
     fs::write(wt.path.join("README.md"), readme_with("ours", "last")).unwrap();
+    if case.fixes_merge() {
+        fs::write(wt.path.join("helper.txt"), "name\n").unwrap();
+    }
+    if case == Case::Claims {
+        fs::write(
+            wt.path.join("evidence/claims.json"),
+            claims_with(&[
+                ("AC-1", "the first claim"),
+                ("AC-2", "the pull request's claim"),
+            ]),
+        )
+        .unwrap();
+    }
     let (worked, patch) = wt.commit("Signed work").await.unwrap();
     // The branch has an open PR before GitHub starts reporting conflicts. Start from it,
     // so the fake GitHub CLI only needs to accept stdin JSON, not multiline argv on Windows.
@@ -2233,7 +2356,7 @@ async fn run_case(gh: &Path, case: Case) {
     worker.repos_path = (case.stops_after_opening() || keeps_receipts).then_some(repos_path);
     worker.worktrees_dir = temp.path().join("maintenance");
     worker.pulls = Some(pulls.clone());
-    if !matches!(case, Case::NoModel | Case::Clean) {
+    if !matches!(case, Case::NoModel | Case::Clean | Case::Claims) {
         worker.executor = Some(resolver.clone());
     }
     worker
@@ -2514,12 +2637,19 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
     assert_eq!(commented(), 0, "UNKNOWN is not CONFLICTING");
 
-    let main = if case == Case::Clean {
+    let main = if matches!(case, Case::Clean | Case::Claims) {
         readme_with("original", "new last")
     } else {
         readme_with("theirs", "last")
     };
     commit(&seed, "README.md", &main, "Base moves");
+    let main_claims = claims_with(&[("AC-1", "the first claim"), ("AC-2", "main's claim")]);
+    if case == Case::Claims {
+        commit(&seed, "evidence/claims.json", &main_claims, "Main's claim");
+    }
+    if case.fixes_merge() {
+        commit(&seed, "share.txt", "name\nci_checks\n", "Add a field");
+    }
     git(&seed, &["push", "-q", "origin", "main"]);
     if case == Case::Retargeted {
         git(&seed, &["push", "-q", "origin", "main:refs/heads/release"]);
@@ -2605,7 +2735,13 @@ async fn run_case(gh: &Path, case: Case) {
 
     let should_push = matches!(
         case,
-        Case::Clean | Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::CheckTimeout
+        Case::Clean
+            | Case::Resolved
+            | Case::StaleBase
+            | Case::StatusRefused
+            | Case::CheckTimeout
+            | Case::FixCommit
+            | Case::Claims
     );
     let head = bare_git(&origin, &["rev-parse", BRANCH]);
     let posted = comments(gh);
@@ -2631,6 +2767,14 @@ async fn run_case(gh: &Path, case: Case) {
         let description = terminal["description"].as_str().unwrap();
         match case {
             Case::Clean => assert_eq!(description, "Merged main cleanly"),
+            Case::Claims => assert_eq!(
+                description,
+                "Merged main; claims moved to a file of their own"
+            ),
+            Case::FixCommit => assert_eq!(
+                description,
+                format!("Merged main; {CHECK} passed after a fix commit")
+            ),
             Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::CheckTimeout => {
                 assert_eq!(description, format!("Merged main; {CHECK} passed"));
             }
@@ -2653,16 +2797,77 @@ async fn run_case(gh: &Path, case: Case) {
     if should_push {
         assert_ne!(head, signed, "{posted:?}");
         assert_eq!(git(&clone, &["rev-parse", BRANCH]), head);
+        // A fix commit is pushed with the merge it follows.
+        let merge = if case == Case::FixCommit {
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%s", &head]),
+                format!("Fix the merge of main into {BRANCH}")
+            );
+            assert_eq!(
+                bare_git(&origin, &["show", &format!("{head}:helper.txt")]),
+                "name\nci_checks"
+            );
+            assert!(
+                posted[0].contains("checks failed: both-intents), so a fix commit follows it."),
+                "{posted:?}"
+            );
+            assert!(
+                posted[0].contains("changed: `helper.txt`. Reason: named the field main added"),
+                "{posted:?}"
+            );
+            let merge = bare_git(&origin, &["rev-parse", &format!("{head}^1")]);
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &head]),
+                merge
+            );
+            // The merge commit holds the resolution, not the fix.
+            assert_eq!(
+                bare_git(&origin, &["show", &format!("{merge}:helper.txt")]),
+                "name"
+            );
+            merge
+        } else {
+            head.clone()
+        };
         assert_eq!(
-            bare_git(&origin, &["show", "-s", "--format=%P", &head]),
+            bare_git(&origin, &["show", "-s", "--format=%P", &merge]),
             format!("{signed} {base}")
         );
         assert_eq!(
-            bare_git(&origin, &["show", "-s", "--format=%s", &head]),
+            bare_git(&origin, &["show", "-s", "--format=%s", &merge]),
             format!("Merge main into {BRANCH}")
         );
         let file = bare_git(&origin, &["show", &format!("{head}:README.md")]);
-        if case == Case::Clean {
+        if case == Case::Claims {
+            assert!(
+                file.starts_with("ours") && file.ends_with("new last"),
+                "{file}"
+            );
+            let kept = bare_git(&origin, &["show", &format!("{head}:evidence/claims.json")]);
+            assert_eq!(kept, main_claims.trim_end());
+            let moved = bare_git(
+                &origin,
+                &[
+                    "show",
+                    &format!("{head}:evidence/claims/7-signed-work.json"),
+                ],
+            );
+            let moved: Value = serde_json::from_str(&moved).unwrap();
+            assert_eq!(
+                moved,
+                json!({"claims": [
+                    {"id": "AC-3", "claim": "the pull request's claim", "tests": []}
+                ]})
+            );
+            for want in [
+                "Resolved `evidence/claims.json` without a model",
+                "moved the 1 claim this pull request added to \
+                 `evidence/claims/7-signed-work.json`",
+                "`AC-2` is now `AC-3`",
+            ] {
+                assert!(posted[0].contains(want), "missing {want:?} in {posted:?}");
+            }
+        } else if case == Case::Clean {
             assert!(
                 file.starts_with("ours") && file.ends_with("new last"),
                 "{file}"
@@ -2700,6 +2905,22 @@ async fn run_case(gh: &Path, case: Case) {
                 "{posted:?}"
             );
         }
+        let first = match case {
+            Case::FixFails | Case::CheckFailure => "checks failed: both-intents",
+            Case::OutsideFails => {
+                "the merge resolution changed files other than the conflicts: `helper.txt`"
+            }
+            _ => "",
+        };
+        if !first.is_empty() {
+            for want in [
+                format!("Attempt 1: {first}"),
+                "Fix attempt 1: checks failed: both-intents".to_owned(),
+                "Fix attempt 2: checks failed: both-intents".to_owned(),
+            ] {
+                assert!(posted[0].contains(&want), "missing {want:?} in {posted:?}");
+            }
+        }
     }
     assert_eq!(
         read_note(&clone, &signed).await.unwrap().unwrap().trim(),
@@ -2715,13 +2936,16 @@ async fn run_case(gh: &Path, case: Case) {
         match case {
             Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
             Case::Markers
-            | Case::CheckFailure
             | Case::CheckTimeout
+            | Case::RetryOnNewBase
+            | Case::RetryOnNewHead
+            | Case::FixCommit => 2,
+            Case::CheckFailure
             | Case::ManualRetry
             | Case::RetryProgress
             | Case::ResumeStopped
-            | Case::RetryOnNewBase
-            | Case::RetryOnNewHead => 2,
+            | Case::FixFails
+            | Case::OutsideFails => 3,
             _ => 0,
         },
         "{case:?}"
@@ -2849,7 +3073,7 @@ async fn run_case(gh: &Path, case: Case) {
         assert!(resumed.passed, "{resumed:?}");
         assert_eq!(resumed.steps_done, 2);
         assert_eq!(resumed.step_outcomes["ship"], "pull request #7 merged");
-        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
         worker.shutdown().await;
         return;
     }
@@ -2861,7 +3085,9 @@ async fn run_case(gh: &Path, case: Case) {
             "{body}"
         );
         assert!(
-            body.contains("Attempt 2: checks failed: `both-intents` (`lib::merge::keeps_theirs`)"),
+            body.contains(
+                "Fix attempt 1: checks failed: `both-intents` (`lib::merge::keeps_theirs`)"
+            ),
             "{body}"
         );
         assert!(
@@ -2892,7 +3118,7 @@ async fn run_case(gh: &Path, case: Case) {
             );
         }
         wait_for(case, "the manually requested update", || commented() == 2).await;
-        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
         let retried = bare_git(&origin, &["rev-parse", BRANCH]);
         assert_eq!(
             bare_git(&origin, &["show", "-s", "--format=%P", &retried]),
@@ -2952,8 +3178,8 @@ async fn run_case(gh: &Path, case: Case) {
                 .filter(|p| p.phase == Phase::Running)
                 .map(|p| p.attempt)
                 .collect::<Vec<_>>(),
-            [Some(1), Some(2)],
-            "the step waits only after both attempts fail",
+            [Some(1), Some(1), Some(2)],
+            "the step waits only after the resolution and both fix attempts fail",
         );
         let next = progress
             .iter()
@@ -3038,6 +3264,17 @@ async fn run_case(gh: &Path, case: Case) {
                 && p.text.contains("they need resolving by hand")),
             "{updates:?}"
         );
+        // The wait names where the person starts: the files and the failing check.
+        if matches!(case, Case::FixFails | Case::OutsideFails) {
+            assert!(
+                progress.iter().any(|p| p.waiting == Some(Waiting::Person)
+                    && p.text.contains(
+                        "the fix after the merge changed `helper.txt` outside the conflicts, \
+                         and checks failed: both-intents"
+                    )),
+                "{updates:?}"
+            );
+        }
     }
     let warnings: Vec<_> = updates
         .iter()
@@ -3064,8 +3301,9 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::StatusRefused
             | Case::Retargeted
             | Case::RetryOnNewHead => 1,
-            Case::CheckFailure | Case::CheckTimeout => 2,
-            Case::ManualRetry | Case::RetryProgress => 3,
+            Case::CheckTimeout | Case::FixCommit | Case::OutsideFails => 2,
+            Case::CheckFailure | Case::FixFails => 3,
+            Case::ManualRetry | Case::RetryProgress => 4,
             _ => 0,
         },
         "{case:?}"

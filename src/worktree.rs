@@ -6,7 +6,7 @@
 //! Numbered paths keep their build caches between tasks for the same folder and peer.
 //! Git hooks never run (an empty hooks folder is used).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use crate::evidence::{GitCommit, sha256_hex};
 use crate::llm::policy::Workspace;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::pulls::claims;
 
 /// Largest patch sent back with a result (its hash is always signed).
 pub const MAX_PATCH_BYTES: usize = 4_000_000;
@@ -809,14 +810,102 @@ impl Worktree {
             return Ok(None);
         }
         let commit = self.commit_merge(&merge.tree, base, message).await?;
-        // The workspace already holds the merged files; this ends the merge on its commit.
-        git(&self.path, &self.hooks, &["reset", "-q", &commit]).await?;
-        self.base.clone_from(&commit);
+        self.continue_from(&commit).await?;
         Ok(Some(commit))
     }
 
-    /// Stages the resolution on top of Git's merge rather than taking the model's index.
-    pub(crate) async fn stage_resolution(&self, merge: &PendingMerge) -> Result<Vec<Markers>> {
+    /// Starts the worktree's work from `commit`, keeping the workspace as it is: after a
+    /// merge commit, this ends the merge, and later changes are staged against it.
+    pub(crate) async fn continue_from(&mut self, commit: &str) -> Result<()> {
+        git(&self.path, &self.hooks, &["reset", "-q", commit]).await?;
+        self.base = commit.to_owned();
+        Ok(())
+    }
+
+    /// Settles a conflict in [`claims::CLAIMS_FILE`] where both sides only added claims,
+    /// without a model: the merge keeps the merged `base` commit's file and moves the claims
+    /// the head added to a claims file of their own, `<stem>.json` (see
+    /// [`claims::move_added`]). Both files join the merge's snapshot, so the guard of
+    /// [`Worktree::stage_resolution`] allows the new file, and the conflict leaves
+    /// `merge.conflicts`. `None`: there was no such conflict, or a side did more than add.
+    pub(crate) async fn settle_claims(
+        &self,
+        merge: &mut PendingMerge,
+        base: &str,
+        stem: &str,
+    ) -> Result<Option<claims::MovedClaims>> {
+        if !merge.conflicts.iter().any(|p| p == claims::CLAIMS_FILE) {
+            return Ok(None);
+        }
+        let ancestor = git(&self.path, &self.hooks, &["merge-base", &self.base, base]).await?;
+        let mut texts = Vec::new();
+        for rev in [ancestor.trim(), self.base.as_str(), base] {
+            let spec = format!("{rev}:{}", claims::CLAIMS_FILE);
+            match git(&self.path, &self.hooks, &["cat-file", "blob", &spec]).await {
+                Ok(text) => texts.push(text),
+                Err(_) => return Ok(None),
+            }
+        }
+        let listed = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "ls-tree",
+                "--name-only",
+                "-z",
+                &merge.tree,
+                &format!("{}/", claims::CLAIMS_DIR),
+            ],
+        )
+        .await?;
+        let mut taken = HashSet::new();
+        let mut files = HashSet::new();
+        for path in listed.split('\0').filter(|p| p.ends_with(".json")) {
+            files.insert(path.to_owned());
+            if let Ok(text) = fs::read_to_string(self.path.join(path)) {
+                taken.extend(claims::ids(&text));
+            }
+        }
+        let Some(moved) = claims::move_added(&texts[0], &texts[1], &texts[2], stem, &taken, &files)
+        else {
+            return Ok(None);
+        };
+        fs::write(self.path.join(claims::CLAIMS_FILE), &texts[2])
+            .with_context(|| format!("writing {}", claims::CLAIMS_FILE))?;
+        let new = self.path.join(&moved.path);
+        if let Some(dir) = new.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        fs::write(&new, &moved.text).with_context(|| format!("writing {}", moved.path))?;
+        git(
+            &self.path,
+            &self.hooks,
+            &[
+                "update-index",
+                "--add",
+                "--",
+                claims::CLAIMS_FILE,
+                &moved.path,
+            ],
+        )
+        .await?;
+        merge.tree = self.resolution_tree().await?;
+        merge.conflicts.retain(|p| p != claims::CLAIMS_FILE);
+        Ok(Some(moved))
+    }
+
+    /// The full message of commit `rev`.
+    pub(crate) async fn commit_message(&self, rev: &str) -> Result<String> {
+        git(&self.path, &self.hooks, &["log", "-1", "--format=%B", rev]).await
+    }
+
+    /// Stages the resolution on top of Git's merge rather than taking the model's index:
+    /// the conflict markers left in it, and the files changed outside the conflicts, which
+    /// stay out of it (the merge commit's guard).
+    pub(crate) async fn stage_resolution(
+        &self,
+        merge: &PendingMerge,
+    ) -> Result<(Vec<Markers>, Vec<String>)> {
         git(&self.path, &self.hooks, &["read-tree", &merge.tree]).await?;
         for chunk in merge.conflicts.chunks(32) {
             // A rename conflict can name paths already absent from both tree and workspace.
@@ -831,10 +920,30 @@ impl Worktree {
             &["diff", "--name-only", "--no-renames", "-z"],
         )
         .await?;
-        if !outside.is_empty() {
-            bail!("the merge resolution changed files other than the conflicts");
-        }
-        self.index_markers(None).await
+        let outside = outside
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok((self.index_markers(None).await?, outside))
+    }
+
+    /// The files staged as changed since the worktree's base commit.
+    pub(crate) async fn staged_changes(&self) -> Result<Vec<String>> {
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &self.base,
+            ],
+        )
+        .await?;
+        Ok(paths.split_terminator('\0').map(str::to_owned).collect())
     }
 
     /// Moves the task branch to `base`, keeping its changes in the workspace. Like applying
@@ -1951,7 +2060,8 @@ mod tests {
         assert!(!wt.path.join("a.txt").exists());
 
         std::fs::remove_file(wt.path.join("theirs.txt")).unwrap();
-        assert!(wt.stage_resolution(&merge).await.unwrap().is_empty());
+        let (markers, outside) = wt.stage_resolution(&merge).await.unwrap();
+        assert!(markers.is_empty() && outside.is_empty());
         let tree = wt.resolution_tree().await.unwrap();
         assert_eq!(
             git(&wt.path, &hooks, &["ls-tree", "--name-only", &tree])

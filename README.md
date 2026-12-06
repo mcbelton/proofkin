@@ -2223,13 +2223,27 @@ ship after ok pr @alice:shop
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
-  conflict markers or a resolution that fails those checks. It rechecks the pull request
+  conflict markers, and the merge commit holds only the conflicts' resolution. If the
+  resolution fails those checks (often in a file without conflicts, such as a struct
+  literal missing a field the base added), or the model changed other files, the agent
+  keeps the merge commit and asks its model for a separate fix commit,
+  `Fix the merge of <base> into <branch>`, which may change any file, with two attempts
+  and the same checks. Both commits are pushed together, and the comment lists the fix
+  commit's files on their own, with the model's `Reason:`. When both sides only added
+  claims to `evidence/claims.json`, no model is needed: the merge keeps the base's file
+  and moves the claims the pull request added to a new
+  `evidence/claims/<issue>-<name>.json` (the issue from the work's `Refs:` trailer, else
+  the pull request's number), renumbering a claim whose id is already used; the claims
+  gate still checks for duplicate ids. It rechecks the pull request
   before pushing so it doesn't update a branch for a conflict that's out of date.
   The step's progress and a pull request comment name the fetched base commit and say
   what happened. For a model resolution, the comment names the files, the model and
-  the checks that passed. If the resolution fails or the agent serves no model provider,
-  they say which conflicts need resolving by hand, and the comment lists what failed
-  in each attempt, including the failing tests named in the check output. The step waits
+  the checks that passed. If the resolution or its fix fails, or the agent serves no
+  model provider, they say which conflicts need resolving by hand, and the comment lists
+  what failed in each attempt (`Attempt 1`, then `Fix attempt 1` and `Fix attempt 2`),
+  including the failing tests named in the check output. The wait names the files changed
+  outside the conflicts and the failing checks, so a person knows where to start. The step
+  waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix or review threads
   it couldn't address, its card offers **Try another round**. There is no button while
