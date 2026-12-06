@@ -439,7 +439,10 @@
         <div class="card-head panel-head">
           <h2 id="tasks-h" tabindex="-1">Tasks</h2>
           <span class="head-actions">
-            <button type="button" class="btn small" id="clear-tasks-btn" hidden>Clear finished</button>
+            <span class="muted small" id="task-failed-count" hidden></span>
+            <button type="button" class="btn small" id="select-failed-head-btn" hidden>Select failed</button>
+            <button type="button" class="btn small" id="clear-tasks-btn" aria-describedby="clear-tasks-why">Clear finished</button>
+            <span class="visually-hidden" id="clear-tasks-why"></span>
             <span class="count" id="task-count"></span>
           </span>
         </div>

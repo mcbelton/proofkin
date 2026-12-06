@@ -5508,8 +5508,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
   ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
   newest run failed (see below), so you can look at them first, or while the boss waits to
-  resume them. The button shows only when something that didn't fail can go, and its
-  confirmation says so. To clear only some, failed ones included, tick
+  resume them. The button stays in the **Tasks** head; while nothing that didn't fail can
+  go it is disabled and says why ("Nothing finished to clear: plans that run, wait or are
+  being resumed stay", as its tooltip and to screen readers), and its confirmation says the
+  failed ones stay. While failed plans or tasks can be cleared, the head says how many ("2
+  failed, kept until you clear them") and offers **Select failed**, which ticks them and
+  shows the bar below. A plan that failed while a run resuming it goes on has no box: its
+  card says "Resumed in plan N; clear it with that run". To clear only some, failed ones
+  included, tick
   the box on each finished plan or task card (done, failed or cancelled; running and waiting
   ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
   selected (N)**, which asks once, saying how many plans and tasks go. A plan goes with its

@@ -3426,7 +3426,7 @@ function renderTasks() {
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
   if (typeof layoutCounts === "function") layoutCounts();
-  $("#clear-tasks-btn").hidden = !taskClearFinished(state.tasks).length;
+  renderTaskClearHead(state.tasks);
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
@@ -3543,8 +3543,8 @@ async function clearTasks() {
     const res = await api("/api/tasks", { method: "DELETE" });
     state.tasks = res.tasks;
     renderTasks();
-    // The button is gone once nothing is left to clear: focus stays in the panel.
-    if ($("#clear-tasks-btn").hidden) $("#tasks-h").focus();
+    // The button is disabled once nothing is left to clear: focus stays in the panel.
+    if ($("#clear-tasks-btn").disabled) $("#tasks-h").focus();
     toast(`${res.cleared} task${res.cleared === 1 ? "" : "s"} cleared`);
   } catch (err) {
     toast(err.message, "error");

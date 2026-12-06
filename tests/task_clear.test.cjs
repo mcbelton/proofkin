@@ -174,6 +174,13 @@ async function cardCases() {
   // Nothing picked: no bar, and Clear finished is there for the done and cancelled ones.
   assert.ok(bar.hidden);
   assert.ok(!$("#clear-tasks-btn").hidden);
+  assert.ok(!$("#clear-tasks-btn").disabled);
+  assert.equal($("#clear-tasks-btn").getAttribute("title"), null);
+  assert.equal($("#clear-tasks-why").textContent, "");
+  // The head counts the failed ones and offers Select failed.
+  assert.equal($("#task-failed-count").textContent, "2 failed, kept until you clear them");
+  assert.ok(!$("#task-failed-count").hidden);
+  assert.ok(!$("#select-failed-head-btn").hidden);
 
   // Ticking one shows the bar with its count; the polite status says it.
   await tick("task:1");
@@ -187,7 +194,7 @@ async function cardCases() {
   for (const b of bar.querySelectorAll("button")) assert.equal(b.getAttribute("type"), "button");
   assert.deepEqual(bar.querySelectorAll("button").map((b) => b.textContent),
     ["Select failed", "Select all finished", "Clear selected (1)"]);
-  assert.ok(!$("#clear-tasks-btn").hidden, "Clear finished stays");
+  assert.ok(!$("#clear-tasks-btn").disabled, "Clear finished stays");
 
   // The list is drawn again on every update: what was ticked stays ticked, and the focused
   // checkbox keeps focus.
@@ -308,7 +315,11 @@ async function familyCases() {
   assert.equal(box("plan:50").getAttribute("aria-label"),
     "Select the plan started T1050 with the 2 runs that resume it (done) to clear");
   assert.equal(list.querySelector('[data-plan="60"]').querySelector(".task-pick"), null);
-  assert.ok(!$("#clear-tasks-btn").hidden);
+  assert.ok(!$("#clear-tasks-btn").disabled);
+  // Plan 80 failed and 90 resumes it: its card says where, and why it has no checkbox.
+  assert.equal(list.querySelector('[data-plan="80"] .task-clear-note').textContent,
+    "Resumed in plan 90; clear it with that run");
+  assert.equal(list.querySelector('[data-plan="50"] .task-clear-note'), null, "a family that ended has no note");
 
   // Clear selected takes the family together.
   await tick("plan:50");
@@ -319,8 +330,16 @@ async function familyCases() {
   };
   await confirming($("#clear-selected-btn"), true, "Clear 1 plan?", /the runs that resume it/);
   assert.deepEqual(keys(), []);
-  // Nothing left is finished: a stopped run whose resume goes on isn't.
-  assert.ok($("#clear-tasks-btn").hidden);
+  // Nothing left is finished: a stopped run whose resume goes on isn't. Clear finished stays,
+  // disabled, and says why, as its tooltip and its accessible description.
+  const why = "Nothing finished to clear: plans that run, wait or are being resumed stay";
+  const clear = $("#clear-tasks-btn");
+  assert.ok(!clear.hidden, "Clear finished stays in the head");
+  assert.ok(clear.disabled);
+  assert.equal(clear.getAttribute("title"), why);
+  assert.equal(document.getElementById(clear.getAttribute("aria-describedby")).textContent, why);
+  assert.ok($("#task-failed-count").hidden, "nothing failed can be cleared");
+  assert.ok($("#select-failed-head-btn").hidden);
 }
 
 // ---------- failed work stays until it is picked ----------
@@ -333,14 +352,22 @@ const failedOnly = () => [
 const failedKeys = ["plan:10", "plan:50", "task:2"];
 
 async function failedCases() {
-  // When every finished item failed, Clear finished has nothing to clear and is hidden; the
-  // failed ones can still be picked.
+  // When every finished item failed, Clear finished has nothing to clear and is disabled; the
+  // head counts the failed ones, and its Select failed picks them, showing the bar.
   assert.deepEqual(Array.from(C.taskClearItems(failedOnly()), (i) => i.status), ["failed", "failed", "failed"]);
   assert.equal(C.taskClearFinished(failedOnly()).length, 0);
   sandbox.state.tasks = failedOnly();
   sandbox.renderTasks();
-  assert.ok($("#clear-tasks-btn").hidden, "nothing but failed work is finished");
+  assert.ok($("#clear-tasks-btn").disabled, "nothing but failed work is finished");
+  assert.ok(!$("#clear-tasks-btn").hidden);
   assert.deepEqual(keys().sort(), failedKeys);
+  assert.equal($("#task-failed-count").textContent, "3 failed, kept until you clear them");
+  assert.ok(bar.hidden);
+  await fire($("#select-failed-head-btn"), "click");
+  assert.ok(!bar.hidden, "Select failed shows the bar");
+  assert.deepEqual(ticked(), failedKeys, "and ticks the failed ones' checkboxes");
+  for (const key of failedKeys) await tick(key, false);
+  assert.ok(bar.hidden);
 
   // It shows once a done or cancelled item can go: a task, a plan, or a family whose newest run
   // is done though an earlier one failed.
@@ -355,11 +382,11 @@ async function failedCases() {
     assert.deepEqual(Array.from(C.taskClearFinished(all), (i) => i.key), [key]);
     sandbox.state.tasks = all;
     sandbox.renderTasks();
-    assert.ok(!$("#clear-tasks-btn").hidden, `${key} can go`);
+    assert.ok(!$("#clear-tasks-btn").disabled, `${key} can go`);
   }
 
   // Clear finished says the failed ones stay and how to clear them; afterwards only they are
-  // left, and the button is gone.
+  // left, and the button is disabled.
   sandbox.state.tasks = [...failedOnly(), task(1, "done"), step(30, 30, "a", "cancelled")];
   sandbox.renderTasks();
   answer = (r) => {
@@ -369,7 +396,7 @@ async function failedCases() {
   await confirming($("#clear-tasks-btn"), true, "Clear finished tasks?",
     /^Done and cancelled plans and tasks leave this list.*Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected\./);
   assert.deepEqual(keys().sort(), failedKeys, "the failed ones stay");
-  assert.ok($("#clear-tasks-btn").hidden);
+  assert.ok($("#clear-tasks-btn").disabled);
   assert.equal(document.activeElement, $("#tasks-h"));
   assert.equal(toasts.at(-1), "2 tasks cleared");
 
@@ -390,7 +417,7 @@ async function failedCases() {
   await cardCases();
   await familyCases();
   await failedCases();
-  console.log("ok: finished plans and tasks are picked and cleared, the others stay, Clear finished clears the done and cancelled ones and keeps the failed ones, showing only when it has something to clear, and a plan clears with its resumes");
+  console.log("ok: finished plans and tasks are picked and cleared, the others stay, Clear finished clears the done and cancelled ones and keeps the failed ones, disabled with the reason when it has nothing to clear, the head counts the failed ones, a resumed plan says where, and a plan clears with its resumes");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
