@@ -72,7 +72,7 @@ const planSuggest = (() => {
   const KEY_ORDER = [
     "verify", "claims", "skill", "mcp", "model", "effort", "attempts", "timeout", "issue", "apply", "base",
     "context", "save", "agent", "workiq", "levels", "changes", "delegate", "reviewers", "update", "comments",
-    "ci", "draft", "merge",
+    "ci", "draft", "merge", "move-after",
   ];
   // The header lines in the order they are offered; claim: may be given more than once, the
   // others once, and kind:, about:, model: and effort: only before the claims and steps.

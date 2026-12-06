@@ -761,6 +761,9 @@ function grammarCases() {
   assert.deepEqual(ids("l team #q:app "), ["claims=", "skill=", "timeout=", "issue=", "context=", "save=", "workiq=", "levels="]);
   assert.deepEqual(ids("w @workiq "), ["timeout=", "issue=", "apply=", "save=", "agent="]);
   assert.deepEqual(ids("o offline @bob "), [], "an availability step takes no options");
+  // A pinned step with a fallback squad (#1050) takes how long it waits on its peer, too.
+  assert.deepEqual(ids("f @bob:app or #q ").slice(-1), ["move-after="], "a fallback step: move-after= too");
+  assert.ok(!ids("a @bob:app ").includes("move-after="), "no move-after= without a fallback squad");
   // Narrowed by what is typed, from its start; not those the step has already.
   assert.deepEqual(ids("a @bob:app s"), ["skill=", "save="]);
   assert.deepEqual(ids("a @bob:app M"), ["mcp=", "model="]);
@@ -769,7 +772,7 @@ function grammarCases() {
   assert.deepEqual(ids("a @bob:app verify=test skills=adr |Do it"), ["claims=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq="]);
   assert.deepEqual(ids("a @bob:app Fix it"), [], "what to do has begun");
   // Every option (not another way to write one) is offered to some step, with its meaning.
-  const keys = new Set(["a @bob:app ", "p pr @bob:app ", "ok approve @me ", "l team #q:app "].flatMap(ids));
+  const keys = new Set(["a @bob:app ", "p pr @bob:app ", "ok approve @me ", "l team #q:app ", "f @bob:app or #q "].flatMap(ids));
   const aliases = ["skills", "claim", "reviewer"];
   assert.deepEqual([...keys].sort(), Array.from(tokenizer.GRAMMAR.options).filter((k) => !aliases.includes(k)).map((k) => `${k}=`).sort());
   for (const k of tokenizer.GRAMMAR.options) assert.ok(meanings.options[k], `${k}= means something`);

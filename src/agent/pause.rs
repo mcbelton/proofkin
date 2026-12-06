@@ -214,6 +214,9 @@ impl Agent {
         let slots = self.inner.slots.lock().unwrap();
         let config = profile.reload()?.config;
         self.inner.apply_limits(config.limits);
+        self.inner
+            .work_off
+            .store(config.work_off, Ordering::Relaxed);
         let paused = config.paused || config.standby;
         *requester = config.availability_requester;
         // begin_serving uses this lock too: the announcement goes out before a refusal.

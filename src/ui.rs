@@ -683,10 +683,13 @@ enum PlanEnd {
     Cancelled,
 }
 
-/// A plan running here: its pauses and its steps' task IDs (see [`pause_plan`]).
+/// A plan running here: its pauses and moves, the plan as it runs, and its steps' task IDs
+/// (see [`pause_plan`] and [`move_plan_step`]).
 #[derive(Clone)]
 struct PlanControl {
     pauses: crate::plan::RunPauses,
+    moves: crate::plan::RunMoves,
+    plan: Arc<Plan>,
     steps: HashMap<String, u64>,
 }
 
@@ -1496,6 +1499,49 @@ pub async fn pause_plan_in_running_ui(
     ))
 }
 
+/// Moves step `step` of plan `plan`, which hasn't started, to `to` (`@peer` or `#squad`) in
+/// the profile's running web UI (#1050): what it says, or `None` if no web UI is running.
+pub async fn move_step_in_running_ui(
+    profile: &Profile,
+    plan: u64,
+    step: &str,
+    to: &str,
+) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let reply = client
+        .post(format!(
+            "{base}/api/plans/{plan}/steps/{}/move",
+            urlencoding_path(step)
+        ))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(&json!({ "to": to }))?)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value = serde_json::from_slice(&reply.bytes().await?)
+        .context("reading the web UI's answer to the move")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
 /// `text` as one URL path segment.
 fn urlencoding_path(text: &str) -> String {
     text.bytes()
@@ -1933,6 +1979,10 @@ async fn start_inner(
             get(auto_resume_setting).put(change_auto_resume_setting),
         )
         .route(
+            "/api/plans/work-off",
+            get(work_off_setting).put(change_work_off_setting),
+        )
+        .route(
             "/api/plans/delegate",
             get(delegate_setting).put(change_delegate_setting),
         )
@@ -1965,6 +2015,7 @@ async fn start_inner(
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
         .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
+        .route("/api/plans/{id}/steps/{step}/move", post(move_step_route))
         .route(
             "/api/plans/{id}/steps/{step}/resume",
             post(resume_step_route),
@@ -4339,6 +4390,26 @@ async fn change_auto_resume_setting(
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
+/// Whether no squad, `#any` or fallback step of this boss's plans goes to an agent on its
+/// own machine (`proofkin machine work off`, #1050).
+async fn work_off_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.work_off })))
+}
+
+async fn change_work_off_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_work_off(setting.enabled)
+        .map_err(bad_request)?;
+    s.agent.set_work_off(setting.enabled);
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeepAwakeSetting {
@@ -4608,6 +4679,123 @@ async fn resume_step_route(
     Ok(Json(json!({ "message": message })))
 }
 
+/// `target`, a plan step card's peer or squad and folder, moved to `to`: same folder.
+fn moved_target(target: &str, to: &crate::plan::Target) -> String {
+    match target.split_once(':') {
+        Some((_, folder)) => format!("{to}:{folder}"),
+        None => to.to_string(),
+    }
+}
+
+/// Shows where moved steps that haven't started go on their cards (#1050).
+fn show_moves(shared: &Shared, steps: &HashMap<String, u64>, moves: &crate::plan::Moves) {
+    for (step, to) in moves {
+        let Some(id) = steps.get(step) else {
+            continue;
+        };
+        let target = shared
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == *id && t.status == "waiting" && t.finished_ms.is_none())
+            .map(|t| (moved_target(&t.target, to), t.target.clone()));
+        if let Some((target, before)) = target
+            && target != before
+        {
+            shared.update_task(*id, |t| t.target = target);
+        }
+    }
+}
+
+/// Whether plan step task `t` started on its peer: it runs and its peer said it does more
+/// than wait for a free slot (or for the peer to resume, or to reconnect).
+fn step_started(t: &TaskView) -> bool {
+    use crate::protocol::Phase;
+    t.status == "running"
+        && t.progress.as_ref().is_some_and(|progress| {
+            !matches!(
+                progress.phase,
+                Phase::Queued | Phase::PeerPaused | Phase::Reconnecting
+            )
+        })
+}
+
+/// Moves step `step` of running plan `plan`, which hasn't started, to `to` (`@peer` or
+/// `#squad`, #1050): what to tell its owner, or a 404 for a plan that isn't running here or
+/// an unknown step, a 409 for a step that started or ended, or that can't move, and a 400
+/// for a place that can't run it.
+fn move_plan_step(shared: &Shared, plan: u64, step: &str, to: &str) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let defined = control
+        .plan
+        .steps
+        .iter()
+        .find(|s| s.id == step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let (ended, started) = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task)
+        .map_or((false, false), |t| {
+            (t.finished_ms.is_some(), step_started(t))
+        });
+    if ended {
+        return Err(conflict(format!("step {step} has already ended")));
+    }
+    if started {
+        return Err(conflict(format!(
+            "step {step} has started: only a step that hasn't started moves"
+        )));
+    }
+    let squads = shared.squads.lock().unwrap().clone();
+    let peers = shared.agent.peers();
+    if let Some(why) = crate::plan::move_refusal(&control.plan, defined, &to, &peers, &squads) {
+        return Err(if defined.runs_model() {
+            bad_request(why)
+        } else {
+            conflict(why)
+        });
+    }
+    let goes = control.moves.now().get(step).cloned();
+    let same = goes.as_ref().unwrap_or(&defined.target) == &to;
+    if same || !control.moves.move_step(step, to.clone()) {
+        return Err(conflict(format!("step {step} already goes to {to}")));
+    }
+    Ok(format!("Moved step {step} of plan {plan} to {to}."))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveStep {
+    to: String,
+}
+
+async fn move_step_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+    body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let message = move_plan_step(&s, id, &step, &ask.to)?;
+    Ok(Json(json!({ "message": message })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryPullRequest {
@@ -4833,6 +5021,7 @@ enum PlanStart {
 struct PlanLaunch {
     cancellation: RunCancellation,
     pauses: crate::plan::RunPauses,
+    moves: crate::plan::RunMoves,
     saved: watch::Sender<Option<Result<PlanEnd, String>>>,
     start: PlanStart,
 }
@@ -4859,10 +5048,14 @@ fn spawn_plan(
     let (saved, wait_for_save) = watch::channel(None);
     // It stays paused as it was before a restart (#1035).
     let pauses = crate::plan::RunPauses::new(progress.paused.clone());
+    // And its steps stay where they were moved (#1050).
+    let moves = crate::plan::RunMoves::new(progress.moves.clone());
     shared.plans.lock().unwrap().insert(
         progress.plan,
         PlanControl {
             pauses: pauses.clone(),
+            moves: moves.clone(),
+            plan: Arc::new(ready.clone()),
             steps: progress.steps.clone(),
         },
     );
@@ -4890,6 +5083,7 @@ fn spawn_plan(
         PlanLaunch {
             cancellation,
             pauses,
+            moves,
             saved,
             start,
         },
@@ -4925,6 +5119,9 @@ struct PlanProgress {
     /// What its owner paused of it (#1035): it stays paused across restarts.
     #[serde(default, skip_serializing_if = "crate::plan::Paused::is_empty")]
     paused: crate::plan::Paused,
+    /// Where its steps were moved before they started (#1050): they stay moved.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    moves: crate::plan::Moves,
     /// Its running steps, each with its peer and what that last said it does (without the
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -5064,6 +5261,7 @@ async fn run_plan_here(
     let PlanLaunch {
         cancellation,
         pauses,
+        moves,
         saved,
         start,
     } = launch;
@@ -5216,6 +5414,23 @@ async fn run_plan_here(
         };
         pauses.set_keep(keep);
     }
+    // Each move is kept with the run, and shown on its step's card (#1050).
+    {
+        let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
+        let weak = Arc::downgrade(&shared);
+        moves.set_keep(move |moved: &crate::plan::Moves| {
+            {
+                let mut kept = kept.lock().unwrap();
+                if kept.moves != *moved {
+                    kept.moves = moved.clone();
+                    kept.save(&dir);
+                }
+            }
+            if let Some(shared) = weak.upgrade() {
+                show_moves(&shared, &steps, moved);
+            }
+        });
+    }
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -5244,6 +5459,8 @@ async fn run_plan_here(
         journal: Some(journal),
         cancellation,
         pauses: pauses.clone(),
+        moves: moves.clone(),
+        fallback_minute: None,
         notices: crate::plan::notices(
             &shared.info.profile,
             &match &resuming {
@@ -5309,7 +5526,16 @@ async fn run_plan_here(
                 }
                 shared.update_task(id, |t| show_review_round(t, review, signoff_task));
             } else {
-                shared.update_task(id, |t| apply_state(&shared, t, state));
+                // A step taken back to move shows where it goes now (#1050).
+                let moved = matches!(state, StepState::Waiting)
+                    .then(|| moves.now().get(step).cloned())
+                    .flatten();
+                shared.update_task(id, |t| {
+                    apply_state(&shared, t, state);
+                    if let Some(to) = &moved {
+                        t.target = moved_target(&t.target, to);
+                    }
+                });
                 develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
             }
             if let Some(t) = &tracking {
@@ -5332,8 +5558,9 @@ async fn run_plan_here(
         },
     )
     .await;
-    // An ended plan has nothing left to pause or resume.
+    // An ended plan has nothing left to pause, resume or move.
     pauses.set_keep(|_| {});
+    moves.set_keep(|_| {});
     shared.plans.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
     let mut run = RunRecord::new(

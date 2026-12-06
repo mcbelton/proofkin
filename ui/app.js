@@ -2472,7 +2472,13 @@ function taskNode(t, planGoing = false) {
     : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
     : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
     : null;
-  if (pauseOffer) node.append(el("div", { class: "task-actions" }, pauseButton(t.plan, t.step, pauseOffer)));
+  // A step that hasn't started moves to another peer or squad (#1050).
+  const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
+  if (pauseOffer || moveOffer) {
+    node.append(el("div", { class: "task-actions" },
+      pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
+      moveOffer ? moveStepButton(t) : null));
+  }
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
@@ -2642,7 +2648,7 @@ function planNode(planId, steps, plans = null) {
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const detail = [stepPause ? `paused by ${stepPause.by}` : null, review, redo?.note, s.status === "running" ? s.progress?.text : null]
           .filter(Boolean).join(" · ");
-        return el("button", {
+        const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
@@ -2651,6 +2657,10 @@ function planNode(planId, steps, plans = null) {
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
         el("span", { class: "chip-who", text: s.target }),
         chipText ? el("span", { class: "chip-review", text: chipText }) : null);
+        // A step that hasn't started moves from its chip too (#1050).
+        return !ended && !lead && typeof stepMovable === "function" && stepMovable(s)
+          ? el("span", { class: "step-chip-move" }, chip, moveStepButton(s, true))
+          : chip;
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
   // Its owner paused it (#1035): every step's card carries who and when.
@@ -2749,6 +2759,106 @@ async function setPause(planId, step, { pause, busy, stop }) {
     renderTasks();
     refocus();
   }
+}
+
+const MOVE_WAITING_PHASES = ["queued", "peer_paused", "reconnecting"];
+
+/** Whether plan step `t` can move to another peer or squad (#1050): it hasn't started (it
+ * waits, or its peer holds it for a free slot), and it is a step a model runs. */
+function stepMovable(t) {
+  if (!t.plan || t.step == null || t.for_peer || t.finished_ms) return false;
+  if (t.approval || t.team_step || t.availability || t.pull_request || t.workiq) return false;
+  return t.status === "waiting"
+    || (t.status === "running" && (!t.progress?.phase || MOVE_WAITING_PHASES.includes(t.progress.phase)));
+}
+
+/** Where plan step `t` goes now: `@peer` or `#squad`, without its folder. */
+function stepGoesTo(t) {
+  const who = t.target.split(":")[0];
+  return who.startsWith("#") || who.startsWith("@") ? who : `@${who}`;
+}
+
+/** The peers and squads plan step `t` could move to: connected peers that offer its folder,
+ * and squads, leaving out where it goes now. The server checks the rest. */
+function moveChoices(t) {
+  const colon = t.target.indexOf(":");
+  const folder = colon < 0 ? "" : t.target.slice(colon + 1);
+  const offers = (p) => !folder || folder === "data" || (p.shares ?? []).some((s) => s.name === folder);
+  const now = stepGoesTo(t);
+  const peers = state.peers.filter((p) => p.capabilities.length && offers(p))
+    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+  const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run it`]);
+  return [...peers, ...squads].filter(([value]) => value !== now);
+}
+
+const moveDialog = { task: null, opener: null, busy: false };
+
+/** The button that opens the Move dialog for plan step `t` (`chip`: the one beside its chip
+ * in the plan's graph). */
+function moveStepButton(t, chip = false) {
+  return el("button", {
+    type: "button", class: `btn small${chip ? " chip-move" : ""}`,
+    "data-move": `${chip ? "chip:" : ""}${t.plan}:${t.step}`,
+    title: "Send this step, which hasn't started, to another peer or squad",
+    "aria-label": `Move step ${t.step} to another peer or squad`,
+    onclick: (event) => openMoveDialog(t, event.currentTarget),
+  }, chip ? "Move…" : "Move to…");
+}
+
+function renderMoveSubmit() {
+  const submit = $("#move-submit");
+  submit.disabled = moveDialog.busy || !$("#move-to").value;
+  submit.textContent = moveDialog.busy ? "Moving…" : "Move step";
+}
+
+function openMoveDialog(t, opener) {
+  Object.assign(moveDialog, { task: t, opener, busy: false });
+  $("#move-h").textContent = `Move step ${t.step} of plan ${t.plan}`;
+  const choices = moveChoices(t);
+  const select = $("#move-to");
+  select.replaceChildren(...(choices.length
+    ? choices.map(([value, label]) => el("option", { value }, label))
+    : [el("option", { value: "" }, "No other peer or squad is connected")]));
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  $("#move-dialog").showModal();
+  select.focus();
+}
+
+async function submitMove(e) {
+  e.preventDefault();
+  const t = moveDialog.task;
+  const to = $("#move-to").value;
+  if (!t || !to || moveDialog.busy) return;
+  moveDialog.busy = true;
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  try {
+    const result = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`, {
+      method: "POST", body: JSON.stringify({ to }),
+    });
+    moveDialog.busy = false;
+    $("#move-dialog").close();
+    if (result.message) toast(result.message);
+  } catch (err) {
+    $("#move-error").textContent = err.message;
+  } finally {
+    moveDialog.busy = false;
+    if ($("#move-dialog").open) renderMoveSubmit();
+  }
+}
+
+function initMoveDialog() {
+  $("#move-form").addEventListener("submit", submitMove);
+  $("#move-cancel").addEventListener("click", () => $("#move-dialog").close());
+  $("#move-to").addEventListener("change", renderMoveSubmit);
+  // Back to the button that opened it, or the same button drawn again since.
+  $("#move-dialog").addEventListener("close", () => {
+    const opener = moveDialog.opener;
+    const key = opener?.getAttribute("data-move") ?? "";
+    const back = opener?.isConnected ? opener : document.querySelector(`[data-move="${CSS.escape(key)}"]`);
+    back?.focus();
+  });
 }
 
 function renderTasks() {
@@ -3672,9 +3782,12 @@ const upgradePeersSetting = upgradeToggle("upgrade-peers", (enabled) =>
   `Turn ${enabled ? "off" : "on"} automatic peer upgrades`);
 const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
   enabled ? "Stop installing new releases when idle" : "Install new releases when idle");
+// Keep work off this machine (#1050): no squad, #any or fallback step goes to an agent here.
+const workOffSetting = upgradeToggle("work-off", (enabled) =>
+  enabled ? "Let work run on this machine" : "Keep work off this machine");
 
 function loadUpgradeSettings() {
-  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load()]);
+  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load()]);
 }
 
 let keepAwake;
@@ -8312,6 +8425,7 @@ function init() {
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
+  $("#plan-work-off").addEventListener("click", workOffSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());
@@ -8380,13 +8494,14 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog", "#graph-dialog", "#docs-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog"]) guardDialog($(id));
   initDevelop();
   docsView.init();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();
   initResumeDialog();
+  initMoveDialog();
   $("#provider").addEventListener("change", renderTaskOptions);
   $("#target").addEventListener("change", () => { renderShareOptions(); renderModelOptions(); updateComposer(); });
   $("#share").addEventListener("change", () => { renderMcpOptions(); renderCheckOptions(); });
