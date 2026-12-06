@@ -1,6 +1,6 @@
 //! Checks who built a release archive: the Sigstore bundle that GitHub's artifact attestations
 //! write for it (`actions/attest-build-provenance` in `release.yml`), verified offline against
-//! pinned keys, as `gh attestation verify` does.
+//! Sigstore's trusted root, as `gh attestation verify` does.
 //!
 //! A bundle passes when:
 //! - its signing certificate comes from a trusted certificate authority (Fulcio), may sign
@@ -8,15 +8,27 @@
 //!   tag;
 //! - its DSSE envelope, an in-toto statement of SLSA build provenance, verifies with that
 //!   certificate;
-//! - a trusted transparency log (Rekor) signed a promise to include that envelope and
-//!   certificate, at a time inside both certificates' validity.
+//! - a trusted transparency log (Rekor) recorded that envelope and certificate: a Rekor v1
+//!   log signed a promise to include it, which says when it was logged, or a Rekor v2 log
+//!   signed a checkpoint of a tree that the entry's inclusion proof shows holds it;
+//! - the time it was logged (Rekor v1), or the time a trusted timestamp authority signed for
+//!   its signature (RFC 3161), falls inside its certificates' validity and the periods the
+//!   trusted root gives its certificate authority and its log.
 //!
-//! Only log entries with that signed promise (Rekor v1, which GitHub uses for public
-//! repositories) are understood: a bundle with only a timestamp authority's time is refused.
+//! The trusted root is data in Sigstore's `trusted_root.json` format: the built-in one
+//! (`attestation/trusted_root.json`), or a newer one taken up through a TUF repository such as
+//! Sigstore's ([`tuf`]). An attestation that fails only because its log, authority or format
+//! is unknown to this binary fails with [`Unknown`], so the caller can say how to recover.
+
+mod timestamp;
+pub mod tuf;
+
+use std::fmt;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::Version;
 use crate::evidence::sha256_hex;
@@ -31,6 +43,18 @@ const STATEMENTS: [&str; 2] = [
     "https://in-toto.io/Statement/v0.1",
 ];
 const PROVENANCE: &str = "https://slsa.dev/provenance/v1";
+/// The Sigstore bundle formats these checks understand.
+const BUNDLES: [&str; 4] = [
+    "application/vnd.dev.sigstore.bundle+json;version=0.1",
+    "application/vnd.dev.sigstore.bundle+json;version=0.2",
+    "application/vnd.dev.sigstore.bundle+json;version=0.3",
+    "application/vnd.dev.sigstore.bundle.v0.3+json",
+];
+/// The media type of Sigstore's trusted root, before its version.
+const TRUSTED_ROOT: &str = "application/vnd.dev.sigstore.trustedroot+json;version=0.";
+/// Sigstore's public-good trusted root as this binary was built with it: Fulcio's certificate
+/// chain and Rekor's key, with the periods they are trusted for.
+const SIGSTORE: &str = include_str!("attestation/trusted_root.json");
 
 const BOOLEAN: u8 = 0x01;
 const INTEGER: u8 = 0x02;
@@ -41,6 +65,7 @@ const UTF8_STRING: u8 = 0x0c;
 const UTC_TIME: u8 = 0x17;
 const GENERALIZED_TIME: u8 = 0x18;
 const SEQUENCE: u8 = 0x30;
+const SET: u8 = 0x31;
 /// A certificate's version, `[0]`.
 const CERTIFICATE_VERSION: u8 = 0xa0;
 /// A certificate's issuer and subject unique IDs, `[1]` and `[2]`.
@@ -54,6 +79,7 @@ const KEY_USAGE: &[u8] = b"\x55\x1d\x0f";
 const SUBJECT_ALT_NAME: &[u8] = b"\x55\x1d\x11";
 const BASIC_CONSTRAINTS: &[u8] = b"\x55\x1d\x13";
 const EXTENDED_KEY_USAGE: &[u8] = b"\x55\x1d\x25";
+const SUBJECT_KEY_ID: &[u8] = b"\x55\x1d\x0e";
 const CODE_SIGNING: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x03\x03";
 /// Fulcio's certificate extensions are 1.3.6.1.4.1.57264.1.N.
 const FULCIO: &[u8] = b"\x2b\x06\x01\x04\x01\x83\xbf\x30\x01";
@@ -67,64 +93,147 @@ const ED25519: &[u8] = b"\x06\x03\x2b\x65\x70";
 const ECDSA_SHA256: &[u8] = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
 const ECDSA_SHA384: &[u8] = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03";
 
-/// Sigstore's public-good Fulcio root, valid until 2031-10-05.
-const FULCIO_ROOT: &str = concat!(
-    "MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMw",
-    "KjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0y",
-    "MTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3Jl",
-    "LmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7",
-    "XeFT4rb3PQGwS4IajtLk3/OlnpgangaBclYpsYBr5i+4ynB07ceb3LP0OIOZdxex",
-    "X69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92j",
-    "YzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRY",
-    "wB5fkUWlZql6zJChkyLQKsXF+jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQ",
-    "KsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCM",
-    "WP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9",
-    "TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ",
-);
-/// Sigstore's public-good Fulcio intermediate, which issues signing certificates.
-const FULCIO_INTERMEDIATE: &str = concat!(
-    "MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMw",
-    "KjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0y",
-    "MjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3Jl",
-    "LmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0C",
-    "AQYFK4EEACIDYgAE8RVS/ysH+NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV7",
-    "7LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS",
-    "0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYB",
-    "BQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjp",
-    "KFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZI",
-    "zj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJR",
-    "nZU84/9DZdnFvvxmAjBOt6QpBlc4J/0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsP",
-    "mygUY7Ii2zbdCdliiow=",
-);
-/// Sigstore's public-good Rekor log key.
-const REKOR: &str = concat!(
-    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwr",
-    "kBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==",
-);
-
-/// The keys an attestation must chain to: the certificate authorities that may issue its
-/// signing certificate (DER certificates) and the transparency logs that may record it (DER
-/// public keys).
+/// What an attestation must chain to, as Sigstore's trusted root lists it: the certificate
+/// authorities that may issue its signing certificate, the transparency logs that may record
+/// it and the timestamp authorities that may say when, each with the period it is trusted for.
 #[derive(Debug, Clone)]
 pub struct TrustRoot {
-    pub authorities: Vec<Vec<u8>>,
-    pub logs: Vec<Vec<u8>>,
+    authorities: Vec<Authority>,
+    logs: Vec<Log>,
+    timestamp_authorities: Vec<Authority>,
+}
+
+/// A certificate authority or a timestamp authority: its DER certificate chain, the
+/// certificate that issues or signs first.
+#[derive(Debug, Clone)]
+struct Authority {
+    chain: Vec<Vec<u8>>,
+    valid: Validity,
+}
+
+/// A transparency log.
+#[derive(Debug, Clone)]
+struct Log {
+    /// Its DER public key.
+    key: Vec<u8>,
+    /// The ID its entries name it by.
+    id: Vec<u8>,
+    valid: Validity,
+}
+
+/// When a key is trusted, in seconds since the Unix epoch: from `start`, until `end` if it
+/// has one.
+#[derive(Debug, Clone, Copy)]
+struct Validity {
+    start: i64,
+    end: Option<i64>,
+}
+
+impl Validity {
+    fn parse(value: &Value) -> Result<Self> {
+        let time = |field: &str| {
+            value[field]
+                .as_str()
+                .map(|text| {
+                    chrono::DateTime::parse_from_rfc3339(text)
+                        .map(|time| time.timestamp())
+                        .with_context(|| format!("{} isn't a time", shown(text)))
+                })
+                .transpose()
+        };
+        Ok(Self {
+            start: time("start")?.context("a key has no start of its validity")?,
+            end: time("end")?,
+        })
+    }
+
+    fn contains(self, time: i64) -> bool {
+        self.start <= time && self.end.is_none_or(|end| time <= end)
+    }
 }
 
 impl TrustRoot {
     /// Sigstore's public-good instance, which signs the attestations of public GitHub
-    /// repositories: Fulcio's intermediate and root certificates, and Rekor's key.
+    /// repositories, as this binary was built with it.
     pub fn sigstore() -> Self {
-        let decode = |text: &str| {
-            BASE64
-                .decode(text.as_bytes())
-                .expect("the pinned Sigstore keys are base64")
-        };
-        Self {
-            authorities: vec![decode(FULCIO_INTERMEDIATE), decode(FULCIO_ROOT)],
-            logs: vec![decode(REKOR)],
-        }
+        Self::from_json(SIGSTORE.as_bytes()).expect("the built-in Sigstore trusted root is valid")
     }
+
+    /// A trusted root in Sigstore's `trusted_root.json` format: its certificate authorities,
+    /// transparency logs (`tlogs`) and timestamp authorities, with their validity.
+    pub fn from_json(json: &[u8]) -> Result<Self> {
+        let root: Value = serde_json::from_slice(json).context("it isn't JSON")?;
+        ensure!(
+            root["mediaType"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with(TRUSTED_ROOT)),
+            "it isn't a Sigstore trusted root"
+        );
+        let list = |field: &str| {
+            root[field]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let authority = |authority: &Value| -> Result<Authority> {
+            let chain = authority["certChain"]["certificates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|certificate| decoded(&certificate["rawBytes"], "authority's certificate"))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(!chain.is_empty(), "an authority has no certificate");
+            for der in &chain {
+                Certificate::parse(der).context("an authority's certificate isn't valid")?;
+            }
+            Ok(Authority {
+                chain,
+                valid: Validity::parse(&authority["validFor"])?,
+            })
+        };
+        let log = |log: &Value| -> Result<Log> {
+            let key = decoded(&log["publicKey"]["rawBytes"], "log's key")?;
+            public_key(&key).context("a log's key isn't valid")?;
+            let id = match &log["logId"]["keyId"] {
+                Value::Null => Sha256::digest(&key).to_vec(),
+                id => decoded(id, "log's ID")?,
+            };
+            Ok(Log {
+                key,
+                id,
+                valid: Validity::parse(&log["publicKey"]["validFor"])?,
+            })
+        };
+        Ok(Self {
+            authorities: list("certificateAuthorities")
+                .iter()
+                .map(authority)
+                .collect::<Result<_>>()?,
+            logs: list("tlogs").iter().map(log).collect::<Result<_>>()?,
+            timestamp_authorities: list("timestampAuthorities")
+                .iter()
+                .map(authority)
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+/// Why an attestation can't be checked though nothing else is wrong with it: its transparency
+/// log, certificate or timestamp authority, or its format isn't one this binary's trusted root
+/// knows, as after a change at Sigstore that is newer than this binary.
+#[derive(Debug)]
+pub struct Unknown(String);
+
+impl fmt::Display for Unknown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unknown {}
+
+fn unknown(what: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Unknown(what.into()))
 }
 
 /// What a verified attestation says.
@@ -144,12 +253,21 @@ impl Attested {
 }
 
 /// Verifies `bundles` (a Sigstore bundle, or several as JSON lines) with `trust`: each must
-/// attest that `repo`'s release workflow built files for the same version tag.
+/// attest that `repo`'s release workflow built files for the same version tag. Fails with
+/// [`Unknown`] when nothing is wrong with them but something `trust` doesn't know.
 pub fn verify(bundles: &[u8], trust: &TrustRoot, repo: &str) -> Result<Attested> {
     let mut attested: Option<Attested> = None;
+    let mut unknown = None;
     for bundle in serde_json::Deserializer::from_slice(bundles).into_iter::<Value>() {
         let bundle = bundle.context("it isn't JSON")?;
-        let next = verify_bundle(&bundle, trust, repo)?;
+        let next = match verify_bundle(&bundle, trust, repo) {
+            Ok(next) => next,
+            Err(error) if error.is::<Unknown>() => {
+                unknown.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(all) = &mut attested {
             ensure!(
                 all.version == next.version,
@@ -160,34 +278,39 @@ pub fn verify(bundles: &[u8], trust: &TrustRoot, repo: &str) -> Result<Attested>
             attested = Some(next);
         }
     }
+    if let Some(error) = unknown {
+        return Err(error);
+    }
     attested.context("it holds no bundle")
 }
 
 fn verify_bundle(bundle: &Value, trust: &TrustRoot, repo: &str) -> Result<Attested> {
+    let media_type = bundle["mediaType"].as_str().unwrap_or_default();
+    let known_format = BUNDLES.contains(&media_type);
+    let unknown_format = || {
+        unknown(format!(
+            "its format ({}) isn't one this proofkin knows",
+            shown(media_type)
+        ))
+    };
     let material = &bundle["verificationMaterial"];
     let certificate = match &material["certificate"] {
         Value::Null => &material["x509CertificateChain"]["certificates"][0],
         certificate => certificate,
     };
-    let leaf_der = decoded(&certificate["rawBytes"], "signing certificate")?;
-    let leaf = Certificate::parse(&leaf_der).context("its signing certificate isn't valid")?;
-    let authority = trust
-        .authorities
-        .iter()
-        .filter_map(|der| Certificate::parse(der).ok())
-        .find(|authority| {
-            authority.subject == leaf.issuer
-                && verifies(
-                    authority.key_alg,
-                    authority.key,
-                    leaf.signature_alg,
-                    leaf.tbs,
-                    leaf.signature,
-                )
-        })
-        .context("its certificate isn't from a trusted certificate authority")?;
+    let leaf_der = match decoded(&certificate["rawBytes"], "signing certificate") {
+        Err(_) if !known_format => return Err(unknown_format()),
+        result => result?,
+    };
+    let leaf = match Certificate::parse(&leaf_der) {
+        Err(_) if !known_format => return Err(unknown_format()),
+        result => result.context("its signing certificate isn't valid")?,
+    };
     check_usage(&leaf)?;
     let version = check_identity(&leaf, repo)?;
+    if !known_format {
+        return Err(unknown_format());
+    }
 
     let envelope = &bundle["dsseEnvelope"];
     ensure!(
@@ -211,42 +334,6 @@ fn verify_bundle(bundle: &Value, trust: &TrustRoot, repo: &str) -> Result<Attest
         ),
         "its statement's signature doesn't verify with its certificate"
     );
-
-    let mut problems = Vec::new();
-    let mut logged = None;
-    for entry in material["tlogEntries"].as_array().into_iter().flatten() {
-        match check_entry(entry, trust, &leaf_der, &payload, &signature) {
-            Ok(time) => {
-                logged = Some(time);
-                break;
-            }
-            Err(error) => problems.push(format!("{error:#}")),
-        }
-    }
-    let Some(logged) = logged else {
-        if problems.is_empty() {
-            bail!("it has no transparency log entry");
-        }
-        bail!(
-            "no transparency log entry verifies: {}",
-            problems.join("; ")
-        );
-    };
-    for (whose, from, until) in [
-        ("its certificate", leaf.not_before, leaf.not_after),
-        (
-            "its certificate authority",
-            authority.not_before,
-            authority.not_after,
-        ),
-    ] {
-        ensure!(
-            (from..=until).contains(&logged),
-            "it was logged at {}, outside {whose}'s validity",
-            log_time(logged)
-        );
-    }
-
     let statement: Value = serde_json::from_slice(&payload).context("its statement isn't JSON")?;
     ensure!(
         statement["_type"]
@@ -266,6 +353,113 @@ fn verify_bundle(bundle: &Value, trust: &TrustRoot, repo: &str) -> Result<Attest
         .map(str::to_ascii_lowercase)
         .collect();
     ensure!(!digests.is_empty(), "its statement names no SHA-256 digest");
+
+    // What the trusted root may not know comes last, so that anything else wrong is said
+    // first: the certificate's authority, the log, the timestamp authority.
+    let mut unknowns = Vec::new();
+    let authority = trust.authorities.iter().find_map(|authority| {
+        let issuer = Certificate::parse(&authority.chain[0]).ok()?;
+        (issuer.subject == leaf.issuer
+            && verifies(
+                issuer.key_alg,
+                issuer.key,
+                leaf.signature_alg,
+                leaf.tbs,
+                leaf.signature,
+            ))
+        .then_some((authority, issuer))
+    });
+    if authority.is_none() {
+        unknowns.push("its certificate authority isn't one this proofkin knows".to_owned());
+    }
+
+    let entries = material["tlogEntries"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    ensure!(!entries.is_empty(), "it has no transparency log entry");
+    let mut problems = Vec::new();
+    let mut unknown_logs = Vec::new();
+    let mut logged = None;
+    for entry in entries {
+        match check_entry(entry, trust, &leaf_der, &payload, &signature) {
+            Ok(entry) => {
+                logged = Some(entry);
+                break;
+            }
+            Err(error) if error.is::<Unknown>() => unknown_logs.push(error.to_string()),
+            Err(error) => problems.push(format!("{error:#}")),
+        }
+    }
+    if logged.is_none() {
+        ensure!(
+            problems.is_empty(),
+            "no transparency log entry verifies: {}",
+            problems.join("; ")
+        );
+        unknowns.extend(unknown_logs);
+    }
+
+    let mut times = Vec::new();
+    if let Some((_, Some(time))) = logged {
+        times.push(("logged", time));
+    }
+    let mut unknown_stamps = Vec::new();
+    let stamps = &material["timestampVerificationData"]["rfc3161Timestamps"];
+    for stamp in stamps.as_array().into_iter().flatten() {
+        let token = decoded(&stamp["signedTimestamp"], "signed timestamp")?;
+        match timestamp::verify(&token, &signature, trust) {
+            Ok(time) => times.push(("timestamped", time)),
+            Err(error) if error.is::<Unknown>() => unknown_stamps.push(error.to_string()),
+            Err(error) => return Err(error.context("its timestamp doesn't verify")),
+        }
+    }
+    // A timestamp from an authority this binary doesn't know matters only without another
+    // trusted time.
+    if times.is_empty() {
+        unknowns.extend(unknown_stamps);
+    }
+    if !unknowns.is_empty() {
+        unknowns.dedup();
+        return Err(unknown(unknowns.join("; ")));
+    }
+
+    let (authority, issuer) = authority.context("its certificate authority isn't trusted")?;
+    let (log, _) = logged.context("no transparency log entry verifies")?;
+    ensure!(
+        !times.is_empty(),
+        "it has no trusted time: neither its log's signed promise nor a trusted timestamp"
+    );
+    let certificate = |from, until| Validity {
+        start: from,
+        end: Some(until),
+    };
+    for (how, time) in times {
+        for (whose, valid) in [
+            (
+                "its certificate's validity",
+                certificate(leaf.not_before, leaf.not_after),
+            ),
+            (
+                "its certificate authority's validity",
+                certificate(issuer.not_before, issuer.not_after),
+            ),
+            (
+                "the period this proofkin trusts its certificate authority for",
+                authority.valid,
+            ),
+            (
+                "the period this proofkin trusts its transparency log for",
+                log.valid,
+            ),
+        ] {
+            ensure!(
+                valid.contains(time),
+                "it was {how} at {}, outside {whose}",
+                log_time(time)
+            );
+        }
+    }
     Ok(Attested { version, digests })
 }
 
@@ -382,22 +576,27 @@ fn signer(leaf: &Certificate<'_>) -> Result<String> {
     }
 }
 
-/// Checks one transparency log entry: a trusted log signed a promise to include this
-/// statement, signed with this certificate. Returns when it was logged.
-fn check_entry(
+/// Checks one transparency log entry: a trusted log recorded this statement, signed with this
+/// certificate. Returns the log, and when it was logged if the log signed that (Rekor v1).
+fn check_entry<'t>(
     entry: &Value,
-    trust: &TrustRoot,
+    trust: &'t TrustRoot,
     leaf: &[u8],
     payload: &[u8],
     signature: &[u8],
-) -> Result<i64> {
-    let log_id = HEXLOWER.encode(&decoded(&entry["logId"]["keyId"], "log ID")?);
+) -> Result<(&'t Log, Option<i64>)> {
+    let log_id = decoded(&entry["logId"]["keyId"], "log ID")?;
     let log = trust
         .logs
         .iter()
-        .find(|key| sha256_hex(key) == log_id)
-        .context("its transparency log isn't a trusted one")?;
+        .find(|log| log.id == log_id)
+        .ok_or_else(|| unknown("its transparency log isn't one this proofkin knows"))?;
     let body = decoded(&entry["canonicalizedBody"], "log entry")?;
+    check_body(&body, leaf, payload, signature)?;
+    if entry["inclusionPromise"].is_null() {
+        check_inclusion(&entry["inclusionProof"], log, &body)?;
+        return Ok((log, None));
+    }
     let logged = integer(&entry["integratedTime"]).context("it has no log time")?;
     let index = integer(&entry["logIndex"]).context("it has no log index")?;
     let promise = decoded(
@@ -406,10 +605,11 @@ fn check_entry(
     )?;
     // The log signs the entry's canonical JSON (RFC 8785).
     let signed = format!(
-        r#"{{"body":"{}","integratedTime":{logged},"logID":"{log_id}","logIndex":{index}}}"#,
+        r#"{{"body":"{}","integratedTime":{logged},"logID":"{}","logIndex":{index}}}"#,
         BASE64.encode(&body),
+        HEXLOWER.encode(&log_id),
     );
-    let (key_alg, key) = public_key(log)?;
+    let (key_alg, key) = public_key(&log.key)?;
     ensure!(
         signature_algorithm(key_alg).is_some_and(|algorithm| verifies(
             key_alg,
@@ -420,54 +620,192 @@ fn check_entry(
         )),
         "its signed entry timestamp doesn't verify with the log's key"
     );
-    check_body(&body, leaf, payload, signature)?;
-    Ok(logged)
+    Ok((log, Some(logged)))
 }
 
 /// The log entry's body is for this statement, its signature and its certificate.
 fn check_body(body: &[u8], leaf: &[u8], payload: &[u8], signature: &[u8]) -> Result<()> {
     let body: Value = serde_json::from_slice(body).context("its log entry isn't JSON")?;
     let spec = &body["spec"];
-    let (content, signatures, sig, key) = match (body["kind"].as_str(), body["apiVersion"].as_str())
-    {
-        (Some("dsse"), Some("0.0.1")) => (spec, &spec["signatures"], "signature", "verifier"),
-        (Some("intoto"), Some("0.0.2")) => (
-            &spec["content"],
-            &spec["content"]["envelope"]["signatures"],
-            "sig",
-            "publicKey",
-        ),
-        _ => bail!("its log entry is neither a dsse 0.0.1 nor an intoto 0.0.2 entry"),
+    let digest = Sha256::digest(payload);
+    let kind = body["kind"].as_str().unwrap_or_default();
+    let version = body["apiVersion"].as_str().unwrap_or_default();
+    let bytes = |value: &Value| value.as_str().and_then(base64);
+    let (hashed, logged) = match (kind, version) {
+        // Rekor v2.
+        ("dsse", "0.0.2") => {
+            let spec = &spec["dsseV002"];
+            let hash = &spec["payloadHash"];
+            let hashed = hash["algorithm"] == "SHA2_256"
+                && bytes(&hash["digest"]).is_some_and(|logged| logged == digest.as_slice());
+            let logged = spec["signatures"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| {
+                    bytes(&entry["content"]).is_some_and(|logged| logged == signature)
+                        && bytes(&entry["verifier"]["x509Certificate"]["rawBytes"])
+                            .is_some_and(|der| der == leaf)
+                });
+            (hashed, logged)
+        }
+        ("dsse", "0.0.1") | ("intoto", "0.0.2") => {
+            let (content, signatures, sig, key) = if kind == "dsse" {
+                (spec, &spec["signatures"], "signature", "verifier")
+            } else {
+                (
+                    &spec["content"],
+                    &spec["content"]["envelope"]["signatures"],
+                    "sig",
+                    "publicKey",
+                )
+            };
+            let hash = &content["payloadHash"];
+            let hashed = hash["algorithm"] == "sha256"
+                && hash["value"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&HEXLOWER.encode(&digest)));
+            let logged = signatures.as_array().into_iter().flatten().any(|entry| {
+                // An intoto entry encodes the signature's base64 once more.
+                let signed = bytes(&entry[sig]).is_some_and(|once| {
+                    once == signature
+                        || std::str::from_utf8(&once)
+                            .ok()
+                            .and_then(base64)
+                            .is_some_and(|twice| twice == signature)
+                });
+                signed
+                    && bytes(&entry[key])
+                        .and_then(|text| pem(&text, "CERTIFICATE"))
+                        .is_some_and(|der| der == leaf)
+            });
+            (hashed, logged)
+        }
+        _ => {
+            return Err(unknown(format!(
+                "its log entry's kind ({} {}) isn't one this proofkin knows",
+                shown(kind),
+                shown(version)
+            )));
+        }
     };
-    let hash = &content["payloadHash"];
-    ensure!(
-        hash["algorithm"] == "sha256"
-            && hash["value"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(&sha256_hex(payload))),
-        "its log entry is for another statement"
-    );
-    let logged = signatures.as_array().into_iter().flatten().any(|entry| {
-        // An intoto entry encodes the signature's base64 once more.
-        let signed = entry[sig].as_str().and_then(base64).is_some_and(|once| {
-            once == signature
-                || std::str::from_utf8(&once)
-                    .ok()
-                    .and_then(base64)
-                    .is_some_and(|twice| twice == signature)
-        });
-        signed
-            && entry[key]
-                .as_str()
-                .and_then(base64)
-                .and_then(|pem| pem_certificate(&pem))
-                .is_some_and(|der| der == leaf)
-    });
+    ensure!(hashed, "its log entry is for another statement");
     ensure!(
         logged,
         "its log entry is for another signature or certificate"
     );
     Ok(())
+}
+
+/// Checks a Rekor v2 entry's inclusion proof: it leads from the entry to the root of a tree
+/// whose checkpoint the log signed.
+fn check_inclusion(proof: &Value, log: &Log, body: &[u8]) -> Result<()> {
+    ensure!(
+        !proof.is_null(),
+        "its log entry has neither a signed entry timestamp nor an inclusion proof"
+    );
+    let number = |field: &str, what: &str| {
+        integer(&proof[field])
+            .and_then(|number| u64::try_from(number).ok())
+            .with_context(|| format!("its inclusion proof has no {what}"))
+    };
+    let index = number("logIndex", "log index")?;
+    let size = number("treeSize", "tree size")?;
+    let root = decoded(&proof["rootHash"], "inclusion proof's root hash")?;
+    let hashes = proof["hashes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|hash| decoded(hash, "inclusion proof's hash"))
+        .collect::<Result<Vec<_>>>()?;
+    let checkpoint = proof["checkpoint"]["envelope"]
+        .as_str()
+        .context("its inclusion proof has no checkpoint")?;
+    let (signed_size, signed_root) = check_checkpoint(checkpoint, log)?;
+    ensure!(
+        signed_size == size && signed_root == root,
+        "its inclusion proof isn't for the tree its log's checkpoint signed"
+    );
+    ensure!(
+        merkle_root(index, size, leaf_hash(body), &hashes).is_some_and(|computed| computed == root),
+        "its inclusion proof doesn't lead to the tree its log signed"
+    );
+    Ok(())
+}
+
+/// A checkpoint, a signed note (its origin, tree size and root hash, a blank line, then
+/// signature lines), that the log's key signed. Returns its tree size and root hash.
+fn check_checkpoint(note: &str, log: &Log) -> Result<(u64, Vec<u8>)> {
+    let (text, signatures) = note
+        .split_once("\n\n")
+        .context("its checkpoint isn't a signed note")?;
+    let mut lines = text.split('\n');
+    let _origin = lines.next();
+    let size = lines
+        .next()
+        .and_then(|size| size.parse().ok())
+        .context("its checkpoint has no tree size")?;
+    let root = lines
+        .next()
+        .and_then(base64)
+        .context("its checkpoint has no root hash")?;
+    let signed = format!("{text}\n");
+    let (key_alg, key) = public_key(&log.key)?;
+    let algorithm = signature_algorithm(key_alg).context("its log's key type isn't supported")?;
+    // Each signature line is an em dash, the signer's name and the base64 of a 4-byte key hint
+    // and the signature.
+    let verified = signatures
+        .lines()
+        .filter_map(|line| base64(line.strip_prefix("\u{2014} ")?.rsplit_once(' ')?.1))
+        .any(|signature| {
+            signature.len() > 4
+                && verifies(key_alg, key, algorithm, signed.as_bytes(), &signature[4..])
+        });
+    ensure!(verified, "its checkpoint isn't signed by its log's key");
+    Ok((size, root))
+}
+
+/// A Merkle tree leaf's hash (RFC 9162).
+fn leaf_hash(entry: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update([0_u8]);
+    hasher.update(entry);
+    hasher.finalize().to_vec()
+}
+
+/// A Merkle tree node's hash (RFC 9162).
+fn node_hash(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update([1_u8]);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().to_vec()
+}
+
+/// The root that an inclusion proof's `path` leads to from the leaf `hash` at `index` in a
+/// tree of `size` leaves (RFC 9162, section 2.1.3.2), if it is a proof for that tree.
+fn merkle_root(index: u64, size: u64, hash: Vec<u8>, path: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if index >= size {
+        return None;
+    }
+    let (mut index, mut last, mut root) = (index, size - 1, hash);
+    for sibling in path {
+        if last == 0 || sibling.len() != 32 {
+            return None;
+        }
+        if index & 1 == 1 || index == last {
+            root = node_hash(sibling, &root);
+            while index & 1 == 0 && index != 0 {
+                index >>= 1;
+                last >>= 1;
+            }
+        } else {
+            root = node_hash(&root, sibling);
+        }
+        index >>= 1;
+        last >>= 1;
+    }
+    (last == 0).then_some(root)
 }
 
 /// What a DSSE signature signs: the statement with its type (DSSE's PAE).
@@ -517,11 +855,11 @@ fn public_key(der: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((algorithm, key))
 }
 
-/// The DER certificate in PEM text.
-fn pem_certificate(pem: &[u8]) -> Option<Vec<u8>> {
+/// The DER contents of the PEM block `label` (such as `CERTIFICATE`) in `pem`.
+fn pem(pem: &[u8], label: &str) -> Option<Vec<u8>> {
     let pem = std::str::from_utf8(pem).ok()?;
-    let (_, rest) = pem.split_once("-----BEGIN CERTIFICATE-----")?;
-    let (encoded, _) = rest.split_once("-----END CERTIFICATE-----")?;
+    let (_, rest) = pem.split_once(&format!("-----BEGIN {label}-----"))?;
+    let (encoded, _) = rest.split_once(&format!("-----END {label}-----"))?;
     let encoded: String = encoded.split_ascii_whitespace().collect();
     BASE64.decode(encoded.as_bytes()).ok()
 }
@@ -566,6 +904,8 @@ struct Certificate<'a> {
     tbs: &'a [u8],
     signature_alg: &'a [u8],
     signature: &'a [u8],
+    /// Its serial number's INTEGER contents.
+    serial: &'a [u8],
     issuer: &'a [u8],
     subject: &'a [u8],
     not_before: i64,
@@ -591,7 +931,7 @@ impl<'a> Certificate<'a> {
 
         let mut fields = Reader(tbs.contents);
         fields.optional(CERTIFICATE_VERSION)?;
-        fields.expect(INTEGER)?;
+        let serial = fields.expect(INTEGER)?.contents;
         ensure!(
             fields.expect(SEQUENCE)?.contents == signature_alg,
             "its two signature algorithms differ"
@@ -633,6 +973,7 @@ impl<'a> Certificate<'a> {
             tbs: tbs.raw,
             signature_alg,
             signature,
+            serial,
             issuer,
             subject,
             not_before,
@@ -654,8 +995,14 @@ impl<'a> Certificate<'a> {
 
 /// A certificate's UTCTime or GeneralizedTime, in seconds since the Unix epoch.
 fn time(element: Der<'_>) -> Result<i64> {
+    parse_time(element.tag, element.contents)
+}
+
+/// A UTCTime or GeneralizedTime (with `tag`) from its contents, in seconds since the Unix
+/// epoch.
+fn parse_time(tag: u8, contents: &[u8]) -> Result<i64> {
     let invalid = || anyhow!("a certificate time isn't valid");
-    let digits = match element.contents.split_last() {
+    let digits = match contents.split_last() {
         Some((b'Z', digits)) if digits.iter().all(u8::is_ascii_digit) => digits,
         _ => return Err(invalid()),
     };
@@ -665,7 +1012,7 @@ fn time(element: Der<'_>) -> Result<i64> {
             .iter()
             .fold(0, |number, digit| number * 10 + u32::from(digit - b'0')))
     };
-    let (year, at) = match (element.tag, digits.len()) {
+    let (year, at) = match (tag, digits.len()) {
         (UTC_TIME, 12) => {
             let year = number(0, 2)?;
             (if year < 50 { 2000 + year } else { 1900 + year }, 2)
@@ -778,8 +1125,11 @@ mod tests {
     #[test]
     fn the_pinned_sigstore_keys_are_fulcios_certificate_chain_and_rekors_log() {
         let trust = TrustRoot::sigstore();
-        let intermediate = Certificate::parse(&trust.authorities[0]).unwrap();
-        let root = Certificate::parse(&trust.authorities[1]).unwrap();
+        let [fulcio] = trust.authorities.as_slice() else {
+            panic!("one certificate authority");
+        };
+        let intermediate = Certificate::parse(&fulcio.chain[0]).unwrap();
+        let root = Certificate::parse(&fulcio.chain[1]).unwrap();
         assert_eq!(intermediate.issuer, root.subject);
         assert_eq!(root.issuer, root.subject);
         for certificate in [&intermediate, &root] {
@@ -801,12 +1151,58 @@ mod tests {
         assert_eq!(log_time(intermediate.not_before), "2022-04-13 20:06:15 UTC");
         assert_eq!(log_time(root.not_after), "2031-10-05 13:56:58 UTC");
         assert_eq!(intermediate.not_after, root.not_after);
+        // The trusted root's own periods: Fulcio's from its intermediate, without an end.
+        assert_eq!(fulcio.valid.start, intermediate.not_before);
+        assert_eq!(fulcio.valid.end, None);
 
+        let [rekor] = trust.logs.as_slice() else {
+            panic!("one transparency log");
+        };
         assert_eq!(
-            sha256_hex(&trust.logs[0]),
+            sha256_hex(&rekor.key),
             "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"
         );
-        let (key_alg, _) = public_key(&trust.logs[0]).unwrap();
+        assert_eq!(HEXLOWER.encode(&rekor.id), sha256_hex(&rekor.key));
+        assert_eq!(log_time(rekor.valid.start), "2021-01-12 11:53:27 UTC");
+        let (key_alg, _) = public_key(&rekor.key).unwrap();
         assert_eq!(signature_algorithm(key_alg), Some(ECDSA_SHA256));
+        assert!(trust.timestamp_authorities.is_empty());
+    }
+
+    #[test]
+    fn an_inclusion_proof_leads_to_its_trees_root_only_from_its_own_leaf() {
+        // A tree of five leaves (RFC 9162): ((0 1) (2 3)) 4.
+        let leaves: Vec<Vec<u8>> = (0..5_u8).map(|n| leaf_hash(&[n])).collect();
+        let left = node_hash(
+            &node_hash(&leaves[0], &leaves[1]),
+            &node_hash(&leaves[2], &leaves[3]),
+        );
+        let root = node_hash(&left, &leaves[4]);
+        let proof_for_2 = [
+            leaves[3].clone(),
+            node_hash(&leaves[0], &leaves[1]),
+            leaves[4].clone(),
+        ];
+        assert_eq!(
+            merkle_root(2, 5, leaves[2].clone(), &proof_for_2),
+            Some(root.clone())
+        );
+        assert_eq!(
+            merkle_root(4, 5, leaves[4].clone(), &[left]),
+            Some(root.clone())
+        );
+        assert_ne!(
+            merkle_root(2, 5, leaves[1].clone(), &proof_for_2),
+            Some(root.clone())
+        );
+        assert_ne!(
+            merkle_root(3, 5, leaves[2].clone(), &proof_for_2),
+            Some(root)
+        );
+        assert_eq!(merkle_root(5, 5, leaves[4].clone(), &[]), None);
+        assert_eq!(
+            merkle_root(2, 5, leaves[2].clone(), &proof_for_2[..2]),
+            None
+        );
     }
 }

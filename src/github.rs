@@ -20,6 +20,8 @@ use crate::protocol::ReadyPullRequest;
 use crate::pulls::{ChecksVerdict, ChecksWait, ci, reviews};
 use crate::tracker::{Api, GhApi, Reply};
 
+pub mod rate_limit;
+
 #[derive(Clone)]
 pub struct GithubCredentials {
     pub user: String,
@@ -1078,7 +1080,9 @@ impl GithubCredentials {
                 }
                 bail!("GitHub didn't report the pull request as clean and mergeable in {waited}");
             }
-            tokio::time::sleep(wait.every.min(deadline.saturating_duration_since(now))).await;
+            // Less often while the token's rate limit runs low (#1212).
+            let every = rate_limit::pace(&self.host, &self.user, wait.every);
+            tokio::time::sleep(every.min(deadline.saturating_duration_since(now))).await;
         }
     }
 

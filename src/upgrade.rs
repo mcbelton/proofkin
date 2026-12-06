@@ -664,6 +664,17 @@ impl Upgrade<'_> {
     ) -> Result<()> {
         let repo = self.repo;
         let attested = attestation::verify(bundles, self.trust, repo).map_err(|why| {
+            // The attestation names this repository's workflow, but its log, authority or
+            // format is newer than this binary: only a newer binary can check it.
+            if let Some(unknown) = why.downcast_ref::<attestation::Unknown>() {
+                return anyhow!(
+                    "{tag}'s attestation names {repo}'s release workflow, but this proofkin \
+                     can't check it: {unknown}, as after a change at Sigstore. Install {tag} \
+                     with the installer (on Windows .\\install.ps1 -Version {tag}, elsewhere \
+                     PROOFKIN_VERSION={tag} sh install.sh; see the README's Install section), \
+                     and proofkin --upgrade works again after that; nothing was changed"
+                );
+            }
             anyhow!(
                 "{tag}'s attestation doesn't show that {repo}'s release workflow built it: \
                  {why:#}; nothing was changed"

@@ -25,6 +25,7 @@ use crate::plan::{
     ANY_SQUAD, FORMAT, NamedIssue, Plan, Problem, Recipients, SquadStore, preflight,
 };
 use crate::profile::Profile;
+use crate::project::{Project, ProjectStore};
 use crate::skills::Skills;
 use crate::team::{
     again_prompt, changes_prompt, clip, one_line, peers_text, skills_text, squads_text,
@@ -75,6 +76,10 @@ pub struct Ask {
     /// read them from GitHub (ui/plan-tree.js outline), so external content.
     #[serde(default)]
     pub tree: Option<String>,
+    /// The project of several repositories it plans in (`proofkin project create`): the
+    /// model learns its repositories in their order, and the plan says `project:` (#1158).
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 fn issue_of<'de, D: serde::Deserializer<'de>>(
@@ -157,7 +162,22 @@ impl Ask {
         )
     }
 
-    /// The request this asks for, with the issue read by [`read_issue`].
+    /// The project it plans in, as `profile` has it: none when it names none.
+    pub fn project(&self, profile: &Profile) -> Result<Option<Project>> {
+        let Some(name) = self
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return Ok(None);
+        };
+        let projects = ProjectStore::load(&profile.projects_path())?;
+        Ok(Some(projects.find(name)?.clone()))
+    }
+
+    /// The request this asks for, with the issue read by [`read_issue`] and the project
+    /// found by [`Ask::project`].
     pub fn request(&self, issue: Option<IssueForDraft>) -> Request {
         let tree = match (&self.issue, &issue) {
             (Some(_), Some(_)) => redacted(text_of(&self.tree)),
@@ -171,6 +191,7 @@ impl Ask {
                 plan: self.plan().to_owned(),
                 note: self.note().to_owned(),
             }),
+            project: None,
         }
     }
 }
@@ -187,6 +208,9 @@ pub struct Request {
     pub tree: String,
     /// A plan to write again, and what should change in it.
     pub change: Option<Change>,
+    /// The project of several repositories the plan is in: its steps go to the folders
+    /// linked to its repositories, and its pull requests merge in its order.
+    pub project: Option<Project>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +229,8 @@ pub struct Available {
     pub recipients: Recipients,
     pub tracker: Option<Destination>,
     pub tasks_tracker: Option<Destination>,
+    /// The profile's projects of several repositories, which plans name with `project:`.
+    pub projects: ProjectStore,
     pub(crate) profile: Option<Profile>,
 }
 
@@ -233,6 +259,7 @@ impl Available {
             recipients,
             tracker,
             tasks_tracker,
+            projects: ProjectStore::load(&profile.projects_path()).unwrap_or_default(),
             profile: Some(profile.clone()),
         }
     }
@@ -266,6 +293,14 @@ impl Available {
     }
 
     fn problems(&self, parsed: Result<Plan>) -> Vec<Problem> {
+        let error = |message: String| Problem {
+            step: None,
+            claim: None,
+            code: None,
+            error: true,
+            message,
+            fixes: Vec::new(),
+        };
         match parsed {
             Ok(plan) => {
                 let mut problems = preflight(
@@ -276,19 +311,22 @@ impl Available {
                     &self.skills,
                     &self.recipients,
                 );
-                if let Err(err) = tracker::check_issue_destination(
-                    &plan,
-                    self.default_destination(&plan)
+                let project = match plan.project.as_deref().map(|name| self.projects.find(name)) {
+                    Some(Ok(project)) => Some(project),
+                    Some(Err(err)) => {
+                        problems.push(error(format!("{err:#}")));
+                        None
+                    }
+                    None => None,
+                };
+                let default = match project {
+                    Some(project) => Some(project.tracker.as_str()),
+                    None => self
+                        .default_destination(&plan)
                         .map(|dest| dest.repo.as_str()),
-                ) {
-                    problems.push(Problem {
-                        step: None,
-                        claim: None,
-                        code: None,
-                        error: true,
-                        message: format!("{err:#}"),
-                        fixes: Vec::new(),
-                    });
+                };
+                if let Err(err) = tracker::check_issue_destination(&plan, default) {
+                    problems.push(error(format!("{err:#}")));
                 }
                 problems.extend(self.destination(&plan).and_then(|dest| dest.warning(&plan)));
                 if let Some(profile) = &self.profile {
@@ -299,16 +337,17 @@ impl Available {
                         &self.squads,
                     ));
                 }
+                if let Some(project) = project {
+                    problems.extend(crate::project::warnings(
+                        project,
+                        &plan,
+                        &self.peers,
+                        &self.squads,
+                    ));
+                }
                 problems
             }
-            Err(e) => vec![Problem {
-                step: None,
-                claim: None,
-                code: None,
-                error: true,
-                message: format!("{e:#}"),
-                fixes: Vec::new(),
-            }],
+            Err(e) => vec![error(format!("{e:#}"))],
         }
     }
 
@@ -321,7 +360,14 @@ impl Available {
     }
 
     fn destination(&self, plan: &Plan) -> Option<&Destination> {
-        match plan.tracking_repo() {
+        let project = plan
+            .project
+            .as_deref()
+            .and_then(|name| self.projects.get(name));
+        match plan
+            .tracking_repo()
+            .or(project.map(|project| project.tracker.as_str()))
+        {
             Some(repo) => [self.tracker.as_ref(), self.tasks_tracker.as_ref()]
                 .into_iter()
                 .flatten()
@@ -552,6 +598,26 @@ pub fn prompt(request: &Request, available: &Available) -> String {
             );
         }
     }
+    if let Some(project) = &request.project {
+        let name = &project.name;
+        text += &format!(
+            "## The project\n\nThe plan is in project {name}, of several repositories:\n\n{}\n\n\
+             Write `project: {name}` first. Put each step in a folder linked to the repository \
+             its work changes: a work step, then a `pr` step in the same folder, in each \
+             repository the work changes. The plan's pull requests merge in the project's \
+             order: one in a repository waits until those in the repositories before it \
+             merge, so don't make `pr` steps wait for each other for that. Make a step wait \
+             for a `pr` step in another repository with `after` only when its work needs \
+             that change merged first (the web app's work that calls the API's new \
+             endpoint), and never make a `pr` step wait for one in a repository that lands \
+             after its own. Leave out `tracker:`: the run is tracked in {}.\n\n",
+            wrap(
+                "the project",
+                &crate::project::prompt_text(project, &available.peers)
+            ),
+            project.tracker,
+        );
+    }
     text += "## How a plan is written\n\n";
     text += FORMAT;
     text += "\n\n";
@@ -641,6 +707,22 @@ fn subject_of(text: &str) -> Option<String> {
     Some(subject.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// Plan `plan` drafted in `project`: with its `project:` line first if the model left it
+/// out.
+fn in_project(plan: String, project: Option<&Project>) -> String {
+    match project {
+        Some(project)
+            if !plan.is_empty()
+                && !plan
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("project:")) =>
+        {
+            format!("project: {}\n{plan}", project.name)
+        }
+        _ => plan,
+    }
+}
+
 /// The first line of the plan `request` asked for, which `provider`'s `model` wrote:
 /// `// Drafted by copilot (claude-opus-5.5): <the goal's first line>`.
 fn header(provider: Provider, model: Option<&str>, request: &Request) -> String {
@@ -696,7 +778,10 @@ pub(crate) async fn write(
         );
     }
     let read = |output: &str| {
-        let plan = without_header(&written_plan(output));
+        let plan = in_project(
+            without_header(&written_plan(output)),
+            request.project.as_ref(),
+        );
         if plan.is_empty() {
             return Reading {
                 written: None,
@@ -901,6 +986,7 @@ pub async fn draft_offline(
 ) -> Result<Drafted> {
     let started = SystemTime::now();
     ask.validate()?;
+    let project = ask.project(profile)?;
     let provider = provider_for(profile, ask.provider)?;
     let model = ask.pick_model(profile, provider)?;
     let issue = match &ask.issue {
@@ -916,7 +1002,10 @@ pub async fn draft_offline(
         profile: profile.clone(),
     })
     .await?;
-    let request = ask.request(issue);
+    let request = Request {
+        project,
+        ..ask.request(issue)
+    };
     let drafted = write(executor.as_ref(), model, &request, &available, progress).await;
     executor.stop().await;
     let drafted = drafted?;
@@ -930,12 +1019,13 @@ pub async fn draft_offline(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use super::*;
     use crate::factory::draft::tests::Scripted;
     use crate::models::ModelChoice;
-    use crate::plan::Squad;
+    use crate::plan::{Squad, StepState};
     use crate::shares::ShareInfo;
 
     const SECRET: &str = "ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2";
@@ -1000,6 +1090,7 @@ mod tests {
                 visibility: Some("public".into()),
             }),
             tasks_tracker: None,
+            projects: ProjectStore::default(),
             profile: None,
         };
         Fixture { dir, available }
@@ -1447,6 +1538,118 @@ mod tests {
             ),
             "{asked}"
         );
+    }
+
+    /// Project shop links acme/web, acme/api and acme/infra, whose changes land infra first,
+    /// then the API, then the web app; bob shares a folder linked to each. The model is told
+    /// them in that order, and the plan it drafts goes to the project, with a step and a
+    /// pull request in each repository: the API's pull request merges after the
+    /// infrastructure's, and the web app's work, which calls the API's new endpoint, waits
+    /// for the API's to merge.
+    #[tokio::test]
+    async fn a_project_draft_puts_steps_in_each_repository_and_orders_their_pull_requests() {
+        let mut f = fixture();
+        let mut bob = f.available.peers[0].clone();
+        bob.name = "bob".into();
+        bob.id = iroh::SecretKey::generate().public();
+        bob.shares = ["web", "api", "infra"]
+            .into_iter()
+            .map(|folder| ShareInfo {
+                name: folder.into(),
+                access: Access::WorkspaceWrite,
+                repo: Some(format!("acme/{folder}")),
+                pull_requests: true,
+                ..Default::default()
+            })
+            .collect();
+        f.available.peers.push(bob);
+        let repos = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| format!("acme/{name}")).collect()
+        };
+        let shop = Project::new(
+            "shop",
+            &repos(&["web", "api", "infra"]),
+            &repos(&["infra", "api"]),
+            None,
+        )
+        .unwrap();
+        f.available.projects.set(shop.clone());
+        // The model leaves out `project:`: the draft says it.
+        let written = "infra @bob:infra Add the orders queue\n\
+                       ship-infra after infra pr @bob:infra\n\
+                       api @bob:api Add the orders endpoint\n\
+                       ship-api after api pr @bob:api\n\
+                       web after ship-api @bob:web Show the orders from the new endpoint\n\
+                       ship-web after web pr @bob:web";
+        let model = Scripted::new(&[fenced(written)]);
+        let request = Request {
+            project: Some(shop.clone()),
+            ..goal("Let customers see their orders")
+        };
+        let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+            .await
+            .unwrap();
+
+        let asked = &model.asked()[0].0.prompt;
+        for said in [
+            "Project shop links these repositories, in the order their changes land:\n\
+             1. acme/infra: @bob:infra\n2. acme/api: @bob:api\n3. acme/web: @bob:web\n\
+             Its runs are tracked in acme/web.",
+            "Write `project: shop` first.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        assert!(
+            drafted
+                .problems
+                .iter()
+                .all(|p| !p.message.contains("project shop")),
+            "{:?}",
+            drafted.problems
+        );
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        assert_eq!(plan.project.as_deref(), Some("shop"), "{}", drafted.plan);
+        let steps = crate::project::plan_repos(&plan, &f.available.peers, &f.available.squads);
+        for (step, repo) in [
+            ("infra", "acme/infra"),
+            ("ship-infra", "acme/infra"),
+            ("api", "acme/api"),
+            ("ship-api", "acme/api"),
+            ("web", "acme/web"),
+            ("ship-web", "acme/web"),
+        ] {
+            assert_eq!(steps.get(step).map(String::as_str), Some(repo), "{step}");
+        }
+        assert_eq!(
+            crate::project::pull_order(&shop, &plan, &steps),
+            [
+                ("acme/infra".to_owned(), vec!["ship-infra".to_owned()]),
+                ("acme/api".to_owned(), vec!["ship-api".to_owned()]),
+                ("acme/web".to_owned(), vec!["ship-web".to_owned()]),
+            ]
+        );
+        let held = |step: &str, states: &BTreeMap<String, StepState>| {
+            crate::project::hold(&shop, &plan, step, &steps, states).map(|hold| hold.step)
+        };
+        let none = BTreeMap::new();
+        assert_eq!(held("ship-infra", &none), None);
+        assert_eq!(held("ship-api", &none).as_deref(), Some("ship-infra"));
+        // The web app's pull request comes after the API's: its work waits for it to merge.
+        assert!(crate::plan::ancestors(&plan, "ship-web").contains("ship-api"));
+        assert_eq!(held("ship-web", &none).as_deref(), Some("ship-infra"));
+        let merged = StepState::Done {
+            peer: "bob".into(),
+            output: "merged".into(),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let infra_merged = BTreeMap::from([("ship-infra".to_owned(), merged)]);
+        assert_eq!(held("ship-api", &infra_merged), None);
+        assert_eq!(held("ship-web", &infra_merged), None);
     }
 
     #[tokio::test]

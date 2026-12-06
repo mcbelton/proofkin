@@ -189,6 +189,9 @@ struct Origin {
     folder: String,
     provider: Provider,
     model: Option<String>,
+    /// The project the session plans in: its drafts are for it unless they name another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
 }
 
 impl Origin {
@@ -199,6 +202,7 @@ impl Origin {
             folder: session.folder.clone(),
             provider: session.provider,
             model: session.model.clone(),
+            project: session.project.clone(),
         }
     }
 
@@ -480,6 +484,9 @@ pub(super) struct CreateBody {
     /// The peer that runs its turns, in a folder it shares with this agent; none: this agent.
     #[serde(default)]
     peer: Option<String>,
+    /// The project of several repositories it plans in.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 /// `POST /api/develop/sessions`: starts a session in a folder this agent shares, a Git
@@ -519,6 +526,13 @@ pub(super) async fn create(
             "folder {folder} isn't a Git repository with a commit: a lead reads a checkout of it"
         )));
     }
+    let project = trimmed(body.project);
+    if let Some(name) = &project {
+        crate::project::ProjectStore::load(&s.profile_now().projects_path())
+            .map_err(internal)?
+            .find(name)
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    }
     let session = Sessions::of(&s.info.profile)
         .create(
             NewSession {
@@ -529,6 +543,7 @@ pub(super) async fn create(
                 effort,
                 mode: body.mode,
                 peer,
+                project,
             },
             now(),
         )
@@ -1025,9 +1040,10 @@ async fn run_turn(
         let mut ctx = TaskContext::new(Access::ReadOnly, worktree.path.join(&prefix));
         ctx.mcp.insert(TOOLS_SERVER.to_owned(), server);
         let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
+        let project = project_text(s, session);
         let mut task = LlmTask::new(
             session.provider,
-            develop::prompt(session, &checkout, earlier, question),
+            develop::prompt(session, &checkout, project.as_deref(), earlier, question),
         );
         task.model = session.model.clone();
         task.effort = session.effort.clone();
@@ -1062,6 +1078,17 @@ fn turn_limit(s: &Shared, settings: &Settings) -> Duration {
         .get()
         .copied()
         .unwrap_or_else(|| Duration::from_secs(u64::from(settings.turn_minutes) * 60))
+}
+
+/// What the lead is told of the project `session` plans in: its repositories in the order
+/// their changes land, with the peers' folders linked to each (see
+/// [`crate::project::prompt_text`]). None when it plans in none, or this agent no longer has
+/// it.
+fn project_text(s: &Shared, session: &Session) -> Option<String> {
+    let name = session.project.as_deref()?;
+    let projects = crate::project::ProjectStore::load(&s.profile_now().projects_path()).ok()?;
+    let project = projects.get(name)?;
+    Some(crate::project::prompt_text(project, &s.agent.peers()))
 }
 
 /// Where a turn runs: on this agent, with its executor in a folder it shares (at the path), or
@@ -1101,9 +1128,10 @@ async fn run_peer_turn(
     let (tools, opened) = register_tools(s, session, turn, settings);
     let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
     let reads = format!("{}'s copy of it, as it is there", peer.name);
+    let project = project_text(s, session);
     let mut task = LlmTask::new(
         session.provider,
-        develop::prompt(session, &reads, earlier, question),
+        develop::prompt(session, &reads, project.as_deref(), earlier, question),
     );
     task.model = session.model.clone();
     task.effort = session.effort.clone();
@@ -1607,6 +1635,11 @@ fn tools_list() -> Vec<Value> {
                     },
                     "plan": text("A plan to change; give note too."),
                     "note": text("What should change in plan."),
+                    "project": text(
+                        "The project of several repositories it plans in (by default the \
+                         session's): its steps go to the folders linked to its \
+                         repositories, and its pull requests merge in the project's order.",
+                    ),
                 },
             },
         }),
@@ -1944,6 +1977,11 @@ async fn draft(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Result<Val
     ask["provider"] = json!(tools.origin.provider);
     if let Some(model) = &tools.origin.model {
         ask["model"] = json!(model);
+    }
+    if let Some(project) = &tools.origin.project
+        && ask.get("project").is_none_or(Value::is_null)
+    {
+        ask["project"] = json!(project);
     }
     let ask: crate::plan_draft::Ask =
         serde_json::from_value(ask).map_err(|e| anyhow!("the arguments don't fit: {e}"))?;
@@ -3685,6 +3723,7 @@ mod tests {
                     title: None,
                     mode,
                     peer: peer.map(str::to_owned),
+                    project: None,
                 }),
             )
             .await
@@ -3860,6 +3899,7 @@ mod tests {
                     title: Some("Plan the release".to_owned()),
                     mode: Mode::AskFirst,
                     peer: None,
+                    project: None,
                 }),
             )
         };
@@ -4733,6 +4773,7 @@ mod tests {
                 title: None,
                 mode: Mode::AskFirst,
                 peer: Some("worker".to_owned()),
+                project: None,
             }),
         )
         .await
@@ -4788,6 +4829,7 @@ mod tests {
                 title: None,
                 mode: Mode::AskFirst,
                 peer: Some("worker".to_owned()),
+                project: None,
             }),
         )
         .await

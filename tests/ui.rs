@@ -6155,6 +6155,13 @@ fn a_plan_card_names_its_own_issue_and_its_plan_record_apart() {
     plan_card_case("issue");
 }
 
+/// Issue #1158: a project plan's card groups its pull requests by repository, in the order
+/// the project's changes land, each with how it stands, its pull request and its turn.
+#[test]
+fn a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order() {
+    plan_card_case("project");
+}
+
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
 /// folder's pull request CI also runs go: local by default, each mode saved to the profile,
 /// a bad one refused.
@@ -9457,6 +9464,79 @@ async fn any_peer_tasks_go_to_a_peer_that_allows_their_model() {
     for (member, _) in members {
         member.shutdown().await;
     }
+}
+
+/// Issue #1158: Settings makes a project of three repositories, in the order their changes
+/// land, tracked by default in the first repository given; the page's state lists each
+/// repository with the folders linked to it, and saving the name again replaces it. What
+/// isn't a project is refused in words, and Remove removes it.
+#[tokio::test]
+async fn settings_makes_and_removes_a_project_of_three_repositories() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let repos = |state: &Value| -> Vec<String> {
+        state["projects"][0]["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["repo"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let shop = json!({
+        "name": "shop",
+        "repos": ["acme/web", "acme/api", "acme/infra"],
+        "order": ["acme/infra", "acme/api"],
+    });
+    let made = boss.call("POST", "/api/projects", Some(shop)).await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["projects"][0]["name"], "shop");
+    assert_eq!(repos(&state), ["acme/infra", "acme/api", "acme/web"]);
+    assert_eq!(state["projects"][0]["tracker"], "acme/web");
+    assert_eq!(
+        state["projects"][0]["repos"][0]["folders"],
+        json!([]),
+        "no connected peer's folder is linked to it yet"
+    );
+    assert!(home.path().join("boss/projects.json").is_file());
+
+    let changed = json!({
+        "name": "shop",
+        "repos": ["acme/api", "acme/web"],
+        "tracker": "acme/tasks",
+    });
+    let changed = boss.call("POST", "/api/projects", Some(changed)).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["projects"].as_array().unwrap().len(), 1, "replaced");
+    assert_eq!(repos(&state), ["acme/api", "acme/web"]);
+    assert_eq!(state["projects"][0]["tracker"], "acme/tasks");
+
+    for (body, error) in [
+        (
+            json!({ "name": "solo", "repos": ["acme/web"] }),
+            "a project links several repositories: give at least two",
+        ),
+        (
+            json!({ "name": "shop", "repos": ["acme/web", "web"] }),
+            "\"web\" isn't a repository: write owner/repo",
+        ),
+        (
+            json!({ "name": "shop", "repos": ["acme/web", "acme/api"], "order": ["acme/db"] }),
+            "the order names acme/db, which isn't one of the project's repositories",
+        ),
+    ] {
+        let refused = boss.call("POST", "/api/projects", Some(body.clone())).await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        assert_eq!(refused.json()["error"], error, "{body}");
+    }
+    let removed = boss.call("DELETE", "/api/projects/shop", None).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["projects"], json!([]));
+    let again = boss.call("DELETE", "/api/projects/shop", None).await;
+    assert_eq!(again.status, 400);
+    assert_eq!(again.json()["error"], "there is no project shop");
 }
 
 #[tokio::test]
@@ -14696,8 +14776,14 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
         (r#"{"run":"nope"}"#, "there is no run nope".to_owned()),
         (r#"{"run":"../data"}"#, "invalid run".to_owned()),
         (
+            r#"{"project":"nope"}"#,
+            "there is no project nope: create it with proofkin project create or in Settings"
+                .to_owned(),
+        ),
+        (
             "{}",
-            "give a run, a shared folder, or a linked repository with a branch or pull request"
+            "give a run, a shared folder, a linked repository with a branch or pull request, \
+             or a project"
                 .to_owned(),
         ),
     ] {
@@ -15912,6 +15998,35 @@ fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
 #[test]
 fn text_in_an_inline_svg_never_inherits_the_icon_outline() {
     action_rows_cases("svgtext");
+}
+
+/// Runs one section of tests/peers_full_view.test.cjs in node on ui/app.css (#1240).
+fn peers_full_view_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peers_full_view.test.cjs"))
+        .arg(root.join("ui").join("app.css"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the peers full view tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// With the Peers pane maximized on a wide page, the machines stand side by side in a grid of
+/// more than one column, each a column with its agents; in the sidebar, one column (#1240).
+#[test]
+fn a_maximized_peers_pane_lays_the_machines_side_by_side_and_the_sidebar_in_one_column() {
+    peers_full_view_cases("grid");
+}
+
+/// The maximized peers pane's cards have no 960 px cap, and a machine's history charts are as
+/// wide as its column there; the sidebar keeps its charts as they were (#1240).
+#[test]
+fn a_maximized_peers_pane_has_no_width_cap_and_its_charts_follow_their_column() {
+    peers_full_view_cases("width");
 }
 
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
@@ -19402,6 +19517,87 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
     assert_eq!(again, (granted, said));
     let off = after("POST", "/api/trust", add(Some(Value::Null))).await;
     assert_eq!(off, (Value::Null, "Allowlisted pal".to_owned()));
+    agent.shutdown().await;
+}
+
+/// The allowlist shows what a peer's tasks used of this agent's accounts, with the caps set
+/// on it, and **Usage caps…** sets them (`PUT /api/trust/{id}/caps`): they replace its caps
+/// in the usage file, where the agent reads them for its next task, and the activity says
+/// so. No caps removes them, and a peer that isn't on the allowlist is refused (#1212).
+#[tokio::test]
+async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    // The allowlist's peer's usage as the page shows it, and the activity's last line.
+    let shown = |state: Value| {
+        let said = state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["kind"] == "system")
+            .and_then(|i| i["text"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        (state["trusted"][0]["usage"].clone(), said)
+    };
+    let bob = SecretKey::generate().public();
+    let allow = json!({ "ticket": bob.to_string(), "name": "bob" });
+    let added = call("POST", "/api/trust", allow).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+
+    // What bob's tasks used, as the agent records them.
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let path = profile.peer_usage_path();
+    let book = Arc::new(proofkin::peer_usage::UsageBook::new(path));
+    let today = proofkin::peer_usage::today();
+    let admitted = book.admit(&bob, "bob", today).unwrap().unwrap();
+    admitted.finish(None, 40_000).unwrap();
+    let used = "1 task · 40 seconds";
+    let (usage, _) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["week"], used, "{usage}");
+    assert_eq!(usage["caps_text"], "none", "{usage}");
+
+    // Usage caps… sets them: the usage file keeps them, the card shows them and the
+    // activity says so.
+    let caps = format!("/api/trust/{bob}/caps");
+    let set = json!({ "tasks_per_day": 20, "requests_per_month": 300 });
+    let saved = call("PUT", &caps, set.clone()).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let answer = json!({ "name": "bob", "caps": set.clone() });
+    assert_eq!(saved.json(), answer);
+    let words = "20 tasks a day, 300 premium requests a month";
+    let (usage, said) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["caps"], set, "{usage}");
+    assert_eq!(usage["caps_text"], words, "{usage}");
+    assert_eq!(usage["week"], used, "{usage}");
+    let capped = "Capped what bob's tasks may use of your accounts";
+    assert_eq!(said, format!("{capped}: {words}"));
+    let kept = book.read().unwrap().requester(&bob).unwrap().caps;
+    assert_eq!(
+        (kept.tasks_per_day, kept.requests_per_month),
+        (Some(20), Some(300))
+    );
+
+    // No caps removes them.
+    let off = call("PUT", &caps, json!({})).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    let (usage, said) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["caps_text"], "none", "{usage}");
+    assert_eq!(said, "bob's tasks may use your accounts without caps");
+
+    // A peer that isn't on the allowlist is refused, in the dialog's words.
+    let stranger = SecretKey::generate().public();
+    let unknown = format!("/api/trust/{stranger}/caps");
+    let refused = call("PUT", &unknown, json!({})).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].clone();
+    assert_eq!(error, "that peer is not on the allowlist");
     agent.shutdown().await;
 }
 
