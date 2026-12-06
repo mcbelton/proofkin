@@ -62,14 +62,17 @@ impl Default for ChecksWait {
 }
 
 /// The check that runs the claims gate: every test must be named in a claim in the claims
-/// file (`evidence/claims.json`).
+/// files (`evidence/claims.json` and `evidence/claims/*.json`).
 pub(crate) const CLAIMS_CHECK: &str = "claims";
 
 /// Whether a pull request's checks include the claims gate: its folder defines a
 /// [`CLAIMS_CHECK`] (`checks`), or the repository checked out in `dir` has
-/// `evidence/claims.json`.
+/// `evidence/claims.json` or an `evidence/claims/` folder of claims files.
 pub(crate) fn has_claims_gate(dir: &Path, checks: &BTreeMap<String, String>) -> bool {
-    checks.contains_key(CLAIMS_CHECK) || dir.join("evidence").join("claims.json").is_file()
+    let evidence = dir.join("evidence");
+    checks.contains_key(CLAIMS_CHECK)
+        || evidence.join("claims.json").is_file()
+        || evidence.join("claims").is_dir()
 }
 
 /// What a review round's or CI fix's model is told about this worker's checks. With the
@@ -78,8 +81,9 @@ pub(crate) fn has_claims_gate(dir: &Path, checks: &BTreeMap<String, String>) -> 
 pub(crate) fn check_guidance(gate: bool, offered: bool) -> String {
     let mut guidance = crate::evidence::WORKER_CHECK_GUIDANCE.to_owned();
     if gate {
-        guidance += " A test you add must be named in a claim in the claims file, or the claims \
-                      gate fails.";
+        guidance += " A test you add must be named in a claim in the claims files, or the \
+                      claims gate fails: put new claims in a file of their own in \
+                      evidence/claims/ when the repository has that folder.";
         if offered {
             guidance += &format!(
                 " Run the `{CLAIMS_CHECK}` check with the `{}` tool before you finish.",

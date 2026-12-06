@@ -10,6 +10,7 @@ Read `spec/SPEC.md`, `spec/openapi.json` and `prototype/`. Make every acceptance
 - One claim per criterion, with the criterion's id: `{ "id": "AC-1", "claim": "<the criterion in one sentence>", "tests": [] }`.
 - Keep any existing claims; add `"tests"` names only for tests that exist already. Otherwise leave it empty: development adds them, and the evidence gate fails until every claim has passing tests.
 - If the file doesn't exist, create `{ "claims": [ ... ] }`.
+- If the repository keeps claims in files of their own in `evidence/claims/`, put the new claims in a new file there, `evidence/claims/<issue>-<name>.json` (the same format), instead of adding to `evidence/claims.json`; `spec:trace` and the evidence gate read both, and an id may be used only once across them.
 
 ## Coverage
 - Each criterion is covered by an API operation (`x-acceptance`) or a prototype screen (`data-ac`), or both. Fix any gap in the contract or prototype, or report it.

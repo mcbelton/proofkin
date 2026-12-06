@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "EDD-CLAIMS-1051",
+      "area": "evidence",
+      "claim": "Claims can live in files of their own, one per change (issue #1051): the claims gate (scripts/evidence.py) reads evidence/claims.json and every .json file in evidence/claims/ (each with the same claims list), so a test named only in a claims file of its own proves its claim and is no orphan; the duplicate-id rule spans all the files, naming each claim's file and its number in it; --test-output FILE matches the claims against saved cargo test output instead of running the tests. The spec package's spec:trace check reads the same files, a folder with evidence/claims/ counts as having the claims gate, and review rounds and CI fixes are told to put new claims in a file of their own there.",
+      "tests": [
+        "evidence::the_gate_reads_claims_from_claims_json_and_every_file_in_evidence_claims",
+        "evidence::a_claim_id_used_in_two_claims_files_fails_the_gate_naming_both_files",
+        "evidence::a_new_test_named_only_in_a_claims_file_of_its_own_passes_the_gate",
+        "lib::spec::trace_finds_claims_in_claims_files_of_their_own"
+      ]
+    }
+  ]
+}

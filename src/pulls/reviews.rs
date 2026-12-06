@@ -752,8 +752,9 @@ mod tests {
         assert!(answers("[]", &threads).is_err());
     }
 
-    const CLAIMS_SENTENCE: &str =
-        "A test you add must be named in a claim in the claims file, or the claims gate fails.";
+    const CLAIMS_SENTENCE: &str = "A test you add must be named in a claim in the claims files, \
+        or the claims gate fails: put new claims in a file of their own in evidence/claims/ \
+        when the repository has that folder.";
     const RUN_CLAIMS: &str = "Run the `claims` check with the `run_check` tool before you finish.";
 
     /// The review round's and CI fix's prompts, with the guidance for `dir` and `checks`.
@@ -782,13 +783,19 @@ mod tests {
             r#"{"claims":[]}"#,
         )
         .unwrap();
+        let with_folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(with_folder.path().join("evidence").join("claims")).unwrap();
         let none = BTreeMap::new();
         let claims_check = BTreeMap::from([(
             "claims".to_owned(),
             "python scripts/evidence.py --no-gates".to_owned(),
         )]);
 
-        for (dir, checks) in [(plain.path(), &claims_check), (with_file.path(), &none)] {
+        for (dir, checks) in [
+            (plain.path(), &claims_check),
+            (with_file.path(), &none),
+            (with_folder.path(), &none),
+        ] {
             for text in maintenance_prompts(dir, checks, false) {
                 assert!(text.contains(WORKER_CHECK_GUIDANCE), "{text}");
                 assert!(text.contains(CLAIMS_SENTENCE), "{text}");

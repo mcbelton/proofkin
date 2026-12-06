@@ -21,4 +21,4 @@ Read `spec/SPEC.md`, `spec/openapi.json`, `design/threat-model.md` and `design/a
 ## Non-functional testing (a section)
 Performance (load profile and the target from the spec), security (the threat tests, dependency and secret scans), accessibility (automated checks and a keyboard and screen reader pass), and anything else the spec requires (reliability, localization).
 
-Each test's name later goes into its criterion's claim in `evidence/claims.json`, so the evidence gate proves the spec.
+Each test's name later goes into its criterion's claim in `evidence/claims.json` (or a claims file of its own in `evidence/claims/`), so the evidence gate proves the spec.
