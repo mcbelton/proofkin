@@ -9270,8 +9270,11 @@ timed them. When
 a test fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
 log), and `report.json` (`failed_tests`) and `report.md` list them too. The Linux and Windows CI
-workflows publish the report in the run summary and keep it as the `evidence-report` or
-`evidence-report-windows` artifact, respectively.
+workflows keep the whole report as the `evidence-report` or `evidence-report-windows`
+artifact, respectively, and put `summary.md` on the run's summary page: the gates, the claims
+counted by status with only the unproven ones in full, the failed and 10 slowest tests and
+how many tests prove no claim. The whole report no longer fits GitHub's 1024 KB limit for a
+step summary, so the workflows cut `summary.md` at 1000 KB too, with a note saying so.
 
 Workflow for a change:
 
