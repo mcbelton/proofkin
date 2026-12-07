@@ -566,6 +566,7 @@ mod tests {
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }

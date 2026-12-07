@@ -11832,6 +11832,7 @@ p after a pr @bob:app {option}"
                 access: Access::ReadOnly,
                 shares: Vec::new(),
                 m365: None,
+                own: false,
                 github: Some(typed.into()),
                 agents: Vec::new(),
             });
