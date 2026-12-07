@@ -3755,7 +3755,8 @@ async fn run_case(gh: &Path, case: Case) {
                 Case::CheckTimeout
                 | Case::ManualRetry
                 | Case::RetryProgress
-                | Case::RetryOnNewHead => 2,
+                | Case::RetryOnNewHead
+                | Case::PausedRound => 2,
                 Case::Off => 0,
                 _ => 1,
             },
@@ -3838,6 +3839,7 @@ async fn run_case(gh: &Path, case: Case) {
         match case {
             Case::Resolved
             | Case::Paused
+            | Case::PausedRound
             | Case::StaleBase
             | Case::StatusRefused
             | Case::Retargeted

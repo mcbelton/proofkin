@@ -3661,7 +3661,7 @@ function planNode(planId, steps, plans = null) {
         ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
         : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
       // All its steps that haven't ended move at once (#1309).
-      active && !lead && typeof movePlanButton === "function" && steps.some(stepMovable)
+      active && !lead && typeof stepMovable === "function" && steps.some(stepMovable)
         ? movePlanButton(planId, steps) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
