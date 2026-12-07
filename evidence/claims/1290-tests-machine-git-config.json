@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "TEST-GIT-ISOLATION-1290",
+      "area": "pull-requests",
+      "claim": "The pull request tests' git, the fake gh's and Proofkin's use only the settings the tests' repositories set: the process that runs each test drops the GIT_* variables it inherits, reads no system git configuration and gets a global one of its own. A conflict round's test still merges, checks and pushes on a machine whose git configuration and GIT_* variables name hooks that fail every commit, checkout, merge and push with \"error: Please commit or stash them.\", along with core.autocrlf, core.safecrlf, merge.ff=only and pull.rebase settings unlike the tests' (#1290).",
+      "tests": [
+        "pull_reviews::a_conflict_round_passes_whatever_git_hooks_and_settings_the_machine_has",
+        "pull_reviews::a_conflicting_pull_request_has_its_running_ci_cancelled_once_then_waits_for_ci_on_the_merge",
+        "pull_reviews::pull_request_checks_run_in_review_conflict_and_ci_fix_rounds"
+      ]
+    }
+  ]
+}
