@@ -3605,7 +3605,7 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::StatusRefused
             | Case::Retargeted
             | Case::RetryOnNewHead => 1,
-            Case::CheckTimeout | Case::FixCommit | Case::OutsideFails => 2,
+            Case::CheckTimeout | Case::FixCommit | Case::OutsideFails | Case::LintsOnly => 2,
             Case::CheckFailure | Case::FixFails => 3,
             Case::ManualRetry | Case::RetryProgress => 4,
             _ => 0,

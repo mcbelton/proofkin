@@ -47,9 +47,10 @@
     {
       "id": "CONFLICT-ROUND-LINTS-ONLY-1319",
       "area": "pull-requests",
-      "claim": "A pull request step's conflict round whose checks include the folder's fmt and clippy runs only those on its merge, pushes once they accept it and leaves the suite to the pull request's CI, saying so in its comment; its model is told not to build or run the tests nor try other toolchains or other ways to run them (issue #1319).",
+      "claim": "A pull request step's conflict round whose checks include the folder's fmt and clippy runs only those on its merge, with the folder's pull request checks, which every round runs, pushes once they accept it and leaves the suite to the pull request's CI, saying so in its comment; its model is told not to build or run the tests nor try other toolchains or other ways to run them (issue #1319).",
       "tests": [
-        "pull_updates::a_conflict_round_whose_merge_passes_fmt_and_clippy_pushes_without_running_the_suite"
+        "pull_updates::a_conflict_round_whose_merge_passes_fmt_and_clippy_pushes_without_running_the_suite",
+        "pull_reviews::pull_request_checks_run_in_review_conflict_and_ci_fix_rounds"
       ]
     }
   ]

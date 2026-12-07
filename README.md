@@ -3768,9 +3768,10 @@ ship after ok pr @alice:shop
   gate still checks for duplicate ids. **A conflict round pushes once fmt and clippy
   accept its merge** (issue #1319): when the round's checks include the folder's lint
   checks (named `fmt` or `clippy`, or whose command only runs `cargo fmt` or
-  `cargo clippy`), the resolution and a fix commit after it run only those and the
-  built-in checks that run no tests, and leave the rest (`test`, `claims`, the suite) to
-  the pull request's CI, which judges the merge as it judges a CI fix. The model is told
+  `cargo clippy`), the resolution and a fix commit after it run only those, the
+  built-in checks that run no tests and the folder's pull request checks (`--checks`,
+  which every round runs), and leave the rest (`test`, `claims`, the suite) to the pull
+  request's CI, which judges the merge as it judges a CI fix. The model is told
   so: it doesn't build or run the tests, nor try other toolchains or other ways to run
   them. The round's comment says "CI verifies the merge: this round left `test` to the
   pull request's CI, which runs the tests on the new head." A round in a folder without

@@ -400,9 +400,10 @@ fn lints_only(name: &str, command: &str) -> bool {
 
 /// The checks a merge round (a conflict round, and the fix commit after its merge) runs, and
 /// those it leaves to the pull request's CI (issue #1319). When its checks include the
-/// folder's lint checks ([`lints_only`]), it runs only those and the built-in checks that run
-/// no tests, and pushes once they accept the merge: CI judges the rest, as it judges a CI fix
-/// (#1301). It never runs `changed`: a merge's changes are its base's.
+/// folder's lint checks ([`lints_only`]), it runs only those, the built-in checks that run
+/// no tests and the folder's pull request checks, which every round runs, and pushes once
+/// they accept the merge: CI judges the rest, as it judges a CI fix (#1301). It never runs
+/// `changed`: a merge's changes are its base's.
 fn merge_round_checks(names: Vec<String>, share: &Share) -> (Vec<String>, Vec<String>) {
     let lints = |name: &str| {
         share
@@ -412,7 +413,11 @@ fn merge_round_checks(names: Vec<String>, share: &Share) -> (Vec<String>, Vec<St
     };
     let linted = names.iter().any(|name| lints(name));
     names.into_iter().partition(|name| {
-        name != crate::spec::CHANGED && (!linted || lints(name) || crate::spec::is_built_in(name))
+        name != crate::spec::CHANGED
+            && (!linted
+                || lints(name)
+                || crate::spec::is_built_in(name)
+                || share.pull_request_checks.contains(name))
     })
 }
 
