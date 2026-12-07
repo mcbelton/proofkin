@@ -1286,6 +1286,8 @@ impl Shared {
     /// This agent's shared folders, each with what it can preview ("prototype" or
     /// "review pack"), if anything.
     fn shares_json(&self) -> Value {
+        let linked =
+            crate::github::RepoStore::load(&self.info.profile.repos_path()).unwrap_or_default();
         let shares: Vec<Value> = self
             .agent
             .shares()
@@ -1304,6 +1306,11 @@ impl Shared {
                 } else {
                     Value::Null
                 };
+                // A linked repository without CI is offered Add CI, or merging on the
+                // worker's checks (#1153).
+                if let Ok(repo) = linked.get(&share.name) {
+                    v["no_ci"] = json!(!crate::add_ci::has_workflows(&repo.path));
+                }
                 // The owner's UI shows MCP servers without their secret values.
                 v["mcp"] = json!(
                     share
@@ -2407,6 +2414,10 @@ async fn start_inner(
         .route("/api/repos/{name}", delete(unlink_repo))
         .route("/api/repos/{name}/sync", post(sync_repo))
         .route("/api/repos/{name}/pr", post(open_pr))
+        .route(
+            "/api/repos/{name}/add-ci",
+            get(add_ci_offer).post(add_ci_open),
+        )
         .route("/api/repos/{name}/proof", get(branch_proof))
         .route("/api/repos/{name}/changes", get(branch_changes))
         .route(
@@ -8095,6 +8106,7 @@ async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError
             "name": repo.name, "slug": repo.slug, "host": repo.host, "branch": repo.branch,
             "path": repo.path.display().to_string(), "branches": branches,
             "skill": skill, "skill_draft": skill_draft,
+            "no_ci": !crate::add_ci::has_workflows(&repo.path),
         }));
     }
     Ok(Json(json!({
@@ -8990,6 +9002,39 @@ async fn open_pr(
         ),
     );
     Ok(Json(json!({ "url": url, "proof": proven })))
+}
+
+/// Add CI (#1153): what it offers linked repository `name`, as its clone has it: the
+/// workflow, its runner, toolchains and checks, and what the owner confirms (`offer` is null
+/// when the repository has a workflow).
+async fn add_ci_offer(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let offer =
+        crate::add_ci::offer_for(&profile, &name).map_err(|e| bad_request(format!("{e:#}")))?;
+    let summary = offer.as_ref().map(|offer| offer.summary(&name));
+    Ok(Json(json!({ "offer": offer, "summary": summary })))
+}
+
+/// Add CI: opens the pull request that adds the workflow to linked repository `name`.
+async fn add_ci_open(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let (offer, url) = crate::add_ci::open_pull_request(&profile, &name)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!(
+            "Opened pull request {url}: it adds CI to {name} ({})",
+            offer.path
+        ),
+    );
+    Ok(Json(json!({ "url": url, "offer": offer })))
 }
 
 #[derive(Deserialize)]

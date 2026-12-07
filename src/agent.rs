@@ -6959,7 +6959,7 @@ impl Inner {
                 .filter(|r| r.not_asked.is_none())
                 .map(|r| r.login.as_str())
                 .collect();
-            let state = self
+            let (state, without_ci) = self
                 .follow_pull_request(
                     pulls.as_ref(),
                     id,
@@ -7031,6 +7031,12 @@ impl Inner {
                 notes.iter().map(|n| format!("; {n}")).collect::<String>(),
                 crate::pulls::reviews_text(&reviews)
             );
+            if let Some(record) = without_ci.as_ref().filter(|_| merged) {
+                output += &format!(
+                    "\n\nThis repository has no CI: it merged on {}.",
+                    crate::pulls::checks_without_ci(record, &self.name)
+                );
+            }
             let mut evidence = Evidence::new(
                 EvidenceKind::Task,
                 &self.name,
@@ -7106,6 +7112,9 @@ impl Inner {
             .await
     }
 
+    /// Follows the pull request until it merges or closes: its state then, and the signed
+    /// record of the checks this agent ran on its head merged with its base when its
+    /// repository has no CI and the folder lets the boss merge on them (#1153).
     #[allow(clippy::too_many_arguments)]
     async fn follow_pull_request(
         &self,
@@ -7120,9 +7129,9 @@ impl Inner {
         reviewing: &[&str],
         boss: &str,
         leftovers: &workspace::Leftovers,
-    ) -> String {
+    ) -> (String, Option<Evidence>) {
         if matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
-            return opened.state.clone();
+            return (opened.state.clone(), None);
         }
         let retry_signal = Arc::new(Notify::new());
         // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict.
@@ -7214,6 +7223,12 @@ impl Inner {
         };
         let mut poll_after = pulls.poll();
         let mut retry_requested = false;
+        // In a repository without CI (#1153): whether it has a CI workflow, as GitHub last
+        // said for a head, and what the folder's checks found on a head merged with its base
+        // (their signed record, or why they didn't pass), when its owner lets the boss merge
+        // on them.
+        let mut has_ci: Option<(String, bool)> = None;
+        let mut no_ci: Option<(String, std::result::Result<Evidence, String>)> = None;
         // Its requester pauses it (#1035): no round and no merge until it resumes.
         let mut paused = self
             .served
@@ -7245,7 +7260,10 @@ impl Inner {
                 }
             };
             if matches!(now.state.as_str(), "MERGED" | "CLOSED") {
-                return now.state;
+                let checked = no_ci
+                    .and_then(|(at, checked)| checked.ok().filter(|_| at == head))
+                    .filter(|_| now.state == "MERGED");
+                return (now.state, checked);
             }
             if *paused.borrow_and_update() {
                 report(
@@ -7647,6 +7665,8 @@ impl Inner {
                 can_retry = true;
                 waiting.push(("a person to fix CI".to_owned(), Waiting::Person));
             }
+            // A person's ask for another round no round above took.
+            let retry_asked = retry_requested;
             retry_requested = false;
             if let Some(commit) = pushed {
                 head = commit;
@@ -7704,7 +7724,85 @@ impl Inner {
                 let missing = approvals.missing();
                 waiting.extend(missing.into_iter().map(|why| (why, Waiting::Person)));
             }
-            let merge_wait = now.merge_wait();
+            let mut merge_wait = now.merge_wait();
+            // No CI started on the head: in a repository without a CI workflow, as GitHub says
+            // (#1153), the folder's owner may let the boss merge on the folder's checks, which
+            // this agent runs on the head merged with its base.
+            let no_checks = merge_wait == Some(crate::pulls::CHECKS_TO_START);
+            let start_wait = pulls.checks_start_wait();
+            let stalling = no_checks
+                && head_seen
+                    .as_ref()
+                    .is_some_and(|(_, seen)| seen.elapsed() >= start_wait);
+            let allowed = self
+                .shares
+                .lock()
+                .unwrap()
+                .get(&share.name)
+                .is_some_and(|current| current.merge_without_ci);
+            let opted = no_checks && waiting.is_empty() && merger.is_some() && allowed;
+            if (opted || stalling) && has_ci.as_ref().is_none_or(|(at, _)| *at != tip.commit) {
+                match pulls.has_workflows(&share.name).await {
+                    Ok(has) => has_ci = Some((tip.commit.clone(), has)),
+                    Err(error) if opted => waiting.push((
+                        crate::redact::redact(&format!(
+                            "GitHub to list the repository's workflows ({error:#})"
+                        ))
+                        .0,
+                        Waiting::Github,
+                    )),
+                    Err(_) => {}
+                }
+            }
+            let without_workflows = has_ci
+                .as_ref()
+                .is_some_and(|(at, has)| *at == tip.commit && !has);
+            let mut without_ci = None;
+            if opted && without_workflows {
+                let short: String = tip.commit.chars().take(7).collect();
+                let checked = no_ci.as_ref().filter(|(at, _)| *at == tip.commit);
+                if checked.is_none_or(|(_, found)| retry_asked && found.is_err()) {
+                    progress(&format!(
+                        "this repository has no CI: running the folder's checks on `{short}` \
+                         merged with its base"
+                    ));
+                    let found = self
+                        .check_without_ci(
+                            pulls,
+                            id,
+                            task_id,
+                            share,
+                            tip,
+                            now.base.as_deref(),
+                            signed,
+                            boss,
+                            leftovers,
+                        )
+                        .await
+                        .map_err(|error| {
+                            crate::redact::redact(&format!(
+                                "a person: this repository has no CI, and the folder's checks \
+                                 didn't pass on `{short}` merged with its base: {error:#}"
+                            ))
+                            .0
+                        });
+                    no_ci = Some((tip.commit.clone(), found));
+                    last_wait.clear();
+                    continue;
+                }
+                match checked.map(|(_, found)| found) {
+                    Some(Ok(record)) => {
+                        merge_wait = None;
+                        without_ci = Some(record);
+                    }
+                    Some(Err(why)) => {
+                        merge_wait = None;
+                        can_retry = true;
+                        waiting.push((why.clone(), Waiting::Person));
+                    }
+                    None => {}
+                }
+            }
             let announce =
                 merge_wait.is_none() && waiting.is_empty() && !rounds.ready.contains(&tip.commit);
             // Don't act on a different head or merge state that arrived while polling reviews.
@@ -7717,7 +7815,10 @@ impl Inner {
                             && if promote {
                                 current.can_mark_ready()
                             } else {
-                                current.merge_wait().is_none()
+                                let wait = current.merge_wait();
+                                wait.is_none()
+                                    || without_ci.is_some()
+                                        && wait == Some(crate::pulls::CHECKS_TO_START)
                             }
                     })
             {
@@ -7740,18 +7841,26 @@ impl Inner {
             // repository has CI. It is never reported ready meanwhile.
             let mut stalled = None;
             if let Some(why) = merge_wait {
-                let waited = pulls.checks_start_wait();
-                if why == crate::pulls::CHECKS_TO_START
-                    && head_seen
-                        .as_ref()
-                        .is_some_and(|(_, seen)| seen.elapsed() >= waited)
-                {
+                if why == crate::pulls::CHECKS_TO_START && stalling {
                     let short: String = tip.commit.chars().take(7).collect();
-                    let waited = crate::pulls::duration_words(waited);
-                    stalled = Some(format!(
+                    let waited = crate::pulls::duration_words(start_wait);
+                    let mut note = format!(
                         "no GitHub checks started on `{short}` in {waited}: merge it yourself if \
                          this repository has no CI"
-                    ));
+                    );
+                    if without_workflows {
+                        let folder = &share.name;
+                        note += &format!(
+                            ". It has no CI workflow: add one with `proofkin repo add-ci {folder}`"
+                        );
+                        if !allowed {
+                            note += &format!(
+                                ", or let the boss merge on this agent's checks with `proofkin \
+                                 share pull-requests {folder} --merge-without-ci`"
+                            );
+                        }
+                    }
+                    stalled = Some(note);
                 } else {
                     let (why, kind) = merge_wait_on(why, &tip.commit, pushed_round.as_ref());
                     waiting.insert(0, (why, kind));
@@ -7827,10 +7936,16 @@ impl Inner {
                 }
             }
             // Who merges it: the boss on its own, or the owner reading this in its web UI.
-            let note = merger.map_or_else(
-                || "ready for you to merge".to_owned(),
-                |boss| format!("ready to merge: {boss} merges it once it's green"),
-            );
+            let note = match (merger, without_ci) {
+                (Some(boss), Some(record)) => format!(
+                    "ready to merge: this repository has no CI, so {boss} merges it on {}",
+                    crate::pulls::checks_without_ci(record, "this agent")
+                ),
+                _ => merger.map_or_else(
+                    || "ready for you to merge".to_owned(),
+                    |boss| format!("ready to merge: {boss} merges it once it's green"),
+                ),
+            };
             if last_wait != note || ready_head != tip.commit || approvals != approvals_sent {
                 ready_head.clone_from(&tip.commit);
                 approvals_sent.clone_from(&approvals);
@@ -7842,6 +7957,7 @@ impl Inner {
                             url: opened.url.clone(),
                             number: opened.number,
                             head: tip.commit.clone(),
+                            without_ci: without_ci.cloned().map(Box::new),
                         }),
                         approvals: approvals.clone().map(Box::new),
                         ..pull_request_wait(opened, &note, Waiting::Merge)
@@ -9232,6 +9348,126 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             checks: results,
             outside: Vec::new(),
         }))
+    }
+
+    /// Runs the folder's pull request checks on head `tip` merged with its `base` branch, in
+    /// a repository without CI whose folder lets `boss` merge on them (#1153), and attaches
+    /// their signed record to the pull request: the record, once they all passed; else why
+    /// they didn't.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_without_ci(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        tip: &PullHead,
+        base: Option<&str>,
+        signed: &Evidence,
+        boss: &str,
+        leftovers: &workspace::Leftovers,
+    ) -> Result<Evidence> {
+        let base = base.context("GitHub didn't report the pull request's base branch")?;
+        let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+        let (access, active) = self.pull_update_access(id, share)?;
+        let names = pull_round_checks(signed, &active, access, None, &[]).0;
+        let mut checks = Vec::new();
+        for name in names.iter().filter(|name| *name != crate::spec::DEPS) {
+            if crate::spec::is_built_in(name) {
+                checks.push((name, None));
+            } else if access >= Access::Full
+                && let Some(command) = active.checks.get(name)
+            {
+                checks.push((name, Some(command)));
+            }
+        }
+        if checks.is_empty() {
+            bail!("the folder has no pull request checks this agent may run");
+        }
+        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+        if repo.path.canonicalize()? != share.path.canonicalize()? {
+            bail!("the linked clone isn't the shared folder");
+        }
+        let mut wt = Worktree::for_pull_request(
+            &repo.path,
+            &self.worktrees_dir.join(&share.name),
+            &tip.branch,
+            &tip.commit,
+        )
+        .await?;
+        let _workspace = self.workspaces.worktree(&wt.path, leftovers);
+        let (merged, fetched) =
+            Self::merge_pull_base_at(&repo, &creds, &mut wt, Some(base)).await?;
+        let fetched = fetched.context("the base branch wasn't fetched")?;
+        if merged.is_none() && !wt.contains(&fetched).await? {
+            bail!("it conflicts with {base}");
+        }
+        let ctx = TaskContext::new(access, &wt.path);
+        let timeout = pulls.maintenance_check_timeout();
+        let (mut results, _) = self
+            .run_task_checks(
+                id,
+                task_id,
+                &ctx.workspace,
+                &checks,
+                (1, 1),
+                timeout,
+                None,
+                None,
+            )
+            .await;
+        if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+            bail!("{why}");
+        }
+        let failed: Vec<String> = results
+            .iter()
+            .filter(|result| !result.passed)
+            .map(|result| result.line(false))
+            .collect();
+        if !failed.is_empty() {
+            bail!("{}", failed.join(", "));
+        }
+        // Their output stays here: the record goes to GitHub.
+        for result in &mut results {
+            result.output.clear();
+        }
+        let mut record = Evidence::new(
+            EvidenceKind::Task,
+            &self.name,
+            self.endpoint.id(),
+            *id,
+            task_id,
+        );
+        record.share = Some(share.name.clone());
+        record.attempts = 1;
+        record.checks = results;
+        record.git = Some(GitCommit {
+            branch: tip.branch.clone(),
+            base: fetched,
+            commit: Some(tip.commit.clone()),
+            files: Vec::new(),
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let text = format!(
+            "This repository has no CI, and its folder lets {boss}, the Proofkin boss, merge \
+             it on {}.",
+            crate::pulls::checks_without_ci(&record, &self.name)
+        );
+        let record = record.sign(&text, self.endpoint.secret_key());
+        let json = serde_json::to_string_pretty(&record)?;
+        let body = format!(
+            "{text}\n\n<details><summary>Their signed record</summary>\n\n```json\n{json}\n```\n\n\
+             </details>\n\n{}{} -->",
+            crate::pulls::WITHOUT_CI_MARKER,
+            tip.commit
+        );
+        pulls
+            .comment(&share.name, &tip.id, &body)
+            .await
+            .context("attaching the checks' signed record to the pull request")?;
+        Ok(record)
     }
 
     fn pull_update_access(&self, id: &EndpointId, share: &Share) -> Result<(Access, Share)> {
@@ -12447,6 +12683,7 @@ mod tests {
             pull_request_checks: Vec::new(),
             ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
             review_from: Vec::new(),
+            merge_without_ci: false,
             skill: None,
         }
     }

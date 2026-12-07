@@ -3130,10 +3130,13 @@ proofkin share pull-requests shop --profile alice   # --off stops it; share list
 proofkin share pull-requests shop --approve --profile alice   # you approve each one first
 proofkin share pull-requests shop --checks fmt,clippy,claims --profile alice   # see below
 proofkin share pull-requests shop --review-from carol,dave --profile alice   # see below
+proofkin share pull-requests shop --merge-without-ci --profile alice   # no CI: see below
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
-**Ask me to approve each one**). To review the commits the boss's maintenance rounds add
+**Ask me to approve each one**, and **Without CI, let the boss merge on this agent's
+checks**: see [Repositories without CI](#repositories-without-ci)). To review the commits
+the boss's maintenance rounds add
 to a pull request (CI fixes, review rounds, merges of `main`), see
 [Commits the boss adds to a pull request](docs/troubleshooting.md#commits-the-boss-adds-to-a-pull-request).
 The boss can then open a pull request from the plan:
@@ -3672,7 +3675,12 @@ ship after ok pr @alice:shop
   waiting for GitHub checks to start. If none has started 30 minutes after the step first
   saw that head, it says a person is needed, for example **no GitHub checks started on
   `abc1234` in 30 minutes: merge it yourself if this repository has no CI**, and it still
-  never calls that head ready. If checks start later, it carries on as usual.
+  never calls that head ready. If checks start later, it carries on as usual. When the
+  repository has no CI workflow at all, the note offers both ways out: **It has no CI
+  workflow: add one with `proofkin repo add-ci shop`, or let the boss merge on this agent's
+  checks with `proofkin share pull-requests shop --merge-without-ci`** (see
+  [Repositories without CI](#repositories-without-ci)). With that opt-in, the step doesn't
+  wait out the 30 minutes: it runs the folder's checks and the boss merges on them.
   Use `draft=on` to open a draft. When it is mergeable, its checks
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
@@ -4850,6 +4858,74 @@ would make (`plan`) and makes nothing. With `grant` (allowlisted peers' names), 
 the folder with them, but another person's peer only if the GitHub account it proved can read
 the new repository (see
 [Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)).
+
+#### Repositories without CI
+
+The boss merges a plan's pull request only once CI has run on its head, so in a repository
+without a GitHub Actions workflow nothing merges by itself: the
+[pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) waits 30
+minutes for checks to start, then says a person is needed. Proofkin says when a linked
+repository's clone has no workflow (`.github/workflows/*.yml` or `*.yaml`): **No CI
+workflow** on its shared folder's card, a **No CI** badge on the GitHub card in Settings,
+a step in **Get started**, **Merging without CI** in Settings > Shared folders and checks,
+and the step's note (**It has no CI workflow: add one with `proofkin repo add-ci shop`, or
+let the boss merge on this agent's checks with `proofkin share pull-requests shop
+--merge-without-ci`**). Each offers both ways out:
+
+- **Add CI** (**Add CI…** on those cards and in Get started, or `proofkin repo add-ci`)
+  opens a pull request from branch `proofkin/add-ci` that adds
+  `.github/workflows/proofkin-checks.yml`. It runs the folder's checks, a job each, on pull
+  requests and on pushes to the default branch (and to the boss's merge-queue batches,
+  `proofkin/queue/**`), with read-only permissions. The checks are the folder's own (built-in
+  checks such as `claims` run in Proofkin, not in CI, and are left out), or, when it has
+  none, those its files propose (see `proofkin share checks --detect`); a folder with
+  neither is refused. Its jobs run on `ubuntu-latest`, or on `windows-latest` with `cmd`
+  when a check runs something only Windows has (a `.cmd`, `.bat` or `.ps1` script,
+  `powershell`, `findstr`…), and set up the toolchains of the folder's stack: Node.js (its
+  `.nvmrc` or `.node-version`, with corepack for pnpm and Yarn) or Bun, Python (its
+  `.python-version`, with uv, Poetry or its requirements files), Go (its `go.mod`), .NET (its
+  `global.json`), Java 21 (with Gradle when it has no wrapper) and Rust (stable, with clippy
+  and rustfmt). **Nothing is pushed before you confirm**: the web UI and the command first
+  show what the workflow runs (the command prints it too), and a repository whose default
+  branch has a workflow already is offered nothing. Pushing a workflow needs the GitHub
+  account's `workflow` scope. Once the pull request has merged, the boss's usual gate
+  applies: it merges a pull request once CI has run on its head.
+
+  ```powershell
+  proofkin repo add-ci shop --profile alice         # shows the workflow, then asks
+  proofkin repo add-ci shop --yes --profile alice   # opens it without asking
+  ```
+
+  The web UI's `GET /api/repos/{name}/add-ci` answers the offer (`offer`: the workflow's
+  `path`, the `workflow` itself, `runs_on`, `toolchains` and `checks`; and `summary`, what
+  you confirm), or `null` for both when the repository has a workflow; `POST` opens the pull
+  request and answers its `url`.
+
+- **Merge on the worker's checks** is opt-in per folder and off by default:
+  `proofkin share pull-requests shop --merge-without-ci` (leaving it out turns it off, as
+  `--approve` does, and stopping pull request steps clears it), **Merge on checks** in Get
+  started, or **Without CI, let the boss merge on this agent's checks** on the shared
+  folder's card (`merge_without_ci` in `PUT /api/shares/{name}/pull-requests`; left out, it
+  stays as it is). It applies only when the boss merges the pull request on its own
+  (`plan_merge auto` without `merge=owner`). When no GitHub check has started on the head
+  and GitHub lists no workflow in the repository, the step's agent doesn't wait out the 30
+  minutes: it runs the folder's pull request checks (those of the step's signed work, and
+  the folder's `--checks`) on the head merged with its base, in a worktree of its own. When
+  they pass, it signs their record and attaches it to the pull request in a comment (**This
+  repository has no CI, and its folder lets boss, the Proofkin boss, merge it on the checks
+  worker ran on `abc1234` merged with its base `def5678`: ✅ `test`: exit 0 in 4.2s**), and
+  the step says **ready to merge: this repository has no CI, so boss merges it on the checks
+  this agent ran on …**. The boss checks the record before it merges: its signature, that the
+  step's agent signed it for this boss and the step's folder, that its checks ran on the
+  ready head merged with a base and that they all passed, and, again, that no check started
+  on the head and that the repository has no workflow. The merge queue still applies: with
+  the strict queue, the head must contain the base, and a step with `update=off` leaves that
+  merge to you. The boss's merge comment, the audit log and the step's output say which
+  checks decided: **This repository has no CI: it merged on the checks worker ran on
+  `abc1234` merged with its base `def5678`: ✅ `test`: exit 0 in 4.2s.** If a check fails,
+  the step waits for a person with what failed, and asking for another round runs the checks
+  again. Without the opt-in, or once a workflow exists or a check starts on the head, the
+  step waits for CI as before.
 
 #### Learn this repository
 
@@ -6143,7 +6219,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|list|sync|branches|pr|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|list|sync|branches|pr|add-ci|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -6722,7 +6798,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   place of the empty conversation: share your ticket, add a teammate's, create a
   digital worker, start an app with **New repository**, or make an app of several
   repositories a [project](#projects-an-app-of-several-repositories) (done once there is
-  one).
+  one). When a shared folder's linked repository has no CI workflow, a step says so and
+  offers **Add CI…** and, for a folder that takes pull request steps, **Merge on checks**
+  (see [Repositories without CI](#repositories-without-ci)).
 - Times show their day when it isn't today ("Yesterday, 9:25 PM", "Nov 18, 9:25 PM").
 - A task's prompt and a team step's text show as Markdown (code spans, bold, italics,
   links to web addresses, lists, paragraphs; markup in the text stays text). A long prompt
@@ -8392,6 +8470,11 @@ A worker decides exactly what each peer can see:
   and checks, and are not covered by earlier sign-offs. `--checks fmt,clippy,claims` names
   more of the folder's checks every round on its pull requests runs (`--checks ""` clears
   them; see [checks of a maintenance round](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+  `--merge-without-ci` (off by default; **Without CI, let the boss merge on this agent's
+  checks**, API field `merge_without_ci`) lets the boss merge them, in a repository with no
+  CI workflow, on the folder's checks your agent ran on the head merged with its base: only
+  once they passed, with their record signed by your agent and attached to the pull request,
+  which the boss verifies first ([Repositories without CI](#repositories-without-ci)).
 - `proofkin github copilot-review on|off --profile P` (GitHub card: **Ask Copilot to
   review each pull request**) is a separate, off-by-default opt-in for the profile that
   opens the pull request step. It asks GitHub's Copilot code review service to review
@@ -9161,6 +9244,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
+- [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
 - [src/workiq/](src/workiq): the Work IQ MCP client (streamable HTTP, JSON or SSE replies, session renewal, cached `tools/list`, typed `retrieve`, `ask`, `fetch`, `fetch_blob` and `list_agents` calls, classified `WorkIqError`s with a fix and the request ids, and safe retries: one token refresh on 401, throttling waited for, transient failures of read tools backed off, changes never sent again) behind a `Transport` trait, and the content policy (`content.rs`: only `allowed` results, label allowlist per audience, redaction, size cap, envelope), the gateway (`gateway.rs`: a task's own MCP address on 127.0.0.1 for `mcp=workiq`, with a bearer that ends with the task), and spec documents (`document.rs`: a Word, Markdown or text document on SharePoint or OneDrive by its link, for `spec import --from`); see [docs/work-iq.md](docs/work-iq.md)
 - [src/llm/changes.rs](src/llm/changes.rs): workspace snapshots and the "files changed" report on task results

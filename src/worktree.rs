@@ -1489,6 +1489,12 @@ impl Worktree {
         Ok(!files.trim().is_empty())
     }
 
+    /// Whether the worktree's work starts from a commit that contains `commit`.
+    pub(crate) async fn contains(&self, commit: &str) -> Result<bool> {
+        let common = git(&self.path, &self.hooks, &["merge-base", &self.base, commit]).await?;
+        Ok(common.trim() == commit)
+    }
+
     /// Whether the task's patch changed manifest dependencies but left Cargo.lock as it was.
     pub(crate) async fn missing_cargo_lock_update(&self, commit: &GitCommit) -> Result<bool> {
         use crate::cargo_deps::{LOCK, dependencies_changed};
