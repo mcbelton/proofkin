@@ -1313,6 +1313,7 @@ with `/ticket`.
 | `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
+| `proofkin peers own <name-or-id> on\|off --profile P` | Mark that peer as one of your own machines or agents, or take the mark back: your own peers get your linked repositories' folders without a GitHub check, also one a check suspended ([Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)); on also takes back a mark that it is another person's. The web UI's **Change…** sets it at once |
 | `proofkin peers machine-readings <name> on\|off --profile P` | Share this machine's processor, memory and disk readings and their last hour with another person's peer, or stop (off by default; your own peers always get them). Without them it gets only free task slots and whether there's room ([Another person's peers](#another-persons-peers)). A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) the GitHub login an allowlisted peer's owner says it has, without changing its rights. It is only shown: pull request steps ask the account the peer proves |
@@ -8936,9 +8937,10 @@ team or the organization's base permission too):
   allowlist stays as it was. A repository made for peers (`grant` in `POST /api/new-repo`) is
   still made and linked, but its folder goes only to the peers whose account can read it, and
   the answer names the others with why. Your own peers aren't checked: your digital workers,
-  the agent a digital worker works for, the boss a machine invite (`proofkin join`) set this
-  profile up for, and peers that proved your own GitHub account. A peer you mark as
-  [another person's](#another-persons-peers) (`--other-person`) is checked whoever it is.
+  the agent a digital worker works for, peers you mark as your own (the boss a machine invite,
+  `proofkin join`, set this profile up for is marked so), and peers that proved your own
+  GitHub account. A peer you mark as [another person's](#another-persons-peers)
+  (`--other-person`) is checked whoever it is.
 - **Read but not write.** A peer whose account can read but not write gets the folder at most
   read-only, whatever its grant, and no pull request steps there. `peers allow` and the
   activity feed say so when you share it.
@@ -8946,14 +8948,36 @@ team or the organization's base permission too):
   peer runs in such a folder, your agent asks GitHub again if the last check is more than an
   hour old. A peer that lost access gets `bob's GitHub account can no longer read acme/app`,
   and the task doesn't run. The folder is suspended for that peer, with a feed item that says
-  why, and the peer no longer sees it.
+  why, and the peer no longer sees it. Each refusal and suspension ends with how to mark the
+  peer as your own if it is: `If bob is yours, mark it as your own: proofkin peers own bob on
+  --profile P (in the web UI: its Change…)`.
 - **Existing shares.** After the upgrade that brought these checks, your agent checks once,
-  when it starts, the folders already shared with other people's peers. It suspends those
-  that fail, with a feed item each:
-  `Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app`. A check
-  GitHub doesn't answer waits for the peer's next task. A worker that joined its boss before
-  this upgrade doesn't know the boss as yours, so the boss's folders are checked like another
-  person's peer's.
+  when it starts, the folders already shared with peers you marked as another person's. It
+  suspends those that fail, with a feed item each:
+  `Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app. If bob is
+  yours, …`. A check GitHub doesn't answer waits for the peer's next task.
+
+**Marking a peer as your own.** `proofkin peers own <peer> on --profile P`, or ticking **This
+is one of my own machines or agents** in the peer's **Change…** (`own` in
+`PUT /api/trust/<id>`), marks it as yours: it gets your linked repositories' folders without a
+GitHub check, also one a check suspended, and is no longer marked as another person's. `off`
+(or unticking it) takes the mark back, and its folders are checked again. The web UI's switch
+applies at once and offers the peer its folders again; a running agent checks the peer's next
+task with the CLI's mark at once, and the peer sees a folder it gets back once it reconnects or
+the agent restarts.
+
+**Upgrading a fleet set up before v0.55.1.** Before v0.55.1 no peer was marked as yours, so
+v0.55.1 checked the boss a worker joined like another person's peer: with no proven GitHub
+account, its linked repositories' folders were suspended and its plan steps refused (#1308).
+Releases after v0.55.1 fix that by themselves: once, when it starts, the agent counts as your
+own each peer
+that already had a linked repository's folder and that you hadn't marked as another person's
+(and the boss v0.55.1's `proofkin join` recorded), marks it so on the allowlist, and offers it
+its folders again, with a feed item that names them: `Counted as your own the peers that had a
+linked repository's folder before Proofkin checked other people's peers' GitHub access: boss.
+…`. It does this also on a worker v0.55.1 already checked, so just upgrade the workers. Only
+peers marked as another person's are checked. If a peer it counted is another person's, take
+the mark back with `proofkin peers own <peer> off --profile P`.
 
 The checks are kept in the profile's `repo-access.json`. To give a suspended folder back once
 the peer's account can read the repository, share it with the peer again: that checks again.
@@ -8971,7 +8995,14 @@ the check before work in
 `agents::a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps`
 (LINKED-REPO-READ-ONLY-1207); and the check after the upgrade in
 `agents::an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item`
-(LINKED-REPO-UPGRADE-CHECK-1207).
+(LINKED-REPO-UPGRADE-CHECK-1207). A fleet set up before v0.55.1 keeps working (claims in
+`evidence/claims/1308-own-peers-after-upgrade.json`):
+`agents::a_boss_that_had_a_linked_repositorys_folder_before_the_checks_keeps_it_after_the_upgrade`,
+`pull_reviews::a_boss_suspended_by_v0_55_1_has_its_pull_request_step_run_after_the_upgrade` and
+`lib::repo_access::a_boss_suspended_by_v0_55_1_is_counted_as_the_owners_own_once_and_saved`
+(OWN-PEERS-UPGRADE-1308); marking a peer as your own and back in
+`agents::peers_own_marks_a_peer_as_the_owners_own_and_back` and
+`ui::the_web_uis_own_switch_marks_a_peer_as_the_owners_own_and_back` (OWN-PEER-MARK-1308).
 
 ### What tasks may do
 

@@ -6570,6 +6570,9 @@ fn boss_proved(boss_login: &'static str) -> impl FnOnce(&mut AgentConfig, iroh::
             .unwrap();
         Checks {
             upgraded: true,
+            // The peers it had before the checks were counted already: the boss is the owner's
+            // own only by the account it proved.
+            owners_marked: true,
             checks: vec![RepoCheck {
                 peer: boss,
                 host: "github.com".into(),
@@ -6588,6 +6591,66 @@ fn boss_proved(boss_login: &'static str) -> impl FnOnce(&mut AgentConfig, iroh::
         };
         worker.repo_access = Some(Arc::new(RepoAccess::new(path, Arc::new(WriteAccess), own)));
     }
+}
+
+/// Sets the worker up as v0.55.1 left it (#1308): it checks other people's peers' GitHub
+/// access, and that release's one-time check of the folders shared before suspended the
+/// boss's folder app, because the boss, which it joined before that release, proved no
+/// GitHub account.
+fn suspended_by_v0_55_1(worker: &mut AgentConfig, boss: iroh::EndpointId) {
+    let path = worker.worktrees_dir.with_file_name("repo-access.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let saved = json!({
+        "upgraded": true,
+        "checks": [{
+            "peer": boss.to_string(),
+            "host": "github.com",
+            "repo": "acme/app",
+            "permission": "none",
+            "why": "boss has proven no GitHub account to read acme/app with",
+            "checked_ms": u64::try_from(now.as_millis()).unwrap(),
+        }],
+    });
+    fs::write(&path, saved.to_string()).unwrap();
+    let access = RepoAccess::new(path, Arc::new(WriteAccess), Own::default());
+    worker.repo_access = Some(Arc::new(access));
+}
+
+/// A worker that joined its boss before v0.55.1 and ran that release's one-time check, which
+/// suspended the boss's folder app (#1308): on this release it counts the boss as its owner's
+/// own, the boss sees the folder again, and its pull request step there opens the pull
+/// request and follows it until it is merged.
+#[test]
+fn a_boss_suspended_by_v0_55_1_has_its_pull_request_step_run_after_the_upgrade() {
+    with_fake_gh(
+        "a_boss_suspended_by_v0_55_1_has_its_pull_request_step_run_after_the_upgrade",
+        async |gh| {
+            let mut f = Fixture::with_worker(gh, COPILOT_ASK_SINCE, suspended_by_v0_55_1).await;
+            let boss = f.boss_key.public();
+            wait_for("the boss counted as the owner's own", || {
+                f.worker.trusted().get(&boss).is_some_and(|p| p.own)
+            })
+            .await;
+            wait_for("the boss sees app", || {
+                f.boss
+                    .peers()
+                    .iter()
+                    .any(|p| p.shares.iter().any(|s| s.name == "app"))
+            })
+            .await;
+            f.state["openNew"] = json!(true);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            let run = f.start();
+            wait_for("a ready-to-merge comment", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
 }
 
 impl Fixture {

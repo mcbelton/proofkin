@@ -34,7 +34,7 @@
     {
       "id": "LINKED-REPO-UPGRADE-CHECK-1207",
       "area": "shared folders",
-      "claim": "After the upgrade, an agent checks once the linked repositories' folders it already shared with other people's peers: each one whose check fails is suspended with a feed item that says why (\"Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app\"), the peer no longer sees the folder, and its tasks there are refused before they run. Starting again doesn't check them again.",
+      "claim": "After the upgrade, an agent checks once the linked repositories' folders it already shared with peers the owner marked as other people's (#1308): each one whose check fails is suspended with a feed item that says why and how to mark the peer as the owner's own (\"Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app. If bob is yours, mark it as your own: …\"), the peer no longer sees the folder, and its tasks there are refused before they run. Starting again doesn't check them again.",
       "tests": [
         "lib::repo_access::existing_shares_failing_the_check_after_the_upgrade_are_suspended_with_a_feed_item",
         "agents::an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item"

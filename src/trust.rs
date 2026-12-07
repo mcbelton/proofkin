@@ -511,9 +511,10 @@ pub struct TrustStore {
     /// [`crate::repo_access`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub github_proven: BTreeMap<String, ProvenGithub>,
-    /// Peers that are this profile's owner's own, like the boss a machine invite set this
-    /// profile up for: they get linked repositories' folders without a GitHub check, unless
-    /// marked as another person's (see [`Self::others`]).
+    /// Peers v0.55.1's `proofkin join` recorded as this profile's owner's own (the boss a
+    /// machine invite set it up for), before that mark became [`TrustedPeer::own`]: still
+    /// counted as the owner's own (see [`crate::repo_access`]), unless marked as another
+    /// person's (see [`Self::others`]). [`Self::set_own`] sets the one mark now.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub own: BTreeSet<EndpointId>,
 }
@@ -661,6 +662,22 @@ impl TrustStore {
         } else {
             self.others.remove(&id);
         }
+    }
+
+    /// Marks the allowlisted peer `id` as one of the owner's own ([`TrustedPeer::own`]), which
+    /// also takes back a mark that it is another person's, or as not the owner's own, which
+    /// also forgets the mark v0.55.1's `proofkin join` kept in [`Self::own`]. Gives its entry's
+    /// name; None when it isn't on the allowlist.
+    pub fn set_own(&mut self, id: &EndpointId, own: bool) -> Option<String> {
+        let peer = self.peers.iter_mut().find(|p| &p.id == id)?;
+        peer.own = own;
+        let name = peer.name.clone();
+        if own {
+            self.others.remove(id);
+        } else {
+            self.own.remove(id);
+        }
+        Some(name)
     }
 
     /// Whether `id` gets this machine's readings (#1214): the owner's own peers do, and
