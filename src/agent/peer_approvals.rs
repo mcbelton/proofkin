@@ -154,6 +154,9 @@ impl Inner {
         let Some(name) = name else {
             return refused("you aren't on this agent's allowlist");
         };
+        if let Some(why) = self.account_hold(&peer) {
+            return refused(why);
+        }
         if let Some(why) = ask.malformed() {
             return refused(why);
         }

@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "WORKIQ-ASK-PROGRESS-1279",
+      "area": "workiq",
+      "claim": "The Work IQ client asks for progress with _meta.progressToken on its ask call and reads Work IQ's event stream as it arrives, passing each progress message and any partial answer text on before the answer (issue #1279). An ask waits up to three minutes, past the transport's 60 s request timeout, and is never sent again after a timeout; past its limit it fails once, saying Microsoft 365 took too long to answer.",
+      "tests": [
+        "lib::workiq::client::an_ask_passes_on_work_iq_progress_while_it_streams_the_answer",
+        "lib::workiq::client::an_ask_waits_past_the_request_timeout_up_to_its_limit_and_is_sent_once"
+      ]
+    },
+    {
+      "id": "UI-CHAT-WORKIQ-TASK-1279",
+      "area": "ui",
+      "claim": "A Microsoft 365 (Work IQ) ask in Chat › Ask is a running task from the moment it is sent (issue #1279): POST /api/chat/ask returns the task before Work IQ answers, the task shows each progress message Work IQ reports over the live stream and in /api/state (so a reload brings the running turn back), then ends done with the answer and its sources, with the owner's budget and content policy still applied. Stop (DELETE /api/tasks/{id}) cancels a running ask: the task says it was stopped and the conversation keeps its earlier turns, without the stopped question.",
+      "tests": [
+        "ui::microsoft_365_ask_runs_as_a_task_that_shows_work_iq_progress_until_the_answer",
+        "ui::stopping_a_microsoft_365_ask_cancels_it_and_keeps_the_earlier_turns",
+        "ui::microsoft_365_ask_uses_the_owners_account_budget_and_content_policy"
+      ]
+    },
+    {
+      "id": "UI-CHAT-WORKIQ-PENDING-TURN-1279",
+      "area": "ui",
+      "claim": "The chat page shows a Microsoft 365 question at once and clears the box (issue #1279): the pending turn says \"Asking Microsoft 365 Copilot…\" with the elapsed time and a Stop button, then each progress step, then the partial and final answer; Stop shows the turn as stopped, an ask past its limit says it took too long and offers Try again, and a reload restores a running turn (tests/chat_workiq.test.cjs).",
+      "tests": [
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel"
+      ]
+    }
+  ]
+}

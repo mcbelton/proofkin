@@ -264,6 +264,8 @@ impl Agent {
     fn refresh_peer_pauses(&self, profile: &Profile) -> Result<()> {
         let mut trust = self.inner.trust.lock().unwrap();
         let saved = profile.trust()?;
+        // The owner's own GitHub accounts (`proofkin peers mine`) apply at once too.
+        trust.own_accounts.clone_from(&saved.own_accounts);
         // Only the local scheduling setting changes here; grants and connections are untouched.
         for peer in &mut trust.peers {
             if let Some(entry) = saved.get(&peer.id)

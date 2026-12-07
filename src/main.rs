@@ -1862,6 +1862,22 @@ enum GithubCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Show the SSH signing key this profile's agent proves its GitHub account to peers with
+    /// (made on first use), to register to the account as a signing key; --add registers it.
+    #[command(after_help = "\
+examples:
+  proofkin github signing-key --profile alice
+  proofkin github signing-key --add --profile alice
+--add needs the admin:ssh_signing_key scope (proofkin github grant admin:ssh_signing_key).
+No token goes to peers: they check the signature against the signing keys GitHub lists for
+the account.")]
+    SigningKey {
+        /// Register the key to the profile's GitHub account.
+        #[arg(long)]
+        add: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Ask Copilot to review pull requests opened by this profile's plan steps (default: off).
     CopilotReview {
         #[arg(value_parser = ["on", "off"])]
@@ -3722,9 +3738,9 @@ for it needs --allow-shell, since it runs shell commands.")]
         /// Also let this peer's tasks use this agent's Work IQ (read only).
         #[arg(long, requires = "m365")]
         m365_tools: bool,
-        /// The peer's GitHub account (its login): pull request steps ask it to review
-        /// when it signed off on the work, or is named in `reviewers=`. Without it, an
-        /// account already set is kept.
+        /// The GitHub login its owner says it has. It is only shown: pull request steps ask
+        /// the account the peer proves (see `peers verify`), and a typed one that disagrees
+        /// is flagged. Without it, an account already set is kept.
         #[arg(long, value_name = "LOGIN", conflicts_with = "no_github")]
         github: Option<String>,
         /// Forget the peer's GitHub account.
@@ -3829,8 +3845,9 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Set (or forget, with --off) an allowlisted peer's GitHub account: pull request
-    /// steps ask it to review when it signed off on the work, or is named in reviewers=.
+    /// Set (or forget, with --off) the GitHub login an allowlisted peer's owner says it has.
+    /// It is only shown: pull request steps ask the account the peer proves, and a typed
+    /// one that disagrees with it is flagged.
     #[command(after_help = "\
 examples:
   proofkin peers github carol octocat --profile boss
@@ -3898,11 +3915,38 @@ to the peer's next task.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Check a peer's GitHub account now: a connected peer proves it again; for one that
+    /// isn't connected, GitHub is asked whether it still finds the account it proved. Peers
+    /// prove theirs when they connect and every day anyway.
+    Verify {
+        /// Peer name or endpoint id.
+        peer: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Drop an allowlisted peer at once and tell it: its key is ignored from now on, its
     /// connections close, and its owner sees that you dropped it.
     Revoke {
         /// Peer name or endpoint id.
         peer: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Show or change the GitHub accounts that are yours (one person may have a personal and
+    /// an enterprise account): a peer that proves one of them is your own machine.
+    #[command(after_help = "\
+examples:
+  proofkin peers mine --profile boss
+  proofkin peers mine --add octocat --add mycorp.ghe.com/octocat_corp --profile boss
+  proofkin peers mine --remove octocat --profile boss
+An account is a login on github.com, or HOST/LOGIN.")]
+    Mine {
+        /// Add an account: LOGIN (on github.com) or HOST/LOGIN.
+        #[arg(long, value_name = "ACCOUNT")]
+        add: Vec<String>,
+        /// Remove an account.
+        #[arg(long, value_name = "ACCOUNT")]
+        remove: Vec<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -4733,6 +4777,10 @@ fn run_audit(
                 continue;
             }
             AuditRecord::PeerApproval(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::PeerAccount(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }
@@ -6584,6 +6632,43 @@ async fn run_github(command: GithubCommand) -> Result<()> {
                 "profile '{}': automatic Copilot pull request review is {setting}",
                 profile.name
             );
+        }
+        GithubCommand::SigningKey { add, profile } => {
+            use proofkin::account_proof::{Registered, register_signing_key, sshsig};
+            let profile = Profile::open(&profile.name)?;
+            if profile.config.owner.is_some() {
+                bail!(
+                    "a digital worker proves its owner's GitHub account: run this with the owner's profile"
+                );
+            }
+            let Some(proofkin::profile::GithubAuth::Gh { user, host }) =
+                profile.config.github.clone()
+            else {
+                bail!(
+                    "profile '{}' isn't signed in to GitHub; run: proofkin github login --gh-user <login> --profile {}",
+                    profile.name,
+                    profile.name
+                );
+            };
+            let key = profile.account_signing_key()?;
+            let title = format!("proofkin {}", profile.name);
+            println!("{}", sshsig::public_key_line(&key, &title));
+            if add {
+                match register_signing_key(&profile, &key, &title).await? {
+                    Registered::Added => println!(
+                        "Registered to {user}@{host} as a signing key: peers can check that this profile's agent signs in as {user}."
+                    ),
+                    Registered::Already => {
+                        println!(
+                            "GitHub already has this key; peers check it against {user}@{host}."
+                        )
+                    }
+                }
+            } else {
+                println!(
+                    "Register it to {user}@{host} as a signing key (key type: Signing Key) at https://{host}/settings/ssh/new, or run this again with --add. Peers then check that this profile's agent signs in as {user}."
+                );
+            }
         }
         GithubCommand::Logout { profile } => {
             let mut profile = Profile::open(&profile.name)?;
@@ -10036,6 +10121,19 @@ async fn change_peer_state(args: PeerStateArgs, state: ControlState) -> Result<(
     Ok(())
 }
 
+/// `ms` (unix milliseconds) as this machine's local date and time, to the minute.
+fn local_time(ms: u64) -> String {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "at an unknown time".to_owned())
+}
+
 async fn run_peers(command: PeersCommand) -> Result<()> {
     match command {
         PeersCommand::Id { profile } => {
@@ -10264,7 +10362,10 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             if trust.peers.is_empty() {
                 println!("profile '{}' has no allowlisted peers", profile.name);
             }
-            for p in trust.peers {
+            for entry in &trust.peers {
+                // A peer paused until it proves its GitHub account again keeps the grants
+                // its owner gave it: they are listed.
+                let p = trust.unheld(&entry.id).unwrap_or_else(|| entry.clone());
                 let rights = if p.can_delegate {
                     format!(
                         "delegate <= {}/h, {}, folders: {}",
@@ -10279,9 +10380,27 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     Some(g) => format!("; Microsoft 365 {}", g.describe()),
                     None => String::new(),
                 };
-                let github = match &p.github {
-                    Some(g) => format!("; GitHub {g}"),
-                    None => String::new(),
+                let proven = match trust.proven_account(&p.id) {
+                    Some(proven) => format!(
+                        "; GitHub {} proven {}{}",
+                        proven.account(),
+                        local_time(proven.proven_ms),
+                        if trust.is_owners_own(&p.id) {
+                            " (yours)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => "; no proven GitHub account".to_owned(),
+                };
+                let typed = match &p.github {
+                    Some(g) if trust.typed_disagrees(&p.id) => {
+                        format!("; typed GitHub {g} disagrees with the proof and isn't used")
+                    }
+                    Some(g) if trust.proven_account(&p.id).is_none() => {
+                        format!("; typed GitHub {g} (not used until it proves it)")
+                    }
+                    _ => String::new(),
                 };
                 let agents = if p.agents.is_empty() {
                     String::new()
@@ -10305,6 +10424,14 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, true) => "; paused by its owner",
                     (false, false) => "",
                 };
+                let held = match trust.hold_of(&p.id) {
+                    Some(hold) => format!(
+                        "; paused since {} until it proves its GitHub account again: {}",
+                        local_time(hold.since_ms),
+                        hold.reason
+                    ),
+                    None => String::new(),
+                };
                 let person = match (
                     trust.others.contains(&p.id),
                     trust.machine_readings.contains(&p.id),
@@ -10314,7 +10441,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, _) => "",
                 };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{pause}{person}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{proven}{typed}{agents}{pause}{held}{person}",
                     p.name, p.id
                 );
             }
@@ -10479,10 +10606,13 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             })?;
             match account {
                 Some(login) => println!(
-                    "profile '{}': {name}'s GitHub account is {login}",
+                    "profile '{}': the GitHub login typed for {name} is {login}; pull request steps ask the account {name} proves, and flag a typed one that disagrees (proofkin peers verify {name})",
                     profile.name
                 ),
-                None => println!("profile '{}': forgot {name}'s GitHub account", profile.name),
+                None => println!(
+                    "profile '{}': forgot the GitHub login typed for {name}",
+                    profile.name
+                ),
             }
             println!(
                 "A running agent uses it once it restarts (the web UI's Change… sets it at once)."
@@ -10590,6 +10720,92 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 Ok(())
             })?;
             println!("profile '{}': removed {peer}", profile.name);
+        }
+        PeersCommand::Verify { peer, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            println!(
+                "{}",
+                Agent::request_running_account_check(&profile, &peer).await?
+            );
+        }
+        PeersCommand::Mine {
+            add,
+            remove,
+            profile,
+        } => {
+            use proofkin::trust::GithubAccount;
+            let profile = Profile::open(&profile.name)?;
+            let parse = |specs: &[String]| -> Result<Vec<GithubAccount>> {
+                specs
+                    .iter()
+                    .map(|spec| {
+                        GithubAccount::parse(spec.trim().trim_start_matches('@'))
+                            .map_err(anyhow::Error::msg)
+                    })
+                    .collect()
+            };
+            let (add, remove) = (parse(&add)?, parse(&remove)?);
+            let trust = if add.is_empty() && remove.is_empty() {
+                profile.trust()?
+            } else {
+                let (_, trust) = profile.update_trust(|trust| {
+                    for account in &remove {
+                        let before = trust.own_accounts.len();
+                        trust
+                            .own_accounts
+                            .retain(|own| !own.is(&account.host, &account.login));
+                        if trust.own_accounts.len() == before {
+                            bail!("{account} isn't one of your accounts");
+                        }
+                    }
+                    for account in add {
+                        if !trust
+                            .own_accounts
+                            .iter()
+                            .any(|own| own.is(&account.host, &account.login))
+                        {
+                            trust.own_accounts.push(account);
+                        }
+                    }
+                    Ok(())
+                })?;
+                trust
+            };
+            if trust.own_accounts.is_empty() {
+                println!(
+                    "profile '{}' lists none of your GitHub accounts",
+                    profile.name
+                );
+            } else {
+                println!("profile '{}': your GitHub accounts", profile.name);
+            }
+            for own in &trust.own_accounts {
+                let machines: Vec<&str> = trust
+                    .peers
+                    .iter()
+                    .filter(|p| {
+                        trust.is_owners_own(&p.id)
+                            && trust
+                                .proven_account(&p.id)
+                                .is_some_and(|proven| own.is(&proven.host, &proven.login))
+                    })
+                    .map(|p| p.name.as_str())
+                    .collect();
+                if machines.is_empty() {
+                    println!("  {own}: no peer has proven it");
+                } else {
+                    println!("  {own}: proven by {}", machines.join(", "));
+                }
+            }
+            let signed_in = profile.github_host().zip(profile.github_user());
+            if let Some((host, login)) = signed_in
+                && !trust.own_accounts.iter().any(|own| own.is(&host, &login))
+            {
+                println!(
+                    "This profile signs in to GitHub as {host}/{login}; to count it as yours: proofkin peers mine --add {host}/{login} --profile {}",
+                    profile.name
+                );
+            }
         }
         PeersCommand::Revoke { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -11032,6 +11248,19 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         // Known for granting folders to peers; they're offered only while serving.
         config.shares = shares.clone();
         config.repos_path = Some(profile.repos_path());
+        // Peers prove their GitHub account to it when they connect and every day, and it
+        // proves its owner's (#1204).
+        config.accounts = Some(proofkin::account_proof::AccountChecks {
+            prover: Some(Arc::new(proofkin::account_proof::ProfileProver::new(
+                profile.clone(),
+            ))),
+            lookup: Some(Arc::new(proofkin::account_proof::GithubLookup::new(
+                profile.clone(),
+            ))),
+            hosts: profile.github_host().into_iter().collect(),
+            audit: Some(Arc::new(AuditLog::new(profile.audit_path()))),
+            profile: Some(profile.clone()),
+        });
         // Other people's peers get its linked repositories' folders only as far as their
         // GitHub accounts may read and write the repositories (#1207).
         config.repo_access = Some(Arc::new(proofkin::repo_access::RepoAccess::for_profile(
@@ -11397,6 +11626,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerControl { warn: _, text } => println!("{text}"),
                 Event::PeerReview { warn: _, text } => println!("{text}"),
+                Event::PeerAccount { warn: _, text } => println!("{text}"),
                 Event::MachineNotice { .. } => {}
                 Event::PeerBusy { .. }
                 | Event::PeerModels { .. }

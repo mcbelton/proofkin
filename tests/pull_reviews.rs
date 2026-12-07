@@ -1225,7 +1225,17 @@ exec node '{}' "$@"
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
+    // The test's git, the fake gh's and Proofkin's use only the settings the test's
+    // repositories set: none from the machine's git configuration (its hooks, say) or from
+    // the GIT_* variables of the agent that runs the tests (#1290).
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            child.env_remove(name);
+        }
+    }
     child
+        .env("GIT_CONFIG_GLOBAL", machine_free_git_config(gh))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["--exact", test, "--nocapture"])
         .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         // Tries for a failed job's log wait 50 ms apart here, not 150 s.
@@ -1233,7 +1243,10 @@ exec node '{}' "$@"
         // And the boss tries a refused merge again 50 ms later, not 10 s.
         .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50")
         // And a refused push waits 10 ms for each second it reports: 50 ms for "5 s".
-        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10");
+        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10")
+        // The test thread there gets 16 MiB, not 2: the agents' futures the test awaits
+        // inline are large in debug builds, and boxing its own future wasn't enough (#1204).
+        .env("RUST_MIN_STACK", "16777216");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -1244,6 +1257,113 @@ exec node '{}' "$@"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+/// A global git configuration, in `dir`, that stands in for the machine's: it only points
+/// the attributes and ignore files git would still read from `~/.config/git` at empty files.
+fn machine_free_git_config(dir: &Path) -> PathBuf {
+    let path = |name: &str| {
+        fs::write(dir.join(name), "").unwrap();
+        dir.join(name).display().to_string().replace('\\', "/")
+    };
+    let config = dir.join("gitconfig");
+    let text = format!(
+        "[core]\n\tattributesFile = \"{}\"\n\texcludesFile = \"{}\"\n",
+        path("git-attributes"),
+        path("git-ignore"),
+    );
+    fs::write(&config, text).unwrap();
+    config
+}
+
+/// Issue #1290: on a devbox, these tests' git ran the hooks and settings of the machine's
+/// git configuration, and failed with "error: Please commit or stash them.". A conflict
+/// round still merges, checks and pushes when the machine's configuration, and the GIT_*
+/// variables the tests inherit, name hooks that all fail that way and settings unlike
+/// those the tests' repositories set.
+#[test]
+fn a_conflict_round_passes_whatever_git_hooks_and_settings_the_machine_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = dir.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    for name in [
+        "pre-commit",
+        "post-checkout",
+        "pre-merge-commit",
+        "post-merge",
+        "pre-push",
+    ] {
+        let hook = hooks.join(name);
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'error: Please commit or stash them.' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let hooks_path = hooks.display().to_string().replace('\\', "/");
+    let config = dir.path().join("machine.gitconfig");
+    fs::write(
+        &config,
+        format!(
+            "[core]\n\thooksPath = \"{hooks_path}\"\n\tautocrlf = true\n\tsafecrlf = true\n\
+             [merge]\n\tff = only\n[pull]\n\trebase = true\n"
+        ),
+    )
+    .unwrap();
+    let on_this_machine = |command: &mut Command| {
+        command
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", &hooks_path);
+    };
+    // Such a machine's git fails a commit as the devbox's failed the tests.
+    let repo = dir.path().join("repo");
+    let mut init = Command::new("git");
+    init.arg("init").arg("-q").arg(&repo);
+    on_this_machine(&mut init);
+    assert!(init.status().unwrap().success());
+    // CRLF: with this machine's autocrlf and safecrlf, git refuses to add a file with LF
+    // line ends ("LF would be replaced by CRLF"), so only the hooks fail the commit.
+    fs::write(repo.join("README.md"), "base\r\n").unwrap();
+    let mut add = Command::new("git");
+    add.arg("-C").arg(&repo).args(["add", "README.md"]);
+    on_this_machine(&mut add);
+    assert!(add.status().unwrap().success());
+    let mut commit = Command::new("git");
+    commit.arg("-C").arg(&repo).args([
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@test",
+        "commit",
+        "-qm",
+        "Base",
+    ]);
+    on_this_machine(&mut commit);
+    let refused = commit.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Please commit or stash them."));
+
+    let mut round = Command::new(std::env::current_exe().unwrap());
+    round.args([
+        "--exact",
+        "a_conflicting_pull_request_has_its_running_ci_cancelled_once_then_waits_for_ci_on_the_merge",
+        "--nocapture",
+    ]);
+    on_this_machine(&mut round);
+    let out = round.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
 
 struct MergePlan {
