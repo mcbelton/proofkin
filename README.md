@@ -1863,10 +1863,11 @@ requester's (#1204):
   your allowlist holds them when the event is sent. A GitHub account an allowlist entry only
   names (`peers github`) isn't proven, so it isn't sent: a peer that proved none has no
   `github`. An old key a [key rotation](#rotating-and-revoking-keys) replaced goes as its
-  successor while it still works. For what the owner did on this machine (a pause, a merge
-  hold, their own limits, a merge the boss made for them), the owner, with `"owner": true` and
-  the profile's GitHub account. A stand-in decision has `null`: who asked stays in the
-  stand-in's own log.
+  successor while it still works. A peer's GitHub account check (the account it proved, or
+  its pause until it proves it again) goes with that peer. For what the owner did on this
+  machine (a pause, a merge hold, their own limits, a merge the boss made for them), the
+  owner, with `"owner": true` and the profile's GitHub account. A stand-in decision has
+  `null`: who asked stays in the stand-in's own log.
 - `seq`: where the record starts in the agent's `audit.jsonl`. With the agent's key it names
   the record.
 
@@ -1894,6 +1895,9 @@ HTTP sink answer 503: the records wait in the log, and once it answers 200 they 
 order, with the one written meanwhile.
 `lib::audit_export::sinks_are_https_syslog_or_an_absolute_path` checks which sinks are taken
 (claim AUDIT-EXPORT-1).
+`lib::audit_export::a_peers_account_proof_and_pause_go_with_that_peer_as_the_requester` sends
+a peer's proven account and its pause with that peer, paused, as the requester (claim
+AUDIT-EXPORT-PEER-ACCOUNT-1).
 
 #### Work IQ audit file and budgets
 
