@@ -3779,15 +3779,17 @@ for it needs --allow-shell, since it runs shell commands.")]
         #[arg(long, requires = "m365")]
         m365_tools: bool,
         /// The GitHub login its owner says it has. It is only shown: pull request steps ask
-        /// the account the peer proves (see `peers verify`), and a typed one that disagrees
-        /// is flagged. Without it, an account already set is kept.
+        /// the account the peer proves (see `peers verify`), a typed one that disagrees is
+        /// flagged, and it never makes the peer your own. Without it, an account already set
+        /// is kept.
         #[arg(long, value_name = "LOGIN", conflicts_with = "no_github")]
         github: Option<String>,
         /// Forget the peer's GitHub account.
         #[arg(long)]
         no_github: bool,
-        /// Mark this as one of your own peers. Otherwise a peer with no GitHub account is
-        /// another person's, and receives account-backed access only when explicitly named.
+        /// Mark this as one of your own peers. Otherwise a peer is another person's unless it
+        /// is one of your digital workers or proved one of your GitHub accounts (`peers
+        /// mine`), and receives account-backed access only when explicitly named.
         #[arg(long, conflicts_with = "not_own")]
         own: bool,
         /// Clear an existing mark that this is one of your own peers.
@@ -3866,8 +3868,12 @@ examples:
         profile: ProfileArg,
     },
     /// Mark an allowlisted peer as one of your own machines or agents, or not. Your own peers
-    /// get your linked repositories' folders without a GitHub check: marking one gives it
-    /// back a folder a check suspended, and takes back a mark that it is another person's.
+    /// get your linked repositories' folders without a GitHub check, your MCP servers and
+    /// Microsoft 365 grants without being named or confirmed, and automatic approvals
+    /// without naming their person: marking one gives it back a folder a check suspended,
+    /// and takes back a mark that it is another person's. A peer that proved one of your
+    /// GitHub accounts (`peers mine`) is your own without the mark; a typed login never
+    /// makes one yours.
     #[command(after_help = "\
 examples:
   proofkin peers own boss on --profile worker
@@ -3915,8 +3921,8 @@ examples:
         profile: ProfileArg,
     },
     /// Set (or forget, with --off) the GitHub login an allowlisted peer's owner says it has.
-    /// It is only shown: pull request steps ask the account the peer proves, and a typed
-    /// one that disagrees with it is flagged.
+    /// It is only shown: pull request steps ask the account the peer proves, a typed one that
+    /// disagrees with it is flagged, and it never makes the peer your own.
     #[command(after_help = "\
 examples:
   proofkin peers github carol octocat --profile boss
@@ -9501,21 +9507,17 @@ async fn run_share(command: ShareCommand) -> Result<()> {
                 // Refused while this profile, its owner or the enterprise forbids it (#1209).
                 profile.auto_approvals().check(mode)?;
             }
-            let peers = profile.trust()?.peers;
-            let own_login = ProfileReviewer::new(profile.clone(), None)
+            let trust = profile.trust()?;
+            let own = proofkin::trust::Own::of(&profile);
+            let signed_in = ProfileReviewer::new(profile.clone(), None)
                 .account()
-                .map(|(_, login)| login);
+                .is_some();
             let data = profile.data_folder();
             let (offer, _) =
                 proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
                     if approve == Some(ApproveMode::Auto) {
                         // Another person's agent: its approvals post with this account (#1209).
-                        let people = shares.auto_for_other_people(
-                            &repo,
-                            &requesters,
-                            &peers,
-                            own_login.as_deref(),
-                        );
+                        let people = shares.auto_for_other_people(&repo, &requesters, &trust, &own);
                         confirm_people(&people, &confirm_person, "--confirm-person {login}")?;
                     }
                     shares.set_reviews(&repo, on, &requesters, engine, model)?;
@@ -9578,7 +9580,7 @@ async fn run_share(command: ShareCommand) -> Result<()> {
                     );
                 }
             }
-            if on && own_login.is_none() {
+            if on && !signed_in {
                 println!(
                     "it reviews once this profile is signed in to GitHub: proofkin github login --gh-user <login> --profile {}",
                     profile.name
@@ -10353,7 +10355,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             yes,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let own_login = profile.github_user();
+            let owners = proofkin::trust::Own::of(&profile);
             if let Some(bad) = agents
                 .iter()
                 .flatten()
@@ -10495,8 +10497,10 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                         github,
                         agents,
                     };
-                    let before = trust.replaced(&ticket.addr.id, &name);
-                    let as_you = peer.m365_as_you(before, own_login.as_deref());
+                    let before = trust
+                        .replaced(&ticket.addr.id, &name)
+                        .map(|b| (b, trust.owns(&owners, &b.id)));
+                    let as_you = peer.m365_as_you(trust.owns_entry(&owners, &peer, other), before);
                     if let Some(sentence) = as_you.as_deref().filter(|_| !yes) {
                         bail!(
                             "this would let another person's peer act with your account: {sentence}. \
@@ -10553,6 +10557,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let advertised = profile.peer_pause_reports()?;
             let trust = profile.trust()?;
+            let owners = proofkin::trust::Own::of(&profile);
             if trust.peers.is_empty() {
                 println!("profile '{}' has no allowlisted peers", profile.name);
             }
@@ -10579,7 +10584,8 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                         "; GitHub {} proven {}{}",
                         proven.account(),
                         local_time(proven.proven_ms),
-                        if trust.is_owners_own(&p.id) {
+                        // The account is one of the owner's, and makes the peer theirs.
+                        if trust.owns(&owners, &p.id) && trust.proved_own_account(&owners, &p.id) {
                             " (yours)"
                         } else {
                             ""
@@ -10816,7 +10822,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let own_login = profile.github_user();
+            let owners = proofkin::trust::Own::of(&profile);
             let account = login
                 .map(|login| {
                     let login = login.trim().trim_start_matches('@').to_owned();
@@ -10828,17 +10834,26 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 })
                 .transpose()?;
             let (name, _) = profile.update_trust(|trust| {
-                let Some(entry) = trust
+                let missing =
+                    || format!("no allowlisted peer {peer} in profile '{}'", profile.name);
+                let id = trust
+                    .peers
+                    .iter()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                    .map(|p| p.id)
+                    .with_context(missing)?;
+                // A typed login makes no peer the owner's own (#1325): typing one changes
+                // whose it is shown as, not whose it is.
+                let owned = trust.owns(&owners, &id);
+                let entry = trust
                     .peers
                     .iter_mut()
-                    .find(|p| p.name == peer || p.id.to_string() == peer)
-                else {
-                    bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
-                };
+                    .find(|p| p.id == id)
+                    .with_context(missing)?;
                 let before = entry.clone();
                 entry.github = account.clone();
                 if let Some(sentence) = entry
-                    .m365_as_you(Some(&before), own_login.as_deref())
+                    .m365_as_you(owned, Some((&before, owned)))
                     .filter(|_| !yes)
                 {
                     bail!(
@@ -11028,7 +11043,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     .peers
                     .iter()
                     .filter(|p| {
-                        trust.is_owners_own(&p.id)
+                        !trust.is_held(&p.id)
                             && trust
                                 .proven_account(&p.id)
                                 .is_some_and(|proven| own.is(&proven.host, &proven.login))
@@ -11495,7 +11510,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.shares = shares.clone();
         config.repos_path = Some(profile.repos_path());
         // Other people's peers get its MCP servers only where its offers name them.
-        config.owner_login = profile.github_user();
+        config.own = proofkin::trust::Own::of(&profile);
         config.squads_path = Some(profile.squads_path());
         // Peers prove their GitHub account to it when they connect and every day, and it
         // proves its owner's (#1204).
@@ -11810,6 +11825,18 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         }
         Ok(None) => {}
         Err(e) => eprintln!("could not migrate the peer ownership marks: {e:#}"),
+    }
+    // Once, after the upgrade that stopped a typed GitHub login making a peer the owner's own
+    // (#1325): the peers that keep working by the one mark.
+    match proofkin::trust::upgrade_profile_own_marks(&profile) {
+        Ok(Some((text, peers))) => {
+            for peer in peers {
+                agent.allow(peer);
+            }
+            eprintln!("{text}");
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("could not mark the peers that are your own: {e:#}"),
     }
     // Once, after the upgrade that made MCP offers per peer: what stopped for other people.
     match proofkin::shares::upgrade_profile_mcp_offers(&profile) {

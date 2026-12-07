@@ -575,7 +575,8 @@ fn a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it()
                             access: Access::Full,
                             shares: vec!["data".into()],
                             m365: None,
-                            own: false,
+                            // A machine of the owner's own, as `proofkin join` records it.
+                            own: id == laptop,
                             github: None,
                             agents: Vec::new(),
                         });
@@ -587,8 +588,6 @@ fn a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it()
                         };
                         trust.set_proven_github(&id, Some(account));
                     }
-                    // A machine of the owner's own, as `proofkin join` records it.
-                    trust.own.insert(laptop);
                     Ok(())
                 })
                 .unwrap();

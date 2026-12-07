@@ -20319,7 +20319,9 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
             };
             trust.set_proven_github(&bob.parse::<proofkin::EndpointId>()?, Some(bob_gh));
             // A machine of the owner's own, as `proofkin join` records it.
-            trust.own.insert(laptop.parse::<proofkin::EndpointId>()?);
+            trust.allow(serde_json::from_value(json!({
+                "name": "laptop", "id": laptop, "own": true,
+            }))?);
             Ok(())
         })
         .unwrap();
@@ -20381,7 +20383,14 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
     let refused = allow(&carol, "carol", &["data", "app"]).await;
     assert_eq!(refused.status, 400, "{}", refused.body);
     assert_eq!(refused.json()["error"], no_account);
-    assert!(profile.trust().unwrap().peers.is_empty());
+    let names: Vec<String> = profile
+        .trust()
+        .unwrap()
+        .peers
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, ["laptop"], "the allowlist stays as it was");
 
     // A folder that holds no linked repository isn't checked; changing Carol's folders to
     // add one is refused the same way.

@@ -1313,7 +1313,7 @@ with `/ticket`.
 | `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
-| `proofkin peers own <name-or-id> on\|off --profile P` | Mark that peer as one of your own machines or agents, or take the mark back: your own peers get your linked repositories' folders without a GitHub check, also one a check suspended ([Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)); on also takes back a mark that it is another person's. The web UI's **Change…** sets it at once |
+| `proofkin peers own <name-or-id> on\|off --profile P` | Mark that peer as one of your own machines or agents, or take the mark back ([Your own peers](#your-own-peers)): your own peers get your linked repositories' folders without a GitHub check, also one a check suspended ([Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)), and your MCP servers, Microsoft 365 grants and automatic approvals without being named or confirmed; on also takes back a mark that it is another person's. The web UI's **Change…** sets it at once |
 | `proofkin peers machine-readings <name> on\|off --profile P` | Share this machine's processor, memory and disk readings and their last hour with another person's peer, or stop (off by default; your own peers always get them). Without them it gets only free task slots and whether there's room ([Another person's peers](#another-persons-peers)). A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) the GitHub login an allowlisted peer's owner says it has, without changing its rights. It is only shown: pull request steps ask the account the peer proves |
@@ -1457,8 +1457,8 @@ proofkin peers verify bob --profile alice           # check bob's account now
   only as the account it proved at the repository's host: an offer made as another login
   isn't used, nor shown on its card.
 - **Your own accounts.** `proofkin peers mine` lists the GitHub accounts that are yours. A
-  peer that proves one of them is your own machine (`owners_own` in `/api/state`,
-  **yours** on the allowlist).
+  peer that proves one of them is [your own](#your-own-peers) unless you marked it as another
+  person's (`owners_own` in `/api/state`, **yours** on the allowlist).
 - **Checked again.** A peer proves its account again on every reconnect and every day while
   connected; for a peer that isn't connected, GitHub is asked every day whether it still
   finds the account. When GitHub no longer finds the account, reports it suspended, or the
@@ -1556,6 +1556,38 @@ The boss's activity feed reports the join or refusal. Run `proofkin invite --lis
 to see status, or `proofkin invite --revoke laptop --profile boss` to cancel an unused invite.
 Revoking a used invite doesn't change either allowlist. To stop the boss from delegating
 work, remove the boss from the worker's allowlist.
+
+### Your own peers
+
+One rule says whether a peer is **your own** or another person's (#1325). Linked
+repositories' folders, MCP servers, Microsoft 365 content, automatic approvals and the plans
+your model writes all follow it. A peer is your own when:
+
+- it is one of your digital workers, or, on a digital worker, the agent it works for;
+- you marked it as yours: `proofkin peers own <peer> on --profile P`, `peers allow ... --own`,
+  or ticking **This is one of my own machines or agents** in its **Change…**. `proofkin join`
+  marks the boss a machine invite set the profile up for;
+- it [proved](#proven-github-accounts) one of your GitHub accounts (`proofkin peers mine`, or
+  the account your profile signs in to GitHub with, for linked repositories' checks).
+
+A peer you mark as [another person's](#another-persons-peers) never is, whatever it proved.
+A GitHub login typed for a peer (`peers github`, `--github`) makes no peer yours: it is only
+shown, and flagged when it disagrees with the proof. Every other peer is another person's.
+
+**After the upgrade.** Before #1325, a peer whose typed login was yours counted as your own for
+MCP servers, Microsoft 365 and approvals, and v0.55.1's `proofkin join` kept its boss in a list
+of its own. Once, when the agent starts, each peer typed with your login, and the boss in that
+list, is marked as your own, unless you marked it as another person's, so nothing that worked
+stops. The feed names them: `A GitHub login typed for a peer no longer makes it your own: ...
+are now marked as your own: desk. If one is another person's, take that back: proofkin peers
+own NAME off --profile P`. A login typed later marks no peer.
+
+`lib::repo_access::one_rule_says_whether_a_peer_is_the_owners_own_for_folders_mcp_m365_and_approvals`
+checks that a peer that proved your account is your own for all four, and that a peer with
+only your login typed, or one marked as another person's, isn't.
+`lib::trust::the_one_time_migration_marks_typed_owner_logins_and_joined_bosses_as_own_and_names_them`
+and `lib::trust::the_profiles_own_marks_migration_runs_once_and_returns_the_feed_item` check
+the migration (claim OWN-PEERS-1325).
 
 ### Another person's peers
 
@@ -8819,8 +8851,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   removes the grant (among label names, `off` is refused); allowing the peer again without
   `--m365` keeps it. Your own digital workers get everything you can read.
 - MCP servers and Microsoft 365 content act as you, so they are off for other people's peers
-  (allowlist entries not marked as yours and not on the profile's own GitHub sign-in, including
-  entries with no account) until you name or confirm them. An MCP offer reaches only your own
+  (peers that aren't [your own](#your-own-peers), including entries with no account or with
+  only your login typed for them) until you name or confirm them. An MCP offer reaches only your own
   peers unless it names others (`mcp add
   --for`, `mcp peers`), and naming one, granting it Microsoft 365 content or giving a peer
   with a grant another person's account says what it gets as you (`<peer> (<login>) can use
@@ -8833,7 +8865,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   old offers stop for other people's peers, with a feed item that names them
   ([Other people's peers use a server as you](#other-peoples-peers-use-a-server-as-you)).
   The account is what the allowlist says for the peer's key; the key is proven by the
-  connection, the account by your allowlist entry.
+  connection, the account by your allowlist entry. A typed account only names the person: it
+  never makes a peer yours.
 - Microsoft 365 content keeps its origin. A knowledge topic with `origin: workiq` and
   `labels: General, HR` in its front matter is Microsoft 365 content (a troubleshooting guide
   can be one too). A plan step that uses such a topic with `context=` is marked with its
@@ -8875,11 +8908,10 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
   [team plan](#team-steps-handing-work-down-a-level) the lead's model writes for one waits
   for the lead's owner even in a folder without `--approve`. A peer is another person's
-  unless it is one of your digital workers, you marked it as your own with `peers allow
-  <ticket> --own` (or in **Change…**), or the allowlist gives it your own GitHub account
-  (`peers github <peer> <login>`, compared with the account your profile signs in to GitHub
-  with). A peer with no GitHub account counts as another person's unless marked, and a step
-  on a squad counts each of its members (`#any`: every peer on the allowlist).
+  unless it is [your own](#your-own-peers): one of your digital workers, marked as your own
+  with `peers allow <ticket> --own` (or in **Change…**), or proven to be on one of your GitHub
+  accounts. A GitHub login typed for it doesn't count, and a step on a squad counts each of
+  its members (`#any`: every peer on the allowlist).
 
 ### Shared folders
 
@@ -9022,7 +9054,8 @@ account, its linked repositories' folders were suspended and its plan steps refu
 Releases after v0.55.1 fix that by themselves: once, when it starts, the agent counts as your
 own each peer
 that already had a linked repository's folder and that you hadn't marked as another person's
-(and the boss v0.55.1's `proofkin join` recorded), marks it so on the allowlist, and offers it
+(the boss v0.55.1's `proofkin join` recorded is marked as the allowlist loads: see
+[Your own peers](#your-own-peers)), marks it so on the allowlist, and offers it
 its folders again, with a feed item that names them: `Counted as your own the peers that had a
 linked repository's folder before Proofkin checked other people's peers' GitHub access: boss.
 …`. It does this also on a worker v0.55.1 already checked, so just upgrade the workers. Only
@@ -9169,10 +9202,10 @@ proofkin mcp peers app tickets carol-pc --add --yes --profile alice
 proofkin mcp peers app tickets --none --profile alice             # your own peers only
 ```
 
-- A peer is **another person's** unless its allowlist entry is marked as one of your own or
-  names your profile's GitHub sign-in (`peers allow ... --github <login>` or `peers github`).
-  With no sign-in, any named account is another person's. A peer with no GitHub account is
-  another person's too until you mark it with `--own` or in **Change…**.
+- A peer is **another person's** unless it is [your own](#your-own-peers): one of your
+  digital workers, marked as one of your own (`--own`, `peers own`, or **Change…**), or proven
+  to be on one of your GitHub accounts. A GitHub login typed for it (`peers allow ... --github
+  <login>` or `peers github`) only names the person, and never makes it yours.
 - With no peers named, only your own peers use a server. Another person's peer is refused
   before its model starts, with the `mcp peers ... --add` command that names it.
 - Naming another person's peer says, in words, what it gets: `bob-laptop (bob) can use

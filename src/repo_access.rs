@@ -15,15 +15,18 @@
 //!   shared with other people's peers, and suspends those that fail with a feed item that
 //!   says why.
 //!
-//! The owner's own peers (its digital workers and their owner, peers it marks as its own
-//! with [`TrustedPeer::own`](crate::trust::TrustedPeer::own), among them the boss a machine
-//! invite set the profile up for, and peers that proved one of the owner's own GitHub
-//! accounts) aren't checked, unless the owner marks one as another person's (#1211). A
-//! refusal and a suspension say how to mark the peer as the owner's own (`proofkin peers own
-//! NAME on`, or the web UI's Change…). An old key a successor statement replaced is checked
-//! as its successor while it works as it. The last check of each peer and repository is kept
-//! in the profile's `repo-access.json`: a folder whose last check failed stays suspended for
-//! that peer until a check passes again, or the owner marks the peer as their own.
+//! The owner's own peers aren't checked: whether a peer is, the one rule
+//! [`TrustStore::owns`](crate::trust::TrustStore::owns) says (#1325) — its digital workers and
+//! their owner, peers it marks as its own with
+//! [`TrustedPeer::own`](crate::trust::TrustedPeer::own), among them the boss a machine invite
+//! set the profile up for, and peers that proved one of the owner's own GitHub accounts,
+//! unless the owner marks one as another person's (#1211). A typed GitHub login makes no peer
+//! the owner's own. A refusal and a suspension say how to mark the peer as the owner's own
+//! (`proofkin peers own NAME on`, or the web UI's Change…). An old key a successor statement
+//! replaced is checked as its successor while it works as it. The last check of each peer and
+//! repository is kept in the profile's `repo-access.json`: a folder whose last check failed
+//! stays suspended for that peer until a check passes again, or the owner marks the peer as
+//! their own.
 //!
 //! An allowlist saved before these checks marked no peer as the owner's own (#1308), so the
 //! upgrade counts as the owner's own, once, each peer that already had a linked repository's
@@ -38,8 +41,9 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use crate::github::Repo;
-use crate::profile::{GithubAuth, Profile};
+use crate::profile::Profile;
 use crate::shares::{Share, ShareStore};
+pub use crate::trust::Own;
 use crate::trust::{ProvenGithub, TrustStore};
 
 /// How old the last check may be before a task or pull request step makes it again.
@@ -96,60 +100,6 @@ impl Permissions for ProfilePermissions {
             );
         }
         creds.collaborator_permission(slug, login).await
-    }
-}
-
-/// The owner's own: its GitHub account and its own peers' endpoint IDs.
-#[derive(Debug, Clone, Default)]
-pub struct Own {
-    pub account: Option<ProvenGithub>,
-    pub peers: Vec<EndpointId>,
-}
-
-impl Own {
-    /// `profile`'s owner's (the profile's, or a digital worker's owner's): its GitHub
-    /// account, its digital workers and, for a digital worker, the owner's own agent.
-    /// What can't be read counts as nobody's.
-    pub fn of(profile: &Profile) -> Self {
-        let profile = profile.reload().unwrap_or_else(|_| profile.clone());
-        let Ok(owner) = profile.account_profile() else {
-            return Self::default();
-        };
-        let account = owner
-            .config
-            .github
-            .as_ref()
-            .map(|GithubAuth::Gh { user, host }| ProvenGithub {
-                login: user.clone(),
-                host: host.clone(),
-            });
-        // A worker whose key can't be read counts as nobody's; the others stay the owner's.
-        let mut peers: Vec<EndpointId> = crate::workers::workers_of(&owner)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|w| w.identity().ok().map(|key| key.public()))
-            .collect();
-        if owner.name != profile.name
-            && let Ok(key) = owner.identity()
-        {
-            peers.push(key.public());
-        }
-        Self { account, peers }
-    }
-
-    fn owns(&self, trust: &TrustStore, peer: &EndpointId) -> bool {
-        // One its owner marks as another person's (#1211) is checked, whoever it is.
-        !trust.is_other_person(peer)
-            && (self.peers.contains(peer)
-                || trust.get(peer).is_some_and(|p| p.own)
-                // As v0.55.1's `proofkin join` recorded its boss.
-                || trust.own.contains(peer)
-                || trust.is_owners_own(peer)
-                || self
-                    .account
-                    .as_ref()
-                    .zip(trust.proven_github(peer))
-                    .is_some_and(|(own, proven)| own.same(proven)))
     }
 }
 
@@ -352,7 +302,9 @@ impl RepoAccess {
         }
     }
 
-    fn own(&self) -> Own {
+    /// The owner's own besides the allowlist's marks (see [`TrustStore::owns`]), as the
+    /// profile has them now.
+    pub fn own(&self) -> Own {
         match &self.own {
             OwnSource::Fixed(own) => own.clone(),
             OwnSource::Profile { profile, read } => {
@@ -378,7 +330,6 @@ impl RepoAccess {
             && let Ok(saved) = profile.trust()
         {
             trust.github_proven = saved.github_proven;
-            trust.own = saved.own;
             trust.others = saved.others;
             for peer in &mut trust.peers {
                 peer.own = saved.peers.iter().any(|s| s.id == peer.id && s.own);
@@ -399,9 +350,10 @@ impl RepoAccess {
         )
     }
 
-    /// Whether `peer` is the owner's own, so its GitHub access isn't checked.
+    /// Whether `peer` is the owner's own (see [`TrustStore::owns`]), so its GitHub access
+    /// isn't checked.
     pub fn owns(&self, trust: &TrustStore, peer: &EndpointId) -> bool {
-        self.own().owns(trust, &entry(trust, peer))
+        trust.owns(&self.own(), peer)
     }
 
     /// The checks made (none if they can't be read: then nothing counts as checked).
@@ -675,8 +627,8 @@ impl RepoAccess {
     /// Once, after the upgrade that brought these checks: counts as the owner's own each peer
     /// that already had a folder holding one of the linked repositories `repos` and that the
     /// owner hadn't marked as another person's (#1308), as `proofkin join` marks a new
-    /// worker's boss, and also each peer v0.55.1's join recorded in [`TrustStore::own`]. It
-    /// does so once, also on an agent that ran these checks before. Then, also once, checks
+    /// worker's boss. It does so once, also on an agent that ran these checks before. Then,
+    /// also once, checks
     /// the folders already shared with other people's peers that hold one of `repos`, and
     /// returns a feed item for each one this suspends because its check fails. A check
     /// GitHub doesn't answer is left to the next task's (see [`RepoAccess::gate`]), and to
@@ -778,8 +730,10 @@ impl RepoAccess {
     }
 
     /// The peers [`Self::upgrade`] counts as the owner's own: each not marked so, nor as
-    /// another person's, that v0.55.1's `proofkin join` recorded, or that the owner's own
-    /// aren't otherwise and that may delegate tasks in a folder holding one of `repos`.
+    /// another person's, that the owner's own aren't otherwise (see [`TrustStore::owns`]) and
+    /// that may delegate tasks in a folder holding one of `repos`. (The peers v0.55.1's
+    /// `proofkin join` recorded are marked as the allowlist loads: see
+    /// [`TrustStore::load`].)
     fn owners_before(
         &self,
         trust: &TrustStore,
@@ -792,12 +746,9 @@ impl RepoAccess {
             .iter()
             .filter(|entry| !entry.own && !trust.is_other_person(&entry.id))
             .filter(|entry| {
-                if trust.own.contains(&entry.id) {
-                    return true;
-                }
                 // A peer paused until it proves its GitHub account again keeps its folders.
                 let peer = trust.unheld(&entry.id).unwrap_or_else(|| (*entry).clone());
-                !own.owns(trust, &peer.id)
+                !trust.owns(&own, &peer.id)
                     && peer.can_delegate
                     && peer
                         .shares
@@ -1135,25 +1086,31 @@ mod tests {
             account: Some(account("alice-gh")),
             peers: vec![worker],
         });
-        let (boss, laptop, desk) = (
+        let (desktop, laptop, desk) = (
             SecretKey::generate().public(),
             SecretKey::generate().public(),
             SecretKey::generate().public(),
         );
         let mut trust = alice.trust.clone();
-        trust.own.insert(boss);
+        // An account the owner lists as theirs (`proofkin peers mine`), proved by desktop.
+        trust.own_accounts = vec![crate::trust::GithubAccount::parse("alice-work").unwrap()];
         trust.set_proven_github(&laptop, Some(account("Alice-GH")));
         let peers = [
             ("worker", worker),
-            ("boss", boss),
+            ("desktop", desktop),
             ("laptop", laptop),
             ("desk", desk),
         ];
         for (name, id) in peers {
             trust.allow(peer(name, id, &["app"]));
-            if id == desk {
+            match name {
                 // Marked as the owner's own (`proofkin peers own desk on`).
-                trust.set_own(&desk, true);
+                "desk" => assert!(trust.set_own(&desk, true).is_some()),
+                "desktop" => {
+                    let work = crate::trust::GithubAccount::parse("Alice-Work").unwrap();
+                    assert!(trust.prove(&desktop, &work, 1));
+                }
+                _ => {}
             }
             assert_eq!(
                 alice.share(&trust, &id, name).await.unwrap(),
@@ -1172,21 +1129,91 @@ mod tests {
             .upgrade(&trust, &alice.shares, &alice.repos)
             .await
             .unwrap();
-        assert!(upgraded.suspended.is_empty(), "{upgraded:?}");
         assert_eq!(
-            upgraded.own,
-            [boss],
-            "the boss v0.55.1's join recorded gets the one mark of own"
+            upgraded,
+            Upgraded::default(),
+            "each is the owner's own already: none needs a mark"
         );
         assert_eq!(alice.github.asked(), 0, "GitHub wasn't asked about them");
 
-        // One the owner marks as another person's machine (#1211) is checked like one.
+        // One the owner marks as another person's machine (#1211) is checked like one,
+        // whichever of the owner's accounts it proved.
         trust.set_other_person(laptop, true);
         assert_eq!(
             alice.share(&trust, &laptop, "laptop").await.unwrap_err(),
             "laptop's GitHub account Alice-GH can't read acme/app, so it can't have folder app"
         );
         assert_eq!(alice.github.asked(), 1);
+        trust.set_other_person(desktop, true);
+        assert!(!alice.access.owns(&trust, &desktop));
+    }
+
+    /// Whether `who` counts as the owner's own for each thing the one rule decides (#1325):
+    /// Alice's linked repository's folder without a GitHub check, an MCP server whose offer
+    /// names no peer, its Microsoft 365 grant without a confirmation, and approving its pull
+    /// requests automatically without naming its person.
+    async fn counted_own(alice: &Alice, trust: &TrustStore, who: &TrustedPeer) -> [bool; 4] {
+        let own = alice.access.own();
+        let folders = alice.share(trust, &who.id, &who.name).await.is_ok();
+        let server = crate::mcp::McpServer::remote("https://t.example/mcp", false);
+        let squads = crate::plan::SquadStore::default();
+        let mcp = crate::shares::mcp_usable_by(&server, who, trust, &own, &squads);
+        let owned = trust.owns_entry(&own, who, trust.is_other_person(&who.id));
+        let m365 = who.m365_as_you(owned, None).is_none();
+        let approvals = alice
+            .shares
+            .auto_for_other_people("acme/app", std::slice::from_ref(&who.name), trust, &own)
+            .is_empty();
+        [folders, mcp, m365, approvals]
+    }
+
+    /// Issue #1325: one rule says whether a peer is the owner's own, for linked repositories'
+    /// folders, MCP servers, Microsoft 365 and automatic approvals alike. A peer that proved
+    /// one of the owner's GitHub accounts is; once the one-time migration has run, a peer with
+    /// only the owner's login typed for it isn't; a peer marked as another person's never is,
+    /// whatever it proved.
+    #[tokio::test]
+    async fn one_rule_says_whether_a_peer_is_the_owners_own_for_folders_mcp_m365_and_approvals() {
+        use crate::trust::{GithubAccount, M365Grant};
+        let alice = Alice::new(Own {
+            account: Some(account("alice")),
+            peers: Vec::new(),
+        });
+        let entry = |name: &str, github: Option<&str>| TrustedPeer {
+            github: github.map(str::to_owned),
+            m365: Some(M365Grant::from_labels(["General"], false).unwrap()),
+            ..peer(name, SecretKey::generate().public(), &["app"])
+        };
+        let (laptop, desk) = (entry("laptop", None), entry("desk", Some("alice")));
+        // An allowlist saved before the migration, which runs once with the owner's login.
+        let mut saved = serde_json::to_value(&alice.trust).unwrap();
+        saved.as_object_mut().unwrap().remove("own_marks_migrated");
+        let mut trust: TrustStore = serde_json::from_value(saved).unwrap();
+        trust.remove("bob");
+        assert!(trust.upgrade_own_marks(Some("alice")).is_empty());
+        // Then laptop proves an account the owner lists as theirs (`proofkin peers mine`),
+        // and the owner types their own login for desk.
+        trust.own_accounts = vec![GithubAccount::parse("alice").unwrap()];
+        trust.allow(laptop.clone());
+        assert!(trust.prove(&laptop.id, &GithubAccount::parse("Alice").unwrap(), 1));
+        trust.allow(desk.clone());
+
+        assert_eq!(counted_own(&alice, &trust, &laptop).await, [true; 4]);
+        assert_eq!(counted_own(&alice, &trust, &desk).await, [false; 4]);
+        // Proving the account the owner's profile signs in with counts the same.
+        trust.set_proven_github(&desk.id, Some(account("Alice")));
+        assert_eq!(counted_own(&alice, &trust, &desk).await, [true; 4]);
+
+        // Marked as another person's (#1211), neither is, whatever it proved.
+        for who in [&laptop, &desk] {
+            trust.set_other_person(who.id, true);
+            assert_eq!(
+                counted_own(&alice, &trust, who).await,
+                [false; 4],
+                "{}",
+                who.name
+            );
+        }
     }
 
     #[tokio::test]

@@ -13697,13 +13697,19 @@ fn peers_own_marks_a_peer_as_the_owners_own_and_back() {
     assert!(ok, "{error}");
     assert!(listed.contains("; your own"), "{listed}");
 
-    // As v0.55.1's `proofkin join` recorded its boss, too.
+    // As v0.55.1's `proofkin join` recorded its boss, in a list of its own: the allowlist
+    // marks it as it loads (#1325), and off takes that mark back for good.
     profile
         .update_trust(|trust| {
-            trust.own.insert(boss);
+            trust.set_own(&boss, false);
             Ok(())
         })
         .unwrap();
+    let mut v0_55_1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(profile.trust_path()).unwrap()).unwrap();
+    v0_55_1["own"] = serde_json::json!([boss]);
+    std::fs::write(profile.trust_path(), v0_55_1.to_string()).unwrap();
+    assert!(profile.trust().unwrap().get(&boss).unwrap().own);
     let (ok, said, error) = cli(&format!("peers own {boss} off --profile worker"));
     assert!(ok, "{error}");
     assert!(
@@ -13712,7 +13718,9 @@ fn peers_own_marks_a_peer_as_the_owners_own_and_back() {
     );
     let saved = profile.trust().unwrap();
     assert!(!saved.get(&boss).unwrap().own);
-    assert!(!saved.own.contains(&boss));
+    let file = std::fs::read_to_string(profile.trust_path()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(file.get("own"), None, "the list of v0.55.1 is gone");
     let (ok, listed, _) = cli("peers list --profile worker");
     assert!(ok && !listed.contains("; your own"), "{listed}");
 
@@ -14237,8 +14245,7 @@ async fn a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_appr
 /// before it runs one on another person's peer (#1213): here the member, which the lead's
 /// allowlist gives a GitHub account other than the owner's. Rejected, the step fails
 /// without a team run; approved, it runs, and the run says the owner approved it. Once the
-/// allowlist gives the member the owner's own account, the lead runs its model's plan
-/// without asking.
+/// owner marks the member as their own, the lead runs its model's plan without asking.
 #[tokio::test]
 async fn a_team_plan_the_model_writes_for_another_persons_peer_waits_for_the_owners_sign_off() {
     use proofkin::agent::Answer;
@@ -14359,10 +14366,10 @@ async fn a_team_plan_the_model_writes_for_another_persons_peer_waits_for_the_own
         "{by}"
     );
 
-    // The member on the owner's own GitHub account runs it without asking.
+    // The member marked as the owner's own runs it without asking.
     let member_entry = lead.trusted().get_by_name("member").unwrap().clone();
     lead.allow(TrustedPeer {
-        github: Some("Lead-Owner".into()),
+        own: true,
         ..member_entry
     });
     let states = timeout(

@@ -1534,7 +1534,6 @@ async fn another_persons_peer_uses_an_mcp_server_only_when_named_and_is_audited_
     config.trust.allow(carols);
     config.executor = Some(Arc::new(Model::default()));
     config.shares = shares;
-    config.owner_login = Some("alice".into());
     config.audit = Some(Arc::new(AuditLog::new(audit_path.clone())));
     config.workiq_gateway = Some(gateway);
     config.worktrees_dir = dir.path().join("worktrees");

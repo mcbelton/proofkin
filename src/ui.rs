@@ -1090,6 +1090,7 @@ impl Shared {
             })
             .collect();
         let allowlist = self.agent.trusted();
+        let owners = crate::trust::Own::of(&self.info.profile);
         // What each peer's tasks used of this agent's accounts, and its caps (#1212).
         let usage = crate::peer_usage::Ledger::load(&self.info.profile.peer_usage_path())
             .unwrap_or_default();
@@ -1121,8 +1122,10 @@ impl Shared {
                     "github": t.github,
                     "proven": allowlist.proven_account(&t.id),
                     "github_flagged": allowlist.typed_disagrees(&t.id),
-                    // It proved one of the owner's own accounts: the owner's own machine.
-                    "owners_own": allowlist.is_owners_own(&t.id),
+                    // It proved one of the owner's own accounts, which makes it the owner's
+                    // own unless marked as another person's (see `TrustStore::owns`).
+                    "owners_own": allowlist.owns(&owners, &t.id)
+                        && allowlist.proved_own_account(&owners, &t.id),
                     "hold": hold,
                     "paused": t.paused,
                     "can_upgrade": listing.upgrade_grants.contains(&t.id),
@@ -2894,6 +2897,21 @@ async fn start_inner(
         Err(e) => shared.system(
             "warn",
             format!("Could not migrate the peer ownership marks: {e:#}"),
+        ),
+    }
+    // Once, after the upgrade that stopped a typed GitHub login making a peer the owner's own
+    // (#1325): the feed names the peers that keep working by the one mark.
+    match crate::trust::upgrade_profile_own_marks(&shared.info.profile) {
+        Ok(Some((text, peers))) => {
+            for peer in peers {
+                shared.agent.allow(peer);
+            }
+            shared.system("warn", text);
+        }
+        Ok(None) => {}
+        Err(e) => shared.system(
+            "warn",
+            format!("Could not mark the peers that are your own: {e:#}"),
         ),
     }
     // Once, after the upgrade that made MCP offers per peer: what stopped for other people.
@@ -10287,7 +10305,7 @@ async fn allow_peer(
     .await?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let own_login = s.profile_now().github_user();
+    let owners = crate::trust::Own::of(&s.profile_now());
     let confirmed = body.confirm;
     let (peer, other, readings) = s
         .edit_trust(
@@ -10326,8 +10344,11 @@ async fn allow_peer(
                     github: github.unwrap_or_else(|| trust.github_of(&ticket.addr.id, &name)),
                     agents: trust.agents_of(&ticket.addr.id, &name),
                 };
-                let before = trust.replaced(&ticket.addr.id, &name);
-                if let Some(sentence) = peer.m365_as_you(before, own_login.as_deref())
+                let before = trust
+                    .replaced(&ticket.addr.id, &name)
+                    .map(|b| (b, trust.owns(&owners, &b.id)));
+                let owned = trust.owns_entry(&owners, &peer, other);
+                if let Some(sentence) = peer.m365_as_you(owned, before)
                     && !confirmed
                 {
                     return Err(ConfirmAsYou(vec![sentence]).into());
@@ -10335,9 +10356,6 @@ async fn allow_peer(
                 trust.allow(peer.clone());
                 trust.set_other_person(peer.id, other);
                 trust.set_machine_readings(peer.id, readings);
-                if body.own == Some(false) {
-                    trust.own.remove(&peer.id);
-                }
                 Ok((peer, other, readings))
             },
             |agent, (peer, other, readings)| {
@@ -10447,7 +10465,6 @@ async fn check_repo_grant(
     let mut trust = profile.trust().map_err(internal)?;
     if own == Some(false) {
         trust.set_own(peer, false);
-        trust.own.remove(peer);
     }
     let known = trust.get(peer);
     let Some(name) = name
@@ -10559,7 +10576,7 @@ async fn change_peer(
     }
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let own_login = s.profile_now().github_user();
+    let owners = crate::trust::Own::of(&s.profile_now());
     let other_person = other_person_of_change(body.own, body.other_person)?;
     // Unknown peers are refused below, as not on the allowlist.
     let repo_notes = match id.parse::<iroh::EndpointId>() {
@@ -10579,6 +10596,8 @@ async fn change_peer(
                     .ok_or(PeerNotAllowed)?
                     .id;
                 let other = other_person.unwrap_or_else(|| trust.is_other_person(&found));
+                // Whether it was the owner's own before the change (see `TrustStore::owns`).
+                let owned_before = trust.owns(&owners, &found);
                 let readings = other
                     && body
                         .machine_readings
@@ -10592,29 +10611,32 @@ async fn change_peer(
                 trust.set_other_person(found, other);
                 trust.set_machine_readings(found, readings);
                 if body.own == Some(false) {
-                    // Also the mark v0.55.1's `proofkin join` kept (see `TrustStore::own`).
-                    trust.own.remove(&found);
+                    trust.set_own(&found, false);
                 }
-                let peer = trust
+                let index = trust
                     .peers
-                    .iter_mut()
-                    .find(|peer| peer.id == found)
+                    .iter()
+                    .position(|peer| peer.id == found)
                     .ok_or(PeerNotAllowed)?;
-                let before = peer.clone();
+                let before = trust.peers[index].clone();
+                let mut changed = before.clone();
                 if let Some(given) = m365 {
-                    peer.m365 = given;
+                    changed.m365 = given;
                 }
                 if let Some(given) = github {
-                    peer.github = given;
+                    changed.github = given;
                 }
                 if let Some(own) = body.own {
-                    peer.own = own;
+                    changed.own = own;
                 }
-                if let Some(sentence) = peer.m365_as_you(Some(&before), own_login.as_deref())
+                let owned = trust.owns_entry(&owners, &changed, other);
+                if let Some(sentence) = changed.m365_as_you(owned, Some((&before, owned_before)))
                     && !body.confirm
                 {
                     return Err(ConfirmAsYou(vec![sentence]).into());
                 }
+                let peer = &mut trust.peers[index];
+                *peer = changed;
                 if let Some(allowed) = body.can_upgrade {
                     peer.can_upgrade = allowed;
                 }

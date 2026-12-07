@@ -1007,10 +1007,13 @@ fn reviews_json(s: &Shared) -> Value {
     let skills = profile.skills();
     let reviewer = ProfileReviewer::new(profile.clone(), None);
     let login = reviewer.account().map(|(_, login)| login);
-    let people: serde_json::Map<String, Value> = saved_peers(s)
+    let trust = saved_trust(s);
+    let owners = crate::trust::Own::of(profile);
+    let people: serde_json::Map<String, Value> = trust
+        .peers
         .iter()
         .filter_map(|peer| {
-            let person = peer.other_person(login.as_deref())?;
+            let person = trust.other_person(&owners, &peer.id)?;
             Some((peer.name.clone(), Value::String(person)))
         })
         .collect();
@@ -1030,14 +1033,10 @@ fn reviews_json(s: &Shared) -> Value {
     })
 }
 
-/// The allowlisted peers as saved, which the CLI changes without reloading the live
-/// allowlist (`peers github`); the live allowlist when they can't be read.
-fn saved_peers(s: &Shared) -> Vec<crate::trust::TrustedPeer> {
-    s.info
-        .profile
-        .trust()
-        .map(|trust| trust.peers)
-        .unwrap_or_else(|_| s.agent.trusted().peers)
+/// The allowlist as saved, which the CLI changes without reloading the live allowlist
+/// (`peers github`, `peers own`); the live allowlist when it can't be read.
+fn saved_trust(s: &Shared) -> crate::trust::TrustStore {
+    s.info.profile.trust().unwrap_or_else(|_| s.agent.trusted())
 }
 
 pub(super) async fn reviews(State(s): State<AppState>) -> Json<Value> {
@@ -1108,8 +1107,8 @@ pub(super) async fn set_reviews(
         // Refused while this profile, its owner or the enterprise forbids it (#1209).
         reviewer.auto_approvals().check(mode).map_err(err400)?;
     }
-    let peers = saved_peers(&s);
-    let own_login = reviewer.account().map(|(_, login)| login);
+    let trust = saved_trust(&s);
+    let owners = crate::trust::Own::of(&s.info.profile);
     let engine = body
         .engine
         .as_deref()
@@ -1130,12 +1129,7 @@ pub(super) async fn set_reviews(
         .update_shares(|shares| {
             if body.on && approve == Some(ApproveMode::Auto) {
                 // Another person's agent: its approvals post with this account (#1209).
-                let people = shares.auto_for_other_people(
-                    &body.repo,
-                    &requesters,
-                    &peers,
-                    own_login.as_deref(),
-                );
+                let people = shares.auto_for_other_people(&body.repo, &requesters, &trust, &owners);
                 confirm_people(
                     &people,
                     &body.confirm_person,

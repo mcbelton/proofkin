@@ -35,7 +35,7 @@ use super::peer_review::{
 use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::{Repo, valid_repo_slug};
 use crate::shares::ShareStore;
-use crate::trust::TrustedPeer;
+use crate::trust::{Own, TrustStore};
 
 /// Paths an agent never approves automatically, whatever its owner adds: the repository's
 /// workflows and settings, its code owners, and Proofkin's policy files.
@@ -440,15 +440,15 @@ impl ShareStore {
     }
 
     /// Of `requesters`, those that approving `repo`'s pull requests automatically would be
-    /// newly turned on for and that are another person's agents (#1209): see
-    /// [`other_person`]. Turning it on for them needs their person's confirmation
-    /// ([`confirm_people`]).
+    /// newly turned on for and that are another person's agents (#1209): not the owner's own,
+    /// as [`TrustStore::owns`] tells it on allowlist `trust` with `own`. Turning it on for
+    /// them needs their person's confirmation ([`confirm_people`]).
     pub fn auto_for_other_people(
         &self,
         repo: &str,
         requesters: &[String],
-        peers: &[TrustedPeer],
-        own_login: Option<&str>,
+        trust: &TrustStore,
+        own: &Own,
     ) -> Vec<OtherPerson> {
         let offer = self.reviews.iter().find(|o| same(&o.repo, repo.trim()));
         let is_auto = |name: &str| {
@@ -460,10 +460,10 @@ impl ShareStore {
             .iter()
             .filter(|name| !is_auto(name))
             .filter_map(|name| {
-                let peer = peers.iter().find(|p| same(&p.name, name))?;
+                let peer = trust.peers.iter().find(|p| same(&p.name, name))?;
                 Some(OtherPerson {
                     requester: peer.name.clone(),
-                    login: peer.other_person(own_login)?,
+                    login: trust.other_person(own, &peer.id)?,
                 })
             })
             .collect()
@@ -476,11 +476,6 @@ impl ShareStore {
 pub struct OtherPerson {
     pub requester: String,
     pub login: String,
-}
-
-/// Compatibility entry point; the allowlist entry owns the other-person definition.
-pub fn other_person(peer: &TrustedPeer, own_login: Option<&str>) -> Option<String> {
-    peer.other_person(own_login)
 }
 
 /// Refuses approving automatically for another person's agent unless `confirmed` names that
@@ -1815,6 +1810,7 @@ pub(crate) mod tests {
     use crate::evidence::GitCommit;
     use crate::pulls::approvals::{LastPush, PathApproval};
     use crate::pulls::peer_review::{ReviewEngine, ReviewerInfo};
+    use crate::trust::TrustedPeer;
 
     pub(crate) fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -2740,26 +2736,56 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap();
-        let peer = |name: &str, github: Option<&str>| -> TrustedPeer {
+        let peer = |name: &str, github: Option<&str>, own: bool| -> TrustedPeer {
             serde_json::from_value(json!({
                 "name": name,
                 "id": iroh::SecretKey::generate().public(),
                 "github": github,
+                "own": own,
             }))
             .unwrap()
         };
-        // bob-agent is @bob's; my-worker posts as this owner's own login.
-        let peers = vec![
-            peer("bob-agent", Some("@bob")),
-            peer("my-worker", Some("Ada-Bot")),
-        ];
-        let requesters = names(&["bob-agent", "my-worker"]);
-        let people = store.auto_for_other_people("acme/app", &requesters, &peers, Some("ada-bot"));
+        // bob-agent is @bob's; my-worker is marked as this owner's own; my-laptop proved the
+        // owner's GitHub account; my-desk has only the owner's login typed for it, which
+        // isn't checked, so it is another person's agent too (#1325).
+        let mut trust = TrustStore::default();
+        let my_laptop = peer("my-laptop", None, false);
+        for entry in [
+            peer("bob-agent", Some("@bob"), false),
+            peer("my-worker", Some("Ada-Bot"), true),
+            my_laptop.clone(),
+            peer("my-desk", Some("ada-bot"), false),
+        ] {
+            trust.allow(entry);
+        }
+        trust.own_accounts = vec![crate::trust::GithubAccount::parse("ada-bot").unwrap()];
+        let proof = crate::trust::GithubAccount::parse("Ada-Bot").unwrap();
+        assert!(trust.prove(&my_laptop.id, &proof, 1));
+        let own = Own::default();
+        let requesters = names(&["bob-agent", "my-worker", "my-laptop"]);
+        let people = store.auto_for_other_people("acme/app", &requesters, &trust, &own);
         assert_eq!(
             people,
             [OtherPerson {
                 requester: "bob-agent".into(),
                 login: "bob".into(),
+            }]
+        );
+        assert_eq!(
+            store.auto_for_other_people("acme/app", &names(&["my-desk"]), &trust, &own),
+            [OtherPerson {
+                requester: "my-desk".into(),
+                login: "ada-bot".into(),
+            }]
+        );
+        // Marked as another person's (#1211), my-laptop is, whatever it proved.
+        let mut marked = trust.clone();
+        marked.set_other_person(my_laptop.id, true);
+        assert_eq!(
+            store.auto_for_other_people("acme/app", &names(&["my-laptop"]), &marked, &own),
+            [OtherPerson {
+                requester: "my-laptop".into(),
+                login: String::new(),
             }]
         );
         let how = "--confirm-person {login}";
@@ -2782,19 +2808,15 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             store
-                .auto_for_other_people("acme/app", &requesters, &peers, Some("ada-bot"))
+                .auto_for_other_people("acme/app", &requesters, &trust, &own)
                 .is_empty()
         );
         // No GitHub login fails closed: the peer is another person's, but no confirmation
         // can name that person until the allowlist identifies them.
-        let unknown = peer("x", None);
-        assert_eq!(unknown.other_person(Some("ada-bot")).as_deref(), Some(""));
-        let unknown_people = store.auto_for_other_people(
-            "acme/app",
-            &names(&["x"]),
-            std::slice::from_ref(&unknown),
-            Some("ada-bot"),
-        );
+        let unknown = peer("x", None, false);
+        trust.allow(unknown.clone());
+        assert_eq!(trust.other_person(&own, &unknown.id).as_deref(), Some(""));
+        let unknown_people = store.auto_for_other_people("acme/app", &names(&["x"]), &trust, &own);
         assert_eq!(
             unknown_people,
             [OtherPerson {
