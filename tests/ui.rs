@@ -13680,6 +13680,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/docs.js",
         "/idea.js",
         "/repo-skill.js",
+        "/start.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -17305,6 +17306,115 @@ async fn a_plan_saved_as_a_playbook_is_offered_with_its_variables() {
         builder
             .body
             .contains(r#"api("/api/playbooks", { method: "POST""#)
+    );
+    agent.shutdown().await;
+}
+
+/// #1151: Get started shows for an agent without folders, with its five steps (the repository
+/// one missing), and hides once a repository is linked, whose step then names it with its
+/// checks; choosing this machine marks where work runs as done. The page has it, opened from
+/// the header.
+#[tokio::test]
+async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked() {
+    let home = tempfile::tempdir().unwrap();
+    // Profiles one level down, so the linked clone stays in `home` (beside the profiles).
+    let root = home.path().join("profiles");
+    std::fs::create_dir_all(&root).unwrap();
+    let (agent, port, token) = ui_of(&root, "solo").await;
+    let host = format!("127.0.0.1:{port}");
+    let start = async || {
+        let res = request(port, "GET", "/api/start", &host, Some(&token), None).await;
+        assert_eq!(res.status, 200, "{}", res.body);
+        res.json()
+    };
+    let step = |state: &Value, id: &str| {
+        state["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {state}"))
+            .clone()
+    };
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    assert!(page.contains(
+        r#"<section class="start-page" id="start" aria-labelledby="start-title" hidden>"#
+    ));
+    assert!(page.contains(r##"id="start-open" href="#start""##));
+
+    let new = start().await;
+    assert_eq!(new["show"], true, "{new}");
+    let ids: Vec<&str> = new["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["provider", "github", "repository", "machines", "build"]
+    );
+    let repository = step(&new, "repository");
+    assert_eq!(repository["done"], false);
+    assert!(
+        repository["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("No repository linked and no folder shared"),
+        "{repository}"
+    );
+
+    let origin = git_repo();
+    let profile = Profile::open_in(&root, "solo").unwrap();
+    let creds = proofkin::github::GithubCredentials {
+        user: "solo".into(),
+        host: "github.com".into(),
+        token: "t0k3n".into(),
+    };
+    proofkin::github::link_url(
+        &profile,
+        &creds,
+        &origin.path().to_string_lossy(),
+        "github.com",
+        "acme/app",
+        None,
+        Access::WorkspaceWrite,
+        [("test".to_owned(), "git status".to_owned())].into(),
+    )
+    .await
+    .unwrap();
+    let linked = start().await;
+    assert_eq!(linked["show"], false, "{linked}");
+    let repository = step(&linked, "repository");
+    assert_eq!(repository["done"], true);
+    assert_eq!(
+        repository["detail"],
+        "acme/app as folder app, checked with test"
+    );
+    assert_eq!(
+        step(&linked, "build")["detail"],
+        "Say what you want to build: Develop opens on app with your text"
+    );
+    assert_eq!(step(&linked, "machines")["done"], false);
+
+    let chosen = request(
+        port,
+        "PUT",
+        "/api/start/machine",
+        &host,
+        Some(&token),
+        Some(r#"{"here":true}"#),
+    )
+    .await;
+    assert_eq!(chosen.status, 200, "{}", chosen.body);
+    let machines = step(&chosen.json(), "machines");
+    assert_eq!(machines["done"], true);
+    assert!(
+        machines["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("This machine ("),
+        "{machines}"
     );
     agent.shutdown().await;
 }

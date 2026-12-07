@@ -8021,6 +8021,85 @@ fn redirect_join_repo(
     );
 }
 
+/// #1151: `proofkin start --repo owner/repo --check NAME=COMMAND` asks nothing, for scripts
+/// (its stdin is closed): it uses the GitHub CLI's account for the profile, links the
+/// repository with its checks, runs the work on this machine and shows the steps. Run again,
+/// it leaves the link as it is.
+#[tokio::test]
+async fn proofkin_start_with_flags_links_a_repository_without_questions() {
+    let home = tempfile::tempdir().unwrap();
+    let (_seed, _origin, git_config) = join_test_repo(home.path());
+    let args = [
+        "start",
+        "--profile",
+        "me",
+        "--repo",
+        "acme/app",
+        "--check",
+        "test=git status",
+    ];
+    let start = async || {
+        let out = join_output(join_repo_command(home.path(), &args, &git_config)).await;
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !stdout.contains("[Y/n]") && !stdout.contains("Enter to skip"),
+            "it asked: {stdout}"
+        );
+        stdout
+    };
+    let step = |out: &str, title: &str| {
+        out.lines()
+            .find(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("{title} in {out}"))
+            .to_owned()
+    };
+
+    let first = start().await;
+    for said in [
+        "GitHub: using the GitHub CLI's account test-user on github.com.",
+        "Linked acme/app as folder app (main), with a worktree per task.",
+        "Work runs on this machine (",
+    ] {
+        assert!(first.contains(said), "{said:?} in {first}");
+    }
+    let linked = step(&first, "3. Link a repository");
+    assert!(
+        linked.starts_with("  OK") && linked.ends_with("acme/app as folder app, checked with test"),
+        "{linked}"
+    );
+    assert!(step(&first, "4. Choose where work runs").starts_with("  OK"));
+    assert!(step(&first, "5. What do you want to build?").starts_with("  MISS"));
+    let profile = Profile::open_in(&home.path().join("profiles"), "me").unwrap();
+    assert!(
+        matches!(&profile.config.github, Some(proofkin::profile::GithubAuth::Gh { user, host })
+            if user == "test-user" && host == "github.com"),
+        "{:?}",
+        profile.config.github
+    );
+    let shares = profile.shares().unwrap();
+    let share = shares.get("app").unwrap();
+    assert_eq!(share.checks["test"], "git status");
+    assert!(share.worktrees && share.max_access == Access::WorkspaceWrite);
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    assert_eq!(repos.get("app").unwrap().slug, "acme/app");
+    assert!(proofkin::start::here(&profile));
+
+    let again = start().await;
+    assert!(
+        again.contains("acme/app is linked already, as folder app."),
+        "{again}"
+    );
+    assert!(
+        !again.contains("Linked acme/app") && !again.contains("GitHub: using"),
+        "{again}"
+    );
+}
+
 #[tokio::test]
 async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     use std::io::Write as _;
