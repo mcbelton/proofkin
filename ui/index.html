@@ -2538,7 +2538,19 @@
         <span class="head-actions"><button type="button" class="btn small" id="tracker-items-close">Close</button></span>
       </div>
       <p class="muted small" id="tracker-items-desc"></p>
-      <ul class="tracker-groups" id="tracker-items" aria-live="polite"></ul>
+      <div class="tracker-items-tools">
+        <div class="field tracker-items-filter">
+          <label for="tracker-items-filter">Filter</label>
+          <input type="search" id="tracker-items-filter" autocomplete="off" spellcheck="false" aria-controls="tracker-items" aria-describedby="tracker-items-filter-hint">
+          <span class="muted small" id="tracker-items-filter-hint">Keeps the items and open sub-issues whose number or title has what you type.</span>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="tracker-items-closed" aria-controls="tracker-items">
+          <span>Show closed sub-issues</span>
+        </label>
+      </div>
+      <p class="small" id="tracker-items-status" role="status"></p>
+      <ul class="tracker-groups" id="tracker-items"></ul>
     </div>
   </dialog>
 
