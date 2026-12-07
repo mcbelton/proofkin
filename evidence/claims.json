@@ -467,7 +467,7 @@
         "lib::llm::policy::reads_stay_inside_the_workspace",
         "lib::llm::policy::credentials_are_never_readable",
         {"test": "lib::llm::policy::symlinks_cannot_escape", "os": "unix"},
-        "lib::llm::copilot::reads_are_confined_to_the_workspace",
+        "lib::llm::copilot::permissions::reads_are_confined_to_the_workspace",
         "bridge::claude_tool_policy_confines_paths_and_tools"
       ],
       "live": ["outside read result back at boss", "secret never reached boss"]
@@ -479,11 +479,11 @@
       "tests": [
         "lib::llm::policy::writes_cannot_plant_code_that_runs_later",
         "lib::llm::policy::a_patch_is_checked_for_every_line_that_reads_as_a_file_header",
-        "lib::llm::copilot::writes_need_write_access_and_stay_in_the_workspace",
-        "lib::llm::copilot::a_patch_inside_the_workspace_may_add_change_move_and_delete_files",
-        "lib::llm::copilot::a_patch_touching_an_outside_credential_or_protected_path_is_refused",
-        "lib::llm::copilot::a_patch_with_one_refused_path_among_allowed_ones_is_refused_whole",
-        "lib::llm::copilot::a_patch_whose_paths_cant_be_read_is_refused"
+        "lib::llm::copilot::permissions::writes_need_write_access_and_stay_in_the_workspace",
+        "lib::llm::copilot::permissions::a_patch_inside_the_workspace_may_add_change_move_and_delete_files",
+        "lib::llm::copilot::permissions::a_patch_touching_an_outside_credential_or_protected_path_is_refused",
+        "lib::llm::copilot::permissions::a_patch_with_one_refused_path_among_allowed_ones_is_refused_whole",
+        "lib::llm::copilot::permissions::a_patch_whose_paths_cant_be_read_is_refused"
       ]
     },
     {
@@ -493,7 +493,7 @@
       "tests": [
         "lib::llm::copilot::tools_grow_with_access",
         "lib::llm::copilot::apply_patch_is_offered_wherever_edit_is_and_never_at_read_only",
-        "lib::llm::copilot::network_mcp_and_other_tools_are_always_refused"
+        "lib::llm::copilot::permissions::network_mcp_and_other_tools_are_always_refused"
       ]
     },
     {
@@ -501,7 +501,7 @@
       "area": "security",
       "claim": "Shell commands need full access and run in an OS sandbox with no network and no bypass; obvious escapes are refused before they run. The sandbox confines the model's commands only: the MCP servers a task may use (its folder owner's, and the checks server) run with the owner's rights, as at the other access levels and as the checks after the model.",
       "tests": [
-        "lib::llm::copilot::shell_needs_full_access_and_no_urls_or_outside_paths",
+        "lib::llm::copilot::permissions::shell_needs_full_access_and_no_urls_or_outside_paths",
         "lib::llm::copilot::shell_runs_in_an_offline_sandbox_without_bypass",
         "lib::llm::policy::shell_commands_are_scanned_for_obvious_escapes",
         "bridge::claude_tool_policy_confines_paths_and_tools"
@@ -1565,7 +1565,7 @@
         "lib::plan::prompts::an_approvals_text_has_no_external_content_wrappers",
         "agents::plans_run_dependent_steps_across_squads",
         "ui::ui_runs_plans_and_shows_squads",
-        "lib::llm::copilot::mcp_results_reach_the_model_in_an_envelope"
+        "lib::llm::copilot::permissions::mcp_results_reach_the_model_in_an_envelope"
       ],
       "live": [
         "boss's plan ran a dependent step with its prerequisite's result",
@@ -1600,7 +1600,7 @@
       "area": "security",
       "claim": "A task's model can call only the allowed tools of its own MCP servers: Copilot gets them in its tool allowlist (under names no built-in tool can have) and its permission handler approves only those servers and tools; Claude gets them as pre-approved tools and its tool hook refuses any other.",
       "tests": [
-        "lib::llm::copilot::mcp_calls_only_reach_the_tasks_servers_and_allowed_tools",
+        "lib::llm::copilot::permissions::mcp_calls_only_reach_the_tasks_servers_and_allowed_tools",
         "bridge::claude_tool_policy_confines_paths_and_tools"
       ],
       "live": ["the MCP server ran only the tool its owner allowed"]
@@ -1613,7 +1613,7 @@
         "lib::mcp::argument_rules_are_parsed_validated_saved_and_given_to_the_providers",
         "lib::mcp::argument_rules_refuse_calls_that_break_them_and_pass_the_rest",
         "lib::mcp::importing_keeps_the_argument_rules_proofkin_can_express_and_notes_the_rest",
-        "lib::llm::copilot::copilot_calls_that_break_argument_rules_never_reach_the_mcp_server",
+        "lib::llm::copilot::permissions::copilot_calls_that_break_argument_rules_never_reach_the_mcp_server",
         "bridge::claude_calls_that_break_argument_rules_never_reach_the_mcp_server",
         "bridge::a_bridge_that_cant_enforce_argument_rules_never_gets_a_server_with_them",
         "bridge::the_bridge_says_it_checks_argument_rules",
@@ -1629,7 +1629,7 @@
         "lib::mcp_preset::a_preset_server_changed_away_from_what_it_makes_is_refused",
         "lib::mcp_preset::the_azure_data_explorer_rules_refuse_management_commands_and_other_clusters",
         "lib::mcp_preset::doctor_says_whether_npx_and_an_azure_sign_in_are_ready_and_never_prints_tokens",
-        "lib::llm::copilot::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
+        "lib::llm::copilot::permissions::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
         "factory::mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it",
         "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules"
       ]
@@ -1640,7 +1640,7 @@
       "claim": "An owner can refuse an MCP server tool's argument outright (--deny-arg TOOL:ARG): a call that has ARG, with any value and its name in any ASCII case, is refused before it reaches the server, naming the rule (refused by the rule --deny-arg TOOL:ARG: the call has the argument \"ARG\"), by Copilot's pre-tool hook and permission handler and the Claude bridge's tool policy, while a call without it reaches the server unchanged. mcp add saves and prints it, mcp list shows it and mcp import keeps it from argRules ({\"rule\": \"deny\", \"tool\", \"arg\"}). A Claude bridge that checks the other rules but not --deny-arg never gets a server that has one, and is told to run proofkin setup.",
       "tests": [
         "lib::mcp::a_deny_arg_rule_refuses_calls_that_have_the_argument_in_any_case_and_passes_the_rest",
-        "lib::llm::copilot::copilot_calls_with_a_denied_argument_never_reach_the_mcp_server",
+        "lib::llm::copilot::permissions::copilot_calls_with_a_denied_argument_never_reach_the_mcp_server",
         "bridge::claude_calls_with_a_denied_argument_never_reach_the_mcp_server",
         "bridge::a_bridge_that_cant_enforce_deny_arg_rules_never_gets_a_server_with_them",
         "bridge::the_bridge_says_it_checks_argument_rules",
@@ -1654,7 +1654,7 @@
       "tests": [
         "lib::mcp_preset::a_pinned_cluster_uri_refuses_calls_that_also_name_a_cluster_or_subscription",
         "lib::mcp_preset::the_azure_data_explorer_preset_runs_the_pinned_read_only_kusto_server_with_its_rules",
-        "lib::llm::copilot::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
+        "lib::llm::copilot::permissions::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
         "factory::mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it",
         "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules"
       ]
@@ -1776,8 +1776,8 @@
       "area": "security",
       "claim": "MCP tool results reach the model inside the external-content envelope: Copilot sessions rewrite each MCP tool's result in a post-tool hook, keeping its shape, and run no repository hooks; Claude's post-tool hook does the same; prompts of tasks that use MCP servers carry the standing rule. Server names stay unambiguous, so a task can't reach another server's tools.",
       "tests": [
-        "lib::llm::copilot::mcp_results_reach_the_model_in_an_envelope",
-        "lib::llm::copilot::mcp_calls_only_reach_the_tasks_servers_and_allowed_tools",
+        "lib::llm::copilot::permissions::mcp_results_reach_the_model_in_an_envelope",
+        "lib::llm::copilot::permissions::mcp_calls_only_reach_the_tasks_servers_and_allowed_tools",
         "lib::llm::copilot::a_tasks_session_options_carry_its_tools_policy_sandbox_hooks_servers_and_models",
         "lib::mcp::servers_are_validated_and_secrets_never_listed",
         "bridge::claude_tool_policy_confines_paths_and_tools"
@@ -1842,10 +1842,10 @@
       "area": "providers",
       "claim": "A Copilot CLI that speaks the protocol this build's Copilot SDK speaks (v4) is used as it is. One that updated itself past it doesn't take Copilot down: agents use the newest earlier version the CLI keeps in its package cache that speaks it, and say so; with none (or when COPILOT_CLI_PATH names the CLI), the error says which protocols differ and how to fix it. A CLI that fails for another reason isn't replaced, and the error names it. Doctor checks the protocol rather than trusting the version: it says the CLI agents would use speaks v4 as this build does, or which one they use instead and why.",
       "tests": [
-        "lib::llm::copilot::earlier_cli_versions_kept_after_an_update_are_found_newest_first",
-        "lib::llm::copilot::a_copilot_cli_that_speaks_this_builds_protocol_is_used_as_it_is",
-        "lib::llm::copilot::a_newer_copilot_cli_gives_way_to_the_newest_version_it_keeps_that_speaks_v4",
-        "lib::llm::copilot::doctor_says_the_copilot_cli_speaks_protocol_v4_as_this_build_does_or_what_it_uses"
+        "lib::llm::copilot::cli::earlier_cli_versions_kept_after_an_update_are_found_newest_first",
+        "lib::llm::copilot::cli::a_copilot_cli_that_speaks_this_builds_protocol_is_used_as_it_is",
+        "lib::llm::copilot::cli::a_newer_copilot_cli_gives_way_to_the_newest_version_it_keeps_that_speaks_v4",
+        "lib::llm::copilot::cli::doctor_says_the_copilot_cli_speaks_protocol_v4_as_this_build_does_or_what_it_uses"
       ]
     },
     {
@@ -1853,8 +1853,8 @@
       "area": "providers",
       "claim": "A Copilot CLI older than the protocol this build speaks (v3, such as one COPILOT_CLI_PATH pins to 1.0.112) doesn't take Copilot down: agents try the default Copilot CLI (copilot on PATH), then the versions the CLI keeps, newest first, and use the first that speaks v4, saying which one and that the pin can go (remove COPILOT_CLI_PATH, or once the CLI is on PATH); with none, the error says which protocols differ and what to do: update the Copilot CLI (npm install -g @github/copilot@latest or winget upgrade GitHub.Copilot), or remove COPILOT_CLI_PATH when it pins one.",
       "tests": [
-        "lib::llm::copilot::an_older_copilot_cli_gives_way_to_the_default_or_a_kept_one_that_speaks_v4",
-        "lib::llm::copilot::an_older_copilot_cli_with_no_other_here_that_speaks_v4_fails_saying_how_to_update"
+        "lib::llm::copilot::cli::an_older_copilot_cli_gives_way_to_the_default_or_a_kept_one_that_speaks_v4",
+        "lib::llm::copilot::cli::an_older_copilot_cli_with_no_other_here_that_speaks_v4_fails_saying_how_to_update"
       ]
     },
     {
@@ -1863,8 +1863,8 @@
       "claim": "Copilot runs on the copilot-sdk 2.0 crate (protocol v4) with the settings it had before: a task's session is offered only the built-in tools of its access (none for a chat question) and its MCP servers' allowed tools, its access policy decides every permission request, shell commands at full access run in the offline OS sandbox with its denied paths, the repository's own hooks (.github/hooks/) never run while Proofkin's patch checks and MCP result envelope do, and it gets the task's MCP servers, model, allowed models and effort. The CLI runs as a child process signed in only with the agent's token, never as the machine's signed-in user and without the credential variables it would inherit.",
       "tests": [
         "lib::llm::copilot::a_tasks_session_options_carry_its_tools_policy_sandbox_hooks_servers_and_models",
-        "lib::llm::copilot::a_copilot_client_runs_the_chosen_cli_signed_in_only_as_the_agents_account",
-        "lib::llm::copilot::copilot_cli_env_overrides_use_platform_case_rules"
+        "lib::llm::copilot::cli::a_copilot_client_runs_the_chosen_cli_signed_in_only_as_the_agents_account",
+        "lib::llm::copilot::cli::copilot_cli_env_overrides_use_platform_case_rules"
       ]
     },
     {
@@ -1872,7 +1872,7 @@
       "area": "providers",
       "claim": "A Copilot model's sandboxed shell finds the Node.js its agent's own node runs (issue #17): when the Copilot CLI starts, the agent asks the first node on its PATH for process.execPath, and when that executable is in another folder (node is a version manager's shim, such as nvm for Windows', which can't find which version to run inside the sandbox) the CLI's PATH gets that folder first, once. A node that is the real one, or no Node.js, leaves the PATH as it is.",
       "tests": [
-        "lib::llm::copilot::the_models_shell_gets_the_node_a_version_managers_shim_runs"
+        "lib::llm::copilot::cli::the_models_shell_gets_the_node_a_version_managers_shim_runs"
       ]
     },
     {
@@ -2702,7 +2702,7 @@
         "lib::workiq::gateway::a_session_offers_its_owner_every_read_tool_and_a_peer_only_labeled_ones",
         "lib::profile::a_changes_sign_off_waits_1_to_10_minutes_given_as_5m_or_5",
         "lib::mcp::change_tools_need_changes_on_a_workiq_server_and_a_timeout_goes_in_its_json",
-        "lib::llm::copilot::a_servers_timeout_goes_in_copilots_config_and_a_server_without_one_has_none",
+        "lib::llm::copilot::permissions::a_servers_timeout_goes_in_copilots_config_and_a_server_without_one_has_none",
         "bridge::claude_tool_policy_confines_paths_and_tools"
       ]
     },
@@ -3131,7 +3131,7 @@
         "lib::checks_mcp::cancelling_a_running_call_stops_it_without_a_reply_and_counts_the_run",
         "lib::checks_mcp::cancelling_a_waiting_call_drops_it_without_counting_a_run",
         "lib::checks_mcp::closing_the_input_stops_the_running_check_and_ends_the_server",
-        "lib::llm::copilot::a_servers_timeout_goes_in_copilots_config_and_a_server_without_one_has_none",
+        "lib::llm::copilot::permissions::a_servers_timeout_goes_in_copilots_config_and_a_server_without_one_has_none",
         "lib::llm::copilot::a_run_check_call_in_progress_pauses_the_runs_hour_for_at_most_a_calls_limit",
         "lib::llm::copilot::shell_runs_in_an_offline_sandbox_without_bypass"
       ]
