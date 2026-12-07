@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TASKS-RESUMED-LINK-1310",
+      "area": "web ui",
+      "claim": "A plan run that a later run resumed says so once on its card's title line: one \"Resumed in plan N\" link to plan N's card, whether plan N runs or ended, with no Resume… (disabled or not), no \"Resuming in plan N\" and no note to clear it with that run. The line under the title says the family's newest run's state (\"1 of 2 steps done · b running in plan N\"), and the newest run's card offers Resume… once it stops, the only one in the family (issue #1310).",
+      "tests": [
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume"
+      ]
+    }
+  ]
+}

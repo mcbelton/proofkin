@@ -105,18 +105,18 @@ function helperCases() {
   assert.equal(alone.get(20).root, 20);
   assert.equal(alone.get(20).parent, null);
 
-  // Resume…: disabled on an earlier run, with why; offered on the newest once it stopped,
-  // with its pending automatic resume.
+  // Resume…: an earlier run says where it was resumed, running or done, and offers nothing;
+  // the newest offers it once it stopped, with its pending automatic resume.
   const offer = (runId, more = {}) => ({ runId, offer: true, ...more });
   const st = (p, o, waiting = [], on = true) => JSON.parse(JSON.stringify(F.planFamilyResume(p, plans, o, waiting, on)));
   assert.deepEqual(st(plans.get(20), offer("r20", { offer: false })),
-    { disabled: "Resuming in plan 30", offer: false, pending: null, autoOff: false });
-  assert.equal(st(plans.get(10), offer("r10", { offer: false })).disabled, "Resumed in plan 20");
+    { resumedIn: { plan: 30, run: null, text: "Resumed in plan 30" }, offer: false, pending: null, autoOff: false });
+  assert.deepEqual(st(plans.get(10), offer("r10", { offer: false })).resumedIn, { plan: 20, run: "r20", text: "Resumed in plan 20" });
   const newest = F.planFamilies(oneResume.tasks, oneResume.runLinks).get(20);
-  assert.deepEqual(st(newest, offer("r20"), [pending]), { disabled: null, offer: true, pending, autoOff: false });
-  assert.deepEqual(st(newest, offer("r20"), [], false), { disabled: null, offer: true, pending: null, autoOff: true });
+  assert.deepEqual(st(newest, offer("r20"), [pending]), { resumedIn: null, offer: true, pending, autoOff: false });
+  assert.deepEqual(st(newest, offer("r20"), [], false), { resumedIn: null, offer: true, pending: null, autoOff: true });
   // Still going: nothing to say yet.
-  assert.deepEqual(st(plans.get(30), offer(null, { offer: false })), { disabled: null, offer: false, pending: null, autoOff: false });
+  assert.deepEqual(st(plans.get(30), offer(null, { offer: false })), { resumedIn: null, offer: false, pending: null, autoOff: false });
 }
 
 // ---------- the cards ----------
@@ -126,9 +126,9 @@ const head = (plan) => card(plan).children.find((c) => c.className === "plan-hea
 const title = (plan) => head(plan).querySelector(".task-title").textContent;
 const line = (plan) => card(plan).children.find((c) => c.localName === "p" && c.className === "task-meta").textContent;
 const resumeButtons = (plan) => head(plan).querySelectorAll("button").filter((b) => b.textContent === "Resume…");
+const resumedLinks = (plan) => head(plan).querySelectorAll("a").filter((a) => a.textContent.startsWith("Resumed in"));
 const chip = (plan, name) => card(plan).querySelector(".plan-graph").querySelectorAll("button")
   .find((b) => b.getAttribute("aria-label").startsWith(`Step ${name}: `));
-const why = (button) => document.getElementById(button.getAttribute("aria-describedby")).textContent;
 
 function show(fixture, more = {}) {
   Object.assign(sandbox.state, { autoResumes: [], ...fixture, ...more });
@@ -168,10 +168,9 @@ async function cardCases() {
   const link = stepCard.querySelector('a[href="#plan-20"]');
   assert.equal(link.textContent, "plan 20");
   assert.equal(link.parentNode.textContent, "Resumed in plan 20");
-  // Resume… on the earlier run is disabled, saying why; the newest, stopped, offers it.
-  const [earlier] = resumeButtons(10);
-  assert.ok(earlier.disabled);
-  assert.equal(why(earlier), "Resumed in plan 20");
+  // The earlier run has no Resume…, only where it was resumed; the newest, stopped, offers it.
+  assert.equal(resumeButtons(10).length, 0);
+  assert.deepEqual(resumedLinks(10).map((a) => [a.textContent, a.getAttribute("href")]), [["Resumed in plan 20", "#plan-20"]]);
   assert.equal(resumeButtons(20).length, 1);
   assert.ok(!resumeButtons(20)[0].disabled);
   assert.equal(resumeButtons(20)[0].getAttribute("aria-label"), "Resume evidence run r20");
@@ -240,20 +239,20 @@ async function cardCases() {
   const buttons = list.querySelectorAll("button");
   const evidence = (plan) => buttons.indexOf(head(plan).querySelector('button[aria-label="Open the plan\'s evidence run"]'));
   assert.ok(evidence(10) < evidence(20), "the first run's controls come before its resume's");
-  // While the second resume goes, the run it resumes says so; none offers Resume….
-  assert.ok(resumeButtons(20)[0].disabled);
-  assert.equal(why(resumeButtons(20)[0]), "Resuming in plan 30");
-  assert.equal(why(resumeButtons(10)[0]), "Resumed in plan 20");
+  // While the second resume goes, the runs it goes on from link to where they were resumed;
+  // none offers Resume…, or shows it disabled.
+  assert.deepEqual(resumedLinks(20).map((a) => a.textContent), ["Resumed in plan 30"]);
+  assert.deepEqual(resumedLinks(10).map((a) => a.textContent), ["Resumed in plan 20"]);
   assert.equal(resumeButtons(30).length, 0);
-  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…" && !b.disabled).length, 0);
+  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…").length, 0);
   assert.match(chip(20, "b").className, /\bresumed\b/);
 
   // The newest run finished: the family says so; nothing is left to resume.
   show({ ...twoResumes, tasks: [...first(), ...second(), ...third("done")],
     runs: [{ id: "r30", resumes: "r20" }, ...twoResumes.runs.slice(0, 2)] });
   assert.equal(line(10), "2 of 2 steps done in plan 30");
-  assert.equal(why(resumeButtons(20)[0]), "Resumed in plan 30");
-  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…" && !b.disabled).length, 0);
+  assert.deepEqual(resumedLinks(20).map((a) => a.textContent), ["Resumed in plan 30"]);
+  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…").length, 0);
 
   // A resume whose plan was cleared has its own card: its title names both plans, the one it
   // resumes as the saved runs say.
@@ -263,10 +262,51 @@ async function cardCases() {
   assert.equal(title(20), "Plan 20 · resumes plan 10 · started T1021");
 }
 
+// ---------- #1310: a resumed run says where it goes on once ----------
+// Plan 10 stopped and the owner resumed it as plan 20, whose b runs, then ends or stops.
+async function resumedOnceCases() {
+  const resuming = (b) => [
+    step(21, 20, "a", "done", { resumes: "r10", ...(going(b) ? {} : { run: "r20" }) }),
+    step(22, 20, "b", b, { resumes: "r10", ...(going(b) ? {} : { run: "r20" }) })];
+  const fixture = (b) => ({
+    tasks: [...first(), ...resuming(b)],
+    runs: going(b) ? [{ id: "r10" }] : [{ id: "r20", resumes: "r10" }, { id: "r10", resumed_by: ["r20"] }],
+    runLinks: [{ id: "r20", resumes: "r10" }, { id: "r10", resumed_by: ["r20"] }],
+  });
+  const allResume = () => list.querySelectorAll("button").filter((b) => b.textContent === "Resume…");
+  for (const b of ["running", "done"]) {
+    show(fixture(b));
+    // One link on plan 10's title line, whether plan 20 runs or ended: no Resume…, disabled or
+    // not, no "Resuming in", and no note to clear it with that run.
+    assert.deepEqual(resumedLinks(10).map((a) => [a.textContent, a.getAttribute("href")]), [["Resumed in plan 20", "#plan-20"]], b);
+    assert.equal(head(10).textContent.match(/Resum/g).length, 1, `${b}: "${head(10).textContent}"`);
+    assert.doesNotMatch(head(10).textContent, /clear it with that run/i);
+    assert.equal(head(10).querySelector(".task-clear-note"), null);
+    assert.equal(allResume().length, 0, `${b}: nothing to resume`);
+  }
+  // The line under the title says the newest run's state.
+  show(fixture("running"));
+  assert.equal(line(10), "1 of 2 steps done · b running in plan 20");
+  // The link shows plan 20's card.
+  const clicked = await fire(resumedLinks(10)[0], "click");
+  assert.ok(clicked.defaultPrevented);
+  assert.equal(document.activeElement, card(20));
+
+  // Plan 20 stopped: its card offers Resume…, the only one; plan 10 still only links to it.
+  show(fixture("failed"));
+  assert.equal(line(10), "1 of 2 steps done · b failed in plan 20");
+  assert.deepEqual(allResume(), resumeButtons(20));
+  assert.equal(allResume().length, 1);
+  assert.ok(!resumeButtons(20)[0].disabled);
+  assert.deepEqual(resumedLinks(10).map((a) => a.textContent), ["Resumed in plan 20"]);
+  assert.equal(resumeButtons(10).length, 0);
+}
+
 (async () => {
   helperCases();
   await cardCases();
-  console.log("ok: a plan's resumes nest in its card, the family sums up its newest run, Resume… shows only where it can do something, and Resume now makes one resume");
+  await resumedOnceCases();
+  console.log("ok: a plan's resumes nest in its card, the family sums up its newest run, a resumed run links once to where it goes on, Resume… shows only where it can do something, and Resume now makes one resume");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

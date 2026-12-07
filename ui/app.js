@@ -3637,7 +3637,7 @@ function planNode(planId, steps, plans = null) {
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
-  // In a family, only the newest run offers Resume…: an earlier one says why it can't.
+  // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
   const resume = resumeOffer(steps, state.tasks, state.runs);
   const resumeParts = planResumeParts(fam ?? { id: planId, steps, children: [] }, plans, resume);
   const head = el("div", { class: "plan-head" },

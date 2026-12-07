@@ -1,11 +1,12 @@
 // Proofkin web UI: a plan run and the runs that resume it, as one family in Tasks. A run's
 // resumes show inside its card as its children (a second resume under the first), the outer
 // card sums up the family's newest run, a failed step an earlier run left shows resumed, and
-// only the newest run offers Resume…: an earlier one says why it can't. A stopped run the
-// boss will resume by itself says when, with Resume now. What the page reads comes from
-// GET /api/state and /api/runs (`run_links`, `auto_resumes`): nothing is inferred. The pure
-// helpers at the top are tested in node (tests/plan_family.test.cjs); the rest uses app.js
-// and resume.js helpers (el, api, toast, stamp, state, renderTasks, resumeButton) when it runs.
+// only the newest run offers Resume…: an earlier one links to the run that resumed it ("Resumed
+// in plan N"). A stopped run the boss will resume by itself says when, with Resume now. What
+// the page reads comes from GET /api/state and /api/runs (`run_links`, `auto_resumes`): nothing
+// is inferred. The pure helpers at the top are tested in node (tests/plan_family.test.cjs); the
+// rest uses app.js and resume.js helpers (el, api, toast, stamp, state, renderTasks, openRun,
+// resumeButton) when it runs.
 "use strict";
 
 const planFamilyGoing = (s) => s.status === "running" || s.status === "waiting";
@@ -100,23 +101,24 @@ function planFamilySummary(plans, root, statusOf = (t) => t.status) {
 
 /** What plan `p`'s card offers to resume its run, with `offer` what resumeOffer says of it,
  * `pending` the automatic resumes the boss still means to make (`auto_resumes`) and
- * `autoOn` whether the owner leaves them to it: `disabled`, why Resume… can't do anything
- * (a later run of the family resumes it, or a run not listed here did), else null; `offer`,
- * whether Resume… can; `pending`, its pending automatic resume, if any; `autoOff`, whether
- * the card says automatic resumes are turned off. */
+ * `autoOn` whether the owner leaves them to it: `resumedIn`, where a later run resumed it
+ * ({ plan, run, text }: "Resumed in plan 71", running or done, or in a run not listed here),
+ * else null; `offer`, whether Resume… can do something (never on a run resumed already);
+ * `pending`, its pending automatic resume, if any; `autoOff`, whether the card says
+ * automatic resumes are turned off. */
 function planFamilyResume(p, plans, offer, pending = [], autoOn = true) {
   const steps = p.steps;
   const stopped = Boolean(offer.runId) && !steps.some(planFamilyGoing)
     && steps.some((s) => ["failed", "cancelled", "skipped"].includes(s.status));
   const childId = p.children?.at(-1);
   const child = childId != null ? plans?.get(childId) : null;
-  let disabled = null;
-  if (child) disabled = `${child.steps.some(planFamilyGoing) ? "Resuming" : "Resumed"} in plan ${child.id}`;
-  else if (offer.going) disabled = "Resuming in a new run";
-  else if (offer.resumedBy) disabled = `Resumed in run ${offer.resumedBy}`;
-  if (!stopped || disabled) return { disabled: stopped ? disabled : null, offer: false, pending: null, autoOff: false };
+  let resumedIn = null;
+  if (child) resumedIn = { plan: child.id, run: child.run ?? null, text: `Resumed in plan ${child.id}` };
+  else if (offer.going) resumedIn = { plan: null, run: null, text: "Resumed in a new run" };
+  else if (offer.resumedBy) resumedIn = { plan: null, run: offer.resumedBy, text: `Resumed in run ${offer.resumedBy}` };
+  if (!stopped || resumedIn) return { resumedIn: stopped ? resumedIn : null, offer: false, pending: null, autoOff: false };
   const waiting = pending.find((a) => a.run === offer.runId) ?? null;
-  return { disabled: null, offer: Boolean(offer.offer), pending: waiting, autoOff: Boolean(offer.offer) && !waiting && autoOn === false };
+  return { resumedIn: null, offer: Boolean(offer.offer), pending: waiting, autoOff: Boolean(offer.offer) && !waiting && autoOn === false };
 }
 
 /** What a stopped card says of its pending automatic resume. */
@@ -154,6 +156,28 @@ async function planResumeNow(runId, planId) {
   }
 }
 
+/** Where a run that a later run resumed goes on (`r`, planFamilyResume's `resumedIn`), on its
+ * title line: "Resumed in plan 71", a link to that plan's card, or to the run when its plan
+ * isn't listed; "Resumed in a new run" while that run has no plan here yet. */
+function planResumedLink(r) {
+  if (r.plan == null && r.run == null) return el("span", { class: "muted small", text: r.text });
+  return el("a", {
+    class: "small", href: r.plan != null ? `#plan-${r.plan}` : `#run-${r.run}`,
+    onclick: (event) => {
+      event.preventDefault();
+      const card = r.plan != null ? document.getElementById(`plan-${r.plan}`) : null;
+      if (card) {
+        card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+        card.focus();
+      } else if (r.run != null) {
+        openRun(r.run);
+      } else {
+        toast(`Plan ${r.plan} isn't in Tasks any more`, "error");
+      }
+    },
+  }, r.text);
+}
+
 /** Plan `p`'s Resume… controls (`plans`, its family; `offer`, what resumeOffer says of it),
  * as planFamilyResume says with the pending automatic resumes and the owner's setting:
  * `actions` for its title line, and `line`, what it says of resuming below it, or null. */
@@ -161,17 +185,8 @@ function planResumeParts(p, plans, offer) {
   const st = planFamilyResume(p, plans, offer, state.autoResumes ?? [], autoResumeEnabled);
   const [planId, runId] = [p.id, offer.runId];
   const actions = [];
-  if (st.disabled) {
-    const why = `resume-why-${planId}`;
-    actions.push(
-      el("button", {
-        type: "button", class: "btn small", disabled: true, "aria-describedby": why,
-        "aria-label": `Resume evidence run ${runId}`,
-      }, "Resume…"),
-      el("span", { class: "muted small", id: why, text: st.disabled }));
-  } else if (st.offer) {
-    actions.push(resumeButton(runId));
-  }
+  if (st.resumedIn) actions.push(planResumedLink(st.resumedIn));
+  else if (st.offer) actions.push(resumeButton(runId));
   let line = null;
   if (st.pending) {
     const busy = planResumeNowBusy.has(runId);
