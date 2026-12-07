@@ -329,6 +329,7 @@ pub fn pin(chosen: &Route, passing: &[Route]) -> Result<Models> {
                 allowed,
                 effort: lead.effort.clone(),
                 efforts,
+                ..ModelChoice::default()
             },
         );
     }
@@ -618,6 +619,7 @@ mod tests {
                 allowed: vec!["gpt-x".into(), "untested-model".into()],
                 effort: Some("medium".into()),
                 efforts: vec!["medium".into()],
+                ..ModelChoice::default()
             },
         )]);
 

@@ -513,6 +513,74 @@ async fn provider_failure_resumes_on_an_evaluated_route_and_signs_and_audits_the
     }
 }
 
+/// Copilot's runs fail; Claude's resolve the task's context window for the model they
+/// run on, as the bridge does from what the Claude Agent SDK says of that model: `max` is
+/// claude-y's larger window, `default` its normal one.
+#[derive(Default)]
+struct WindowedModel {
+    calls: Mutex<Vec<LlmTask>>,
+}
+
+impl WindowedModel {
+    /// The model and context window each run since the last call asked for.
+    fn runs(&self) -> Vec<String> {
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        calls
+            .iter()
+            .map(|task| {
+                let model = task.model.as_deref().unwrap_or_default();
+                let window = task.context_window.as_deref().unwrap_or_default();
+                format!("{model} {window}")
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Executor for WindowedModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Claude]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.calls.lock().unwrap().push(task.clone());
+        if task.provider == Provider::Copilot {
+            anyhow::bail!("{COPILOT_ERROR}");
+        }
+        let larger = task.model.as_deref() == Some("claude-y")
+            && task.context_window.as_deref() == Some("max");
+        let tokens = if larger { 1_000_000 } else { 200_000 };
+        let window = proofkin::models::ContextUsed::of(None, Some(tokens));
+        Ok(Ran::new(CLAUDE_ANSWER, task.model.clone()).with_context(window))
+    }
+}
+
+#[tokio::test]
+async fn a_task_that_falls_back_to_another_model_runs_on_the_context_window_resolved_for_it() {
+    let model = Arc::new(WindowedModel::default());
+    let w = world(routed(passing_pair()), model.clone()).await;
+    let id = w.worker.id();
+    // Asking for none, it runs on the largest window allowed, resolved for the model it
+    // falls back to.
+    let done = w.bob.delegate_verified(id, copilot_task()).await.unwrap();
+    assert!(done.ok, "{done:?}");
+    assert_eq!(model.runs(), ["gpt-x max", "claude-y max"]);
+    let said = "**Model** `claude-y` (claude), 1M context\n";
+    assert!(done.output.contains(said), "{}", done.output);
+    // Where the worker allows Claude only its normal window, a task asking for max falls
+    // back onto that one, and says so.
+    let mut models = w.worker.models();
+    proofkin::models::set_contexts(&mut models, Provider::Claude, &["default".into()]).unwrap();
+    w.worker.set_models(models);
+    let mut task = copilot_task();
+    task.context_window = Some("max".into());
+    let done = w.bob.delegate_verified(id, task).await.unwrap();
+    assert!(done.ok, "{done:?}");
+    assert_eq!(model.runs(), ["gpt-x max", "claude-y default"]);
+    let said = "**Model** `claude-y` (claude), 200K context, max context not allowed here\n";
+    assert!(done.output.contains(said), "{}", done.output);
+}
+
 #[tokio::test]
 async fn exhausting_the_passing_routes_keeps_the_first_error_and_reports_each_failure() {
     let model = Arc::new(SwitchingModel::new(COPILOT_ERROR, Some(CLAUDE_ERROR)));

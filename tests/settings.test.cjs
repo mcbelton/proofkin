@@ -25,6 +25,10 @@
 // approve:  Pull request reviews (#1128) adds approving per repository and peer, off by default:
 //   ask or auto, with never-approve paths and limits shown only then, wrong limits named inline;
 //   the list says how it approves for whom, and Stop approving asks, then turns it off.
+// approve-policy: the same form (#1209): while automatic approvals are forbidden, auto can't be
+//   chosen and the form says by what (a refusal shows inline); comment-only shows only with auto
+//   and is sent; auto for another person's agent asks first, naming that person, and sends the
+//   confirmation (Cancel sends nothing); the list says it comments, never approving.
 // merging:  GitHub and the tracker › Merging (#1198): its three switches (role="switch") show
 //   their state and set it; the merge queue's is disabled, saying why, while automatic merges are
 //   off; Hold all merges says who held them, since when and how many pull requests are ready and
@@ -38,7 +42,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "merging", "held"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -270,7 +274,7 @@ const sandbox = {
   providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
   modelsSummary: () => "the defaults",
   openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
-  state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], peers: [], tasks: [] },
+  state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], projects: [], peers: [], tasks: [] },
   renderMeAvatar() {}, renderTasks() {}, renderPeers() {}, renderSquads() {}, loadState: async () => {},
   syncChatWorkiq() {}, openPreview() {}, teamStepCount: () => 1, deferWhileMenuOpen: () => false,
   availabilityNotice: () => null, avatar: () => document.createElement("span"), icon: () => document.createElement("svg"), ICONS: {},
@@ -374,7 +378,7 @@ async function sectionsCases() {
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
-    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", merge: "Off", "cancel-ci": "On",
+    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",
   };
@@ -1111,6 +1115,121 @@ async function approveCases() {
   assert.equal(words(field("account")), "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
 }
 
+// ---------- approve-policy ----------
+async function approvePolicyCases() {
+  // The enterprise forbids automatic approvals (#1209); carol is another person's agent.
+  reviewsInfo.auto_forbidden_by = "PROOFKIN_APPROVE_AUTO";
+  reviewsInfo.people = { carol: "carol-gh" };
+  S.initSettings(win);
+  S.initPeerReviews();
+  await S.loadPeerReviews();
+  go("#settings/agent");
+  const field = (id) => $(`#peer-reviews-${id}`);
+  const peer = (name) => field("peers").querySelectorAll("input").find((i) => i.value === name);
+  const auto = field("approve").querySelector('option[value="auto"]');
+
+  // Forbidden: auto can't be chosen, and the form says by what, next to the choice.
+  assert.equal(auto.disabled, true);
+  assert.ok(shown(field("approve-forbidden")));
+  assert.equal(words(field("approve-forbidden")),
+    "Approving automatically is forbidden by PROOFKIN_APPROVE_AUTO: choose Ask me or Don't approve. Where it was on, this agent asks you instead.");
+  assert.ok(field("approve").getAttribute("aria-describedby").split(" ").includes("peer-reviews-approve-forbidden"));
+  // The agent refuses it too: its words show inline, keeping what was typed.
+  field("repo").value = "ada/site";
+  peer("alice").checked = true;
+  field("approve").value = "auto";
+  await fire(field("approve"), "change");
+  answer("POST /api/reviews", () => {
+    throw new Error("automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: choose ask or off");
+  });
+  assert.deepEqual((await writes(() => fire(field("form"), "submit"))).map((r) => r.body.approve), ["auto"]);
+  assert.equal(words(field("error")), "automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: choose ask or off");
+  assert.equal(field("repo").value, "ada/site");
+  await fire(field("cancel"), "click");
+
+  // Allowed again: auto can be chosen, and only with auto may its decisions be comments.
+  reviewsInfo.auto_forbidden_by = null;
+  await S.loadPeerReviews();
+  assert.equal(auto.disabled, false);
+  assert.ok(!shown(field("approve-forbidden")));
+  assert.ok(!shown(field("comment-only-field")));
+  field("approve").value = "ask";
+  await fire(field("approve"), "change");
+  assert.ok(!shown(field("comment-only-field")), "comment-only goes with auto");
+  field("approve").value = "auto";
+  await fire(field("approve"), "change");
+  assert.ok(shown(field("comment-only-field")));
+  const commentOnly = field("comment-only");
+  assert.equal(commentOnly.parentNode.localName, "label");
+  assert.equal(words(commentOnly.parentNode), "Post a comment, not an approval");
+  assert.match(words(field("comment-only-hint")), /counts toward no required review: a person still approves\.$/);
+
+  // Carol is @carol-gh's agent: turning auto on for her asks first, naming that person and
+  // what such approvals can meet. Cancel sends nothing and keeps what was typed.
+  field("repo").value = "ada/site";
+  peer("carol").checked = true;
+  answer("POST /api/reviews", (body) => {
+    const offer = reviewsInfo.offers[0];
+    offer.requesters.push(...body.requesters);
+    offer.approve = { carol: { mode: body.approve, never: [], max_lines: 1000, per_hour: 10, comment_only: body.comment_only } };
+    return reviewsInfo;
+  });
+  let sent = writes(async () => {
+    const submitted = fire(field("form"), "submit");
+    await tick();
+    assert.equal(words($("#confirm-h")), "Approve automatically for @carol-gh's agent?");
+    assert.equal(words($("#confirm-body")),
+      "carol is @carol-gh's agent. Approving its pull requests automatically posts approvals of @carol-gh's changes with this agent's GitHub account, which can meet a two-person review rule though no person read the change.");
+    assert.equal(words($("#confirm-ok")), "Approve automatically");
+    confirmWith(false);
+    await submitted;
+  });
+  assert.deepEqual(await sent, [], "Cancel sends nothing");
+  assert.equal(field("repo").value, "ada/site");
+  assert.equal(peer("carol").checked, true);
+
+  // As comments, the question says they count toward no required review. Confirmed, the
+  // request names that person, and its decisions are comments, never approvals.
+  commentOnly.checked = true;
+  sent = writes(async () => {
+    const submitted = fire(field("form"), "submit");
+    await tick();
+    assert.equal(words($("#confirm-body")),
+      "carol is @carol-gh's agent. With comment-only, this agent posts its automatic decisions on @carol-gh's changes as comments with its GitHub account; they count toward no required review.");
+    confirmWith(true);
+    await submitted;
+  });
+  assert.deepEqual(await sent, [{
+    method: "POST", path: "/api/reviews",
+    body: { repo: "ada/site", on: true, requesters: ["carol"], engine: "skill:code-review", approve: "auto",
+      comment_only: true, confirm_person: ["carol-gh"] },
+  }]);
+  assert.equal(toasts.at(-1).text, "Reviews ada/site's pull requests for carol; comments automatically, never approving");
+  assert.deepEqual(field("list").querySelectorAll("li").map(words),
+    ["ada/site for alice, carol · code-review · comments automatically for carol, never approving Stop approving Stop"]);
+  assert.equal(words(field("account")),
+    "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
+
+  // Already approving automatically for her, changing its limits asks no more; without
+  // comment-only it sends none.
+  field("repo").value = "ada/site";
+  peer("carol").checked = true;
+  field("approve").value = "auto";
+  await fire(field("approve"), "change");
+  assert.equal(commentOnly.checked, false, "the form cleared once it was saved");
+  field("max-lines").value = "300";
+  answer("POST /api/reviews", (body) => {
+    Object.assign(reviewsInfo.offers[0].approve.carol, { comment_only: false, max_lines: body.max_lines });
+    return reviewsInfo;
+  });
+  assert.deepEqual((await writes(() => fire(field("form"), "submit"))).map((r) => r.body), [{
+    repo: "ada/site", on: true, requesters: ["carol"], engine: "skill:code-review", approve: "auto", max_lines: 300,
+  }]);
+  assert.ok(!$("#confirm-dialog").open);
+  assert.deepEqual(field("list").querySelectorAll("li").map(words),
+    ["ada/site for alice, carol · code-review · approves automatically for carol Stop approving Stop"]);
+}
+
 // ---------- merging ----------
 const iso = (ms) => new Date(ms).toISOString();
 /// A running pull request step of plan `plan`: `pull` its pull request's number, `held` its
@@ -1322,7 +1441,8 @@ async function heldCases() {
 
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
-  proposals: proposalsCases, approve: approveCases, merging: mergingCases, held: heldCases,
+  proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
+  held: heldCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

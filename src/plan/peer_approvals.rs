@@ -403,6 +403,7 @@ impl PeerApprovals {
                                     since_ms: now_ms(),
                                     reason: None,
                                     url: None,
+                                    comment_only: asking.candidate.comment_only,
                                 });
                                 let (agent, step) = (agent.clone(), step.clone());
                                 self.jobs.spawn(async move {
@@ -478,6 +479,8 @@ impl PeerApprovals {
                             };
                             line.reason = answer.reason;
                             line.url = answer.url;
+                            // Its comment counts toward no required review (#1209).
+                            line.comment_only |= answer.commented;
                         }
                         Err(error) => {
                             line.state = if error.contains("isn't connected") {
@@ -604,6 +607,7 @@ impl ChooseJob {
                     name,
                     login: info.login.clone(),
                     mode: info.approve_mode(),
+                    comment_only: info.comment_only,
                 };
                 Some((id, candidate))
             })
@@ -701,6 +705,7 @@ mod tests {
             name: name.into(),
             login: login.into(),
             mode,
+            comment_only: false,
         }
     }
 

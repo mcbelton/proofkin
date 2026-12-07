@@ -208,9 +208,10 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
   box-shadow: var(--shadow);
 }
 .card { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-/* A card's heading with the button that collapses the card to it (ui/layout.js). */
-.card-title { display: inline-flex; align-items: center; gap: 4px; min-width: 0; margin-right: auto; }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; }
+/* A card's heading with the button that collapses the card to it (ui/layout.js). It never
+   shrinks below its text: actions that don't fit beside it wrap onto a line below (#1262). */
+.card-title { display: inline-flex; align-items: center; gap: 4px; margin-right: auto; }
 .card-toggle {
   display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; flex: none;
   border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted); cursor: pointer;
@@ -230,6 +231,10 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .list li.empty { display: block; }
 .empty strong { color: var(--text); font-weight: 600; }
 .head-actions { display: inline-flex; align-items: center; gap: 6px; }
+/* A card head's actions sit beside its title while they fit, else on lines below it, aligned
+   to the end and wrapping between items; buttons keep one-line labels, the count stays last. */
+.card-head > .head-actions { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+.card-head > .head-actions > .btn { flex: none; white-space: nowrap; }
 
 /* Avatars (ui/avatars.js): a key's pattern on its gradient. Agents are circles, digital
    workers and factory agents hexagons (bots), squads rounded squares (teams). */
@@ -633,7 +638,9 @@ textarea { resize: vertical; }
 .peer-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .peer-head .name { min-width: 0; max-width: 100%; }
 .peer-head .badge { flex: none; }
-.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github, .peer .trust-own { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github, .peer .trust-own, .peer .trust-usage { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+/* What a peer's tasks used of your accounts: today, this month and its caps, a line each. */
+.peer .trust-usage { display: grid; }
 .peer-meta .mono, .peer-id .mono { font-size: 11.5px; }
 /* A compact peer card: Details opens what it is, its machine, its hints and its actions. */
 .peer-head .peer-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 2px; font-size: 12px; }
@@ -641,9 +648,12 @@ textarea { resize: vertical; }
 .peer-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
 .peer-details { display: flex; flex-direction: column; margin-top: 4px; }
 .peer-details[hidden] { display: none; }
-/* The connected peers list groups peers under a row for their machine. */
-.list li.machine-group { display: block; padding: 8px 8px 2px; border-top: 1px solid var(--border); border-radius: 0; }
-.list li.machine-group:first-child { border-top: none; }
+/* The connected peers list groups peers under a row for their machine: each machine is a
+   column holding its row and its peers (#1240), one under another in the sidebar. */
+.list li.machine-column { display: block; padding: 0; border-top: 1px solid var(--border); border-radius: 0; }
+.list li.machine-column:first-child { border-top: none; }
+.list li.machine-column:hover { background: none; }
+.list li.machine-group { display: block; padding: 8px 8px 2px; border-radius: 0; }
 .list li.machine-group:hover { background: none; }
 .machine-name { margin: 0; font-size: 12.5px; font-weight: 600; }
 .machine-stats { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
@@ -711,6 +721,9 @@ textarea { resize: vertical; }
 .menu-hint { font-size: 12px; color: var(--muted); }
 .list li.squad { align-items: flex-start; flex-wrap: wrap; }
 .list li.squad > .squad-members { flex-basis: 100%; }
+.list li.project { align-items: flex-start; flex-wrap: wrap; }
+.list li.project .row-actions { flex-wrap: wrap; }
+.project-repos { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; overflow-wrap: anywhere; }
 .row-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .list li.worker { align-items: flex-start; }
 .list li.factory-agent { align-items: flex-start; }
@@ -1227,6 +1240,10 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .plan-steps > .task-list { margin-top: 8px; }
+/* A project plan's pull requests by repository, in the order they merge (#1158). */
+.plan-pulls > .task-meta { margin: 0; }
+.plan-pull-repos { margin: 4px 0 0; padding-left: 20px; font-size: 12.5px; overflow-wrap: anywhere; }
+.plan-pull-steps { list-style: none; margin: 2px 0 4px; padding: 0 0 0 4px; }
 /* The runs that resume a plan, inside its card (ui/plan-family.js): a second resume inside
    the first. */
 .plan-children { list-style: none; margin: 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
@@ -1252,6 +1269,8 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .incident-log { margin-top: 6px; font-size: 12.5px; }
 .incident-log .incident.resolved strong, .incident-log .incident.learned strong { color: var(--success); }
 .incident-log .incident.opened strong, .incident-log .incident.escalated strong { color: var(--danger); }
+.unusual-delegation { margin: 6px 0 8px; padding: 6px 10px; border-left: 3px solid var(--warn); border-radius: 4px; background: var(--warn-soft); font-size: 12.5px; }
+.unusual-delegation ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .count.alert { background: var(--danger-soft); color: var(--danger); }
 .playbook-vars select { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
 .plan-problems { margin: 8px 0 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); font-size: 12.5px; max-height: 180px; overflow: auto; }
@@ -1357,6 +1376,18 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .diff-add { background: var(--success-soft); }
 .diff-del { background: var(--danger-soft); }
 .diff-hunk { color: var(--muted); background: var(--accent-soft); }
+/* Learn this repository: what the draft read wraps anywhere, the ask sits with its progress, the
+   AGENTS.md hint under its checkbox; the two removals on the left, Cancel and Save on the right. */
+#repo-skill-form > p { margin: 0; }
+.repo-skill-files { overflow-wrap: anywhere; }
+.repo-skill-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.repo-skill-ask .btn { flex: none; }
+.repo-skill-changes[hidden] { display: none; }
+.repo-skill-changes h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+#repo-skill-form > .repo-skill-sub { margin: -8px 0 0 28px; }
+#repo-skill-dialog .dialog-actions { flex-wrap: wrap; }
+#repo-skill-dialog .dialog-actions .btn.danger:first-child { margin-right: 0; }
+#repo-skill-cancel { margin-left: auto; }
 .diff-meta, .diff-note { color: var(--muted); font-style: italic; }
 .issue-link { flex: none; min-width: 24px; padding: 0 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; line-height: 24px; text-align: center; text-decoration: none; white-space: nowrap; }
 .issue-link:hover { text-decoration: underline; }
@@ -1430,6 +1461,16 @@ dialog h2 { font-size: 16px; }
 .dialog-actions .btn.danger:first-child { margin-right: auto; }
 .share-team { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 .share-team > span { flex: 1 1 12ch; min-width: 0; }
+/* The Checks dialog (#1152): a row per check, kept or not, its name and command editable, where it
+   came from under them, then how its try went. */
+#checks-detect-dialog { width: min(720px, calc(100vw - 32px)); }
+.checks-detect-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.checks-detect-row { display: flex; flex-direction: column; gap: 4px; }
+.checks-detect-line { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 2.4fr); gap: 6px; align-items: center; }
+.checks-detect-line input[type=checkbox] { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
+.checks-detect-row > .muted.small, .checks-detect-result { margin-left: 30px; overflow-wrap: anywhere; }
+.checks-detect-result[hidden] { display: none; }
+.checks-detect-output { max-height: 160px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; white-space: pre-wrap; background: var(--surface-2); border-radius: var(--radius-sm); }
 /* Who writes a team plan: the options read as text, and what goes with the model's sits under it. */
 .team-by .check { font-weight: 400; }
 .team-sub { margin-left: 28px; }
@@ -1541,7 +1582,15 @@ dialog form > .dialog-footer {
   .layout[data-maximized="main"] :is(.sidebar, .tasks-panel),
   .layout[data-maximized="right"] .layout-top { display: none; }
   .layout[data-maximized] :is(.sidebar, .main, .tasks-panel) { grid-column: 1 / -1; }
-  .layout[data-maximized="left"] .sidebar .card { max-width: 960px; }
+  /* The peers pane's full view (#1240): its cards take the page's width, the machines stand
+     side by side, each a column with its peers, and a chart's bars take their column's width
+     (the label beside them, the range in words below). */
+  .layout[data-maximized="left"] #peer-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); gap: 12px 16px; align-items: start; }
+  .layout[data-maximized="left"] #peer-list li.machine-column { border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .layout[data-maximized="left"] #peer-list li.empty { grid-column: 1 / -1; }
+  .layout[data-maximized="left"] .machine-chart { display: grid; grid-template-columns: 52px minmax(0, 1fr); column-gap: 6px; align-items: end; }
+  .layout[data-maximized="left"] .chart-said { grid-column: 2; }
+  .layout[data-maximized="left"] .chart-bar { flex: 1 1 0; }
 }
 @media (max-width: 760px) {
   .topbar { flex-wrap: wrap; padding: 10px 12px; gap: 10px; }

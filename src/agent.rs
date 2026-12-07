@@ -30,6 +30,7 @@ use crate::protocol::{
     ALPN, MachineInfo, Message, Origin, Phase, Progress, ResourceLimits, WaitCounts, Waiting,
     write_message,
 };
+use crate::pulls::ci::CiRerun;
 use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait, failed_checks};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
@@ -70,6 +71,21 @@ enum PullTask<'a> {
 struct UnverifiedMerge {
     checks: Vec<CheckResult>,
     outside: Vec<String>,
+}
+
+/// What a CI-fix round did.
+enum CiRound {
+    /// The model's round ran, and pushed its fix if it has one.
+    Fixed(Option<String>),
+    /// The job failed for GitHub's reasons, so its run's failed jobs run again instead.
+    Reran(CiRerun),
+}
+
+/// What a CI-fix round's work ended with, before its report.
+enum CiWork {
+    /// The pushed fix and the round's summary.
+    Fixed(String, String),
+    Reran(CiRerun),
 }
 
 /// What a pull request task's model changed, staged for its commit.
@@ -866,6 +882,25 @@ pub struct AgentConfig {
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
+    /// Records what each peer's tasks use of its owner's model accounts, refuses them at the
+    /// caps its owner set, and sums it up each week (see [`crate::peer_usage`]). None: it
+    /// records nothing.
+    pub peer_usage: Option<Arc<crate::peer_usage::UsageBook>>,
+    /// The profile whose saved allowlist successor statements and revocations change, with
+    /// the live one (see [`crate::keys`]). None: they change only the live allowlist.
+    pub key_profile: Option<crate::profile::Profile>,
+    /// The successor statements of this agent's earlier keys, oldest first, the last one
+    /// naming its key: it shows them to each peer it dials (see [`crate::keys::rotate`]).
+    pub key_successors: Vec<crate::keys::KeySuccessor>,
+    /// Its owner's recovery key, told to peers in its hello (see
+    /// [`crate::keys::make_recovery_key`]).
+    pub recovery: Option<EndpointId>,
+    /// Warn its owner when a requester delegates unusually (see [`crate::unusual`]).
+    pub watch_delegation: bool,
+    /// Gives other people's peers its linked repositories' folders only as far as their
+    /// GitHub accounts may read and write the repositories (see [`crate::repo_access`]).
+    /// None: it doesn't check.
+    pub repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
 }
 
 impl AgentConfig {
@@ -916,6 +951,12 @@ impl AgentConfig {
             standin: None,
             rust_tools: None,
             reviewer: None,
+            peer_usage: None,
+            key_profile: None,
+            key_successors: Vec::new(),
+            recovery: None,
+            watch_delegation: false,
+            repo_access: None,
         }
     }
 }
@@ -1070,11 +1111,44 @@ pub enum Event {
         title: String,
         error: String,
     },
+    /// A peer reached a cap its owner set on its use of this agent's model accounts: its
+    /// new tasks are refused until the cap's day or month is over (said once a day).
+    UsageCapReached {
+        name: String,
+        text: String,
+    },
+    /// The week's summary of who used how much of this agent's model accounts.
+    UsageSummary {
+        text: String,
+    },
+    /// GitHub's rate limit for the token this agent checks pull requests with runs low, or
+    /// ran out: it checks them less often until the limit resets.
+    GithubRateLow {
+        text: String,
+    },
     /// What a peer publishes to this agent changed (see [`Agent::catalogs`]).
     Catalog {
         name: String,
         id: EndpointId,
         entries: usize,
+    },
+    /// The requester `name` (`id`) delegates unusually: its tasks an hour, or the access
+    /// they use, is well above its usual (see [`crate::unusual`]).
+    UnusualDelegation {
+        name: String,
+        id: EndpointId,
+        text: String,
+    },
+    /// A peer's key changed on this allowlist, or a peer dropped this agent from its own
+    /// (see [`crate::keys`]); `warn` when its owner should look.
+    PeerKey {
+        warn: bool,
+        text: String,
+    },
+    /// A linked repository's folder was suspended for another person's peer, because its
+    /// GitHub account can't read the repository (see [`crate::repo_access`]): why.
+    ShareSuspended {
+        text: String,
     },
 }
 
@@ -1562,6 +1636,9 @@ struct ServedTasks {
 struct TaskRun {
     granted: Option<Access>,
     leftovers: workspace::Leftovers,
+    /// The task's place in its requester's usage of this agent's accounts: recorded once it
+    /// has run (see [`crate::peer_usage`]).
+    counted: Option<crate::peer_usage::Admitted>,
 }
 
 /// What serving a peer's task produced.
@@ -2146,6 +2223,9 @@ struct Inner {
     repos_path: Option<PathBuf>,
     owner_login: Option<String>,
     squads_path: Option<PathBuf>,
+    /// What other people's peers may do in its linked repositories (see
+    /// [`AgentConfig::repo_access`]).
+    repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
     /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
     rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
     toolchains: Mutex<crate::setup::Toolchains>,
@@ -2228,6 +2308,20 @@ struct Inner {
     approved_at: Mutex<Vec<(String, String, u64)>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
+    /// What peers' tasks use of its owner's model accounts, and their caps (#1212).
+    peer_usage: Option<Arc<crate::peer_usage::UsageBook>>,
+    /// See [`AgentConfig::key_profile`].
+    key_profile: Option<crate::profile::Profile>,
+    /// See [`AgentConfig::key_successors`].
+    key_successors: Vec<crate::keys::KeySuccessor>,
+    /// The peers that took this agent's successor statements since it started.
+    successors_presented: Mutex<HashSet<EndpointId>>,
+    /// See [`AgentConfig::recovery`].
+    recovery: Option<EndpointId>,
+    /// Limits the key requests ([`crate::keys::ALPN`]) each key may send.
+    key_rate: crate::keys::RateLimit,
+    /// What each requester usually delegates, if its owner is warned of the unusual.
+    delegation_watch: Option<Mutex<crate::unusual::Watch>>,
 }
 
 struct Refusals {
@@ -2279,7 +2373,7 @@ impl Agent {
             &config.services,
             config.dns_resolver,
         )?;
-        let mut alpns = vec![ALPN.to_vec()];
+        let mut alpns = vec![ALPN.to_vec(), crate::keys::ALPN.to_vec()];
         if invites.is_some() {
             alpns.push(crate::invite::ALPN.to_vec());
         }
@@ -2359,6 +2453,7 @@ impl Agent {
             repos_path: config.repos_path,
             owner_login: config.owner_login,
             squads_path: config.squads_path,
+            repo_access: config.repo_access,
             rust_tools: config.rust_tools,
             toolchains: Mutex::default(),
             github_policy: config.github_policy,
@@ -2409,6 +2504,15 @@ impl Agent {
             pull_approvals: Mutex::new(BTreeMap::new()),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
+            peer_usage: config.peer_usage,
+            key_profile: config.key_profile,
+            key_successors: config.key_successors,
+            successors_presented: Mutex::new(HashSet::new()),
+            recovery: config.recovery,
+            key_rate: crate::keys::RateLimit::default(),
+            delegation_watch: config
+                .watch_delegation
+                .then(|| Mutex::new(crate::unusual::Watch::default())),
         });
         if inner.machine.is_some() {
             tokio::spawn(inner.clone().watch_machine());
@@ -2422,6 +2526,12 @@ impl Agent {
         if inner.github_policy.is_some() && inner.repos_path.is_some() {
             tokio::spawn(inner.clone().watch_github_policy());
         }
+        if inner.repo_access.is_some() {
+            tokio::spawn(inner.clone().check_shares_after_upgrade());
+        }
+        if inner.peer_usage.is_some() {
+            tokio::spawn(inner.clone().watch_usage_summary());
+        }
         let agent = Self {
             inner: inner.clone(),
         };
@@ -2429,6 +2539,18 @@ impl Agent {
             agent.watch_pause(profile);
         }
         tokio::spawn(inner.clone().watch_controls());
+        // Keys a successor statement replaced stop working when their grace periods end.
+        let retiring: Vec<(EndpointId, u64)> = inner
+            .trust
+            .lock()
+            .unwrap()
+            .retiring
+            .iter()
+            .filter_map(|(old, r)| Some((old.parse().ok()?, r.until)))
+            .collect();
+        for (old, until) in retiring {
+            inner.retire_at(old, until);
+        }
         tokio::spawn(accept_loop(inner, invites));
         Ok((agent, rx))
     }
@@ -2454,6 +2576,12 @@ impl Agent {
     /// A digital worker's boss, identified by configuration, not a peer's claimed name.
     pub fn owner_id(&self) -> Option<EndpointId> {
         self.inner.owner_id
+    }
+
+    /// What other people's peers may do in its linked repositories, if it checks (see
+    /// [`AgentConfig::repo_access`]).
+    pub fn repo_access(&self) -> Option<Arc<crate::repo_access::RepoAccess>> {
+        self.inner.repo_access.clone()
     }
 
     /// Current addresses (relay URL and/or IPs) other agents can dial.
@@ -2904,7 +3032,9 @@ impl Agent {
     /// `profile.json`, or its owner's, changes, checking every `every`: e.g. `proofkin
     /// models allow` run while the agent runs, or the owner's Models dialog, take effect
     /// for peers right away. `executor` runs this agent's own tasks, if it isn't the
-    /// agent's. Also picks up changes to the profile's delegated sign-offs setting.
+    /// agent's. Also picks up changes to the profile's delegated sign-offs setting, and
+    /// while automatic approvals are forbidden (by these files or the enterprise's managed
+    /// settings files, also watched) turns `auto` approve settings into `ask` (#1209).
     pub fn watch_models(
         &self,
         profile: crate::profile::Profile,
@@ -2918,6 +3048,7 @@ impl Agent {
         {
             files.push(root.join(owner).join("profile.json"));
         }
+        files.extend(crate::pulls::peer_approve::managed_settings_paths());
         let modified = |files: &[PathBuf]| -> Vec<Option<std::time::SystemTime>> {
             files
                 .iter()
@@ -2946,6 +3077,9 @@ impl Agent {
                             executor.set_models(models.clone());
                         }
                         agent.set_models(models);
+                        if let Err(e) = agent.forbid_auto_approvals(&fresh) {
+                            eprintln!("could not turn automatic approvals into asking: {e:#}");
+                        }
                     }
                     // Tried again next time (a writer may hold the file for a moment).
                     Err(e) if reported.as_ref() != Some(&now) => {
@@ -2996,27 +3130,84 @@ impl Agent {
         });
     }
 
-    /// Ignores a peer live. Persisting the ignore is up to the caller.
+    /// Ignores a peer live, with the old keys that still worked as it. Persisting the ignore
+    /// is up to the caller.
     pub fn ignore_peer(&self, id: EndpointId) {
-        self.inner.trust.lock().unwrap().ignore(id);
-        if let Some(peer) = self.inner.peers.lock().unwrap().get(&id) {
-            peer.close.notify_one();
+        let ids = {
+            let mut trust = self.inner.trust.lock().unwrap();
+            let mut ids = trust.retiring_for(&id);
+            ids.push(id);
+            trust.ignore(id);
+            ids
+        };
+        let peers = self.inner.peers.lock().unwrap();
+        for id in ids {
+            if let Some(peer) = peers.get(&id) {
+                peer.close.notify_one();
+            }
         }
+    }
+
+    /// Drops the allowlisted peer `id` at once (`proofkin peers revoke`): ignores it live,
+    /// closing its connections, then tells it so; gives what it answered. Persisting the
+    /// ignore is up to the caller.
+    pub async fn revoke_peer(&self, id: EndpointId) -> Result<String> {
+        let saved = self
+            .inner
+            .trust
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|p| (p.id, p.addr()));
+        let (id, addr) = saved.unwrap_or_else(|| (id, EndpointAddr::new(id)));
+        let addr = match self.inner.peers.lock().unwrap().get(&id) {
+            Some(peer) => peer.addr.clone(),
+            None => addr,
+        };
+        self.ignore_peer(id);
+        crate::keys::ask(&self.inner.endpoint, addr, &crate::keys::Request::Dropped)
+            .await?
+            .into_result()
+    }
+
+    /// Marks the peer `id` live as another person's peer, or as its owner's own (see
+    /// [`TrustStore::set_other_person`]). Persisting it is up to the caller.
+    pub fn set_other_person(&self, id: EndpointId, other_person: bool) {
+        self.inner
+            .trust
+            .lock()
+            .unwrap()
+            .set_other_person(id, other_person);
+    }
+
+    /// The warnings of the last day that a requester delegated unusually, newest first
+    /// (see [`crate::unusual`]).
+    pub fn unusual_delegations(&self) -> Vec<crate::unusual::Warning> {
+        self.inner
+            .delegation_watch
+            .as_ref()
+            .map(|watch| watch.lock().unwrap().recent(crate::runs::unix_now()))
+            .unwrap_or_default()
     }
 
     /// Removes a peer (by name or id) from the allowlist and disconnects it.
     /// Returns whether it was on the allowlist.
     pub fn remove_trusted(&self, name_or_id: &str) -> bool {
-        let ids: Vec<EndpointId> = {
+        let (ids, removed) = {
             let mut trust = self.inner.trust.lock().unwrap();
-            let ids = trust
+            let ids: Vec<EndpointId> = trust
                 .peers
                 .iter()
                 .filter(|p| p.name == name_or_id || p.id.to_string() == name_or_id)
                 .map(|p| p.id)
                 .collect();
+            let removed = !ids.is_empty();
+            // The old keys that still worked as them go with them.
+            let mut all: Vec<EndpointId> =
+                ids.iter().flat_map(|id| trust.retiring_for(id)).collect();
+            all.extend(ids);
             trust.remove(name_or_id);
-            ids
+            (all, removed)
         };
         let peers = self.inner.peers.lock().unwrap();
         for id in &ids {
@@ -3024,7 +3215,7 @@ impl Agent {
                 peer.close.notify_one();
             }
         }
-        !ids.is_empty()
+        removed
     }
 
     /// Queues a chat message for every connected, allowlisted peer.
@@ -3886,6 +4077,14 @@ impl Agent {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
     }
 
+    /// Says in the activity when GitHub's rate limit for `user`'s token on `host` runs low
+    /// or out, once until it resets (see [`crate::github::rate_limit`]).
+    pub(crate) fn report_github_rate(&self, host: &str, user: &str) {
+        if let Some(text) = crate::github::rate_limit::low_notice(host, user) {
+            let _ = self.inner.events.send(Event::GithubRateLow { text });
+        }
+    }
+
     /// Audits a merge hold or release and says it in the activity (#1125).
     pub fn report_merge_hold(
         &self,
@@ -4180,6 +4379,16 @@ async fn accept_loop(inner: Arc<Inner>, invites: Option<crate::invite::Acceptor>
         let invites = invites.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
+            if conn.alpn() == crate::keys::ALPN {
+                // Successor statements and revocations: any key may send them, and what
+                // they change their signatures decide (see `Inner::apply_key_request`).
+                let apply = inner.clone();
+                crate::keys::serve(conn, &inner.key_rate, move |from, request| {
+                    apply.apply_key_request(from, request)
+                })
+                .await;
+                return;
+            }
             if conn.alpn() == crate::invite::ALPN {
                 if let Some(invites) = invites
                     && !inner.controls.is_standby()
@@ -4236,6 +4445,7 @@ fn dial_with(
         let Some(dialing) = Dialing::begin(&inner, id) else {
             return Ok(());
         };
+        inner.present_successors(&addr).await;
         let (conn, send, recv) = async {
             let conn = inner.endpoint.connect(addr, ALPN).await?;
             let (send, recv) = conn.open_bi().await?;
@@ -4322,6 +4532,28 @@ impl Inner {
             };
             let saved = context::authorized_roots(&trust, &shares, source, requester, responder);
             roots.retain(|name, path| saved.get(name) == Some(path));
+        }
+        // A linked repository's folder only for those whose GitHub accounts may read it.
+        if !roots.is_empty()
+            && let Some(access) = &self.repo_access
+        {
+            let Ok(repos) = self.read_linked_repos() else {
+                return use_roots(context::Roots::new());
+            };
+            let trust = access.trust_now(&trust);
+            let checks = access.checks();
+            let readers: Vec<EndpointId> = std::iter::once(requester)
+                .chain(responder.filter(|id| *id != source && *id != requester))
+                .collect();
+            roots.retain(|name, _| {
+                shares.get(name).is_some_and(|share| {
+                    readers.iter().all(|reader| {
+                        access
+                            .standing(&checks, &trust, reader, share, &repos)
+                            .readable()
+                    })
+                })
+            });
         }
         use_roots(roots)
     }
@@ -4538,6 +4770,51 @@ impl Inner {
             &repos.repos,
             |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
         );
+        let mut shares = self.shares.lock().unwrap().visible_with_repos(
+            &p.shares,
+            p.access,
+            &repos.repos,
+            |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
+        );
+        // Another person's peer gets a linked repository's folder only as far as its GitHub
+        // account may read and write the repository.
+        if let Some(access) = &self.repo_access {
+            let trust = access.trust_now(&trust);
+            let checks = access.checks();
+            let folders = self.shares.lock().unwrap();
+            shares.retain_mut(|info| {
+                let Some(share) = folders.get(&info.name) else {
+                    return true;
+                };
+                match access.standing(&checks, &trust, peer, share, &repos.repos) {
+                    crate::repo_access::Standing::Suspended(_) => false,
+                    crate::repo_access::Standing::ReadOnly => {
+                        let read = p.access.min(Access::ReadOnly);
+                        let name = std::slice::from_ref(&info.name);
+                        if let Some(capped) = folders
+                            .visible_with_repos(name, read, &repos.repos, |server| {
+                                crate::shares::mcp_usable_by(
+                                    server,
+                                    p,
+                                    self.owner_login.as_deref(),
+                                    &squads,
+                                )
+                            })
+                            .pop()
+                        {
+                            *info = capped;
+                        }
+                        info.pull_requests = false;
+                        info.pull_request_approval = false;
+                        info.pull_request_takeover = false;
+                        info.ci_checks.clear();
+                        true
+                    }
+                    crate::repo_access::Standing::Granted
+                    | crate::repo_access::Standing::Unchecked => true,
+                }
+            });
+        }
         drop(trust);
         let toolchains = self.toolchains.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
@@ -4566,6 +4843,83 @@ impl Inner {
                 let _ = handle.tx.send(Message::Shares { shares });
                 let _ = handle.tx.send(Message::Reviews { reviews });
             }
+        }
+    }
+
+    /// The linked repositories (none when this agent keeps no list of them). Unlike
+    /// [`Inner::linked_repos`], a list it can't read is an error.
+    fn read_linked_repos(&self) -> Result<Vec<crate::github::Repo>> {
+        Ok(self
+            .repos_path
+            .as_deref()
+            .map(crate::github::RepoStore::load)
+            .transpose()?
+            .unwrap_or_default()
+            .repos)
+    }
+
+    /// Before a task or pull request step from `id` runs in a folder shared with it that
+    /// holds a linked repository: unless `id` is the owner's own, checks again that its
+    /// GitHub account may still read the repository (and write it, for a pull request step)
+    /// when the last check is more than an hour old (see
+    /// [`crate::repo_access::RepoAccess::gate`]). A folder the check suspends leaves the
+    /// peer's shares, with a feed item that says why.
+    async fn check_repo_access(&self, id: &EndpointId, task: &LlmTask) -> Result<()> {
+        let Some(access) = &self.repo_access else {
+            return Ok(());
+        };
+        let trust = access.trust_now(&self.trust.lock().unwrap());
+        let share_name = task.share.as_deref().unwrap_or(DATA_SHARE);
+        // A folder not shared with it is refused when the task is admitted.
+        let granted = trust
+            .get(id)
+            .is_some_and(|p| p.can_delegate && p.shares.iter().any(|s| s == share_name));
+        if !granted || access.owns(&trust, id) {
+            return Ok(());
+        }
+        let Some(share) = self.shares.lock().unwrap().get(share_name).cloned() else {
+            return Ok(());
+        };
+        let repos = self
+            .read_linked_repos()
+            .map_err(|e| anyhow!("{} couldn't read its linked repositories: {e:#}", self.name))?;
+        let pull_request = task.pull_request.is_some();
+        if let Err(refused) = access.gate(&trust, id, &share, &repos, pull_request).await {
+            if let Some(text) = refused.suspended {
+                let _ = self.events.send(Event::ShareSuspended { text });
+                self.send_shares();
+            }
+            bail!("{}", refused.reason);
+        }
+        Ok(())
+    }
+
+    /// Once, after the upgrade that brought GitHub access checks: checks the folders already
+    /// shared with other people's peers that hold a linked repository, and suspends those
+    /// that fail with a feed item each (see [`crate::repo_access::RepoAccess::upgrade`]).
+    async fn check_shares_after_upgrade(self: Arc<Self>) {
+        let Some(access) = self.repo_access.clone() else {
+            return;
+        };
+        let repos = match self.read_linked_repos() {
+            Ok(repos) => repos,
+            Err(e) => {
+                eprintln!("could not read the linked repositories to check their shares: {e:#}");
+                return;
+            }
+        };
+        let trust = access.trust_now(&self.trust.lock().unwrap());
+        let shares = self.shares.lock().unwrap().clone();
+        match access.upgrade(&trust, &shares, &repos).await {
+            Ok(suspended) => {
+                // Peers that connected meanwhile learn what the checks left them: a folder
+                // suspended, or read-only.
+                self.send_shares();
+                for text in suspended {
+                    let _ = self.events.send(Event::ShareSuspended { text });
+                }
+            }
+            Err(e) => eprintln!("could not check the shared linked repositories: {e:#}"),
         }
     }
 
@@ -4663,6 +5017,30 @@ impl Inner {
         }
     }
 
+    /// Tells the owner once a week who used how much of its model accounts (see
+    /// [`crate::peer_usage::UsageBook::weekly_summary`]): it looks every hour.
+    async fn watch_usage_summary(self: Arc<Self>) {
+        let Some(book) = self.peer_usage.clone() else {
+            return;
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            let (book, today) = (book.clone(), crate::peer_usage::today());
+            let summary = tokio::task::spawn_blocking(move || book.weekly_summary(today)).await;
+            match summary {
+                Ok(Ok(Some(text))) => {
+                    let _ = self.events.send(Event::UsageSummary { text });
+                }
+                Ok(Err(e)) => eprintln!("could not sum up peers' usage of this agent: {e:#}"),
+                _ => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+
     fn capabilities(&self) -> Vec<Provider> {
         self.executor
             .as_ref()
@@ -4726,6 +5104,212 @@ impl Inner {
 
     fn is_trusted(&self, id: &EndpointId) -> bool {
         self.trust.lock().unwrap().get(id).is_some()
+    }
+
+    /// Shows the peer at `addr` the successor statements of this agent's earlier keys,
+    /// until it has answered them once since this agent started, so a peer that trusts an
+    /// earlier key moves that trust to this one before they connect (see [`crate::keys`]).
+    async fn present_successors(&self, addr: &EndpointAddr) {
+        if self.key_successors.is_empty()
+            || self.successors_presented.lock().unwrap().contains(&addr.id)
+        {
+            return;
+        }
+        let request = crate::keys::Request::Successors {
+            chain: self.key_successors.clone(),
+        };
+        // A peer that answers, even to refuse, has seen them; one that can't be reached
+        // sees them on a later dial.
+        if crate::keys::ask(&self.endpoint, addr.clone(), &request)
+            .await
+            .is_ok()
+        {
+            self.successors_presented.lock().unwrap().insert(addr.id);
+        }
+    }
+
+    /// Closes the connection of the key `old`, which works as its successor until `until`
+    /// (Unix seconds), when that grace period ends, unless it is trusted again by then (see
+    /// [`TrustStore::get_at`]).
+    fn retire_at(self: &Arc<Self>, old: EndpointId, until: u64) {
+        let wait = Duration::from_secs(until.saturating_sub(crate::runs::unix_now()));
+        let inner = Arc::downgrade(self);
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            if inner.is_trusted(&old) {
+                return;
+            }
+            if let Some(peer) = inner.peers.lock().unwrap().get(&old) {
+                peer.close.notify_one();
+            }
+        });
+    }
+
+    /// Applies what a key request from `from` asks (see [`crate::keys::Request`]) to the
+    /// saved allowlist and the live one; says what it did, or why it refused.
+    fn apply_key_request(
+        self: &Arc<Self>,
+        from: EndpointId,
+        request: crate::keys::Request,
+    ) -> Result<String> {
+        let now = crate::runs::unix_now();
+        match request {
+            crate::keys::Request::Successors { chain } => {
+                // Keys this takes off the allowlist close their connections when their grace
+                // periods end; keys that already worked as another have their timers.
+                let (moved, retired) = self.change_trust(|trust| {
+                    let trusted: Vec<EndpointId> = chain
+                        .iter()
+                        .map(|s| s.old)
+                        .filter(|old| trust.peers.iter().any(|p| p.id == *old))
+                        .collect();
+                    let moved = trust.apply_successors(&chain, now)?;
+                    let retired: Vec<(EndpointId, u64)> = trusted
+                        .into_iter()
+                        .filter_map(|old| Some((old, trust.retiring.get(&old.to_string())?.until)))
+                        .collect();
+                    Ok((moved, retired))
+                })?;
+                let Some(last) = chain.last().filter(|_| !moved.is_empty()) else {
+                    return Ok("nothing to move: this allowlist trusts the new key".to_owned());
+                };
+                for (old, until) in retired {
+                    self.retire_at(old, until);
+                }
+                let old_key = match last.grace_until.saturating_sub(now).div_ceil(3600) {
+                    0 => "its old key no longer works".to_owned(),
+                    1 => "its old key works for 1 more hour".to_owned(),
+                    hours => format!("its old key works for {hours} more hours"),
+                };
+                let _ = self.events.send(Event::PeerKey {
+                    warn: false,
+                    text: format!(
+                        "{} rotated its key: it now connects as {}, with the same grants; \
+                         {old_key}",
+                        moved.join(", "),
+                        last.new.fmt_short(),
+                    ),
+                });
+                Ok(format!("moved {} to the new key", moved.join(", ")))
+            }
+            crate::keys::Request::Revoke { revocation } => {
+                let dropped =
+                    self.change_trust(|trust| trust.apply_revocation(&revocation, now))?;
+                {
+                    let peers = self.peers.lock().unwrap();
+                    for id in &dropped.ids {
+                        if let Some(peer) = peers.get(id) {
+                            peer.close.notify_one();
+                        }
+                    }
+                }
+                let names = if dropped.names.is_empty() {
+                    let ids: Vec<String> = dropped
+                        .ids
+                        .iter()
+                        .map(|id| id.fmt_short().to_string())
+                        .collect();
+                    ids.join(", ")
+                } else {
+                    dropped.names.join(", ")
+                };
+                let _ = self.events.send(Event::PeerKey {
+                    warn: true,
+                    text: format!(
+                        "{names}: its owner revoked its key with their recovery key; it is \
+                         off the allowlist and ignored"
+                    ),
+                });
+                Ok(format!("dropped {names}"))
+            }
+            crate::keys::Request::Dropped => {
+                let name = self
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .get(&from)
+                    .map(|p| p.name.clone());
+                let name = name.ok_or_else(|| anyhow!("not on the allowlist"))?;
+                let _ = self.events.send(Event::PeerKey {
+                    warn: true,
+                    text: format!(
+                        "{name} dropped this agent from its allowlist: it no longer takes this \
+                         agent's connections"
+                    ),
+                });
+                Ok("noted".to_owned())
+            }
+        }
+    }
+
+    /// Makes `change` to the saved allowlist, if this agent has one, and to the live one.
+    /// Gives what the live change gave, or the saved one's when only that succeeded (the
+    /// live allowlist lacks entries saved while it runs).
+    fn change_trust<T>(&self, change: impl Fn(&mut TrustStore) -> Result<T>) -> Result<T> {
+        let saved = self
+            .key_profile
+            .as_ref()
+            .map(|profile| profile.update_trust(&change).map(|(out, _)| out));
+        let live = {
+            let mut trust = self.trust.lock().unwrap();
+            let mut changed = trust.clone();
+            let out = change(&mut changed);
+            if out.is_ok() {
+                *trust = changed;
+            }
+            out
+        };
+        match (live, saved) {
+            (Ok(out), _) | (Err(_), Some(Ok(out))) => Ok(out),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Keeps the recovery key an allowlisted peer's hello tells, the first time it tells
+    /// one (see [`TrustStore::remember_recovery`]), live and in the saved allowlist.
+    fn remember_recovery(&self, id: EndpointId, recovery: EndpointId) {
+        if !self.trust.lock().unwrap().remember_recovery(&id, recovery) {
+            return;
+        }
+        if let Some(profile) = self.key_profile.clone() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = profile.update_trust(|trust| {
+                    trust.remember_recovery(&id, recovery);
+                    Ok(())
+                }) {
+                    eprintln!("could not save a peer's recovery key: {error:#}");
+                }
+            });
+        }
+    }
+
+    /// Warns this agent's owner when the requester `id` (`name`, with its limit of
+    /// `per_hour` tasks an hour) delegates unusually: its tasks an hour, or the `access`
+    /// they use, well above its usual (see [`crate::unusual`]).
+    fn watch_delegation(&self, id: EndpointId, name: &str, access: Access, per_hour: u32) {
+        let Some(watch) = &self.delegation_watch else {
+            return;
+        };
+        let now = crate::runs::unix_now();
+        let warning = watch
+            .lock()
+            .unwrap()
+            .admitted(id, name, now, access, per_hour);
+        if let Some(warning) = warning {
+            let _ = self.events.send(Event::UnusualDelegation {
+                name: warning.name,
+                id,
+                text: warning.text,
+            });
+        }
     }
 
     fn admit_connection(self: &Arc<Self>, id: EndpointId) -> bool {
@@ -5606,15 +6190,23 @@ impl Inner {
         }
     }
 
-    /// Checks the allowlist permission, the shared folder and the hourly quota for
-    /// a task from `id`; returns where and with what access it may run.
-    fn admit_task(&self, id: &EndpointId, task: &LlmTask) -> Result<(TaskContext, Share)> {
-        let (name, can_delegate, per_hour, grant, granted_shares, entry) = {
+    /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
+    /// its owner's accounts for a task from `id`; returns where and with what access it may
+    /// run, watches unusual delegation and counts the task in `run` toward `id`'s usage.
+    fn admit_task(
+        &self,
+        id: &EndpointId,
+        task: &LlmTask,
+        run: &mut TaskRun,
+    ) -> Result<(TaskContext, Share)> {
+        let (entry_id, name, can_delegate, per_hour, grant, granted_shares, entry) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
                 .ok_or_else(|| anyhow!("not on the allowlist"))?;
             (
+                // An old key that still works as its successor counts as that key.
+                peer.id,
                 peer.name.clone(),
                 peer.can_delegate,
                 peer.tasks_per_hour,
@@ -5643,7 +6235,35 @@ impl Inner {
                     self.name
                 )
             })?;
-        let access = effective_access(grant, share.max_access);
+        let mut access = effective_access(grant, share.max_access);
+        // Another person's peer: only as far as its GitHub account may read and write the
+        // linked repositories the folder holds (checked before work by `check_repo_access`).
+        if let Some(repo_access) = &self.repo_access {
+            let trust = repo_access.trust_now(&self.trust.lock().unwrap());
+            if !repo_access.owns(&trust, &entry_id) {
+                let repos = self.read_linked_repos().map_err(|e| {
+                    anyhow!("{} couldn't read its linked repositories: {e:#}", self.name)
+                })?;
+                let checks = repo_access.checks();
+                match repo_access.standing(&checks, &trust, &entry_id, &share, &repos) {
+                    crate::repo_access::Standing::Granted => {}
+                    crate::repo_access::Standing::ReadOnly if task.pull_request.is_some() => {
+                        bail!(
+                            "{name}'s GitHub account can only read the repository in folder \
+                             '{share_name}', so it gets no pull request steps there"
+                        );
+                    }
+                    crate::repo_access::Standing::ReadOnly => {
+                        access = access.min(Access::ReadOnly);
+                    }
+                    crate::repo_access::Standing::Suspended(why) => bail!("{why}"),
+                    crate::repo_access::Standing::Unchecked => bail!(
+                        "{name}'s GitHub access to folder '{share_name}' on {} isn't checked yet",
+                        self.name
+                    ),
+                }
+            }
+        }
         // Unlike the read-only built-ins, deps invokes Cargo and writes to the worktree.
         if task
             .checks
@@ -5759,12 +6379,15 @@ impl Inner {
             bail!("Codex tasks can't use MCP servers; ask for copilot or claude");
         }
         // The model it asks for must be one this agent's owner allows, and its effort a
-        // reasoning effort it allows (team and PR steps cannot select a model).
+        // reasoning effort it allows (team and PR steps cannot select a model). A context
+        // window it doesn't allow isn't refused (the task runs on the largest allowed), but
+        // one that isn't a context window is.
         if task.runs_model() {
             let choice = crate::models::choice(&self.models.lock().unwrap(), task.provider);
             if let Err(error) = choice
                 .pick(task.model.as_deref())
                 .and_then(|_| choice.pick_effort(task.effort.as_deref()))
+                .and_then(|_| choice.pick_context(task.context_window.as_deref()))
             {
                 let why = format!("{} refused the task: {error:#}", self.name);
                 if task.question_only {
@@ -5775,7 +6398,7 @@ impl Inner {
         }
         let now = Instant::now();
         let mut log = self.task_log.lock().unwrap();
-        let recent = log.entry(*id).or_default();
+        let recent = log.entry(entry_id).or_default();
         while recent
             .front()
             .is_some_and(|t| now.duration_since(*t) > HOUR)
@@ -5788,6 +6411,41 @@ impl Inner {
                 self.name
             );
         }
+        // The caps its owner set on what `id` may use of its accounts (#1212).
+        let counted = match &self.peer_usage {
+            None => None,
+            Some(book) => match book.admit(id, &name, crate::peer_usage::today()) {
+                Ok(Ok(admitted)) => Some(admitted),
+                Ok(Err(reached)) => {
+                    if reached.tell {
+                        let text = format!(
+                            "{name} reached the cap of {} you set on its use of your accounts: \
+                             its tasks are refused until {}",
+                            reached.cap, reached.until
+                        );
+                        let _ = self.events.send(Event::UsageCapReached {
+                            name: name.clone(),
+                            text,
+                        });
+                    }
+                    bail!(
+                        "{} refused the task: {name} reached its cap of {} on {}'s accounts; \
+                         its tasks are taken again {}",
+                        self.name,
+                        reached.cap,
+                        self.name,
+                        reached.until
+                    );
+                }
+                Err(e) => {
+                    eprintln!("could not read what peers used of this agent's accounts: {e:#}");
+                    bail!(
+                        "{} refused the task: it couldn't check {name}'s caps",
+                        self.name
+                    );
+                }
+            },
+        };
         // A deployed agent's own rules: its release must run, it takes work only after its
         // canary (its owner's canary tasks meanwhile), and within its budgets.
         if let Some(deployed) = &self.deployed {
@@ -5801,6 +6459,9 @@ impl Inner {
                 })?;
         }
         recent.push_back(now);
+        run.counted = counted;
+        drop(log);
+        self.watch_delegation(entry_id, &name, access, per_hour);
         let mut ctx = TaskContext::new(access, share.path.clone());
         ctx.mcp = mcp;
         Ok((ctx, share))
@@ -5821,6 +6482,7 @@ impl Inner {
         let mut run = TaskRun {
             granted: None,
             leftovers: workspace::Leftovers::new(),
+            counted: None,
         };
         let mut stop = None;
         let mut machine_stop = None;
@@ -5919,6 +6581,13 @@ impl Inner {
             .or_else(|| task.lead.as_ref().map(lead::describe));
         entry.model = result.as_ref().ok().and_then(|s| s.model.clone());
         entry.usage = result.as_ref().ok().and_then(|s| s.usage.clone());
+        // A task that ran counts toward its requester's usage; one refused after all doesn't.
+        if let Some(counted) = run.counted.take()
+            && run.granted.is_some()
+            && let Err(e) = counted.finish(entry.usage.as_ref(), entry.duration_ms)
+        {
+            eprintln!("could not record what {from}'s task used of this agent's accounts: {e:#}");
+        }
         // A deployed agent's tasks are its release's, whatever they asked to act as.
         if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok()) {
             entry.agent = Some(pinned.label());
@@ -5997,6 +6666,7 @@ impl Inner {
         if task.lead.is_some() {
             lead::check(task)?;
         }
+        self.check_repo_access(id, task).await?;
         if task.check_run.is_some() {
             if !self.serve_checks {
                 bail!("{} does not serve checks on demand", self.name);
@@ -6035,7 +6705,7 @@ impl Inner {
         if !executor.providers().contains(&task.provider) {
             bail!("{} does not serve {}", self.name, task.provider);
         }
-        let (mut ctx, share) = self.admit_task(id, task)?;
+        let (mut ctx, share) = self.admit_task(id, task, run)?;
         // A lead turn reads, whatever its requester may do in the folder.
         if task.lead.is_some() {
             ctx.access = Access::ReadOnly;
@@ -6151,7 +6821,7 @@ impl Inner {
             .pulls
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't open pull requests", self.name))?;
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         if !share.pull_requests {
             bail!(
                 "folder '{}' on {} doesn't take pull request steps; its owner allows them with: proofkin share pull-requests {}",
@@ -6639,6 +7309,9 @@ impl Inner {
                 Ok(()) = paused.changed() => false,
             };
             poll_after = pulls.poll();
+            if let Some(text) = pulls.rate_notice() {
+                let _ = self.events.send(Event::GithubRateLow { text });
+            }
             let now = match pulls.status(&share.name, opened.number).await {
                 Ok(now) => now,
                 Err(error) => {
@@ -6973,9 +7646,18 @@ impl Inner {
                 match pulls.failed_check(&share.name, opened.number, &head).await {
                     // A particular failed check can need a person even while other checks run.
                     Ok(Some(_)) if ci_stalled && !retry_requested => ci_needs_person = true,
+                    // GitHub hasn't reported the re-run yet: the wait for checks names it.
+                    Ok(Some(check))
+                        if rounds
+                            .ci_rerun(&head, &check.name)
+                            .is_some_and(|rerun| check.rerun_pending(rerun)) =>
+                    {
+                        ci_note.clear();
+                    }
                     Ok(Some(check)) => {
                         // Named before its retry record is borrowed from the rounds.
                         let round = rounds.ci_round();
+                        let rerun = rounds.ci_rerun(&head, &check.name).cloned();
                         let retry = rounds.ci_retries.entry(head.clone()).or_default();
                         if ci_stalled {
                             *retry = RetryRound::requested();
@@ -6985,7 +7667,7 @@ impl Inner {
                             report_retry(wait, &mut last_wait, &mut poll_after);
                             continue;
                         }
-                        pushed = self
+                        pushed = match self
                             .fix_pull_ci(
                                 pulls,
                                 id,
@@ -6997,12 +7679,22 @@ impl Inner {
                                 &ask.commit,
                                 signed,
                                 &check,
+                                rerun.as_ref(),
                                 &round,
                                 merger,
                                 retry,
                                 &mut statuses,
                             )
-                            .await;
+                            .await
+                        {
+                            CiRound::Fixed(pushed) => pushed,
+                            CiRound::Reran(rerun) => {
+                                pushed_round = Some((head.clone(), rerun.note(&check.name)));
+                                rounds.record_ci_rerun(&head, &check.name, rerun);
+                                last_wait.clear();
+                                continue;
+                            }
+                        };
                         if let Some(commit) = &pushed {
                             pushed_round =
                                 Some((commit.clone(), format!("Fix CI: `{}`", check.name)));
@@ -7721,11 +8413,12 @@ impl Inner {
         original: &str,
         signed: &Evidence,
         check: &FailedCheck,
+        rerun: Option<&CiRerun>,
         round: &str,
         merger: Option<&str>,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Option<String> {
+    ) -> CiRound {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
         let redact = |text: &str| crate::redact::redact(text).0;
         let job = &check.name;
@@ -7737,6 +8430,8 @@ impl Inner {
                 &format!("Fixing CI: {job}"),
             )
             .await;
+        // What the round's report says of a re-run, when the job failed for GitHub's reasons.
+        let mut reran = rerun.map(|rerun| rerun.tried(job));
         let result = async {
             self.pull_update_access(id, share)?;
             let (repo, creds) = pulls.merge_repository(&share.name).await?;
@@ -7746,6 +8441,20 @@ impl Inner {
             // Read the log before taking a model slot: it can wait up to 10 minutes for it.
             let log = check.log(&repo, &creds).await?;
             report(&format!("{round}: {} for failed check `{job}`", log.source));
+            // No change fixes a failure of GitHub's: its jobs run again once instead.
+            if rerun.is_none()
+                && let Some(why) = crate::pulls::ci::github_failure(&log.text)
+            {
+                match check.rerun(&repo, &creds, why.clone()).await? {
+                    Some(rerun) => return Ok(CiWork::Reran(rerun)),
+                    None => {
+                        reran = Some(format!(
+                            "It failed for GitHub's reasons ({why}), but its run was re-run \
+                             before, so it wasn't re-run again."
+                        ));
+                    }
+                }
+            }
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
@@ -7805,7 +8514,11 @@ impl Inner {
             );
             let mut source = log.source;
             source[..1].make_ascii_uppercase();
-            let mut details = format!("{source}. {}", fixed.details);
+            let mut details = format!("{source}. ");
+            if let Some(reran) = &reran {
+                details += &format!("{reran} ");
+            }
+            details += &fixed.details;
             if let Some(merge) = &merged {
                 details += &merged_base_note(base, merge);
             }
@@ -7823,14 +8536,30 @@ impl Inner {
                 redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
                 redact(&details),
             );
-            Ok::<_, anyhow::Error>((commit, summary))
+            Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary))
         }
         .await;
+        let result = match result {
+            Ok(CiWork::Reran(rerun)) => {
+                let note = rerun.note(job);
+                statuses
+                    .set(
+                        &tip.commit,
+                        CommitStatus::Success,
+                        &format!("Re-ran CI: {job}"),
+                    )
+                    .await;
+                self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
+                return CiRound::Reran(rerun);
+            }
+            Ok(CiWork::Fixed(commit, summary)) => Ok((commit, summary)),
+            Err(error) => Err(error),
+        };
         if result
             .as_ref()
             .is_err_and(|error| retry.defer(error, pulls))
         {
-            return None;
+            return CiRound::Fixed(None);
         }
         retry.done = true;
         let (head, summary) = match result {
@@ -7841,7 +8570,10 @@ impl Inner {
                 (Some(commit), summary)
             }
             Err(error) => {
-                let summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                let mut summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                if let Some(reran) = &reran {
+                    summary += &format!("\n\n{}", redact(reran));
+                }
                 // Keep the baseline note in the round report, not the commit status.
                 let description = summary.lines().next().unwrap_or(&summary);
                 statuses
@@ -7877,7 +8609,7 @@ impl Inner {
         };
         let round = crate::retro::PullRound::ci(job, head.is_some());
         self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round);
-        head
+        CiRound::Fixed(head)
     }
 
     async fn record_pull_update(
@@ -9112,7 +9844,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .team
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't run team plans", self.name))?;
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         // The folder's own team plan, else one its model writes, with this agent's first
         // provider.
         let writer = if share.team.is_some() {
@@ -10072,13 +10804,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
+        // The skill the folder's owner saved goes first among the task's instructions, unless
+        // its step follows skills of its own.
+        let folder_skill = crate::repo_skill::for_task(share, task);
+        let own_prompt = match folder_skill {
+            Some(skill) => skill.prompt(&share.name, &task.prompt),
+            None => task.prompt.clone(),
+        };
         // Conflicts merging the earlier work left come first: the model resolves them, then
         // does the task.
         let task_prompt = if applied.conflicts.is_empty() {
-            task.prompt.clone()
+            own_prompt
         } else {
             crate::evidence::merge_prompt(
-                &task.prompt,
+                &own_prompt,
                 &crate::worktree::conflicts_named(&applied.conflicts),
             )
         };
@@ -10144,6 +10883,10 @@ Your task:
         prompt.exact_effort |= task.question_only && task.effort.is_some();
         prompt.model = choice.pick(task.model.as_deref())?;
         prompt.effort = choice.pick_effort(task.effort.as_deref())?;
+        // The context window too: one this agent's owner doesn't allow runs on the largest
+        // allowed, and the result says so. What it is for the model is the provider's.
+        let (window, mut refused_window) = choice.pick_context(task.context_window.as_deref())?;
+        prompt.context_window = Some(window);
         use crate::retro::{AttemptEnd, Observation};
 
         let routes: &[Route] = pinned.as_ref().map_or(&[], |p| &p.routes);
@@ -10167,9 +10910,10 @@ Your task:
         // The last attempt ended because the model's run stopped, not because checks failed.
         let mut stopped_before = false;
         let mut stopped = None;
-        // The model that did the work, and its effort: the latest attempt's, as its
-        // provider says. What the attempts used, added up.
+        // The model that did the work, its effort and its context window: the latest
+        // attempt's, as its provider says. What the attempts used, added up.
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
+        let mut window_used = None;
         let mut updates = Vec::new();
         let mut resolving_update = false;
         let mut fallback_progress = None;
@@ -10270,6 +11014,14 @@ Your task:
                     prompt.provider = next.provider;
                     prompt.model.clone_from(&next.model);
                     prompt.effort.clone_from(&next.effort);
+                    // The window it asked for, as the next route's provider allows: the
+                    // backend resolves it for the next model.
+                    let next_choice =
+                        crate::models::choice(&self.models.lock().unwrap(), next.provider);
+                    let (window, refused) =
+                        next_choice.pick_context(task.context_window.as_deref())?;
+                    prompt.context_window = Some(window);
+                    refused_window = refused;
                     tried.push(next.clone());
                     prompt.prompt = self
                         .resume_after_stop(
@@ -10336,9 +11088,11 @@ Your task:
                 // A new route's answer must not inherit another model's details.
                 model = None;
                 effort = None;
+                window_used = None;
             }
             model = ran.model.or(model);
             effort = ran.effort.or(effort);
+            window_used = ran.context.or(window_used);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
             reports.push(ran.output);
             // Nothing is committed with conflict markers: an attempt that leaves any fails, and
@@ -10696,18 +11450,24 @@ Your task:
         }
         // Results leave this machine: secrets the model or a check printed stay here.
         output = crate::redact::redact_with_note(&output, &self.name);
-        // The model is named in the signed output, with its reasoning effort, so the
-        // record vouches for them too (older requesters verify it as before: it is part
-        // of the output's hash).
+        // The model is named in the signed output, with its reasoning effort and context
+        // window, so the record vouches for them too (older requesters verify it as
+        // before: it is part of the output's hash).
+        let window_used = crate::models::ContextUsed::with_refused(window_used, refused_window);
         let mut summary = model
             .as_deref()
             .map(|m| {
                 format!(
-                    "**Model** `{m}` ({}){}\n",
+                    "**Model** `{m}` ({}){}{}\n",
                     fallback.as_ref().map_or(task.provider, |f| f.to.provider),
                     effort
                         .as_deref()
                         .map(|e| format!(", {e} reasoning"))
+                        .unwrap_or_default(),
+                    window_used
+                        .as_ref()
+                        .and_then(crate::models::ContextUsed::describe)
+                        .map(|w| format!(", {w}"))
                         .unwrap_or_default()
                 )
             })
@@ -10715,6 +11475,10 @@ Your task:
         summary += &evidence.summary_deferring(defer_to_ci);
         for used in &plain {
             summary += &crate::evidence::context_line(&self.name, used);
+        }
+        // The skill its owner saved for the folder, by its hash, when the task followed it.
+        if let Some(skill) = folder_skill {
+            summary += &skill.summary_line(&share.name);
         }
         // Last, the Microsoft 365 changes its model made, each signed off by the owner.
         summary += &changes_made(&workiq_sessions);
@@ -10739,8 +11503,9 @@ Your task:
             evidence,
             patch,
             stopped: stopped.map(|why| clean_stop_reason(&why)),
-            // Results name the model with its effort: every version shows it as it is.
-            model: crate::models::with_effort(model, effort.as_deref()),
+            // Results name the model with its effort and context window: every version
+            // shows it as it is.
+            model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
             fallback,
             usage,
         })
@@ -10884,6 +11649,30 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
                 .filter(effort_ok)
                 .map(|e| e.to_ascii_lowercase())
                 .filter(|e| efforts.is_empty() || efforts.contains(e));
+            // Its context windows: known names only, `default` always among them.
+            let mut contexts: Vec<String> = Vec::new();
+            for context in choice
+                .contexts
+                .iter()
+                .filter(|c| crate::models::is_context(c))
+            {
+                let context = context.trim().to_ascii_lowercase();
+                if !contexts.contains(&context) {
+                    contexts.push(context);
+                }
+            }
+            if !contexts.is_empty() && !contexts.iter().any(|c| c == "default") {
+                contexts.push("default".to_owned());
+            }
+            if contexts.len() == crate::models::CONTEXTS.len() {
+                contexts.clear();
+            }
+            contexts.sort_by_key(|c| crate::models::CONTEXTS.iter().position(|x| x == c));
+            let context = choice
+                .context
+                .filter(|c| crate::models::is_context(c))
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| contexts.is_empty() || contexts.contains(c));
             (
                 provider,
                 crate::models::ModelChoice {
@@ -10891,6 +11680,8 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
                     allowed,
                     effort,
                     efforts,
+                    context,
+                    contexts,
                 },
             )
         })
@@ -10989,6 +11780,7 @@ async fn run_connection(
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
         reviews: inner.reviews_for(&peer_id),
+        recovery: inner.recovery,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -11023,6 +11815,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         reviews,
+        recovery,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -11036,6 +11829,9 @@ async fn run_connection(
         .get(&peer_id)
         .map(|p| p.name.clone())
         .unwrap_or(announced);
+    if let Some(recovery) = recovery {
+        inner.remember_recovery(peer_id, recovery);
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let close = Arc::new(Notify::new());
@@ -11731,6 +12527,7 @@ mod tests {
             pull_request_checks: Vec::new(),
             ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
             review_from: Vec::new(),
+            skill: None,
         }
     }
 

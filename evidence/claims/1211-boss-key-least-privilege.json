@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "SEC-PEERS-1",
+      "area": "security",
+      "claim": "A new allowlist entry for another person's peer (peers allow --other-person, or This is another person's machine in the web UI) gets least privilege by default: workspace-write access, 5 tasks an hour, no upgrades and no control, while the owner's own peers keep today's defaults (read-only, 20 tasks an hour, no upgrades or control). Full access for another person's peer needs the explicit choice that it may run shell commands (--allow-shell, or the dialog's box that says so): without it, adding or changing the peer is refused with that reason and changes nothing. The mark is saved with the entry, kept when the peer is allowed again under its name, and shown on the Allowlist (issue #1211).",
+      "tests": [
+        "lib::trust::a_new_entry_for_another_persons_peer_gets_least_privilege_defaults",
+        "ui::another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice"
+      ]
+    },
+    {
+      "id": "SEC-KEYS-1",
+      "area": "security",
+      "claim": "proofkin peers rotate-key gives a profile a new identity key and a successor statement signed by the old key, which the agent shows the peers it dials: a peer that trusts the old key moves that trust, with its name, grants, shared folders, control grant, recovery key and other-person mark, to the new key, which then connects and delegates as the old one did.       The old key works as the new one until the statement's grace period ends; then its open connections close and it is refused from then on. A successor statement not signed by the old key, or a chain whose statements don't follow from each other, is refused and moves nothing (issue #1211).",
+      "tests": [
+        "lib::keys::statements_verify_only_with_the_key_that_signed_them",
+        "lib::trust::rotation_moves_trust_and_grants_to_the_new_key",
+        "lib::trust::the_old_key_is_refused_after_the_grace_period",
+        "lib::trust::a_successor_statement_not_signed_by_the_old_key_is_refused",
+              "agents::a_successor_statement_moves_a_peers_trust_and_grants_to_the_new_key",
+              "agents::the_old_keys_connection_closes_when_its_grace_period_ends"
+      ]
+    },
+    {
+      "id": "SEC-KEYS-2",
+      "area": "security",
+      "claim": "An owner can revoke their boss's key with the recovery key made at setup (proofkin peers recovery-key) and kept offline: the boss's hello tells its peers the recovery key, each peer keeps the first one it hears for that key, and a peer that receives a revocation that recovery key signed (proofkin peers revoke-key) drops the key, with the old keys that still worked as it, ignores it, closes its connection and warns its owner; a revocation the recovery key didn't sign is refused and drops nothing. proofkin peers revoke <name> drops a peer at once, closing its connection, and tells it, so its owner's feed says it was dropped (issue #1211).",
+      "tests": [
+        "lib::trust::a_revocation_signed_with_the_recovery_key_drops_the_key",
+        "agents::a_revocation_signed_with_the_recovery_key_drops_the_key_on_the_peers_that_receive_it",
+        "agents::revoking_a_peer_drops_it_at_once_and_tells_it"
+      ]
+    },
+    {
+      "id": "SEC-UNUSUAL-1",
+      "area": "security",
+      "claim": "A peer warns its owner of unusual delegation, in the feed and in the list its web UI's Health panel shows for a day: when a requester's tasks in the last hour pass the most it delegated in any earlier hour of the last week and reach twice that (at least 10) or the last task its tasks_per_hour allows, whichever comes first, at most once an hour; or when a task uses more access than all of its earlier tasks (at least 3) did. The warning comes before tasks_per_hour refuses the requester (issue #1211).",
+      "tests": [
+        "lib::unusual::unusual_delegation_is_warned_about_before_the_limit",
+        "agents::unusual_delegation_warns_the_owner_before_the_hourly_limit"
+      ]
+    }
+  ]
+}

@@ -287,6 +287,9 @@ function modelsDraft(set, inherit) {
     anyEffort: !set.efforts?.length,
     efforts: [...(set.efforts ?? [])],
     effort: set.effort ?? "",
+    // The context windows (src/models.rs CONTEXTS), set with `proofkin models`: kept as they are.
+    context: set.context ?? null,
+    contexts: [...(set.contexts ?? [])],
   };
 }
 
@@ -567,6 +570,7 @@ async function saveModels(e) {
           provider: p, inherit: d.inherit,
           default: d.model || null, allowed: d.anyModel ? [] : d.allowed,
           effort: d.effort || null, efforts: d.anyEffort ? [] : d.efforts,
+          context: d.context, contexts: d.contexts,
         }),
       });
       modelsDialog.saved[p] = JSON.stringify(d);

@@ -76,6 +76,11 @@ pub struct Share {
     /// (#1213). Other collaborators' threads wait for a person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_from: Vec<String>,
+    /// The skill the owner saved for the repository shared here (Learn this repository, see
+    /// [`crate::repo_skill`]): it goes with the model tasks here whose steps follow no skills
+    /// of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<crate::repo_skill::FolderSkill>,
 }
 
 impl Share {
@@ -233,6 +238,21 @@ pub fn parse_checks(defs: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(checks)
 }
 
+/// `checks` with their names and commands trimmed, if each is named as `--check` names one
+/// and has a command.
+pub fn valid_checks(checks: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut valid = BTreeMap::new();
+    for (name, command) in &checks {
+        let (name, command) = (name.trim(), command.trim());
+        validate_name(name).with_context(|| format!("invalid check name {name:?}"))?;
+        if command.is_empty() {
+            bail!("check '{name}' has no command");
+        }
+        valid.insert(name.to_owned(), command.to_owned());
+    }
+    Ok(valid)
+}
+
 /// Parses the editing task limit set by a folder's owner.
 pub fn parse_task_limit(value: &str) -> Result<Option<NonZeroU32>> {
     let value = value.trim();
@@ -284,6 +304,7 @@ impl ShareStore {
                 pull_request_checks: Vec::new(),
                 ci_checks: Vec::new(),
                 review_from: Vec::new(),
+                skill: None,
             }],
             reviews: Vec::new(),
             mcp_per_peer: false,
@@ -345,7 +366,7 @@ impl ShareStore {
     }
 
     /// Shares `path` (an existing folder) as `name`, replacing a share of that name
-    /// (its MCP servers and editing task limit are kept).
+    /// (its MCP servers and editing task limit are kept, and its skill if the path is the same).
     pub fn add(&mut self, name: &str, path: &Path, max_access: Access) -> Result<&Share> {
         self.add_with(name, path, max_access, BTreeMap::new(), false)
     }
@@ -401,6 +422,11 @@ impl ShareStore {
             .filter(|_| pull_requests)
             .map(|s| s.review_from.clone())
             .unwrap_or_default();
+        // The skill describes the repository at its path: it stays with it.
+        let skill = self
+            .get(name)
+            .filter(|s| s.path == path)
+            .and_then(|s| s.skill.clone());
         self.shares.retain(|s| s.name != name);
         self.shares.push(Share {
             name: name.to_owned(),
@@ -418,6 +444,7 @@ impl ShareStore {
             pull_request_checks,
             ci_checks,
             review_from,
+            skill,
         });
         Ok(self.shares.last().expect("just pushed"))
     }
@@ -433,6 +460,25 @@ impl ShareStore {
             .find(|s| s.name == name)
             .with_context(|| format!("no share named '{name}'"))?;
         share.task_limit = limit;
+        Ok(())
+    }
+
+    /// Saves `skill` as the skill of share `share`, the one its model tasks follow unless their
+    /// steps follow skills of their own (see [`crate::repo_skill`]); `None` stops using one.
+    pub fn set_skill(
+        &mut self,
+        share: &str,
+        skill: Option<crate::repo_skill::FolderSkill>,
+    ) -> Result<()> {
+        if share == DATA_SHARE && skill.is_some() {
+            bail!("the built-in '{DATA_SHARE}' share can't have a skill; share a folder");
+        }
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        share.skill = skill;
         Ok(())
     }
 
@@ -518,6 +564,27 @@ impl ShareStore {
             bail!("'{}' doesn't take pull request steps", share.name);
         }
         share.ci_checks = offered_checks(share, checks)?;
+        Ok(())
+    }
+
+    /// Replaces the checks of share `share` with `checks`, as its owner kept, edited or
+    /// dropped them (#1152); each named as `--check` names one, with a command. Its pull
+    /// request rounds and its CI keep only the checks it still offers.
+    pub fn set_checks(&mut self, share: &str, checks: BTreeMap<String, String>) -> Result<()> {
+        if share == DATA_SHARE {
+            bail!("the built-in '{DATA_SHARE}' share runs no checks; share a folder");
+        }
+        let checks = valid_checks(checks)?;
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        share
+            .pull_request_checks
+            .retain(|name| offers_check(&checks, name));
+        share.ci_checks.retain(|name| offers_check(&checks, name));
+        share.checks = checks;
         Ok(())
     }
 
@@ -1131,6 +1198,41 @@ mod tests {
         assert_eq!(store.get("repo").unwrap().review_from, ["alice", "bob"]);
         store.set_pull_requests("repo", false, false).unwrap();
         assert!(store.get("repo").unwrap().review_from.is_empty());
+    }
+
+    #[test]
+    fn a_folder_skill_stays_when_its_folder_is_shared_again_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, other) = (dir.path().join("repo"), dir.path().join("other"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store.add("repo", &repo, Access::Full).unwrap();
+        let skill = crate::repo_skill::FolderSkill::new("Run `make test`.").unwrap();
+        let refused = store
+            .set_skill(DATA_SHARE, Some(skill.clone()))
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("can't have a skill"),
+            "{refused}"
+        );
+        let refused = store.set_skill("gone", Some(skill.clone())).unwrap_err();
+        assert_eq!(refused.to_string(), "no share named 'gone'");
+        store.set_skill("repo", Some(skill.clone())).unwrap();
+        let file = dir.path().join("shares.json");
+        store.save(&file).unwrap();
+        let loaded = ShareStore::load(&file, dir.path().join("data")).unwrap();
+        assert_eq!(loaded.get("repo").unwrap().skill, Some(skill.clone()));
+        // Shared again at its path, it keeps its skill; at another path, it is another folder.
+        store.add("repo", &repo, Access::ReadOnly).unwrap();
+        assert_eq!(store.get("repo").unwrap().skill, Some(skill.clone()));
+        store.add("repo", &other, Access::Full).unwrap();
+        assert_eq!(store.get("repo").unwrap().skill, None);
+        store.set_skill("repo", Some(skill)).unwrap();
+        store.set_skill("repo", None).unwrap();
+        store.save(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("\"skill\""), "{text}");
     }
 
     #[test]

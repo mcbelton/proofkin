@@ -13,14 +13,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
+use proofkin::keys::{self, KeySuccessor, Revocation};
 use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
 use proofkin::mcp::McpServer;
+use proofkin::peer_usage::{Caps, UsageBook};
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Origin, Phase, Progress};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
+use proofkin::repo_access::{Checks, Own, Permissions, RECHECK_AFTER, RepoAccess, RepoPermission};
 use proofkin::runs::{RunRecord, Verdict};
 use proofkin::shares::{DATA_SHARE, ShareInfo, ShareStore, parse_checks, parse_task_limit};
+use proofkin::trust::ProvenGithub;
 use proofkin::{
     Access, Agent, AgentConfig, EndpointId, Event, Executor, LlmTask, Network, Profile, Provider,
     Ran, SecretKey, TaskContext, TrustStore, TrustedPeer, Usage,
@@ -64,6 +68,16 @@ const FAKE_REVIEW: &str = "# Wishlist: review of the documents\n\n\
 /// What the fake model adds to a document it improves from the review (improve-docs).
 const IMPROVED: &str = "(improved from the review)";
 
+/// The context tiers the fake provider lists for every model ("report-window").
+fn fake_windows() -> Vec<proofkin::models::Window> {
+    [("standard", 200_000), ("long", 1_000_000)]
+        .map(|(tier, tokens)| proofkin::models::Window {
+            tier: tier.into(),
+            tokens: Some(tokens),
+        })
+        .to_vec()
+}
+
 /// Echoes the prompt; "hang" never completes (and counts in `dropped` when its run
 /// is dropped, i.e. stopped), "fail" errors, "access" returns the access the agent
 /// granted the task and "where" the folder it runs in.
@@ -97,8 +111,19 @@ impl Executor for FakeExecutor {
         });
         // "report-usage": a provider that reports what each run used.
         let usage = task.prompt.contains("report-usage").then(fake_usage);
+        // "report-window": a provider that lists a normal and a larger context tier for
+        // every model, runs on the one the task's window picks, and says which.
+        let context = if task.prompt.contains("report-window") {
+            let windows = fake_windows();
+            let asked = task.context_window.as_deref().unwrap_or("max");
+            let tier = proofkin::models::pick_tier(&windows, asked).unwrap();
+            proofkin::models::ContextUsed::of(Some(tier.tier.clone()), tier.tokens)
+        } else {
+            None
+        };
         Ok(Ran::new(self.answer(task, ctx).await?, model)
             .with_effort(task.effort.clone())
+            .with_context(context)
             .with_usage(usage))
     }
 
@@ -154,6 +179,7 @@ impl Executor for FakeExecutor {
             policy: policy.map(Into::into),
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: efforts.first().map(|e| e.to_string()),
+            windows: Vec::new(),
         };
         Ok(match provider {
             Provider::Copilot => vec![
@@ -1085,6 +1111,8 @@ fn fake_usage() -> Usage {
         output_tokens: Some(50),
         premium_requests: Some(1.0),
         cost_usd: None,
+        context_window: None,
+        context_tier: None,
     }
 }
 
@@ -1317,6 +1345,79 @@ async fn tasks_work_at_the_owners_reasoning_effort_unless_they_ask_for_another()
     );
 }
 
+/// A task runs on the largest context window its model offers unless it asks for the
+/// provider's normal one, as the provider says it, and its card and signed output name
+/// it. A worker whose owner allows only the normal window (`--contexts default`) runs a
+/// task asking for max on that one, and says so; a name that isn't a window is refused.
+#[tokio::test]
+async fn tasks_run_on_the_largest_context_window_their_worker_allows_and_say_which() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let ask = |context: Option<&str>| {
+        let mut task = LlmTask::new(Provider::Copilot, "report-window");
+        task.context_window = context.map(str::to_owned);
+        task
+    };
+    let plain = boss
+        .delegate_verified(worker.id(), ask(None))
+        .await
+        .unwrap();
+    assert!(plain.ok && plain.verified, "{plain:?}");
+    assert_eq!(plain.model.as_deref(), Some("fake-big (1M context)"));
+    assert!(
+        plain
+            .output
+            .ends_with("\n---\n**Model** `fake-big` (copilot), 1M context\n"),
+        "{}",
+        plain.output
+    );
+    let normal = boss
+        .delegate_verified(worker.id(), ask(Some("default")))
+        .await
+        .unwrap();
+    assert_eq!(normal.model.as_deref(), Some("fake-big (200K context)"));
+
+    // Its owner allows only the normal window: a task asking for max runs on it.
+    let mut models = worker.models();
+    proofkin::models::set_contexts(&mut models, Provider::Copilot, &["default".into()]).unwrap();
+    worker.set_models(models);
+    let limited = boss
+        .delegate_verified(worker.id(), ask(Some("max")))
+        .await
+        .unwrap();
+    assert!(limited.ok && limited.verified, "{limited:?}");
+    let said = "200K context, max context not allowed here";
+    assert_eq!(
+        limited.model.as_deref(),
+        Some(format!("fake-big ({said})").as_str())
+    );
+    assert!(
+        limited
+            .output
+            .ends_with(&format!("**Model** `fake-big` (copilot), {said}\n")),
+        "{}",
+        limited.output
+    );
+    let mut odd = LlmTask::new(Provider::Copilot, "hello");
+    odd.context_window = Some("huge".into());
+    let refused = boss.delegate_verified(worker.id(), odd).await.unwrap();
+    assert!(refused.refused && !refused.ok, "{refused:?}");
+    assert!(
+        refused
+            .output
+            .starts_with("worker refused the task: \"huge\" isn't a context window"),
+        "{}",
+        refused.output
+    );
+}
+
 #[tokio::test]
 async fn plan_defaults_reach_the_worker_and_its_signed_result() {
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
@@ -1423,12 +1524,14 @@ async fn model_changes_reach_connected_peers_at_once() {
     next_matching(&mut boss_events, |e| matches!(e, Event::PeerModels { .. })).await;
     assert_eq!(boss.peers()[0].offers[&Provider::Copilot].len(), 2);
 
-    // Its owner allows only fake-small, at high or max reasoning (max unless asked).
+    // Its owner allows only fake-small, at high or max reasoning (max unless asked), on
+    // the provider's normal context window.
     let mut models = proofkin::models::Models::new();
     let only = proofkin::models::ModelChoice {
         allowed: vec!["fake-small".into()],
         effort: Some("max".into()),
         efforts: vec!["high".into(), "max".into()],
+        contexts: vec!["default".into()],
         ..Default::default()
     };
     proofkin::models::set_choice(&mut models, Provider::Copilot, &only).unwrap();
@@ -1571,6 +1674,361 @@ async fn delegation_needs_permission_and_respects_the_hourly_limit() {
     assert!(entries[0].error.as_deref().unwrap().contains("not allowed"));
     let raw = std::fs::read_to_string(&audit_path).unwrap();
     assert!(!raw.contains("\"one\"") && !raw.contains("\"two\""));
+}
+
+/// A worker records what each peer's tasks used of its accounts, by requester and day: the
+/// tasks it ran, their model use as the provider reported it and the time they took. At a
+/// cap its owner set, the peer's new tasks are refused with the cap as the reason and the
+/// owner is told, once; other peers' tasks still run (#1212).
+#[tokio::test]
+async fn a_worker_records_usage_per_requester_and_a_cap_refuses_new_tasks_telling_its_owner() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut bob = Node::new("bob");
+    let mut carol = Node::new("carol");
+    mutual(&mut worker, &mut bob);
+    mutual(&mut worker, &mut carol);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer-usage.json");
+    let two_a_day = Caps {
+        tasks_per_day: Some(2),
+        ..Caps::default()
+    };
+    proofkin::peer_usage::set_caps(&path, &bob.id(), "bob", two_a_day).unwrap();
+    let book = Arc::new(UsageBook::new(path));
+    let (worker, mut we) = worker
+        .start_with(|config| config.peer_usage = Some(book.clone()))
+        .await;
+    let (bob, _be) = bob.start().await;
+    let (carol, _ce) = carol.start().await;
+    bob.connect(worker.addr()).await.unwrap();
+    carol.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 2).await;
+    wait_for_peers(&bob, 1).await;
+    wait_for_peers(&carol, 1).await;
+
+    let task = |prompt: &str| LlmTask::new(Provider::Copilot, prompt);
+    let first_day = proofkin::peer_usage::today();
+    bob.delegate(worker.id(), task("report-usage"))
+        .await
+        .unwrap();
+    let slow = bob.delegate(worker.id(), task("slow")).await.unwrap();
+    assert_eq!(slow, "slow done");
+    carol
+        .delegate(worker.id(), task("report-usage"))
+        .await
+        .unwrap();
+    let last_day = proofkin::peer_usage::today();
+
+    // Each task is recorded for its requester before its result goes back.
+    let ledger = book.read().unwrap();
+    let used = |peer: &Agent| {
+        let requester = ledger.requester(&peer.id()).expect("recorded");
+        (
+            requester.name.clone(),
+            requester.between(first_day, last_day),
+        )
+    };
+    let (name, bobs) = used(&bob);
+    assert_eq!(name, "bob");
+    assert_eq!(bobs.tasks, 2);
+    // Only its first task's provider reported what it used.
+    assert_eq!(bobs.usage, fake_usage());
+    assert!(bobs.duration_ms >= 1500, "{bobs:?}");
+    let (name, carols) = used(&carol);
+    assert_eq!(name, "carol");
+    assert_eq!((carols.tasks, carols.usage.clone()), (1, fake_usage()));
+
+    // At its cap of 2 tasks a day, bob's next task is refused, saying why, and the
+    // worker's owner is told.
+    let err = bob.delegate(worker.id(), task("three")).await.unwrap_err();
+    let reason = "worker refused the task: bob reached its cap of 2 tasks a day on worker's \
+                  accounts; its tasks are taken again tomorrow";
+    assert!(err.to_string().contains(reason), "{err}");
+    let told = next_matching(&mut we, |e| matches!(e, Event::UsageCapReached { .. })).await;
+    let text = "bob reached the cap of 2 tasks a day you set on its use of your accounts: its \
+                tasks are refused until tomorrow";
+    assert_eq!(
+        told,
+        Event::UsageCapReached {
+            name: "bob".into(),
+            text: text.into(),
+        }
+    );
+    // Refused again without telling the owner again (the event comes before the refusal).
+    let err = bob.delegate(worker.id(), task("four")).await.unwrap_err();
+    assert!(err.to_string().contains(reason), "{err}");
+    while let Ok(event) = we.try_recv() {
+        assert!(
+            !matches!(event, Event::UsageCapReached { .. }),
+            "told again: {event:?}"
+        );
+    }
+    // Another requester's tasks still run, and refused tasks count for nothing.
+    carol.delegate(worker.id(), task("hello")).await.unwrap();
+    let ledger = book.read().unwrap();
+    let today = proofkin::peer_usage::today();
+    let tasks = |peer: &Agent| {
+        ledger
+            .requester(&peer.id())
+            .map(|r| r.between(first_day, today).tasks)
+    };
+    assert_eq!((tasks(&bob), tasks(&carol)), (Some(2), Some(2)));
+}
+
+/// A peer warns its owner when a requester delegates well above its usual, before its
+/// `tasks_per_hour` stops it (#1211): here a requester that delegated nothing before uses
+/// up its limit of 3 tasks an hour, and the warning comes with the 3rd task, before the
+/// limit refuses the 4th.
+#[tokio::test]
+async fn unusual_delegation_warns_the_owner_before_the_hourly_limit() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    worker.trusts(&boss, Some(3));
+    boss.trusts(&worker, None);
+    let (worker, mut worker_events) = worker
+        .start_with(|config| config.watch_delegation = true)
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    for prompt in ["one", "two", "three"] {
+        boss.delegate(worker.id(), LlmTask::new(Provider::Copilot, prompt))
+            .await
+            .unwrap();
+    }
+    let warned = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::UnusualDelegation { .. })
+    })
+    .await;
+    let Event::UnusualDelegation { name, id, text } = warned else {
+        unreachable!()
+    };
+    assert_eq!((name.as_str(), id), ("boss", boss.id()));
+    assert_eq!(
+        text,
+        "boss delegated 3 tasks in the last hour; it delegated none in an earlier hour this \
+         week (its limit is 3 an hour)"
+    );
+    // The Health card shows it.
+    let shown = worker.unusual_delegations();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].text, text);
+
+    let err = boss
+        .delegate(worker.id(), LlmTask::new(Provider::Copilot, "four"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("limit of 3 tasks per hour"),
+        "{err}"
+    );
+}
+
+/// A boss that rotated its key shows each peer it dials the successor statement its old
+/// key signed (#1211): a peer that trusts the old key moves that trust, with its grants, to
+/// the new key, which then connects and delegates as the old one did, and the old key works
+/// as the new one until the grace period ends. A statement the old key didn't sign moves
+/// nothing.
+#[tokio::test]
+async fn a_successor_statement_moves_a_peers_trust_and_grants_to_the_new_key() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    worker.trusts(&boss, Some(7));
+    boss.trusts(&worker, None);
+    worker.grant("boss", Access::WorkspaceWrite, &[DATA_SHARE]);
+    let old = boss.key.clone();
+    let before = worker.trust.get(&old.public()).unwrap().clone();
+    let new = SecretKey::generate();
+    let now = proofkin::runs::unix_now();
+    let statement = KeySuccessor::sign(&old, new.public(), now, keys::DEFAULT_GRACE).unwrap();
+    boss.key = new.clone();
+    let (worker, mut worker_events) = worker.start().await;
+
+    let forger = SecretKey::generate();
+    let forged = KeySuccessor {
+        old: old.public(),
+        ..KeySuccessor::sign(&forger, new.public(), now, keys::DEFAULT_GRACE).unwrap()
+    };
+    let told = keys::tell(
+        forger,
+        vec![worker.addr()],
+        &keys::Request::Successors {
+            chain: vec![forged],
+        },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let refused = told[0].1.as_ref().unwrap_err().to_string();
+    assert!(refused.contains("isn't signed by that key"), "{refused}");
+    assert_eq!(worker.trusted().get(&new.public()), None);
+
+    let (boss, _be) = boss
+        .start_with(|config| config.key_successors = vec![statement])
+        .await;
+    assert_eq!(boss.id(), new.public());
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+    wait_for_peers(&boss, 1).await;
+
+    let trust = worker.trusted();
+    assert_eq!(
+        trust.get(&new.public()),
+        Some(&TrustedPeer {
+            id: new.public(),
+            ..before
+        })
+    );
+    assert!(trust.peers.iter().all(|peer| peer.id != old.public()));
+    assert_eq!(
+        trust.get(&old.public()).map(|peer| peer.id),
+        Some(new.public()),
+        "until its grace period ends, the old key works as the new one"
+    );
+    let rotated = next_matching(&mut worker_events, |e| matches!(e, Event::PeerKey { .. })).await;
+    let Event::PeerKey { warn, text } = rotated else {
+        unreachable!()
+    };
+    assert!(!warn && text.starts_with("boss rotated its key"), "{text}");
+    boss.delegate(worker.id(), LlmTask::new(Provider::Copilot, "hi"))
+        .await
+        .unwrap();
+}
+
+/// The old key stops working when its grace period ends (#1211): a boss still connected
+/// with its old key after a rotation keeps working as the new key until then; then its peer
+/// closes that connection, and refuses the old key from then on.
+#[tokio::test]
+async fn the_old_keys_connection_closes_when_its_grace_period_ends() {
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let old = boss.key.clone();
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+
+    // The boss rotates its key, giving the old one 2 seconds.
+    let new = SecretKey::generate();
+    let now = proofkin::runs::unix_now();
+    let statement = KeySuccessor::sign(&old, new.public(), now, Duration::from_secs(2)).unwrap();
+    let told = keys::tell(
+        new.clone(),
+        vec![worker.addr()],
+        &keys::Request::Successors {
+            chain: vec![statement],
+        },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(told[0].1.as_ref().unwrap(), "moved boss to the new key");
+    wait_for_peers(&worker, 0).await;
+    let trust = worker.trusted();
+    assert!(trust.get(&old.public()).is_none());
+    assert_eq!(trust.get(&new.public()).unwrap().name, "boss");
+}
+
+/// An owner who lost their boss's machine revokes its key with the recovery key they made at
+/// setup and kept offline (#1211): the boss's hello told its peers that recovery key, and a
+/// peer that receives the revocation it signs drops the boss's key and its connection. A
+/// revocation the recovery key didn't sign drops nothing.
+#[tokio::test]
+async fn a_revocation_signed_with_the_recovery_key_drops_the_key_on_the_peers_that_receive_it() {
+    let recovery = SecretKey::generate();
+    let recovery_id = recovery.public();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, mut worker_events) = worker.start().await;
+    let (boss, _be) = boss
+        .start_with(|config| config.recovery = Some(recovery_id))
+        .await;
+    let boss_id = boss.id();
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+    timeout(wait(), async {
+        while worker.trusted().recovery.get(&boss_id.to_string()) != Some(&recovery_id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker keeps the recovery key the boss's hello told");
+
+    let now = proofkin::runs::unix_now();
+    let forged = Revocation {
+        recovery: recovery_id,
+        ..Revocation::sign(&SecretKey::generate(), now)
+    };
+    let told = keys::tell(
+        SecretKey::generate(),
+        vec![worker.addr()],
+        &keys::Request::Revoke { revocation: forged },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let refused = told[0].1.as_ref().unwrap_err().to_string();
+    assert!(
+        refused.contains("isn't signed by its recovery key"),
+        "{refused}"
+    );
+    assert!(worker.trusted().get(&boss_id).is_some());
+
+    let revocation = Revocation::sign(&recovery, now);
+    let told = keys::tell(
+        SecretKey::generate(),
+        vec![worker.addr()],
+        &keys::Request::Revoke { revocation },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1.as_ref().unwrap(), "dropped boss");
+    let trust = worker.trusted();
+    assert!(trust.get(&boss_id).is_none());
+    assert!(trust.ignored.contains(&boss_id));
+    let dropped = next_matching(&mut worker_events, |e| matches!(e, Event::PeerKey { .. })).await;
+    let Event::PeerKey { warn, text } = dropped else {
+        unreachable!()
+    };
+    assert!(
+        warn && text.starts_with("boss: its owner revoked its key"),
+        "{text}"
+    );
+    // Its connection closes, and the worker refuses it from then on.
+    wait_for_peers(&worker, 0).await;
+}
+
+/// `proofkin peers revoke` drops a peer at once and tells it (#1211): the boss ignores the
+/// worker's key and closes its connection, and the worker's owner sees that the boss dropped
+/// it.
+#[tokio::test]
+async fn revoking_a_peer_drops_it_at_once_and_tells_it() {
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, mut worker_events) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    assert_eq!(boss.revoke_peer(worker.id()).await.unwrap(), "noted");
+    let trust = boss.trusted();
+    assert!(trust.get(&worker.id()).is_none());
+    assert!(trust.ignored.contains(&worker.id()));
+    let told = next_matching(&mut worker_events, |e| matches!(e, Event::PeerKey { .. })).await;
+    let Event::PeerKey { warn, text } = told else {
+        unreachable!()
+    };
+    assert!(
+        warn && text.starts_with("boss dropped this agent from its allowlist"),
+        "{text}"
+    );
+    wait_for_peers(&boss, 0).await;
 }
 
 #[tokio::test]
@@ -3972,6 +4430,316 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
         "{}",
         kept.output
     );
+}
+
+/// A fake GitHub: what each account may do in repository `acme/app` on github.com (nothing
+/// unless set), and how many times it was asked.
+#[derive(Default)]
+struct FakeGithub {
+    permissions: Mutex<std::collections::BTreeMap<String, RepoPermission>>,
+    asked: AtomicUsize,
+}
+
+impl FakeGithub {
+    fn set(&self, login: &str, permission: RepoPermission) {
+        self.permissions
+            .lock()
+            .unwrap()
+            .insert(login.to_owned(), permission);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Permissions for FakeGithub {
+    async fn permission(
+        &self,
+        host: &str,
+        slug: &str,
+        login: &str,
+    ) -> anyhow::Result<RepoPermission> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let permission = self.permissions.lock().unwrap().get(login).copied();
+        Ok(permission
+            .filter(|_| host == "github.com" && slug == "acme/app")
+            .unwrap_or(RepoPermission::None))
+    }
+}
+
+/// Alice's agent shares folder `app`, her clone of `acme/app`, with full access with Bob's
+/// peer `bob`, which proved GitHub account `bob-gh`. It asks a fake GitHub what that account
+/// may do in the repository, and keeps the checks in `repo-access.json`.
+struct GithubShare {
+    dir: tempfile::TempDir,
+    github: Arc<FakeGithub>,
+    access: Arc<RepoAccess>,
+}
+
+impl GithubShare {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        let github = Arc::new(FakeGithub::default());
+        let access = Arc::new(RepoAccess::new(
+            dir.path().join("repo-access.json"),
+            github.clone(),
+            Own::default(),
+        ));
+        Self {
+            dir,
+            github,
+            access,
+        }
+    }
+
+    fn app(&self) -> PathBuf {
+        self.dir.path().join("app")
+    }
+
+    fn repos_path(&self) -> PathBuf {
+        self.dir.path().join("repos.json")
+    }
+
+    fn checks(&self) -> Checks {
+        Checks::load(&self.dir.path().join("repo-access.json")).unwrap()
+    }
+
+    /// Alice's and Bob's agents, not started yet.
+    fn nodes(&self) -> (Node, Node) {
+        let mut alice = Node::new("alice").serving(vec![Provider::Copilot]);
+        let mut bob = Node::new("bob");
+        mutual(&mut alice, &mut bob);
+        let path = alice
+            .shares
+            .add("app", &self.app(), Access::Full)
+            .unwrap()
+            .path
+            .clone();
+        let app = proofkin::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path,
+            branch: "main".into(),
+        };
+        proofkin::github::RepoStore { repos: vec![app] }
+            .save(&self.repos_path())
+            .unwrap();
+        alice.grant("bob", Access::Full, &["app"]);
+        let bob_gh = ProvenGithub {
+            login: "bob-gh".into(),
+            host: "github.com".into(),
+        };
+        alice.trust.set_proven_github(&bob.id(), Some(bob_gh));
+        (alice, bob)
+    }
+
+    /// Shares folder `app` with bob as `proofkin peers allow --share` does before it saves
+    /// the grant: notes on what bob gets read-only, or why it can't have the folder.
+    async fn share(&self, alice: &Node, bob: &Node) -> Result<Vec<String>, String> {
+        let repos = proofkin::github::RepoStore::load(&self.repos_path()).unwrap();
+        self.access
+            .check_grant(
+                &alice.trust,
+                &bob.id(),
+                "bob",
+                &[],
+                &["app".to_owned()],
+                &alice.shares,
+                &repos.repos,
+            )
+            .await
+    }
+
+    /// Makes the recorded checks `by` older.
+    fn age_checks(&self, by: Duration) {
+        let mut checks = self.checks();
+        for check in &mut checks.checks {
+            check.checked_ms -= u64::try_from(by.as_millis()).unwrap();
+        }
+        checks
+            .save(&self.dir.path().join("repo-access.json"))
+            .unwrap();
+    }
+
+    /// Starts both agents, Bob's connected to Alice's, once Alice's has checked the folders
+    /// shared before the upgrade.
+    async fn start(&self, alice: Node, bob: Node) -> (Started, Started) {
+        let alice = alice
+            .start_with(|config| {
+                config.repos_path = Some(self.repos_path());
+                config.repo_access = Some(self.access.clone());
+            })
+            .await;
+        timeout(wait(), async {
+            while !self.checks().upgraded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the folders shared before the upgrade were checked");
+        let bob = bob.start().await;
+        bob.0.connect(alice.0.addr()).await.unwrap();
+        wait_for_peers(&bob.0, 1).await;
+        (alice, bob)
+    }
+}
+
+/// The text of the next feed item that says a folder was suspended for a peer.
+async fn share_suspended(events: &mut UnboundedReceiver<Event>) -> String {
+    match next_matching(events, |e| matches!(e, Event::ShareSuspended { .. })).await {
+        Event::ShareSuspended { text } => text,
+        _ => unreachable!(),
+    }
+}
+
+/// A task that creates `file` in folder `app`.
+fn create_in_app(file: &str) -> LlmTask {
+    LlmTask::new(Provider::Copilot, format!("create {file}")).in_share("app")
+}
+
+#[tokio::test]
+async fn a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_it_runs() {
+    let setup = GithubShare::new();
+    setup.github.set("bob-gh", RepoPermission::Write);
+    let (alice, bob) = setup.nodes();
+    assert_eq!(setup.share(&alice, &bob).await, Ok(Vec::new()));
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+
+    // Its account lost access, but the last check is less than an hour old: GitHub isn't
+    // asked again, and the task runs.
+    setup.github.set("bob-gh", RepoPermission::None);
+    bob.delegate(alice.id(), create_in_app("before.txt"))
+        .await
+        .unwrap();
+    assert!(setup.app().join("before.txt").is_file());
+    assert_eq!(setup.github.asked(), 1);
+
+    // Once it is an hour old, the next task checks again and is refused before it runs.
+    setup.age_checks(RECHECK_AFTER + Duration::from_secs(60));
+    let refused = bob
+        .delegate(alice.id(), create_in_app("after.txt"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("bob's GitHub account can no longer read acme/app"),
+        "{refused:#}"
+    );
+    assert!(
+        !setup.app().join("after.txt").exists(),
+        "the task didn't run"
+    );
+    assert_eq!(setup.github.asked(), 2);
+
+    // The folder is suspended for bob: the feed says why, and bob no longer sees it.
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for bob: bob's GitHub account can no longer read acme/app"
+    );
+    timeout(wait(), async {
+        while bob.peers()[0].shares.iter().any(|s| s.name == "app") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bob's folder list lost app");
+    let again = bob
+        .delegate(alice.id(), create_in_app("later.txt"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{again:#}").contains("bob's GitHub account can no longer read acme/app"),
+        "{again:#}"
+    );
+    assert!(!setup.app().join("later.txt").exists());
+}
+
+#[tokio::test]
+async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps() {
+    let setup = GithubShare::new();
+    setup.github.set("bob-gh", RepoPermission::Read);
+    let (alice, bob) = setup.nodes();
+    assert_eq!(
+        setup.share(&alice, &bob).await.unwrap(),
+        [
+            "bob's GitHub account bob-gh can only read acme/app, so it gets folder app \
+             read-only, without pull request steps"
+        ]
+    );
+    let ((alice, _ae), (bob, _be)) = setup.start(alice, bob).await;
+    let seen: Vec<(String, Access, bool)> = bob.peers()[0]
+        .shares
+        .iter()
+        .map(|s| (s.name.clone(), s.access, s.pull_requests))
+        .collect();
+    assert_eq!(
+        seen,
+        [("app".to_owned(), Access::ReadOnly, false)],
+        "granted full access, bob sees the folder read-only"
+    );
+
+    let in_app = |prompt: &str| LlmTask::new(Provider::Copilot, prompt).in_share("app");
+    let access = bob.delegate(alice.id(), in_app("access")).await.unwrap();
+    assert_eq!(access, "read-only");
+
+    let mut ship = in_app("open the pull request");
+    ship.pull_request = Some(Box::new(PullRequestAsk {
+        branch: "p2p/bob/feature".into(),
+        commit: "0".repeat(40),
+        title: "A feature".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: false,
+        comments_off: false,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: Default::default(),
+        requester_github: None,
+    }));
+    let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains(
+            "bob's GitHub account can only read acme/app, so it gets no pull request steps there"
+        ),
+        "{refused:#}"
+    );
+    assert_eq!(
+        setup.github.asked(),
+        1,
+        "the check is less than an hour old"
+    );
+}
+
+#[tokio::test]
+async fn an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item() {
+    // Folder app was shared with bob before the upgrade, so it was never checked; Bob's
+    // account can't read acme/app.
+    let setup = GithubShare::new();
+    let (alice, bob) = setup.nodes();
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app"
+    );
+    assert!(bob.peers()[0].shares.iter().all(|s| s.name != "app"));
+    let late = create_in_app("late.txt");
+    let refused = bob.delegate(alice.id(), late).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("bob's GitHub account bob-gh can't read acme/app"),
+        "{refused:#}"
+    );
+    assert!(
+        !setup.app().join("late.txt").exists(),
+        "the task didn't run"
+    );
+    assert_eq!(setup.github.asked(), 1, "checked once");
 }
 
 #[derive(Clone, Copy)]
@@ -12565,6 +13333,101 @@ fn the_cli_asks_to_confirm_before_another_persons_peer_acts_as_the_owner() {
     assert!(!profile.trust().unwrap().get_by_name("mine").unwrap().own);
 }
 
+/// `proofkin peers caps` sets the caps on what a peer's tasks may use of a profile's model
+/// accounts, shows them and removes them; `proofkin peers usage` shows what each peer's
+/// tasks used today, this month and in the last 7 days, and its caps (#1212).
+#[test]
+fn the_cli_sets_a_peers_caps_and_shows_what_its_tasks_used() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let bob = SecretKey::generate().public();
+    let mut trust = TrustStore::default();
+    trust.allow(TrustedPeer {
+        name: "bob".into(),
+        id: bob,
+        addrs: BTreeSet::new(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    trust.save(&profile.trust_path()).unwrap();
+    let cli = |args: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args.split_whitespace())
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (out.status.success(), said(&out.stdout), said(&out.stderr))
+    };
+
+    let set = "20 tasks a day, 5,000,000 tokens a month";
+    let applies = "A running agent applies them to its next task.\n";
+    let (ok, said, error) =
+        cli("peers caps bob --tasks-per-day 20 --tokens-per-month 5000000 --profile alice");
+    assert!(ok, "{error}");
+    assert_eq!(
+        said,
+        format!("profile 'alice': bob's caps: {set}\n{applies}")
+    );
+    let (ok, said, error) = cli("peers caps bob --profile alice");
+    assert!(ok, "{error}");
+    assert_eq!(said, format!("profile 'alice': bob's caps: {set}\n"));
+
+    // What bob's tasks used, as its agent records them.
+    let book = Arc::new(UsageBook::new(profile.peer_usage_path()));
+    let today = proofkin::peer_usage::today();
+    let admitted = book.admit(&bob, "bob", today).unwrap().unwrap();
+    admitted.finish(Some(&fake_usage()), 125_000).unwrap();
+    let (ok, said, error) = cli("peers usage --profile alice");
+    assert!(ok, "{error}");
+    let id: String = bob.to_string().chars().take(10).collect();
+    let used =
+        "1 task · 1,000 tokens in (600 cached), 50 tokens out, 1 premium request · 2 minutes";
+    let lines = [
+        "profile 'alice': what peers' tasks used of its model accounts".to_owned(),
+        format!("  bob  {id}"),
+        format!("    today         {used}"),
+        format!("    this month    {used}"),
+        format!("    last 7 days   {used}"),
+        format!("    caps          {set}"),
+    ];
+    assert_eq!(said, lines.join("\n") + "\n");
+
+    // --off removes its caps; what its tasks used stays.
+    let (ok, said, error) = cli("peers caps bob --off --profile alice");
+    assert!(ok, "{error}");
+    assert_eq!(
+        said,
+        format!("profile 'alice': bob's caps: none\n{applies}")
+    );
+    let (ok, said, error) = cli("peers usage --profile alice");
+    assert!(ok, "{error}");
+    assert!(
+        said.contains(&format!("    today         {used}\n")),
+        "{said}"
+    );
+    assert!(said.ends_with("    caps          none\n"), "{said}");
+
+    let (ok, said, error) = cli("peers caps dave --tasks-per-day 1 --profile alice");
+    assert!(!ok, "{said}");
+    assert!(
+        error.contains("no allowlisted peer dave in profile 'alice'"),
+        "{error}"
+    );
+}
+
 /// `timeout=` cancels a step that takes too long (on its peer too).
 #[tokio::test]
 async fn steps_that_take_longer_than_their_timeout_are_cancelled() {
@@ -13629,6 +14492,81 @@ fn prepared(text: &str) -> Plan {
     let kb = proofkin::knowledge::KnowledgeBase::new(dir.path().join("kb"));
     let skills = proofkin::skills::Skills::new(dir.path().join("skills"));
     Plan::parse(text).unwrap().prepare(&kb, &skills).unwrap()
+}
+
+/// The skill a folder's owner saved (Learn this repository) goes with the plan steps in that
+/// folder by default: first among their instructions, and named by its hash in their signed
+/// output. A step with `skill=` follows its own skill instead, and a step in another folder
+/// gets none.
+#[tokio::test]
+async fn a_saved_folder_skill_goes_with_plan_steps_in_its_folder_and_skill_overrides_it() {
+    let (app, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add("app", app.path(), Access::ReadOnly)
+        .unwrap();
+    worker
+        .shares
+        .add("other", other.path(), Access::ReadOnly)
+        .unwrap();
+    let skill =
+        proofkin::repo_skill::FolderSkill::new("Run `make test` before you finish.").unwrap();
+    worker.shares.set_skill("app", Some(skill.clone())).unwrap();
+    worker.grant("boss", Access::ReadOnly, &["data", "app", "other"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = prepared(
+        "plain @worker:app Tell me about it\n\
+         reviewed @worker:app skill=code-review Review it\n\
+         elsewhere @worker:other Tell me about that",
+    );
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    let plain = done_output(&states, "plain");
+    assert!(
+        plain.contains(
+            "copilot did: Follow these instructions:\n\n\
+             ### Skill: the repository's conventions (folder app)\n\
+             Run `make test` before you finish.\n\n---\nTell me about it"
+        ),
+        "{plain}"
+    );
+    assert!(
+        plain.contains(&format!(
+            "Tell me about it\n\n---\n{}",
+            skill.summary_line("app").trim_end()
+        )),
+        "{plain}"
+    );
+
+    let reviewed = done_output(&states, "reviewed");
+    assert!(
+        reviewed.contains("copilot did: Follow these instructions:")
+            && reviewed.contains("### Skill: code-review")
+            && reviewed.contains("Review it"),
+        "{reviewed}"
+    );
+    assert!(!reviewed.contains("make test"), "{reviewed}");
+    assert!(!reviewed.contains("(folder app)"), "{reviewed}");
+    assert!(!reviewed.contains("**Skill**"), "{reviewed}");
+
+    let elsewhere = done_output(&states, "elsewhere");
+    assert!(
+        elsewhere.contains("copilot did: Tell me about that"),
+        "{elsewhere}"
+    );
+    assert!(!elsewhere.contains("### Skill:"), "{elsewhere}");
+    assert!(!elsewhere.contains("**Skill**"), "{elsewhere}");
 }
 
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PEER-UPGRADE-DRAIN-PR-1249",
+      "area": "peer upgrades",
+      "claim": "A member draining to upgrade still takes the pull request step for a branch it holds (issue #1249), and the step's card says so (\"w1 is draining to upgrade to vX, but takes this step: only it holds its branch\"); a new squad step still skips it, and waits saying why when no other member can run it.",
+      "tests": [
+        "lib::plan::a_draining_member_takes_the_pull_request_for_the_branch_it_holds"
+      ]
+    },
+    {
+      "id": "PEER-UPGRADE-DRAIN-ROUNDS-1249",
+      "area": "peer upgrades",
+      "claim": "A member draining to upgrade still runs the rounds on its own pull request (issue #1249): the pull request step following its open pull request again goes back to it, saying why, while no other member can take the pull request over; once another can, the drain keeps it off the draining member.",
+      "tests": [
+        "lib::plan::a_draining_member_still_runs_a_round_on_its_own_pull_request"
+      ]
+    }
+  ]
+}

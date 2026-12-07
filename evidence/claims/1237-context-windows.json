@@ -1,0 +1,60 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-CONTEXT-COPILOT-1237",
+      "area": "models",
+      "claim": "On Copilot, a model's context windows come from the models list when the task runs: each context tier in the model's token prices (default, and long_context or whatever the list names) with its window, the tier's prompt budget and the model's most output tokens, never sizes or tier names Proofkin assumes. A task on max asks its session for the tier with the largest window, and one on default for the default tier; a model with one window, with tiers the list gives no sizes for, or that the list doesn't describe sets no tier and keeps its normal window.",
+      "tests": [
+        "lib::models::copilot_context_windows_come_from_its_models_list_not_from_constants",
+        "lib::llm::copilot::copilot_sessions_ask_for_the_largest_context_tier_the_models_list_gives"
+      ]
+    },
+    {
+      "id": "MODEL-CONTEXT-BRIDGE-1237",
+      "area": "providers",
+      "claim": "On Claude, a task on max runs on a variant of its model with a larger window only where the Claude Agent SDK lists one for that model with its size (asked once per bridge); for a model it lists none for, a task that names no model, or an SDK that can't list its models, the task's options are those of a task that names no window. The window a run had is the one the SDK's result reports, and the result names the model without the variant's suffix. Codex's SDK takes no window, so max changes nothing there. The bridge sends the window a task asks for and returns the one it ran on, in the result and its usage; a window that isn't one is dropped without failing the task.",
+      "tests": [
+        "bridge::claude_and_codex_ask_for_a_larger_context_window_only_where_their_sdk_offers_one",
+        "bridge::bridge_tasks_ask_for_their_context_window_and_say_the_one_they_ran_on"
+      ]
+    },
+    {
+      "id": "MODEL-CONTEXT-PLAN-1237",
+      "area": "plans",
+      "claim": "A plan step's context=max or context=default, and a plan's context: for its model steps that set none, parse and check like effort= and effort: (one window per step, given once, only on steps a model runs; a plan's context: that no model step takes is flagged when the plan is checked). max and default, in any case, name the window and every other context= value stays a knowledge topic, so context=max,arch does both, and a topic named max or default is put in only by context=all.",
+      "tests": [
+        "lib::plan::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics"
+      ]
+    },
+    {
+      "id": "MODEL-CONTEXT-CLI-1237",
+      "area": "cli",
+      "claim": "/ask and /delegate take --context max|default before the prompt, like --effort, and refuse a name that isn't a window or two windows. proofkin models default <provider> <model> --context sets the window a profile's tasks that ask for none run on, and proofkin models allow <provider> --contexts default|max|any the windows they may run on; a default that isn't allowed is refused.",
+      "tests": [
+        "bin::ask_and_delegate_take_a_context_window_like_effort",
+        "bin::models_default_and_allow_take_context_windows_like_efforts",
+        "lib::models::a_task_runs_on_the_largest_context_window_allowed_unless_it_asks_for_another"
+      ]
+    },
+    {
+      "id": "MODEL-CONTEXT-LIMIT-1237",
+      "area": "models",
+      "claim": "A task runs on max, the largest window its model offers on its provider, unless it, its plan or its worker's default asks for default. A worker whose owner allows only the normal window (--contexts default) runs a task asking for max on that one, and its result and signed output say so (200K context, max context not allowed here); only a name that isn't a window is refused. A step that falls back to another model or provider gets the window resolved for that model, under that provider's limit.",
+      "tests": [
+        "lib::models::a_task_runs_on_the_largest_context_window_allowed_unless_it_asks_for_another",
+        "agents::tasks_run_on_the_largest_context_window_their_worker_allows_and_say_which",
+        "deploy::a_task_that_falls_back_to_another_model_runs_on_the_context_window_resolved_for_it"
+      ]
+    },
+    {
+      "id": "MODEL-CONTEXT-SHOWN-1237",
+      "area": "models",
+      "claim": "proofkin models list shows each model's context windows per provider in tokens, as the provider gives them, the largest marked (max), and says where Claude's and Codex's come from. A result and the signed output's model line name the window the task ran on, e.g. claude-opus-5.5 (max reasoning, 1M context), and the task's usage records the window in tokens and its tier, so cost reports can tell them apart.",
+      "tests": [
+        "lib::models::models_list_shows_each_models_context_windows_per_provider",
+        "lib::models::a_result_names_the_context_window_its_model_ran_on",
+        "lib::llm::a_tasks_usage_records_the_context_window_and_tier_it_ran_on"
+      ]
+    }
+  ]
+}

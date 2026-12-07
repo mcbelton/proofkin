@@ -78,7 +78,7 @@ impl Staging {
     }
 }
 
-fn err400(e: anyhow::Error) -> ApiError {
+pub(super) fn err400(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
 }
 
@@ -724,7 +724,7 @@ pub(super) struct TeamBody {
     approve: bool,
 }
 
-fn no_share(name: &str) -> ApiError {
+pub(super) fn no_share(name: &str) -> ApiError {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": format!("this agent shares no folder named '{name}'") })),
@@ -934,6 +934,8 @@ pub(super) async fn set_pull_requests(
 
 /// The pull request reviews this agent does for peers (#1127): what it reviews, for whom
 /// and with what, and what the form offers (linked folders, peers, skills, agent roles).
+/// Also whether automatic approvals are forbidden, and by what, and the peers that are
+/// another person's agents, with that person's GitHub login (#1209).
 fn reviews_json(s: &Shared) -> Value {
     use crate::pulls::peer_review::{PeerReviewer as _, ProfileReviewer};
     let profile = &s.info.profile;
@@ -963,6 +965,7 @@ fn reviews_json(s: &Shared) -> Value {
                             "never": policy.never,
                             "max_lines": policy.max_lines(),
                             "per_hour": policy.per_hour(),
+                            "comment_only": policy.comment_only,
                         }),
                     ))
                 })
@@ -986,19 +989,39 @@ fn reviews_json(s: &Shared) -> Value {
         .map(|p| p.name.clone())
         .collect();
     let skills = profile.skills();
-    let account = ProfileReviewer::new(profile.clone(), None).account();
+    let reviewer = ProfileReviewer::new(profile.clone(), None);
+    let login = reviewer.account().map(|(_, login)| login);
+    let people: serde_json::Map<String, Value> = saved_peers(s)
+        .iter()
+        .filter_map(|peer| {
+            let person = peer.other_person(login.as_deref())?;
+            Some((peer.name.clone(), Value::String(person)))
+        })
+        .collect();
     json!({
         "offers": offers,
         "folders": folders,
         "peers": peers,
-        "login": account.map(|(_, login)| login),
+        "login": login,
         "skills": skills.list().into_iter().map(|skill| skill.name).collect::<Vec<_>>(),
         "agents": skills.agents().into_iter().map(|agent| agent.name).collect::<Vec<_>>(),
         "serving": s.info.serving,
         "never_approve": crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE,
         "max_lines": crate::pulls::peer_approve::DEFAULT_MAX_LINES,
         "per_hour": crate::pulls::peer_approve::DEFAULT_PER_HOUR,
+        "auto_forbidden_by": reviewer.auto_approvals().forbidden_by,
+        "people": people,
     })
+}
+
+/// The allowlisted peers as saved, which the CLI changes without reloading the live
+/// allowlist (`peers github`); the live allowlist when they can't be read.
+fn saved_peers(s: &Shared) -> Vec<crate::trust::TrustedPeer> {
+    s.info
+        .profile
+        .trust()
+        .map(|trust| trust.peers)
+        .unwrap_or_else(|_| s.agent.trusted().peers)
 }
 
 pub(super) async fn reviews(State(s): State<AppState>) -> Json<Value> {
@@ -1027,6 +1050,14 @@ pub(super) struct ReviewsBody {
     max_lines: Option<u32>,
     #[serde(default)]
     per_hour: Option<u32>,
+    /// With `auto`: post its automatic decisions as a comment review, never an approval
+    /// (#1209).
+    #[serde(default)]
+    comment_only: bool,
+    /// The GitHub logins of the people whose agents the owner confirmed approving
+    /// automatically for (#1209): see [`crate::pulls::peer_approve::confirm_people`].
+    #[serde(default)]
+    confirm_person: Vec<String>,
 }
 
 /// Opts this agent in or out of reviewing a repository's pull requests for peers, and of
@@ -1035,7 +1066,8 @@ pub(super) async fn set_reviews(
     State(s): State<AppState>,
     body: Result<Json<ReviewsBody>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    use crate::pulls::peer_approve::{ApproveMode, ApprovePolicy};
+    use crate::pulls::peer_approve::{ApproveMode, ApprovePolicy, confirm_people};
+    use crate::pulls::peer_review::{PeerReviewer as _, ProfileReviewer};
     let Json(body) = body.map_err(|_| {
         bad_request("send the repository, on, and the peers it reviews for (requesters)")
     })?;
@@ -1050,6 +1082,18 @@ pub(super) async fn set_reviews(
             "turning reviews off stops approving too: it approves only what it reviews",
         ));
     }
+    if body.comment_only && !(body.on && approve == Some(ApproveMode::Auto)) {
+        return Err(bad_request(
+            "comment-only is for automatic approvals: choose auto, or leave it out",
+        ));
+    }
+    let reviewer = ProfileReviewer::new(s.info.profile.clone(), None);
+    if let Some(mode) = approve.filter(|_| body.on) {
+        // Refused while this profile, its owner or the enterprise forbids it (#1209).
+        reviewer.auto_approvals().check(mode).map_err(err400)?;
+    }
+    let peers = saved_peers(&s);
+    let own_login = reviewer.account().map(|(_, login)| login);
     let engine = body
         .engine
         .as_deref()
@@ -1068,6 +1112,20 @@ pub(super) async fn set_reviews(
         .info
         .profile
         .update_shares(|shares| {
+            if body.on && approve == Some(ApproveMode::Auto) {
+                // Another person's agent: its approvals post with this account (#1209).
+                let people = shares.auto_for_other_people(
+                    &body.repo,
+                    &requesters,
+                    &peers,
+                    own_login.as_deref(),
+                );
+                confirm_people(
+                    &people,
+                    &body.confirm_person,
+                    "confirm_person [\"{login}\"]",
+                )?;
+            }
             shares.set_reviews(&body.repo, body.on, &requesters, engine, body.model.clone())?;
             if let Some(mode) = approve.filter(|_| body.on) {
                 let policy = ApprovePolicy {
@@ -1080,6 +1138,7 @@ pub(super) async fn set_reviews(
                         .collect(),
                     max_lines: body.max_lines,
                     per_hour: body.per_hour,
+                    comment_only: body.comment_only,
                 };
                 shares.set_approve(&body.repo, &requesters, policy)?;
             }
@@ -1089,6 +1148,9 @@ pub(super) async fn set_reviews(
     let (repo, who) = (body.repo.trim(), requesters.join(", "));
     let approving = match approve.filter(|_| body.on) {
         Some(ApproveMode::Off) => format!("; doesn't approve them for {who}"),
+        Some(ApproveMode::Auto) if body.comment_only => {
+            format!("; comments automatically for {who}, never approving (comment-only)")
+        }
         Some(mode) => format!("; {} for {who}", mode.describe()),
         None => String::new(),
     };

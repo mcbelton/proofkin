@@ -26,6 +26,7 @@
   <script src="/develop.js?v={{version}}" defer></script>
   <script src="/docs.js?v={{version}}" defer></script>
   <script src="/idea.js?v={{version}}" defer></script>
+  <script src="/repo-skill.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -278,8 +279,13 @@
                 <label for="develop-folder">Folder</label>
                 <select id="develop-folder" aria-describedby="develop-lead-hint"></select>
               </div>
+              <div class="develop-field" id="develop-project-field" hidden>
+                <label for="develop-project">Project</label>
+                <select id="develop-project" aria-describedby="develop-project-hint"><option value="">None</option></select>
+              </div>
             </div>
             <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
+            <p class="muted small" id="develop-project-hint" hidden>With a project, the lead learns its repositories in the order their changes land and the folders linked to each, and drafts plans for it: each step goes to the right repository, and their pull requests merge in that order.</p>
           </fieldset>
           <p class="small develop-summary" id="develop-summary" hidden></p>
           <fieldset class="develop-group develop-changes">
@@ -725,13 +731,21 @@
               </label>
               <label class="field">
                 <span>Approve</span>
-                <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint">
+                <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint peer-reviews-approve-forbidden">
                   <option value="off" selected>Don't approve</option>
                   <option value="ask">Ask me to approve each pull request</option>
                   <option value="auto">Approve automatically when every condition holds</option>
                 </select>
-                <span class="muted small" id="peer-reviews-approve-hint">Approving posts an approving review with this agent's GitHub account. Automatically, only when the peer may ask, the required checks passed, no review thread is open, its own review found nothing blocking, no never-approve path is touched, the change and the hourly count are within the limits, and the work's Proofkin evidence verifies. Some organizations forbid automated approvals.</span>
+                <span class="muted small" id="peer-reviews-approve-hint">Approving posts an approving review with this agent's GitHub account. Automatically, only when the peer may ask, the required checks passed, no review thread is open, its own review found nothing blocking, no never-approve path is touched, the change and the hourly count are within the limits, and the work's Proofkin evidence verifies. Its review then starts "Automated approval by Proofkin", names the conditions and links the evidence. Some organizations forbid automated approvals.</span>
+                <span class="muted small" id="peer-reviews-approve-forbidden" hidden></span>
               </label>
+              <div class="field" id="peer-reviews-comment-only-field" hidden>
+                <label class="check">
+                  <input type="checkbox" id="peer-reviews-comment-only" aria-describedby="peer-reviews-comment-only-hint">
+                  <span>Post a comment, not an approval</span>
+                </label>
+                <span class="muted small" id="peer-reviews-comment-only-hint">When every condition holds, it posts its review as a comment, which counts toward no required review: a person still approves.</span>
+              </div>
               <div id="peer-reviews-approve-limits" class="peer-reviews-approve-limits" hidden>
                 <label class="field">
                   <span>Never approve paths</span>
@@ -841,6 +855,16 @@
             </div>
             <div class="setting-about"></div>
             <div id="tracker"></div>
+          </section>
+          <section class="card" aria-labelledby="projects-h" data-setting="projects">
+            <div class="card-head">
+              <h3 id="projects-h">Projects</h3>
+              <button type="button" class="btn small" id="add-project-btn">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New project
+              </button>
+            </div>
+            <div class="setting-about"></div>
+            <ul class="list" id="project-list"></ul>
           </section>
           <section class="card setting" aria-labelledby="setting-merge-h" data-setting="merge">
             <div class="card-head"><h3 id="setting-merge-h">Merging</h3></div>
@@ -1033,6 +1057,13 @@
         <span>Name <span class="muted">(optional with a ticket)</span></span>
         <input id="add-name" type="text" maxlength="64" spellcheck="false">
       </label>
+      <div class="field">
+        <label class="check">
+          <input id="add-other" type="checkbox" aria-describedby="other-hint">
+          <span>This is another person's machine</span>
+        </label>
+        <span class="muted small" id="other-hint">Another person's peer starts with least privilege: its tasks may edit files but not run shell commands, at most 5 an hour, and it may not upgrade this agent or set its availability.</span>
+      </div>
       <label class="field">
         <span>GitHub account <span class="muted">(optional)</span></span>
         <input id="add-github" type="text" maxlength="39" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="octocat…" aria-describedby="github-hint">
@@ -1060,6 +1091,13 @@
         </select>
         <span class="muted small" id="access-hint"></span>
       </label>
+      <div class="field" id="shell-field" hidden>
+        <label class="check">
+          <input id="add-allow-shell" type="checkbox" aria-describedby="shell-hint">
+          <span>Let another person's tasks run shell commands on this machine</span>
+        </label>
+        <span class="muted small" id="shell-hint">Full access for another person's peer needs this choice. Their commands run in an offline sandbox; choose it only for people you trust with this machine.</span>
+      </div>
       <fieldset class="field" id="shares-field" hidden>
         <legend>Folders their tasks may use</legend>
         <div id="add-shares" class="share-checks"></div>
@@ -1698,6 +1736,32 @@
     </form>
   </dialog>
 
+  <dialog id="project-dialog" aria-labelledby="project-h">
+    <form method="dialog" id="project-form" novalidate>
+      <h2 id="project-h">New project</h2>
+      <p class="muted small">A project plans an app's repositories together, such as its web app, API and infrastructure. In a plan, <span class="mono">project: name</span> tracks the run in the project's tracker, and its pull requests merge in the project's order: one in a repository waits until the plan's pull requests in the repositories above it merge.</p>
+      <label class="field">
+        <span>Project name</span>
+        <input id="project-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. shop">
+      </label>
+      <label class="field">
+        <span>Repositories, in the order their changes land</span>
+        <textarea id="project-repos" rows="4" spellcheck="false" autocomplete="off" aria-describedby="project-repos-hint" placeholder="acme/infra&#10;acme/api&#10;acme/web"></textarea>
+      </label>
+      <p class="muted small" id="project-repos-hint">One owner/repo per line, at least two. Put first the one whose changes others depend on: the API before the web app that calls it.</p>
+      <label class="field">
+        <span>Tracker <span class="muted">(optional)</span></span>
+        <input id="project-tracker" type="text" spellcheck="false" autocomplete="off" placeholder="owner/repo" aria-describedby="project-tracker-hint">
+      </label>
+      <p class="muted small" id="project-tracker-hint">The repository whose issues track the project's plans. Empty: the first repository.</p>
+      <p class="form-error" id="project-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="project-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="project-submit">Save project</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="team-dialog" aria-labelledby="team-h">
     <form method="dialog" id="team-form" novalidate>
       <h2 id="team-h">Team plan</h2>
@@ -1747,6 +1811,28 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="share-tasks-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="share-tasks-save">Save task limit</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="checks-detect-dialog" aria-labelledby="checks-detect-h">
+    <form method="dialog" id="checks-detect-form" novalidate>
+      <h2 id="checks-detect-h">Checks</h2>
+      <p class="muted small">Proofkin proposes checks from this folder's files (its build files and the <span class="mono">run:</span> steps of its CI workflows), each with where it came from. Keep, edit or drop each one: nothing runs until you try or save them.</p>
+      <p class="muted small" id="checks-detect-status" role="status"></p>
+      <ul class="checks-detect-rows" id="checks-detect-rows"></ul>
+      <label class="field">
+        <span>Try on</span>
+        <select id="checks-detect-worker" aria-describedby="checks-detect-worker-hint"></select>
+        <span class="muted small" id="checks-detect-worker-hint">Try checks runs each kept check once on the default branch and shows how it did and how long it took. Here, it runs the commands above in a clean checkout of the folder. A worker runs its own checks of those names, and its times count in its check history.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="checks-detect-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="checks-detect-try">Try checks</button>
+          <button type="button" class="btn" id="checks-detect-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="checks-detect-save">Save checks</button>
+        </div>
       </div>
     </form>
   </dialog>
@@ -2170,6 +2256,46 @@
     </form>
   </dialog>
 
+  <dialog id="peer-caps-dialog" aria-labelledby="peer-caps-h">
+    <form method="dialog" id="peer-caps-form" novalidate>
+      <h2 id="peer-caps-h">Usage caps</h2>
+      <p class="muted small">Its tasks run on your model accounts. Past a cap, this agent refuses its new tasks until the next day or month (this machine's calendar), says why, and tells you.</p>
+      <p class="muted small" id="peer-caps-used"></p>
+      <label class="field narrow">
+        <span>Tasks a day</span>
+        <input id="peer-caps-tasks-day" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tasks-hint">
+      </label>
+      <label class="field narrow">
+        <span>Tasks a month</span>
+        <input id="peer-caps-tasks-month" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tasks-hint">
+        <span class="muted small" id="peer-caps-tasks-hint">Tasks still running count. Empty: no cap; 0 refuses all its tasks.</span>
+      </label>
+      <label class="field narrow">
+        <span>Tokens a day</span>
+        <input id="peer-caps-tokens-day" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tokens-hint">
+      </label>
+      <label class="field narrow">
+        <span>Tokens a month</span>
+        <input id="peer-caps-tokens-month" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tokens-hint">
+        <span class="muted small" id="peer-caps-tokens-hint">The tokens its tasks' models read and wrote, as the providers report them; a task counts once it finishes. Empty: no cap.</span>
+      </label>
+      <label class="field narrow">
+        <span>Premium requests a day</span>
+        <input id="peer-caps-requests-day" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-requests-hint">
+      </label>
+      <label class="field narrow">
+        <span>Premium requests a month</span>
+        <input id="peer-caps-requests-month" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-requests-hint">
+        <span class="muted small" id="peer-caps-requests-hint">GitHub Copilot's premium requests; a task counts once it finishes. Empty: no cap.</span>
+      </label>
+      <p class="form-error" id="peer-caps-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="peer-caps-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="peer-caps-submit">Save caps</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="checks-run-dialog" aria-labelledby="checks-run-h">
     <form method="dialog" id="checks-run-form" novalidate>
       <h2 id="checks-run-h">Run checks</h2>
@@ -2254,7 +2380,7 @@
           <option value="full">Full: also run commands and checks (trusted peers)</option>
         </select>
       </label>
-      <label class="field"><span>Checks <span class="muted">(one per line: name=command)</span></span><textarea id="repo-checks" rows="3" class="mono" spellcheck="false" placeholder="test=npm test&#10;lint=npm run lint"></textarea></label>
+      <label class="field"><span>Checks <span class="muted">(one per line: name=command)</span></span><textarea id="repo-checks" rows="3" class="mono" spellcheck="false" placeholder="test=npm test&#10;lint=npm run lint" aria-describedby="repo-checks-hint"></textarea><span class="muted small" id="repo-checks-hint">Optional: once it is cloned, Proofkin proposes checks from its files for you to keep, edit or drop.</span></label>
       <fieldset class="field"><legend>Share with</legend><div id="repo-grant" class="share-checks"></div></fieldset>
       <p class="form-error" id="repo-error" role="alert"></p>
       <div class="dialog-actions">
@@ -2341,6 +2467,42 @@
         <button type="button" class="btn primary" id="repo-new-develop">Open Develop</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="repo-skill-dialog" class="wide" aria-labelledby="repo-skill-h">
+    <form method="dialog" id="repo-skill-form" novalidate>
+      <h2 id="repo-skill-h">Learn this repository</h2>
+      <p class="muted small">Your model reads the repository read-only: its README, CONTRIBUTING, AGENTS.md, <span class="mono">.github/copilot-instructions.md</span>, its build and CI files and the names in its folder layout, nothing else. From them it drafts a skill: the layout, how to build and test, the conventions and what not to touch. Nothing uses a draft: once you save the skill, the model tasks in this folder follow it, unless their step names skills of its own (<span class="mono">skill=</span>).</p>
+      <p class="small" id="repo-skill-state"></p>
+      <p class="muted small repo-skill-files" id="repo-skill-files" hidden></p>
+      <div class="repo-skill-ask">
+        <button type="button" class="btn" id="repo-skill-draft">Draft a skill</button>
+        <span class="muted small" id="repo-skill-progress" role="status"></span>
+      </div>
+      <label class="field">
+        <span>Skill</span>
+        <textarea id="repo-skill-text" class="mono" rows="14" spellcheck="false" aria-describedby="repo-skill-hint"></textarea>
+        <span class="muted small" id="repo-skill-hint">Markdown, at most 64 KB. Each model task in this folder gets it in front of its task.</span>
+      </label>
+      <div class="repo-skill-changes" id="repo-skill-changes" hidden>
+        <h3>Changes from the saved skill</h3>
+        <div id="repo-skill-diff"></div>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="repo-skill-agents-md" aria-describedby="repo-skill-agents-md-hint">
+        <span>Also commit it as AGENTS.md on a new branch</span>
+      </label>
+      <p class="muted small repo-skill-sub" id="repo-skill-agents-md-hint">For a pull request: the branch shows with the repository's task branches. It replaces the AGENTS.md there, if there is one. The skill is kept with the folder either way.</p>
+      <div class="dialog-footer">
+        <p class="form-error" id="repo-skill-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn danger" id="repo-skill-remove">Stop using the skill</button>
+          <button type="button" class="btn danger" id="repo-skill-discard">Discard the draft</button>
+          <button type="button" class="btn" id="repo-skill-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="repo-skill-save">Save the skill</button>
+        </div>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">
@@ -2554,11 +2716,16 @@
             <option value="run">A run's result</option>
             <option value="share">A folder this agent shares (read only)</option>
             <option value="repo">A linked repository</option>
+            <option value="project">A project's repositories</option>
           </select>
         </label>
         <label class="field" id="docs-run-field"><span>Run</span><select id="docs-run"></select></label>
         <label class="field" id="docs-share-field" hidden><span>Folder</span><select id="docs-share"></select></label>
         <label class="field" id="docs-repo-field" hidden><span>Repository</span><select id="docs-repo"></select></label>
+        <label class="field" id="docs-project-field" hidden><span>Project</span>
+          <select id="docs-project" aria-describedby="docs-project-hint"></select>
+          <span class="muted small" id="docs-project-hint">The documents of each of its repositories, under its owner/repo, at the branch its link tracks (else its default branch). Read through GitHub with this profile's account.</span>
+        </label>
         <label class="field" id="docs-at-field" hidden><span>Branch or pull request <span class="muted">(optional)</span></span>
           <input id="docs-at" type="text" spellcheck="false" autocomplete="off" placeholder="main or #12" aria-describedby="docs-at-hint">
           <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read through GitHub with this profile's account.</span>
