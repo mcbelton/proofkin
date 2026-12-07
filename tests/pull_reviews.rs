@@ -1172,11 +1172,13 @@ fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
 fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
     const DIR: &str = "PROOFKIN_TEST_PULL_GH_DIR";
     if let Some(gh) = std::env::var_os(DIR) {
+        // Boxed: `block_on` keeps its future on this test thread's stack (2 MiB), and the
+        // agents' futures it awaits inline are large in debug builds; spawned ones are boxed.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run(Path::new(&gh)));
+            .block_on(Box::pin(run(Path::new(&gh))));
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
