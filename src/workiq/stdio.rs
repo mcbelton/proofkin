@@ -17,7 +17,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use super::client::{
-    Incoming, Outgoing, READ_TOOLS, RequestIds, TokenSource, Transport, WorkIqError,
+    Incoming, Outgoing, ProgressSink, READ_TOOLS, RequestIds, TokenSource, Transport, WorkIqError,
+    progress_for,
 };
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
@@ -168,13 +169,13 @@ impl StdioTransport {
         })
     }
 
-    /// Sends `message` and waits for its response, starting the CLI first when it isn't
-    /// running. A freshly started CLI first gets the handshake again when `replay`.
+    /// Sends `outgoing` and waits up to its timeout for the response, starting the CLI first
+    /// when it isn't running. A freshly started CLI first gets the handshake again when
+    /// `replay`. Progress the CLI reports for the message goes to its progress sink.
     async fn attempt(
         &self,
         state: &mut State,
-        message: &Value,
-        expect_id: Option<u64>,
+        outgoing: &Outgoing,
         replay: bool,
         written: &mut bool,
     ) -> Result<Option<Value>, Failure> {
@@ -195,8 +196,9 @@ impl StdioTransport {
             Some(run) => run,
             empty => empty.insert(self.spawn()?),
         };
-        let exchange = exchange(run, &handshake, message, expect_id, written);
-        match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
+        let exchange = exchange(run, &handshake, outgoing, written);
+        let timeout = outgoing.timeout.unwrap_or(REQUEST_TIMEOUT);
+        match tokio::time::timeout(timeout, exchange).await {
             Ok(Ok(body)) => Ok(body),
             Ok(Err(error)) => Err(stopped(state, &error).await),
             Err(_) => {
@@ -204,7 +206,7 @@ impl StdioTransport {
                 Err(Failure {
                     text: format!(
                         "the Work IQ CLI did not answer in {} seconds",
-                        REQUEST_TIMEOUT.as_secs()
+                        timeout.as_secs()
                     ),
                     retry: false,
                 })
@@ -230,13 +232,7 @@ impl Transport for StdioTransport {
         let mut state = self.state.lock().await;
         let mut written = false;
         let mut outcome = self
-            .attempt(
-                &mut state,
-                message,
-                outgoing.expect_id,
-                replay,
-                &mut written,
-            )
+            .attempt(&mut state, &outgoing, replay, &mut written)
             .await;
         // A change that may have reached the CLI before it stopped is not sent again.
         let again = outcome
@@ -246,13 +242,7 @@ impl Transport for StdioTransport {
         if again {
             written = false;
             outcome = self
-                .attempt(
-                    &mut state,
-                    message,
-                    outgoing.expect_id,
-                    replay,
-                    &mut written,
-                )
+                .attempt(&mut state, &outgoing, replay, &mut written)
                 .await;
         }
         let body = outcome.map_err(|failure| WorkIqError::transport(failure.text, ids.clone()))?;
@@ -273,27 +263,30 @@ impl Transport for StdioTransport {
     }
 }
 
-/// Writes the handshake (and reads the answer to `initialize`), then `message`, and reads the
-/// response to it. `written` says whether `message` was written.
+/// Writes the handshake (and reads the answer to `initialize`), then the message, and reads
+/// the response to it. `written` says whether the message was written.
 async fn exchange(
     run: &mut Running,
     handshake: &[Value],
-    message: &Value,
-    expect_id: Option<u64>,
+    outgoing: &Outgoing,
     written: &mut bool,
 ) -> io::Result<Option<Value>> {
     for step in handshake {
         write_line(&mut run.stdin, step).await?;
         if let Some(id) = step.get("id").and_then(Value::as_u64) {
-            read_response(&mut run.stdout, id).await?;
+            read_response(&mut run.stdout, id, step, None).await?;
         }
     }
+    let message = &outgoing.message;
     write_line(&mut run.stdin, message).await?;
     *written = true;
-    match expect_id {
-        Some(id) => Ok(Some(read_response(&mut run.stdout, id).await?)),
-        None => Ok(None),
-    }
+    let Some(id) = outgoing.expect_id else {
+        return Ok(None);
+    };
+    let progress = outgoing.progress.as_ref();
+    Ok(Some(
+        read_response(&mut run.stdout, id, message, progress).await?,
+    ))
 }
 
 async fn write_line(stdin: &mut ChildStdin, message: &Value) -> io::Result<()> {
@@ -304,8 +297,13 @@ async fn write_line(stdin: &mut ChildStdin, message: &Value) -> io::Result<()> {
 }
 
 /// The response with `id`, skipping notifications, requests from the CLI and lines that
-/// aren't JSON.
-async fn read_response(stdout: &mut BufReader<ChildStdout>, id: u64) -> io::Result<Value> {
+/// aren't JSON. Progress the CLI reports for `sent` goes to `progress`.
+async fn read_response(
+    stdout: &mut BufReader<ChildStdout>,
+    id: u64,
+    sent: &Value,
+    progress: Option<&ProgressSink>,
+) -> io::Result<Value> {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -319,6 +317,9 @@ async fn read_response(stdout: &mut BufReader<ChildStdout>, id: u64) -> io::Resu
             && (message.get("result").is_some() || message.get("error").is_some());
         if is_response && message.get("id") == Some(&json!(id)) {
             return Ok(message);
+        }
+        if let (Some(sink), Some(update)) = (progress, progress_for(&message, sent)) {
+            sink(update);
         }
     }
 }

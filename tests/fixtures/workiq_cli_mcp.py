@@ -14,7 +14,12 @@ Modes:
                 Work IQ (CLI 1.0.1) uses: `retrieve` (one General file and one blocked one in
                 structuredContent), `ask` (the answer as text and structured, with the
                 conversation id), `list_agents` (one agent, as JSON in the text content)
-  chat          like full, but records Ask arguments and returns a protected, cited answer
+  chat          like full, but records Ask arguments and returns a protected, cited answer.
+                An ask whose question starts with "Slowly:" first reports progress
+                (`notifications/progress` with the request's `_meta.progressToken`): the
+                step "Searching your mail"; once <state dir>/go-on exists, the answer so far
+                ("The launch moved", in `partialText`); and answers once
+                <state dir>/answer exists
   local-tools   like ok, but only lists the CLI's four local tools
   bare          like ok, but `config show` names no default account
   user          like ok, and says who is signed in in the initialize reply
@@ -43,6 +48,7 @@ command line and which of the environment variables named in `names` are set).
 import json
 import os
 import sys
+import time
 
 STATE_DIR, MODE = sys.argv[1], sys.argv[2]
 ARGV = sys.argv[3:]
@@ -157,11 +163,35 @@ def full_result(name, arguments):
     return text_result(json.dumps(agents))
 
 
-def chat_result(name, arguments):
+def wait_for(name):
+    """Waits until the test creates <state dir>/<name>; gives up after 30 s."""
+    path = os.path.join(STATE_DIR, name)
+    for _ in range(600):
+        if os.path.exists(path):
+            return
+        time.sleep(0.05)
+    sys.exit(1)
+
+
+def slow_ask(token):
+    """Answers an ask slowly, as Work IQ reports a hard question: a step, then once the test
+    creates `go-on` the answer so far, then once it creates `answer` the answer."""
+    def progress(**fields):
+        send({"jsonrpc": "2.0", "method": "notifications/progress",
+              "params": dict(progressToken=token, progress=0, **fields)})
+    progress(message="Searching your mail")
+    wait_for("go-on")
+    progress(message="Writing the answer", partialText="The launch moved")
+    wait_for("answer")
+
+
+def chat_result(name, arguments, token=None):
     if name == "ask":
         who = ARGV[ARGV.index("--account") + 1] if "--account" in ARGV else None
         with open(os.path.join(STATE_DIR, "asks.jsonl"), "a", encoding="utf-8") as out:
             out.write(json.dumps({"account": who, "arguments": arguments}) + "\n")
+        if arguments["question"].startswith("Slowly:"):
+            slow_ask(token)
         if arguments["question"] == "Show the source files":
             return {
                 "content": [{"type": "text", "text": "A blocked copy of the results."}],
@@ -323,7 +353,8 @@ for line in sys.stdin:
     elif method == "tools/call":
         arguments = params.get("arguments") or {}
         if MODE == "chat":
-            result = chat_result(params.get("name"), arguments)
+            token = (params.get("_meta") or {}).get("progressToken")
+            result = chat_result(params.get("name"), arguments, token)
         elif MODE == "actions":
             result = action_result(arguments)
         elif MODE in ("owner", "owner-sticky"):
