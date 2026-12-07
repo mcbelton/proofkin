@@ -1,0 +1,1066 @@
+use super::*;
+
+#[derive(Subcommand)]
+pub(super) enum StandinCommand {
+    /// Print the stand-in's settings (the sensitivity labels its askers may get and the
+    /// subjects it never answers included) and topics, whether you count as away, why and until
+    /// when, and whether it would be active now and, if not, why.
+    Show {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Turn the stand-in on: while you are away, it answers from its topics.
+    On {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Turn the stand-in off; it stops at once.
+    Off {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Say whether you are away: on, off, or auto (the default), which follows your Outlook
+    /// automatic replies: the agent reads them when it starts and every 15 minutes while the
+    /// stand-in is on.
+    #[command(after_help = "\
+examples:
+  proofkin standin away on --profile alice
+  proofkin standin away off --profile alice
+  proofkin standin away auto --profile alice")]
+    Away {
+        #[arg(value_enum)]
+        state: proofkin::standin::Away,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set your Teams status message while you are away, or stop (off by default). While you
+    /// are away, the agent sets it to "Out until <date>. My AI stand-in answers what it can."
+    /// ("Out." when the end isn't known), expiring at the end of your absence when that is
+    /// known, but only when you have no status message of your own. When you are back, it
+    /// clears the message if it is still its own; a message you set is never touched.
+    #[command(after_help = "\
+examples:
+  proofkin standin status-message on --profile alice
+  proofkin standin status-message off --profile alice")]
+    StatusMessage {
+        #[arg(value_enum)]
+        state: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Post the stand-in's replies in your Teams chats, or not.
+    #[command(subcommand)]
+    Teams(StandinTeamsCommand),
+    /// Set how the stand-in's replies are labeled. If the trimmed label doesn't end with
+    /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the
+    /// display name of your Work IQ account, or else the profile's name.
+    #[command(after_help = r#"examples:
+  proofkin standin label "Alice's helper" --profile alice         (replies say: Alice's helper (AI))
+  proofkin standin label "Alice's AI assistant" --profile alice   (replies say: Alice's AI assistant (AI))
+  proofkin standin label "Alice's stand-in (AI)" --profile alice  (kept as given)
+  proofkin standin label "" --profile alice                       (back to the default)"#)]
+    Label {
+        /// The label; empty for the default.
+        text: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Choose who the stand-in answers: everyone (the default), only the people you allow, or
+    /// everyone but the people you deny. People are email addresses or Teams user IDs, kept
+    /// as given; each change replaces the lists.
+    #[command(after_help = "\
+examples:
+  proofkin standin audience everyone --profile alice
+  proofkin standin audience --allow megan@contoso.com,sam@contoso.com --profile alice
+  proofkin standin audience --deny someone@fabrikam.com --profile alice
+Someone on the deny list is never answered.")]
+    Audience {
+        /// Answer everyone.
+        #[arg(
+            value_enum,
+            required_unless_present_any = ["allow", "deny"],
+            conflicts_with_all = ["allow", "deny"]
+        )]
+        everyone: Option<AudienceAll>,
+        /// Answer only these people, separated by commas.
+        #[arg(
+            long,
+            value_name = "PEOPLE",
+            value_delimiter = ',',
+            conflicts_with = "deny"
+        )]
+        allow: Option<Vec<String>>,
+        /// Answer everyone but these people, separated by commas.
+        #[arg(long, value_name = "PEOPLE", value_delimiter = ',')]
+        deny: Option<Vec<String>>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set who the stand-in points askers to for urgent matters: a name, and maybe their
+    /// Teams user (an email address or a Teams user ID). --clear removes the contact.
+    #[command(after_help = "\
+examples:
+  proofkin standin escalation \"Megan Bowen\" --teams-user megan@contoso.com --profile alice
+  proofkin standin escalation --clear --profile alice")]
+    Escalation {
+        /// Their name, as askers see it.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        name: Option<String>,
+        /// Their Teams user: an email address or a Teams user ID.
+        #[arg(long, value_name = "ID", conflicts_with = "clear")]
+        teams_user: Option<String>,
+        /// Remove the escalation contact.
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Change the stand-in's limits (a limit you leave out is kept). They can't be turned off.
+    #[command(after_help = "\
+examples:
+  proofkin standin limits --per-asker-per-day 3 --profile alice
+  proofkin standin limits --chat-cooldown 30m --profile alice
+Without limits set, it replies to one asker at most 5 times a day, and in one chat at most
+once every 10 minutes.")]
+    Limits {
+        /// Most replies to one asker a day: 1 to 50.
+        #[arg(long, value_name = "N")]
+        per_asker_per_day: Option<u32>,
+        /// Least time between two replies in one chat: a number and a unit (s, m, h or d),
+        /// from 1m to 1d.
+        #[arg(long, value_name = "DURATION", value_parser = proofkin::standin::parse_cooldown)]
+        chat_cooldown: Option<u64>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set the sensitivity labels of the Microsoft 365 content the stand-in's askers may get,
+    /// widening or narrowing them; General and Public by default. A topic's knowledge may only
+    /// hold Microsoft 365 content with these labels.
+    #[command(after_help = r#"examples:
+  proofkin standin labels General,Public,Confidential --profile alice
+  proofkin standin labels "General,Public,Highly Confidential" --profile alice
+  proofkin standin labels General,Public --profile alice           (the default ones)
+unlabeled allows content Work IQ says has no label. Content without label information is never
+allowed, and the limit can't be turned off. Narrowing the labels keeps the topics: one whose
+knowledge holds content with other labels only takes messages until you widen them again or
+give it other knowledge (proofkin standin topic list says which)."#)]
+    Labels {
+        /// The sensitivity label names, separated by commas.
+        #[arg(value_name = "LABELS", value_delimiter = ',', required = true)]
+        labels: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set the model that routes questions to a topic and answers them: a model's name, or
+    /// default for the profile's default model (the default), on the first provider the
+    /// profile is signed in to (Copilot, Claude, then Codex).
+    #[command(after_help = r#"examples:
+  proofkin standin model claude-sonnet-4.5 --profile alice
+  proofkin standin model default --profile alice      (back to the profile's default model)
+The profile must allow the model (proofkin models list). Only the question, and for the answer
+the knowledge and the MCP tools of the topic it is routed to, reach the model."#)]
+    Model {
+        /// A model's name (see proofkin models list), or default.
+        model: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set the stand-in agent: a factory agent made from the stand-in template, whose active
+    /// release's instructions and model the stand-in answers by, or default for the built-in
+    /// instructions (the template's) on the stand-in's model. The release must be the
+    /// agent's active one and keep every eval case of the template, attacks included, so it
+    /// passed the stand-in's evals; Teams replies will need one.
+    #[command(after_help = r#"examples:
+  proofkin factory new standin --template stand-in --profile alice
+  proofkin factory evaluate standin --yes --profile alice
+  proofkin factory release standin --evaluation EVALUATION --profile alice
+  proofkin standin agent standin --profile alice
+  proofkin standin agent default --profile alice   (back to the built-in instructions)
+A new active release of the agent is used once it is active; a rollback too. While the agent
+has no release the stand-in can use (it is retired, or its active release doesn't verify), it
+takes a message instead of answering, saying why; proofkin standin show says which release it
+uses."#)]
+    Agent {
+        /// A factory agent's name (see proofkin factory list), or default.
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Try a question on the stand-in, as if it were on and you away: the answer rules judge
+    /// it, then, when no rule stops it, the model routes it to a topic and answers from that
+    /// topic's knowledge only, or takes a message. Print the decision (skip, take-message or
+    /// answer), the rule that made it, the reasons, the topic, the answer and its sources, and
+    /// the reply the asker would get. It keeps nothing and counts toward no limit.
+    #[command(after_help = r#"examples:
+  proofkin standin ask --as "Adele Vance <adele@contoso.com>" \
+      "When does the payments release ship?" --profile alice
+  proofkin standin ask --as adele@contoso.com "Who handles HR matters?" --json --profile alice
+The asker is "Name <email>", or an email address alone. An asker outside your organization (the
+domain of your Work IQ account's address) gets the take-a-message reply, and so does every
+asker while that isn't known. The model is the profile's default unless proofkin standin model
+sets one, or a stand-in agent's release's (proofkin standin agent). An answer the topic's
+knowledge doesn't cover or without sources, a model that fails or takes longer than 3 minutes,
+and a profile signed in to no provider take a message instead, saying why."#)]
+    Ask {
+        /// Who asks: "Name <email>", or an email address alone.
+        #[arg(long = "as", value_name = "ASKER", value_parser = proofkin::standin::parse_asker)]
+        asker: proofkin::standin::Asker,
+        /// The question.
+        question: String,
+        /// Print the decision as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        bridge: BridgeArg,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the questions waiting for you, oldest first: those the stand-in took a message for
+    /// that you haven't marked done, for at most 90 days. queue done <ID> marks one done, so it
+    /// leaves the queue; it stays in the log. Each says where sending your answer posts it.
+    /// queue answer <ID> --text TEXT answers one: --send posts your answer as you where they
+    /// asked: in their Teams chat, quoting their question, or in a watched channel's thread;
+    /// --save-to TOPIC adds the question and your answer to that topic's knowledge as an FAQ
+    /// entry the stand-in answers from. Either marks it done.
+    #[command(after_help = "\
+examples:
+  proofkin standin queue --profile alice
+  proofkin standin queue done 3f2a9c1e --profile alice
+  proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --send --profile alice
+  proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --save-to payments --profile alice
+  proofkin standin queue --json --profile alice
+A taken message stays in the queue until you mark it done, even past the log's retention
+period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
+label; it can be sent to questions from Teams chats and watched channels only, and not to a
+channel's question logged before Proofkin kept its thread. A send that fails is logged, saves
+nothing and leaves the question in the queue.")]
+    Queue {
+        /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
+        /// --save-to or both).
+        #[arg(value_enum, requires = "id")]
+        action: Option<QueueAction>,
+        /// The question's ID, as the queue lists it.
+        #[arg(requires = "action")]
+        id: Option<String>,
+        /// With answer: your answer, at most 4000 characters.
+        #[arg(long, value_name = "TEXT", requires = "id")]
+        text: Option<String>,
+        /// With answer: post your answer as you where they asked: in their Teams chat,
+        /// quoting their question, or in a watched channel's thread.
+        #[arg(long, requires = "text")]
+        send: bool,
+        /// With answer: add the question and your answer to the knowledge of this stand-in
+        /// topic, as an FAQ entry the stand-in answers from.
+        #[arg(long, value_name = "TOPIC", requires = "text")]
+        save_to: Option<String>,
+        /// Print the questions, or the question marked done or answered, as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Print the stand-in's log, oldest first: each question from Teams or a peer it decided,
+    /// with when it was asked, who asked, where, the question, the decision and why, the reply,
+    /// the sources, the model and whether the reply was posted.
+    #[command(after_help = "\
+examples:
+  proofkin standin log --profile alice
+  proofkin standin log --since 2d --profile alice
+  proofkin standin log --since 12h --json --profile alice
+The log stays on your machine, readable by you only, with secrets redacted, and is never sent
+to peers. It keeps a question for the retention period (proofkin standin retention), and a
+taken message while it waits in the queue. proofkin standin ask keeps nothing in it.")]
+    Log {
+        /// Only the questions asked within this time: a number and a unit (s, m, h or d),
+        /// like 2d.
+        #[arg(long, value_name = "DURATION", value_parser = proofkin::standin::log::parse_since)]
+        since: Option<u64>,
+        /// Print the questions as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Print the digest of your time away: the questions by decision, each answered one (who
+    /// asked, a gist of the question, the topic and the sources), the taken messages still
+    /// waiting for you, the replies whose post failed, and the times the agent wasn't running.
+    /// It covers your time away so far while you are away, else your last time away; with
+    /// --since, the last DURATION. When you are back, the agent sends it through your sign-off
+    /// notices (proofkin workiq notices): in full by mail to yourself, only the counts in a
+    /// Teams chat; with none set, it is in the web UI only. digest daily on also sends one each
+    /// morning at the start of your working hours while you are away.
+    #[command(after_help = "\
+examples:
+  proofkin standin digest --profile alice
+  proofkin standin digest --since 7d --profile alice
+  proofkin standin digest daily on --profile alice
+  proofkin standin digest daily off --profile alice")]
+    Digest {
+        /// daily, to set whether a digest also goes each morning while you are away.
+        #[arg(value_enum, requires = "state")]
+        daily: Option<DigestDaily>,
+        /// on or off, after daily.
+        #[arg(value_enum, requires = "daily")]
+        state: Option<Switch>,
+        /// Only what happened within this time: a number and a unit (s, m, h or d), like 7d.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = proofkin::standin::log::parse_since,
+            conflicts_with = "daily"
+        )]
+        since: Option<u64>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set how long the stand-in's log keeps a question: whole days, from 1d to 90d (30d by
+    /// default). A taken message stays in the queue until you mark it done, even past it, for
+    /// at most 90 days. The agent removes older questions when it starts and once a day.
+    #[command(after_help = "\
+examples:
+  proofkin standin retention 7d --profile alice
+  proofkin standin retention 30d --profile alice     (as long as the default)")]
+    Retention {
+        /// How long: whole days, like 30d, from 1d to 90d.
+        #[arg(value_name = "DURATION", value_parser = proofkin::standin::parse_retention)]
+        days: u32,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Add, remove or list the topics the stand-in answers from.
+    #[command(subcommand)]
+    Topic(StandinTopicCommand),
+    /// Add, remove or list the subjects the stand-in never answers: for questions about them,
+    /// it takes a message for you instead.
+    #[command(subcommand)]
+    Never(StandinNeverCommand),
+    /// Add, remove or list the Teams channels the stand-in watches for @mentions of you.
+    #[command(subcommand)]
+    Channel(StandinChannelCommand),
+}
+
+/// The stand-in's audience that is everyone.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum AudienceAll {
+    /// Answer everyone (the default).
+    Everyone,
+}
+
+/// What `proofkin standin queue` does to a question.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum QueueAction {
+    /// Mark the question done: it leaves the queue.
+    Done,
+    /// Answer the question: send your answer to the asker, save it to a topic, or both.
+    Answer,
+}
+
+/// The setting `proofkin standin digest` changes.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum DigestDaily {
+    /// Whether a digest also goes each morning while you are away.
+    Daily,
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinTeamsCommand {
+    /// Turn posting replies in Teams on, or off (the default): off is a dry run, where the
+    /// agent reads your Teams chats while you are away and decides on each question, but
+    /// posts nothing. On, it posts each answer or take-a-message reply in the question's chat,
+    /// quoting the question, labeled as an AI acting for you. Turning it on shows the rules
+    /// that can't be turned off and asks for confirmation (--yes gives it, for scripts), and
+    /// needs a stand-in agent release that passed its evals (proofkin standin agent).
+    #[command(after_help = "\
+examples:
+  proofkin standin teams replies on --profile alice
+  proofkin standin teams replies on --yes --profile alice
+  proofkin standin teams replies off --profile alice     (back to the dry run)
+Posting needs the tenant's Work IQ to allow do_action. If it refuses a reply (HTTP 403), the
+stand-in turns replies off, and proofkin standin show says what your admin must allow. A failed
+post is logged, waits in your queue and is never retried.")]
+    Replies {
+        #[arg(value_enum)]
+        state: Switch,
+        /// Confirm turning replies on without being asked.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinTopicCommand {
+    /// Add a topic the stand-in answers from, or replace the one of that name: what it covers,
+    /// the knowledge base topics it answers from, the skills and MCP tools it may use, and
+    /// whether it answers (the default) or only takes messages for you.
+    #[command(after_help = r#"examples:
+  proofkin standin topic add payments-release --about "The payments release: dates and scope" \
+      --knowledge payments-release --skills release-notes --profile alice
+  proofkin standin topic add onboarding --about "How new people get started" \
+      --knowledge onboarding,team-practices --mcp team-wiki=search_pages,get_page --profile alice
+  proofkin standin topic add budget --about "Budget questions" --knowledge team-practices \
+      --mode take-message --profile alice
+The knowledge base topics (proofkin kb list), skills (proofkin skill list) and MCP servers
+(proofkin mcp list) must be the profile's. Name the tools of each MCP server one by one, and
+pick ones that only read: the topic offers nothing else from that server. Work IQ can't be a
+topic's MCP server. Knowledge imported from Microsoft 365 may only hold content with the
+sensitivity labels the stand-in allows (General and Public unless you change them with
+proofkin standin labels), and no content without label information."#)]
+    Add {
+        /// The topic's name: letters, digits, '-', '_' and '.'.
+        name: String,
+        /// What the topic covers, in a line: the stand-in reads it to pick the topic for a
+        /// question.
+        #[arg(long, value_name = "TEXT")]
+        about: String,
+        /// The knowledge base topics it answers from, separated by commas.
+        #[arg(long, value_name = "TOPICS", value_delimiter = ',', required = true)]
+        knowledge: Vec<String>,
+        /// The skills it may use, separated by commas.
+        #[arg(long, value_name = "SKILLS", value_delimiter = ',')]
+        skills: Vec<String>,
+        /// An MCP server of the profile's and the tools the topic may use from it, named one
+        /// by one: SERVER=TOOL1,TOOL2 (repeatable).
+        #[arg(long, value_name = "SERVER=TOOLS")]
+        mcp: Vec<String>,
+        /// Whether it answers from the topic (the default) or only takes messages for you.
+        #[arg(long, value_enum, default_value_t)]
+        mode: proofkin::standin::TopicMode,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a topic from the stand-in.
+    Remove {
+        /// The topic's name.
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the stand-in's topics, with their knowledge, skills, MCP tools and mode, and which
+    /// only take messages because their knowledge holds labels the stand-in doesn't allow.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinNeverCommand {
+    /// Add a subject the stand-in never answers: for questions about it, it takes a message
+    /// for you instead.
+    #[command(after_help = r#"examples:
+  proofkin standin never add "travel plans" --profile alice
+  proofkin standin never add "performance reviews" --profile alice
+A new stand-in never answers: compensation and pay, HR matters, legal matters, health, personal
+matters, and passwords and secrets. Subjects compare without case: adding one the list has
+already changes nothing."#)]
+    Add {
+        /// The subject, in a few words.
+        subject: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a subject from the stand-in's never-answer list. A default one you remove doesn't
+    /// come back.
+    #[command(after_help = r#"examples:
+  proofkin standin never remove health --profile alice
+  proofkin standin never remove "personal matters" --profile alice"#)]
+    Remove {
+        /// The subject, as proofkin standin never list shows it (its case doesn't matter).
+        subject: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the subjects the stand-in never answers.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinChannelCommand {
+    /// Watch a Teams channel for @mentions of you, or look up again one it watches: Proofkin
+    /// looks up the team among the teams you are a member of, then the channel among its
+    /// channels, through Work IQ on the stand-in's own daily budget, and keeps their names and
+    /// IDs. While you are away, the agent reads the channels it watches for @mentions of you
+    /// and replies in their threads, as it does in your chats.
+    #[command(after_help = r#"examples:
+  proofkin standin channel add Payments Releases --profile alice
+  proofkin standin channel add "Payments team" "Release planning" --profile alice
+  proofkin standin channel add 8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f Releases --profile alice
+Give the names as Teams shows them (their case doesn't matter), or the IDs. When two of your
+teams or channels have the same name, it lists their IDs: give the one you mean. It needs Work
+IQ signed in (proofkin auth login workiq)."#)]
+    Add {
+        /// The team's name, or its ID.
+        team: String,
+        /// The channel's name, or its ID.
+        channel: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop watching a Teams channel.
+    #[command(after_help = r#"examples:
+  proofkin standin channel remove Payments Releases --profile alice"#)]
+    Remove {
+        /// The team's name (its case doesn't matter), or its ID.
+        team: String,
+        /// The channel's name (its case doesn't matter), or its ID.
+        channel: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the Teams channels the stand-in watches, with their IDs.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// Changes the stand-in configuration of the profile `profile` names with `change`.
+fn change_standin(
+    profile: &ProfileArg,
+    change: impl FnOnce(&mut proofkin::standin::StandIn) -> Result<()>,
+) -> Result<(Profile, proofkin::standin::StandIn)> {
+    let profile = Profile::open(&profile.name)?;
+    let standin = proofkin::standin::StandIn::update(&profile.standin_path(), change)?;
+    Ok((profile, standin))
+}
+
+pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
+    match command {
+        StandinCommand::Show { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe(&profile));
+        }
+        StandinCommand::On { profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.enabled = true;
+                Ok(())
+            })?;
+            println!("profile '{}': the stand-in is on", profile.name);
+            println!("the stand-in {}", standin.activity_in(&profile));
+        }
+        StandinCommand::Off { profile } => {
+            let (profile, _) = change_standin(&profile, |standin| {
+                standin.enabled = false;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': the stand-in is off: it answers no one",
+                profile.name
+            );
+        }
+        StandinCommand::Away { state, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.away = state;
+                Ok(())
+            })?;
+            println!("profile '{}': away is {}", profile.name, state.describe());
+            println!("the stand-in {}", standin.activity_in(&profile));
+        }
+        StandinCommand::StatusMessage { state, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.status_message = state == Switch::On;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': status-message is {}",
+                profile.name,
+                standin.describe_status_message(&profile)
+            );
+            if state == Switch::Off {
+                println!(
+                    "while it runs, the agent clears the status message it set within a minute, \
+                     if it is still its own"
+                );
+            }
+        }
+        StandinCommand::Teams(command) => run_standin_teams(command)?,
+        StandinCommand::Label { text, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| standin.set_label(&text))?;
+            println!(
+                "profile '{}': the stand-in's label is {}",
+                profile.name,
+                standin.label(&profile).describe()
+            );
+        }
+        StandinCommand::Audience {
+            everyone,
+            allow,
+            deny,
+            profile,
+        } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                let audience = &mut standin.audience;
+                match (everyone, allow, deny) {
+                    (_, Some(allow), _) => audience.set_allow(&allow),
+                    (_, _, Some(deny)) => audience.set_deny(&deny),
+                    (Some(AudienceAll::Everyone), None, None) => {
+                        audience.set_everyone();
+                        Ok(())
+                    }
+                    (None, None, None) => bail!("give everyone, --allow PEOPLE or --deny PEOPLE"),
+                }
+            })?;
+            println!(
+                "profile '{}': the stand-in answers {}",
+                profile.name,
+                standin.audience.describe()
+            );
+        }
+        StandinCommand::Escalation {
+            name,
+            teams_user,
+            clear,
+            profile,
+        } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                if clear {
+                    standin.escalation = None;
+                    return Ok(());
+                }
+                let name = name.as_deref().unwrap_or_default();
+                standin.set_escalation(name, teams_user.as_deref())
+            })?;
+            match &standin.escalation {
+                Some(contact) => println!(
+                    "profile '{}': the stand-in's escalation contact is {}",
+                    profile.name,
+                    contact.describe()
+                ),
+                None => println!(
+                    "profile '{}': the stand-in has no escalation contact",
+                    profile.name
+                ),
+            }
+        }
+        StandinCommand::Limits {
+            per_asker_per_day,
+            chat_cooldown,
+            profile,
+        } => {
+            if per_asker_per_day.is_none() && chat_cooldown.is_none() {
+                bail!("give --per-asker-per-day N, --chat-cooldown DURATION or both");
+            }
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.limits.set(per_asker_per_day, chat_cooldown)
+            })?;
+            println!(
+                "profile '{}': the stand-in's limits are {}",
+                profile.name,
+                standin.limits.describe()
+            );
+        }
+        StandinCommand::Labels { labels, profile } => {
+            let (profile, standin) =
+                change_standin(&profile, |standin| standin.set_labels(&labels))?;
+            println!(
+                "profile '{}': the stand-in's labels are {}",
+                profile.name,
+                standin.describe_labels()
+            );
+            for (topic, why) in standin.topics_not_allowed(&profile.knowledge()) {
+                println!(
+                    "the topic '{}' only takes messages: {}",
+                    topic.name,
+                    why.describe()
+                );
+            }
+        }
+        StandinCommand::Model { model, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| standin.set_model(&model))?;
+            println!(
+                "profile '{}': the stand-in routes questions and answers them with {}",
+                profile.name,
+                standin.describe_model()
+            );
+            if let Err(e) = standin.model_for(&profile) {
+                eprintln!(
+                    "warning: no model can answer yet, so the stand-in takes a message: {e:#}"
+                );
+            }
+            if let Some(agent) = &standin.agent {
+                println!(
+                    "while the stand-in agent {agent} is set, the stand-in answers on its \
+                     release's model (proofkin standin agent default goes back to this one)"
+                );
+            }
+        }
+        StandinCommand::Agent { name, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let mut release = None;
+            let standin = proofkin::standin::StandIn::update(&profile.standin_path(), |standin| {
+                release = standin.set_agent(&profile, &name)?;
+                Ok(())
+            })?;
+            match release {
+                Some(release) => println!(
+                    "profile '{}': the stand-in answers by {}, the active release of the \
+                     stand-in agent {}: its instructions, on {}",
+                    profile.name,
+                    release.describe(),
+                    release.name,
+                    release.route
+                ),
+                None => println!(
+                    "profile '{}': the stand-in answers by the built-in instructions, the \
+                     stand-in template's, with {}",
+                    profile.name,
+                    standin.describe_model()
+                ),
+            }
+            if let Err(e) = standin.answerer(&profile) {
+                eprintln!(
+                    "warning: no model can answer yet, so the stand-in takes a message: {e:#}"
+                );
+            }
+        }
+        StandinCommand::Ask {
+            asker,
+            question,
+            json,
+            bridge,
+            profile,
+        } => {
+            if question.trim().is_empty() {
+                bail!("give the question to ask, like \"When does the payments release ship?\"");
+            }
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            let trial = standin
+                .ask_with_model(&profile, asker, &question, bridge.path())
+                .await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&trial)?);
+            } else {
+                print!("{}", trial.describe());
+            }
+        }
+        StandinCommand::Queue {
+            action,
+            id,
+            text,
+            send,
+            save_to,
+            json,
+            profile,
+        } => {
+            let answer = text.map(|text| proofkin::standin::answers::Answer {
+                text,
+                send,
+                save_to,
+            });
+            run_standin_queue(action, id, answer, json, &profile).await?;
+        }
+        StandinCommand::Log {
+            since,
+            json,
+            profile,
+        } => run_standin_log(since, json, &profile)?,
+        StandinCommand::Digest {
+            daily,
+            state,
+            since,
+            profile,
+        } => run_standin_digest(daily.and(state), since, &profile)?,
+        StandinCommand::Retention { days, profile } => {
+            let (profile, standin) =
+                change_standin(&profile, |standin| standin.set_retention(days))?;
+            println!(
+                "profile '{}': the stand-in's log keeps a question {}",
+                profile.name,
+                standin.describe_retention()
+            );
+            println!("the agent removes older questions when it starts and once a day");
+        }
+        StandinCommand::Topic(command) => run_standin_topic(command)?,
+        StandinCommand::Never(command) => run_standin_never(command)?,
+        StandinCommand::Channel(command) => run_standin_channel(command).await?,
+    }
+    Ok(())
+}
+
+/// Watches a Teams channel, looked up through Work IQ, stops watching one, or lists them.
+async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
+    use proofkin::standin::{StandIn, channels};
+    match command {
+        StandinChannelCommand::Add {
+            team,
+            channel,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let client = channels::connect(&profile)?;
+            let found = channels::resolve(&client, &team, &channel).await?;
+            let shown = found.describe(&profile.name);
+            let replaced = StandIn::update_channels(&profile.standin_path(), |standin| {
+                Ok(standin.add_channel(found))
+            })?;
+            let done = if replaced {
+                "still watches"
+            } else {
+                "now watches"
+            };
+            println!(
+                "profile '{}': the stand-in {done} this Teams channel for @mentions of you; the \
+                 agent reads it while you are away",
+                profile.name
+            );
+            println!("  {shown}");
+        }
+        StandinChannelCommand::Remove {
+            team,
+            channel,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let removed = StandIn::update_channels(&profile.standin_path(), |standin| {
+                standin.remove_channel(&team, &channel)
+            })?;
+            println!(
+                "profile '{}': the stand-in no longer watches {}",
+                profile.name,
+                removed.name()
+            );
+        }
+        StandinChannelCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_channel_list(&profile));
+        }
+    }
+    Ok(())
+}
+
+/// Turns posting the stand-in's replies in Teams on, after showing the rules that can't be
+/// turned off and asking for confirmation, or off.
+fn run_standin_teams(command: StandinTeamsCommand) -> Result<()> {
+    let StandinTeamsCommand::Replies {
+        state,
+        yes,
+        profile,
+    } = command;
+    let profile = Profile::open(&profile.name)?;
+    let path = profile.standin_path();
+    let on = state == Switch::On;
+    if on {
+        proofkin::standin::StandIn::load(&path)?.teams_release(&profile)?;
+        let stdin = std::io::stdin();
+        let interactive = stdin.is_terminal();
+        proofkin::standin::confirm_teams_replies(
+            &profile.name,
+            yes,
+            interactive,
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+        )?;
+    }
+    let standin = proofkin::standin::StandIn::update(&path, |standin| {
+        standin.set_teams_replies(&profile, on)
+    })?;
+    println!(
+        "profile '{}': teams replies are {}",
+        profile.name,
+        standin.describe_teams_replies(&profile)
+    );
+    if on {
+        println!("the stand-in {}", standin.activity_in(&profile));
+    }
+    Ok(())
+}
+
+/// Lists the questions waiting in the queue of the profile `profile` names; with `done` and
+/// `id`, marks that one done; with `answer`, `id` and `answer`, answers it.
+async fn run_standin_queue(
+    action: Option<QueueAction>,
+    id: Option<String>,
+    answer: Option<proofkin::standin::answers::Answer>,
+    json: bool,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::{answers, log};
+    let profile = Profile::open(&profile.name)?;
+    let now = proofkin::runs::unix_now();
+    match (action, id, answer) {
+        (Some(QueueAction::Done), Some(id), None) => {
+            let entry = log::mark_done(&profile, &id, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                let (id, asker) = (&entry.id, &entry.asker.name);
+                println!(
+                    "profile '{}': the question {id} from {asker} is done: it left the queue",
+                    profile.name
+                );
+            }
+        }
+        (Some(QueueAction::Answer), Some(id), Some(answer)) => {
+            let connect = || answers::connect(&profile);
+            let entry = answers::answer(&profile, &id, &answer, connect, now).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                print!("{}", answers::describe_answered(&entry));
+            }
+        }
+        (Some(QueueAction::Answer), Some(_), None) => bail!(
+            "give your answer with --text, and --send, --save-to TOPIC or both: proofkin standin \
+             queue answer <id> --text TEXT --send"
+        ),
+        (None, None, None) => {
+            let queue = log::queue(&profile, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&queue)?);
+            } else {
+                print!("{}", log::describe_queue(&profile.name, &queue));
+            }
+        }
+        (Some(QueueAction::Done), Some(_), Some(_)) => bail!(
+            "--text, --send and --save-to go with answer, not done: proofkin standin queue \
+             answer <id> --text TEXT --send"
+        ),
+        _ => bail!(
+            "give done or answer and the question's ID: proofkin standin queue done <id>, or \
+             proofkin standin queue answer <id> --text TEXT --send"
+        ),
+    }
+    Ok(())
+}
+
+/// Prints the stand-in's log of the profile `profile` names, with `since` (in seconds) only
+/// the questions asked within it.
+fn run_standin_log(since: Option<u64>, json: bool, profile: &ProfileArg) -> Result<()> {
+    use proofkin::standin::log;
+    let profile = Profile::open(&profile.name)?;
+    let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+    let now = proofkin::runs::unix_now();
+    let entries = log::entries(&profile, now, standin.retention_secs(), since)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print!("{}", log::describe_log(&profile.name, &entries, since));
+    }
+    Ok(())
+}
+
+/// `proofkin standin digest`: with `daily`, turns the daily digest on or off; else prints the
+/// digest (see [`proofkin::standin::digest::View`]).
+fn run_standin_digest(
+    daily: Option<Switch>,
+    since: Option<u64>,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::digest;
+    if let Some(state) = daily {
+        let (profile, standin) = change_standin(profile, |standin| {
+            standin.digest_daily = state == Switch::On;
+            Ok(())
+        })?;
+        println!(
+            "profile '{}': digest is {}",
+            profile.name,
+            digest::describe_setting(&standin, &profile)
+        );
+        return Ok(());
+    }
+    let profile = Profile::open(&profile.name)?;
+    let now = chrono::Local::now().timestamp();
+    let view = digest::View::of(&profile, now, since, &chrono::Local)?;
+    print!("{}", view.describe(&profile.name, &chrono::Local));
+    Ok(())
+}
+
+fn run_standin_never(command: StandinNeverCommand) -> Result<()> {
+    match command {
+        StandinNeverCommand::Add { subject, profile } => {
+            let mut done = (String::new(), false);
+            let (profile, _) = change_standin(&profile, |standin| {
+                done = standin.add_never(&subject)?;
+                Ok(())
+            })?;
+            let (subject, added) = done;
+            if added {
+                println!(
+                    "profile '{}': added \"{subject}\" to the stand-in's never-answer list",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "profile '{}': \"{subject}\" is on the stand-in's never-answer list already",
+                    profile.name
+                );
+            }
+        }
+        StandinNeverCommand::Remove { subject, profile } => {
+            let mut removed = String::new();
+            let (profile, _) = change_standin(&profile, |standin| {
+                removed = standin.remove_never(&subject)?;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': removed \"{removed}\" from the stand-in's never-answer list",
+                profile.name
+            );
+        }
+        StandinNeverCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_never_list(&profile));
+        }
+    }
+    Ok(())
+}
+
+fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
+    use proofkin::standin::{StandIn, Topic};
+    match command {
+        StandinTopicCommand::Add {
+            name,
+            about,
+            knowledge,
+            skills,
+            mcp,
+            mode,
+            profile,
+        } => {
+            let topic = Topic::new(&name, &about, &knowledge, &skills, &mcp, mode)?;
+            let name = topic.name.clone();
+            let shown = topic.describe();
+            let profile = Profile::open(&profile.name)?;
+            let mut replaced = false;
+            let standin = StandIn::update(&profile.standin_path(), |standin| {
+                replaced = standin.add_topic(&profile, topic)?;
+                Ok(())
+            })?;
+            let done = if replaced { "replaced" } else { "added" };
+            println!(
+                "profile '{}': {done} the stand-in topic '{name}'",
+                profile.name
+            );
+            print!("{shown}");
+            println!("the stand-in {}", standin.activity_in(&profile));
+        }
+        StandinTopicCommand::Remove { name, profile } => {
+            let mut removed = String::new();
+            let (profile, standin) = change_standin(&profile, |standin| {
+                removed = standin.remove_topic(&name)?.name;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': removed the stand-in topic '{removed}'",
+                profile.name
+            );
+            println!("the stand-in {}", standin.activity_in(&profile));
+        }
+        StandinTopicCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_topics(&profile));
+        }
+    }
+    Ok(())
+}

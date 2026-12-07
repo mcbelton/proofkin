@@ -651,7 +651,7 @@ Tests: `lib::models::copilot_context_windows_come_from_its_models_list_not_from_
 `agents::tasks_run_on_the_largest_context_window_their_worker_allows_and_say_which`,
 `deploy::a_task_that_falls_back_to_another_model_runs_on_the_context_window_resolved_for_it`,
 `lib::plan::parsing::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics`
-and `bin::ask_and_delegate_take_a_context_window_like_effort`.
+and `bin::agent::ask_and_delegate_take_a_context_window_like_effort`.
 
 A task picks its model and effort with `model=` and `effort=` in a plan step,
 `/ask` and `/delegate --model <name> --effort <level>`, the **Model** and **Reasoning**
