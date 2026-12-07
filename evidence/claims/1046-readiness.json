@@ -9,7 +9,7 @@
         "lib::ready::the_requirements_check_names_each_untraced_or_unmeasurable_requirement",
         "lib::ready::the_checklist_check_names_each_item_without_evidence_or_an_issue",
         "lib::ready::areas_and_categories_are_named_by_whole_words_phrases_and_prefixes",
-        "lib::tracker::the_readiness_playbook_files_one_issue_per_gap_with_a_fake_model_and_github"
+        "lib::tracker::filing::the_readiness_playbook_files_one_issue_per_gap_with_a_fake_model_and_github"
       ]
     }
   ]
