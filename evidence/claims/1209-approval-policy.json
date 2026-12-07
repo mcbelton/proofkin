@@ -5,8 +5,8 @@
       "area": "pull-requests",
       "claim": "A profile allows or forbids automatic approvals with `proofkin share approve-auto allowed|forbidden`, and an enterprise forbids them for every profile on a machine with PROOFKIN_APPROVE_AUTO=forbidden or a managed settings file holding {\"approve_auto\": \"forbidden\"} (the one PROOFKIN_MANAGED_SETTINGS names, or the machine's own); a digital worker follows its owner's profile too. Any setting that forbids them wins, named, and one that can't be read forbids them. While they are forbidden, --approve auto is refused in the CLI, in the web UI (Approve automatically can't be chosen, the form says what forbids it, and a refusal shows inline) and in its API (POST /api/reviews answers 400 with what forbids it, and GET /api/reviews says so), while ask stays allowed. Every existing auto setting becomes ask, keeping its limits, with a warning in the feed for each change (or printed by the command when the agent isn't running); approval requests then wait for the owner, saying that automatic approvals are forbidden and by what, and the boss learns that the peer asks.",
       "tests": [
-        "lib::pulls::peer_approve::forbidding_auto_turns_it_into_ask_keeping_the_limits",
-        "lib::pulls::peer_approve::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids",
+        "lib::pulls::peer_approve::opt_in::forbidding_auto_turns_it_into_ask_keeping_the_limits",
+        "lib::pulls::peer_approve::modes::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids",
         "lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead",
         "ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent",
         "ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent",
@@ -18,7 +18,7 @@
       "area": "pull-requests",
       "claim": "An automatic approval is marked as automated, so that readers and audits can tell it from a person's: its review body starts \"Automated approval by Proofkin for <login>: its conditions held.\", says that no person decided it, names each condition as code found it on the head, and links the evidence: the head commit and its checks, its own review with the model and skill, each signed step's commit, and the evidence run.",
       "tests": [
-        "lib::pulls::peer_approve::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body",
+        "lib::pulls::peer_approve::approving::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body",
         "lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead"
       ]
     },
@@ -27,8 +27,8 @@
       "area": "pull-requests",
       "claim": "With comment-only (--comment-only with --approve auto, Post a comment, not an approval in the web UI, comment_only in its API; refused with ask or off), a peer whose conditions all hold posts a COMMENT review with the same marked body, saying it is a comment, and never an APPROVE, so its decisions never meet a required-review rule; a failing condition still declines without posting. Its answer says it commented, and the boss asks such a peer only with approvers=auto, after every peer that can approve and once per head; the reviews list says it comments, never approving.",
       "tests": [
-        "lib::pulls::peer_approve::comment_only_posts_a_comment_never_an_approval",
-        "lib::pulls::peer_approve::comment_only_peers_are_asked_last",
+        "lib::pulls::peer_approve::approving::comment_only_posts_a_comment_never_an_approval",
+        "lib::pulls::peer_approve::choosing::comment_only_peers_are_asked_last",
         "lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead",
         "ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent",
         "ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent",
@@ -40,7 +40,7 @@
       "area": "pull-requests",
       "claim": "Turning auto on for another person's agent needs a confirmation that names that person: --confirm-person <login> in the CLI, a confirmation titled \"Approve automatically for @<login>'s agent?\" in the web UI (Cancel sends nothing and keeps what was typed), and confirm_person in its API. A peer is the owner's own only by the one rule of #1325 (marked as theirs, one of their digital workers, or proven to be on one of their GitHub accounts); a typed login only names the person, and an unset or blank login is treated as another person's agent, and auto stays refused, even if the peer's local name is supplied, until a login identifies that person. Without the confirmation, or naming someone else, the change is refused, naming the person and how to confirm, and nothing is saved; a peer already approving automatically needs no new confirmation.",
       "tests": [
-        "lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them",
+        "lib::pulls::peer_approve::opt_in::auto_for_another_persons_agent_needs_a_confirmation_naming_them",
         "ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent",
         "ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent",
         "ui::the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people"
