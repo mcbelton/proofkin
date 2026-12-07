@@ -3323,6 +3323,8 @@ mod tests {
                 refused_by: None,
                 approval_note: None,
                 automatic_merge: false,
+                account: None,
+                mcp: Vec::new(),
             };
         let entries = [
             entry("a", 7, 1_000_000, "step old of run r0"),

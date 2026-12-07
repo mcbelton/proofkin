@@ -1114,6 +1114,7 @@ impl Shared {
                     "access": t.access,
                     "shares": t.shares,
                     "m365": t.m365,
+                    "own": t.own,
                     // The GitHub login typed for it: only shown, and flagged when it isn't
                     // the account it proved (`proven`: host, login, proven_ms), which pull
                     // request steps ask.
@@ -2876,6 +2877,27 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
+    // Existing accountless peers that already used account-backed access stay working once,
+    // but only by acquiring an explicit ownership mark.
+    match crate::trust::upgrade_profile_peer_owners(&shared.info.profile) {
+        Ok(Some((text, peers))) => {
+            for peer in peers {
+                shared.agent.allow(peer);
+            }
+            shared.system("warn", text);
+        }
+        Ok(None) => {}
+        Err(e) => shared.system(
+            "warn",
+            format!("Could not migrate the peer ownership marks: {e:#}"),
+        ),
+    }
+    // Once, after the upgrade that made MCP offers per peer: what stopped for other people.
+    match crate::shares::upgrade_profile_mcp_offers(&shared.info.profile) {
+        Ok(Some(text)) => shared.system("warn", text),
+        Ok(None) => {}
+        Err(e) => shared.system("warn", format!("Could not check the MCP offers: {e:#}")),
+    }
     tunnel::resume(&shared);
     if shared.listens_wide {
         shared.system(
@@ -7773,6 +7795,13 @@ async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         .filter(|r| r.started_unix >= since)
         .collect();
     let recent: Vec<_> = incidents.iter().rev().take(30).cloned().collect();
+    // Other people whose peers acted with this owner's accounts (#1210).
+    let workiq: Vec<_> = crate::workiq::audit::read(&profile.dir.join(crate::workiq::audit::FILE))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.ts_ms >= since as i64 * 1000)
+        .collect();
+    let people = crate::audit::people_as_you(&audit, &workiq);
     // Folders with checks: what a new monitor can run.
     let checks: Vec<Value> = s
         .agent
@@ -7808,6 +7837,7 @@ async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         "checks": checks,
         "incidents": recent,
         "tasks": task_stats(&audit),
+        "people": people,
         // A run without claims proves nothing, so it neither passed nor failed.
         "runs": {
             "total": runs.len(),
@@ -10104,6 +10134,11 @@ struct AllowBody {
     m365: Option<Option<M365Body>>,
     /// The peer's GitHub account; absent keeps the one set, empty forgets it.
     github: Option<String>,
+    /// Whether this is one of the owner's own peers; absent keeps the saved mark.
+    own: Option<bool>,
+    /// The owner confirmed what another person's peer gets as them (see [`ConfirmAsYou`]).
+    #[serde(default)]
+    confirm: bool,
 }
 
 /// A peer's Microsoft 365 grant as the allowlist dialog sends it: the sensitivity labels it
@@ -10163,6 +10198,33 @@ impl std::fmt::Display for PeerNotAllowed {
 
 impl std::error::Error for PeerNotAllowed {}
 
+/// A change that would let other people's peers act with the owner's accounts, waiting for
+/// the owner to confirm it: what each would get, one sentence each. Answered with 409 and
+/// the sentences as `confirm`, until the request comes again with `confirm: true`.
+#[derive(Debug)]
+pub(crate) struct ConfirmAsYou(pub(crate) Vec<String>);
+
+impl std::fmt::Display for ConfirmAsYou {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Confirm what other people's peers get as you: {}",
+            self.0.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for ConfirmAsYou {}
+
+impl ConfirmAsYou {
+    pub(crate) fn answer(&self) -> ApiError {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": self.to_string(), "confirm": self.0 })),
+        )
+    }
+}
+
 /// Full access for another person's peer without the choice that allows shell commands.
 #[derive(Debug)]
 struct ShellConsentNeeded;
@@ -10176,6 +10238,9 @@ impl std::fmt::Display for ShellConsentNeeded {
 impl std::error::Error for ShellConsentNeeded {}
 
 fn trust_edit_error(error: anyhow::Error) -> ApiError {
+    if let Some(confirm) = error.downcast_ref::<ConfirmAsYou>() {
+        return confirm.answer();
+    }
     if error.is::<PeerNotAllowed>() {
         (
             StatusCode::NOT_FOUND,
@@ -10216,6 +10281,8 @@ async fn allow_peer(
     .await?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
+    let own_login = s.profile_now().github_user();
+    let confirmed = body.confirm;
     let (peer, other, readings) = s
         .edit_trust(
             |trust| {
@@ -10248,9 +10315,18 @@ async fn allow_peer(
                     },
                     shares,
                     m365: m365.unwrap_or_else(|| trust.m365_of(&ticket.addr.id, &name)),
+                    own: body
+                        .own
+                        .unwrap_or_else(|| trust.own_of(&ticket.addr.id, &name)),
                     github: github.unwrap_or_else(|| trust.github_of(&ticket.addr.id, &name)),
                     agents: trust.agents_of(&ticket.addr.id, &name),
                 };
+                let before = trust.replaced(&ticket.addr.id, &name);
+                if let Some(sentence) = peer.m365_as_you(before, own_login.as_deref())
+                    && !confirmed
+                {
+                    return Err(ConfirmAsYou(vec![sentence]).into());
+                }
                 trust.allow(peer.clone());
                 trust.set_other_person(peer.id, other);
                 trust.set_machine_readings(peer.id, readings);
@@ -10367,6 +10443,9 @@ async fn check_repo_grant(
 /// tasks may use Work IQ)" if it may receive Microsoft 365 content.
 fn grant_words(peer: &TrustedPeer) -> Vec<String> {
     let mut words = Vec::new();
+    if peer.own {
+        words.push("one of your own peers".to_owned());
+    }
     if peer.can_delegate {
         words.push(format!(
             "may delegate tasks, {} access, folders: {}",
@@ -10413,6 +10492,11 @@ struct PeerGrantBody {
     m365: Option<Option<M365Body>>,
     /// The peer's GitHub account; absent keeps the one set, empty forgets it.
     github: Option<String>,
+    /// Whether this is one of the owner's own peers; absent keeps the saved mark.
+    own: Option<bool>,
+    /// The owner confirmed what another person's peer gets as them (see [`ConfirmAsYou`]).
+    #[serde(default)]
+    confirm: bool,
     /// Whether it is another person's peer; absent keeps what is set.
     other_person: Option<bool>,
     /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
@@ -10443,6 +10527,7 @@ async fn change_peer(
     }
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
+    let own_login = s.profile_now().github_user();
     // Unknown peers are refused below, as not on the allowlist.
     let repo_notes = match id.parse::<iroh::EndpointId>() {
         Ok(peer) => {
@@ -10479,11 +10564,20 @@ async fn change_peer(
                     .iter_mut()
                     .find(|peer| peer.id == found)
                     .ok_or(PeerNotAllowed)?;
+                let before = peer.clone();
                 if let Some(given) = m365 {
                     peer.m365 = given;
                 }
                 if let Some(given) = github {
                     peer.github = given;
+                }
+                if let Some(own) = body.own {
+                    peer.own = own;
+                }
+                if let Some(sentence) = peer.m365_as_you(Some(&before), own_login.as_deref())
+                    && !body.confirm
+                {
+                    return Err(ConfirmAsYou(vec![sentence]).into());
                 }
                 if let Some(allowed) = body.can_upgrade {
                     peer.can_upgrade = allowed;

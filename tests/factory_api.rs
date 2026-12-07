@@ -199,6 +199,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -833,6 +834,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });

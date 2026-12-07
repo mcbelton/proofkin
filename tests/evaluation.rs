@@ -393,6 +393,7 @@ impl Pair {
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });
@@ -409,6 +410,7 @@ impl Pair {
             access: Access::Full,
             shares: vec![DATA_SHARE.into(), SHARE.into()],
             m365: None,
+            own: true,
             github: None,
             agents: Vec::new(),
         });
@@ -970,6 +972,7 @@ async fn a_plan_step_proves_an_agent_kept_as_code_with_the_built_in_checks() {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -985,6 +988,7 @@ async fn a_plan_step_proves_an_agent_kept_as_code_with_the_built_in_checks() {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.into(), "repo".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });

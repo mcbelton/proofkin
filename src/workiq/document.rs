@@ -1060,6 +1060,7 @@ mod tests {
                 labels: labels.iter().map(|l| (*l).to_owned()).collect(),
                 tools: false,
             }),
+            own: false,
             github: None,
             agents: Vec::new(),
         };

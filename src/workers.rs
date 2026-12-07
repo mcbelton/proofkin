@@ -206,6 +206,7 @@ fn finish(
                 .unwrap_or(Access::ReadOnly),
             shares: granted,
             m365: None,
+            own: true,
             github: None,
             agents: Vec::new(),
         });
@@ -223,6 +224,7 @@ fn finish(
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365: None,
+        own: true,
         github: None,
         agents: Vec::new(),
     };
@@ -1346,6 +1348,7 @@ mod tests {
             access: Access::ReadOnly,
             shares: Vec::new(),
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });

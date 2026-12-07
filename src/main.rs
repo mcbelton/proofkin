@@ -3508,6 +3508,36 @@ servers and WebSocket servers are left out.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Name the other people's peers (or #squads) that may use an MCP server, which runs as
+    /// you; your own peers always may. Without names, lists them.
+    #[command(after_help = "\
+examples:
+  proofkin mcp peers app tickets pal,#reviewers --yes
+  proofkin mcp peers app tickets pal --add --yes
+  proofkin mcp peers app tickets --none
+A peer is another person's unless its allowlist entry is marked as your own or names
+your GitHub account (peers allow --own/--github). Each task such a peer runs with the
+server is audited with that account when one is known.")]
+    Peers {
+        share: String,
+        name: String,
+        /// Allowlist names or #squads (repeatable or comma-separated), in place of those
+        /// the server names.
+        #[arg(value_name = "PEER|#SQUAD", value_delimiter = ',')]
+        peers: Vec<String>,
+        /// Add the names to those the server names.
+        #[arg(long, requires = "peers")]
+        add: bool,
+        /// Name none: only your own peers may use it.
+        #[arg(long, conflicts_with_all = ["peers", "add"])]
+        none: bool,
+        /// Confirm that the named peers use the server as you (without it, says what they
+        /// would get and changes nothing).
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Stop offering an MCP server.
     Remove {
         share: String,
@@ -3588,6 +3618,15 @@ struct McpAddArgs {
     /// What the server is for, in a line (peers see it next to its name).
     #[arg(long)]
     description: Option<String>,
+    /// Another person's peer (its allowlist name) or #squad that may use the server too
+    /// (repeatable or comma-separated). It runs as you: peers marked as your own, or on your
+    /// GitHub account, may use it; other people's peers only when named here.
+    #[arg(long = "for", value_name = "PEER|#SQUAD", value_delimiter = ',')]
+    peers: Vec<String>,
+    /// Confirm that the peers named with --for use the server as you (without it, says
+    /// what they would get and changes nothing).
+    #[arg(long)]
+    yes: bool,
     #[command(flatten)]
     profile: ProfileArg,
     /// A local server: its command and arguments, after `--`.
@@ -3747,6 +3786,13 @@ for it needs --allow-shell, since it runs shell commands.")]
         /// Forget the peer's GitHub account.
         #[arg(long)]
         no_github: bool,
+        /// Mark this as one of your own peers. Otherwise a peer with no GitHub account is
+        /// another person's, and receives account-backed access only when explicitly named.
+        #[arg(long, conflicts_with = "not_own")]
+        own: bool,
+        /// Clear an existing mark that this is one of your own peers.
+        #[arg(long, conflicts_with = "own")]
+        not_own: bool,
         /// Factory agents this peer may see in its catalog and import, as you publish them
         /// (comma-separated; `proofkin factory publish NAME --to PEER` grants them too).
         /// Without it, grants already set are kept.
@@ -3760,6 +3806,11 @@ for it needs --allow-shell, since it runs shell commands.")]
         /// Take back every factory agent granted to the peer.
         #[arg(long)]
         no_agents: bool,
+        /// Confirm a Microsoft 365 grant to another person's peer (it isn't marked as yours
+        /// and its --github account isn't yours, or none is known): without it, says what it
+        /// would receive as you and changes nothing.
+        #[arg(long)]
+        yes: bool,
     },
     /// Refuse connections from a peer without a notice.
     Ignore {
@@ -3862,6 +3913,10 @@ examples:
         /// Forget the peer's GitHub account.
         #[arg(long)]
         off: bool,
+        /// Confirm that the account, when it isn't yours, keeps the peer's Microsoft 365
+        /// grant as you (without it, says what it would receive and changes nothing).
+        #[arg(long)]
+        yes: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -9590,10 +9645,20 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                 deny_args,
                 access,
                 description,
+                peers,
+                yes,
                 profile,
                 command,
             } = *args;
             let profile = Profile::open(&profile.name)?;
+            let before = profile
+                .shares()?
+                .get(&share)
+                .and_then(|s| s.mcp.get(&name))
+                .map(|s| s.peers.clone())
+                .unwrap_or_default();
+            let as_you = proofkin::shares::profile_mcp_as_you(&profile, &name, &peers, &before)?;
+            confirm_as_you(&as_you, yes)?;
             let access = access.unwrap_or(if workiq {
                 Access::ReadOnly
             } else {
@@ -9617,6 +9682,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                 description: description.unwrap_or_default(),
                 arg_rules,
                 replace: true,
+                peers,
             };
             let (server, _) = if workiq {
                 profile.update_shares(|shares| {
@@ -9673,6 +9739,10 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                 }
             );
             print_rules(&format!("{share}/{name}"), &server);
+            print_peers(&format!("{share}/{name}"), &server);
+            for sentence in &as_you {
+                println!("  {sentence}");
+            }
             if let Some(preset) = &server.preset {
                 println!("  {:<20} preset: {preset}", format!("{share}/{name}"));
                 println!(
@@ -9729,6 +9799,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                         description: String::new(),
                         arg_rules: Vec::new(),
                         replace,
+                        peers: Vec::new(),
                     };
                     let server = shares
                         .offer_mcp(&offer, |folder| {
@@ -9782,6 +9853,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                         println!("  {:<20} preset: {preset}", "");
                     }
                     print_rules("", server);
+                    print_peers("", server);
                 }
             }
         }
@@ -9795,6 +9867,51 @@ fn run_mcp(command: McpCommand) -> Result<()> {
             name,
             profile,
         } => set_mcp_paused(&share, &name, &profile.name, false)?,
+        McpCommand::Peers {
+            share,
+            name,
+            peers,
+            add,
+            none,
+            yes,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let server = profile
+                .shares()?
+                .get(&share)
+                .with_context(|| format!("no share named '{share}'"))?
+                .mcp
+                .get(&name)
+                .cloned()
+                .with_context(|| format!("'{share}' offers no MCP server named '{name}'"))?;
+            if peers.is_empty() && !none {
+                print_peers(&format!("{share}/{name}"), &server);
+                return Ok(());
+            }
+            let named: Vec<String> = if add {
+                server.peers.iter().cloned().chain(peers).collect()
+            } else {
+                peers
+            };
+            let as_you =
+                proofkin::shares::profile_mcp_as_you(&profile, &name, &named, &server.peers)?;
+            confirm_as_you(&as_you, yes)?;
+            let (server, _) = profile.update_shares(|shares| {
+                shares.set_mcp_peers(&share, &name, &named)?;
+                Ok(shares.get(&share).and_then(|s| s.mcp.get(&name)).cloned())
+            })?;
+            println!(
+                "profile '{}': MCP server '{name}' in '{share}' (a running agent applies it within seconds)",
+                profile.name
+            );
+            if let Some(server) = server {
+                print_peers(&format!("{share}/{name}"), &server);
+            }
+            for sentence in &as_you {
+                println!("  {sentence}");
+            }
+        }
         McpCommand::Remove {
             share,
             name,
@@ -9821,6 +9938,33 @@ fn print_rules(label: &str, server: &proofkin::mcp::McpServer) {
     for rule in &server.arg_rules {
         println!("  {label:<20} rule: {rule}");
     }
+}
+
+/// Prints who may use a server, which runs as its owner.
+fn print_peers(label: &str, server: &proofkin::mcp::McpServer) {
+    if server.peers.is_empty() {
+        println!(
+            "  {label:<20} used by: your own peers only (name other people's with `mcp peers`)"
+        );
+    } else {
+        println!(
+            "  {label:<20} used by: your own peers, and as you by {}",
+            server.peers.join(", ")
+        );
+    }
+}
+
+/// Without `yes`, prints what other people's peers would get as the owner and stops, so
+/// nothing changes until the owner confirms with --yes.
+fn confirm_as_you(sentences: &[String], yes: bool) -> Result<()> {
+    if sentences.is_empty() || yes {
+        return Ok(());
+    }
+    println!("This would let other people's peers act with your accounts:");
+    for sentence in sentences {
+        println!("  {sentence}");
+    }
+    bail!("nothing changed: run the same command with --yes to confirm")
 }
 
 /// Fills values a server template needs, not given with --set, from environment
@@ -10177,10 +10321,14 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             m365_tools,
             github,
             no_github,
+            own,
+            not_own,
             agents,
             no_agents,
+            yes,
         } => {
             let profile = Profile::open(&profile.name)?;
+            let own_login = profile.github_user();
             if let Some(bad) = agents
                 .iter()
                 .flatten()
@@ -10268,6 +10416,13 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     if needs_shell_consent(access, other) && !allow_shell {
                         bail!("{SHELL_CONSENT} (--allow-shell)");
                     }
+                    let own = if own {
+                        true
+                    } else if not_own {
+                        false
+                    } else {
+                        trust.own_of(&ticket.addr.id, &name)
+                    };
                     let m365 = match grant {
                         Some(grant) => grant,
                         None => trust.m365_of(&ticket.addr.id, &name),
@@ -10299,7 +10454,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     } else {
                         format!("; factory agents {}", agents.join(","))
                     };
-                    trust.allow(TrustedPeer {
+                    let peer = TrustedPeer {
                         name: name.clone(),
                         id: ticket.addr.id,
                         addrs: ticket.addr.addrs,
@@ -10311,18 +10466,28 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                         access,
                         shares: share.clone(),
                         m365,
+                        own,
                         github,
                         agents,
-                    });
+                    };
+                    let before = trust.replaced(&ticket.addr.id, &name);
+                    let as_you = peer.m365_as_you(before, own_login.as_deref());
+                    if let Some(sentence) = as_you.as_deref().filter(|_| !yes) {
+                        bail!(
+                            "this would let another person's peer act with your account: {sentence}. \
+                             Nothing changed: run the same command with --yes to confirm"
+                        );
+                    }
+                    trust.allow(peer);
                     trust.set_other_person(ticket.addr.id, other);
                     Ok((
                         m365_note,
                         github_note,
                         agents_note,
-                        (other, access, tasks_per_hour),
+                        (other, access, tasks_per_hour, as_you),
                     ))
                 })?;
-            let (other, access, tasks_per_hour) = chosen;
+            let (other, access, tasks_per_hour, as_you) = chosen;
             let rights = if delegate {
                 format!(
                     "may delegate up to {tasks_per_hour} tasks/hour with {access} access in: {}",
@@ -10341,6 +10506,9 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 profile.name,
                 ticket.addr.id.fmt_short()
             );
+            if let Some(sentence) = as_you {
+                println!("  {sentence}");
+            }
             for note in repo_notes {
                 println!("  {note}");
             }
@@ -10409,6 +10577,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     format!("; factory agents {}", p.agents.join(","))
                 };
                 let upgrades = if p.can_upgrade { "on" } else { "off" };
+                let own = if p.own { "; your own" } else { "" };
                 let scope = trust
                     .control_scopes
                     .get(&p.id.to_string())
@@ -10442,7 +10611,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, _) => "",
                 };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{proven}{typed}{agents}{pause}{held}{person}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{proven}{typed}{agents}{own}{pause}{held}{person}",
                     p.name, p.id
                 );
             }
@@ -10581,9 +10750,11 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             peer,
             login,
             off: _,
+            yes,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
+            let own_login = profile.github_user();
             let account = login
                 .map(|login| {
                     let login = login.trim().trim_start_matches('@').to_owned();
@@ -10602,7 +10773,17 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 else {
                     bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
                 };
+                let before = entry.clone();
                 entry.github = account.clone();
+                if let Some(sentence) = entry
+                    .m365_as_you(Some(&before), own_login.as_deref())
+                    .filter(|_| !yes)
+                {
+                    bail!(
+                        "this would let another person's peer act with your account: {sentence}. \
+                         Nothing changed: run the same command with --yes to confirm"
+                    );
+                }
                 Ok(entry.name.clone())
             })?;
             match account {
@@ -11249,6 +11430,9 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         // Known for granting folders to peers; they're offered only while serving.
         config.shares = shares.clone();
         config.repos_path = Some(profile.repos_path());
+        // Other people's peers get its MCP servers only where its offers name them.
+        config.owner_login = profile.github_user();
+        config.squads_path = Some(profile.squads_path());
         // Peers prove their GitHub account to it when they connect and every day, and it
         // proves its owner's (#1204).
         config.accounts = Some(proofkin::account_proof::AccountChecks {
@@ -11552,6 +11736,22 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         server.stopped().await?;
         interrupted?;
         return Ok(agent_exit_code(&agent));
+    }
+    match proofkin::trust::upgrade_profile_peer_owners(&profile) {
+        Ok(Some((text, peers))) => {
+            for peer in peers {
+                agent.allow(peer);
+            }
+            eprintln!("{text}");
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("could not migrate the peer ownership marks: {e:#}"),
+    }
+    // Once, after the upgrade that made MCP offers per peer: what stopped for other people.
+    match proofkin::shares::upgrade_profile_mcp_offers(&profile) {
+        Ok(Some(text)) => eprintln!("{text}"),
+        Ok(None) => {}
+        Err(e) => eprintln!("could not check the MCP offers: {e:#}"),
     }
     let retries = automatic_resumes(&profile, &agent);
     retries.restore();

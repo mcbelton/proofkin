@@ -951,6 +951,12 @@ pub struct AgentConfig {
     pub shares: ShareStore,
     /// The profile's repository links, if any, to describe those folders to peers.
     pub repos_path: Option<PathBuf>,
+    /// The owner's GitHub account: a peer is another person's unless marked as the owner's
+    /// own or on this account, and gets the owner's MCP servers only where an offer names it
+    /// (see [`crate::shares::mcp_usable_by`]).
+    pub owner_login: Option<String>,
+    /// The owner's squads, for MCP offers that name a `#squad`.
+    pub squads_path: Option<PathBuf>,
     /// The Proofkin home shared by check slots and machine load reports. None for agents
     /// that don't use a Proofkin home.
     pub machine_home: Option<PathBuf>,
@@ -1065,6 +1071,8 @@ impl AgentConfig {
             audit: None,
             shares: ShareStore::default(),
             repos_path: None,
+            owner_login: None,
+            squads_path: None,
             machine_home: None,
             owner: None,
             role: None,
@@ -2456,6 +2464,8 @@ struct Inner {
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
     repos_path: Option<PathBuf>,
+    owner_login: Option<String>,
+    squads_path: Option<PathBuf>,
     /// What other people's peers may do in its linked repositories (see
     /// [`AgentConfig::repo_access`]).
     repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
@@ -2603,7 +2613,7 @@ impl Agent {
     }
 
     async fn bind_accepting(
-        config: AgentConfig,
+        mut config: AgentConfig,
         invites: Option<crate::invite::Acceptor>,
         context_serve_timeout: Duration,
     ) -> Result<Bound> {
@@ -2642,6 +2652,8 @@ impl Agent {
                 }
             });
         let (events, rx) = mpsc::unbounded_channel();
+        let known_own = config.owner_id.into_iter().collect::<Vec<_>>();
+        config.trust.upgrade_peer_owners(&config.shares, &known_own);
         let inner = Arc::new(Inner {
             name: config.name,
             upgrades: peer_upgrade::Upgrades::new(
@@ -2690,6 +2702,8 @@ impl Agent {
             audit: config.audit,
             shares: Mutex::new(config.shares),
             repos_path: config.repos_path,
+            owner_login: config.owner_login,
+            squads_path: config.squads_path,
             repo_access: config.repo_access,
             commit_author: config.commit_author,
             rust_tools: config.rust_tools,
@@ -5038,6 +5052,7 @@ impl Inner {
         if !self.serve_checks {
             return Vec::new();
         }
+        let squads = self.squads();
         let trust = self.trust.lock().unwrap();
         let Some(p) = trust
             .get(peer)
@@ -5055,11 +5070,12 @@ impl Inner {
                 None
             })
             .unwrap_or_default();
-        let mut shares =
-            self.shares
-                .lock()
-                .unwrap()
-                .visible_with_repos(&p.shares, p.access, &repos.repos);
+        let mut shares = self.shares.lock().unwrap().visible_with_repos(
+            &p.shares,
+            p.access,
+            &repos.repos,
+            |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
+        );
         // Another person's peer gets a linked repository's folder only as far as its GitHub
         // account may read and write the repository.
         if let Some(access) = &self.repo_access {
@@ -5075,8 +5091,16 @@ impl Inner {
                     crate::repo_access::Standing::ReadOnly => {
                         let read = p.access.min(Access::ReadOnly);
                         let name = std::slice::from_ref(&info.name);
-                        if let Some(capped) =
-                            folders.visible_with_repos(name, read, &repos.repos).pop()
+                        if let Some(capped) = folders
+                            .visible_with_repos(name, read, &repos.repos, |server| {
+                                crate::shares::mcp_usable_by(
+                                    server,
+                                    p,
+                                    self.owner_login.as_deref(),
+                                    &squads,
+                                )
+                            })
+                            .pop()
                         {
                             *info = capped;
                         }
@@ -6413,10 +6437,32 @@ impl Inner {
             .filter(|gateway| gateway.owner_workiq_enabled())
     }
 
+    /// The owner's squads, for MCP offers that name a `#squad` (none without a squads file).
+    fn squads(&self) -> crate::plan::SquadStore {
+        let Some(path) = self.squads_path.as_deref() else {
+            return crate::plan::SquadStore::default();
+        };
+        crate::plan::SquadStore::load(path).unwrap_or_else(|err| {
+            eprintln!("could not read the squads MCP offers name: {err:#}");
+            crate::plan::SquadStore::default()
+        })
+    }
+
+    /// The known GitHub account of the person behind peer `id`, if it is another person's
+    /// peer (see [`crate::trust::TrustedPeer::other_person`]).
+    fn other_person(&self, id: &EndpointId) -> Option<String> {
+        self.trust
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|p| p.other_person(self.owner_login.as_deref()).is_some())
+            .and_then(|p| p.github.clone())
+    }
+
     /// Who Work IQ results through the gateway are for in a task from `id` (`name` on the
     /// allowlist): its owner's own tasks see what Work IQ allows, a peer its owner granted
     /// `--m365-tools` only its labels. Anyone else is refused, with the grant that would let
-    /// it.
+    /// it. Another person's peer's calls are audited with their account.
     fn workiq_audience(
         &self,
         id: &EndpointId,
@@ -6434,7 +6480,8 @@ impl Inner {
             .and_then(|p| p.m365.clone());
         match grant {
             Some(grant) if grant.tools => {
-                Ok(CallContext::peer(name, grant.labels, Purpose::Gateway))
+                let call = CallContext::peer(name, grant.labels, Purpose::Gateway);
+                Ok(call.for_account(self.other_person(id)))
             }
             _ => bail!(
                 "{} gives Work IQ (mcp=workiq) only to its owner's own tasks and to peers granted \
@@ -6476,7 +6523,7 @@ impl Inner {
         task: &LlmTask,
         run: &mut TaskRun,
     ) -> Result<(TaskContext, Share)> {
-        let (entry, name, can_delegate, per_hour, grant, granted_shares) = {
+        let (entry_id, name, can_delegate, per_hour, grant, granted_shares, entry) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
@@ -6489,6 +6536,7 @@ impl Inner {
                 peer.tasks_per_hour,
                 peer.access,
                 peer.shares.clone(),
+                peer.clone(),
             )
         };
         if !can_delegate {
@@ -6516,12 +6564,12 @@ impl Inner {
         // linked repositories the folder holds (checked before work by `check_repo_access`).
         if let Some(repo_access) = &self.repo_access {
             let trust = repo_access.trust_now(&self.trust.lock().unwrap());
-            if !repo_access.owns(&trust, &entry) {
+            if !repo_access.owns(&trust, &entry_id) {
                 let repos = self.read_linked_repos().map_err(|e| {
                     anyhow!("{} couldn't read its linked repositories: {e:#}", self.name)
                 })?;
                 let checks = repo_access.checks();
-                match repo_access.standing(&checks, &trust, &entry, &share, &repos) {
+                match repo_access.standing(&checks, &trust, &entry_id, &share, &repos) {
                     crate::repo_access::Standing::Granted => {}
                     crate::repo_access::Standing::ReadOnly if task.pull_request.is_some() => {
                         bail!(
@@ -6596,6 +6644,11 @@ impl Inner {
             bail!("{} refused the task: {e:#}", self.name);
         }
         let mut mcp = BTreeMap::new();
+        let squads = if task.mcp.is_empty() {
+            crate::plan::SquadStore::default()
+        } else {
+            self.squads()
+        };
         for server in &task.mcp {
             let Some(def) = share.mcp.get(server) else {
                 bail!(
@@ -6604,6 +6657,20 @@ impl Inner {
                     self.name
                 );
             };
+            // It runs with the owner's credentials: another person's peer must be named.
+            if !crate::shares::mcp_usable_by(def, &entry, self.owner_login.as_deref(), &squads) {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
+                     owner hasn't named {} among the peers that may use it: they can \
+                     with `proofkin mcp peers {} {server} {name} --add`",
+                    share.name,
+                    self.name,
+                    entry
+                        .other_person_label(self.owner_login.as_deref())
+                        .unwrap_or_else(|| name.to_owned()),
+                    share.name
+                );
+            }
             if !def.allows(access) {
                 bail!(
                     "MCP server '{server}' in '{}' on {} needs {} access; {name} has {access}",
@@ -6655,7 +6722,7 @@ impl Inner {
         }
         let now = Instant::now();
         let mut log = self.task_log.lock().unwrap();
-        let recent = log.entry(entry).or_default();
+        let recent = log.entry(entry_id).or_default();
         while recent
             .front()
             .is_some_and(|t| now.duration_since(*t) > HOUR)
@@ -6718,7 +6785,7 @@ impl Inner {
         recent.push_back(now);
         run.counted = counted;
         drop(log);
-        self.watch_delegation(entry, &name, access, per_hour);
+        self.watch_delegation(entry_id, &name, access, per_hour);
         let mut ctx = TaskContext::new(access, share.path.clone());
         ctx.mcp = mcp;
         Ok((ctx, share))
@@ -6862,6 +6929,12 @@ impl Inner {
         }
         if let Err(e) = &result {
             entry.refused_by = crate::audit::refused_by(e).map(str::to_owned);
+        }
+        // Another person's peer acting with the owner's MCP servers: audited with its account
+        // when the allowlist names one.
+        entry.account = self.other_person(id);
+        if entry.access.is_some() {
+            entry.mcp = task.mcp.clone();
         }
         if let Some(audit) = &self.audit {
             audit.record(&entry);
@@ -13169,6 +13242,7 @@ mod tests {
             access: Access::ReadOnly,
             shares: vec![share.into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }

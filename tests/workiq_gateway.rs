@@ -1344,6 +1344,7 @@ fn trusted(name: &str, id: EndpointId) -> TrustedPeer {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned(), "app".to_owned()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }
@@ -1384,11 +1385,13 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     std::fs::create_dir_all(&app).unwrap();
     let mut shares = ShareStore::with_data(dir.path().join("data"));
     shares.add("app", &app, Access::ReadOnly).unwrap();
-    shares
-        .add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
-        .unwrap();
+    let mut workiq = McpServer::workiq(Vec::new());
+    workiq.peers = vec!["partner".into()];
+    shares.add_mcp("app", "workiq", workiq).unwrap();
     let mut trust = TrustStore::default();
-    trust.allow(trusted("boss", boss_key.public()));
+    let mut boss = trusted("boss", boss_key.public());
+    boss.own = true;
+    trust.allow(boss);
     trust.allow(trusted("partner", partner_key.public()));
     let model = Arc::new(Model::default());
     let mut config = AgentConfig::new("helper", SecretKey::generate());
@@ -1398,6 +1401,7 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     config.executor = Some(model.clone());
     config.shares = shares;
     config.owner = Some("boss".into());
+    config.owner_id = Some(boss_key.public());
     config.workiq_gateway = Some(gateway.clone());
     config.worktrees_dir = dir.path().join("worktrees");
     let (helper, mut events) = Agent::bind(config).await.unwrap();
@@ -1481,6 +1485,126 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     let audiences: Vec<&str> = audited.iter().map(|e| e.audience.as_str()).collect();
     assert_eq!(audiences, ["local", "partner"], "the peer is named");
     for agent in [&boss, &partner, &helper] {
+        agent.shutdown().await;
+    }
+}
+
+/// Issue #1210: the owner's MCP servers (here Work IQ, signed in as the owner) reach another
+/// person's peer only once the offer names it, and each use is audited with its account.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_persons_peer_uses_an_mcp_server_only_when_named_and_is_audited_by_account() {
+    use proofkin::audit::{AuditLog, people_as_you};
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cli = fake_cli_at(dir.path(), state.path());
+    let mut profile = Profile::open_in(&dir.path().join("profiles"), "helper").unwrap();
+    profile.config.workiq = Some(WorkIqAccount {
+        connection: WorkIqConnection::Cli {
+            account: None,
+            program: Some(cli),
+        },
+        upn: "Work IQ CLI".into(),
+        display_name: "Work IQ CLI".into(),
+        tenant_id: "unknown".into(),
+        added: 0,
+    });
+    profile.save().unwrap();
+    let gateway = Gateway::new(profile);
+
+    let carol_key = SecretKey::generate();
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let mut shares = ShareStore::with_data(dir.path().join("data"));
+    shares.add("app", &app, Access::ReadOnly).unwrap();
+    shares
+        .add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
+        .unwrap();
+    // Carol's peer: another person's (her GitHub account isn't the owner's), granted
+    // Microsoft 365 content labeled Public and Work IQ.
+    let mut carols = trusted("carol-laptop", carol_key.public());
+    carols.github = Some("carol-gh".into());
+    carols.m365 = Some(M365Grant {
+        labels: vec!["Public".into()],
+        tools: true,
+    });
+    let audit_path = dir.path().join("audit.jsonl");
+    let mut config = AgentConfig::new("helper", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(carols);
+    config.executor = Some(Arc::new(Model::default()));
+    config.shares = shares;
+    config.owner_login = Some("alice".into());
+    config.audit = Some(Arc::new(AuditLog::new(audit_path.clone())));
+    config.workiq_gateway = Some(gateway);
+    config.worktrees_dir = dir.path().join("worktrees");
+    let (helper, mut events) = Agent::bind(config).await.unwrap();
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+    let mut trusts_helper = TrustStore::default();
+    trusts_helper.allow(trusted("helper", helper.id()));
+    let carol = agent("carol-laptop", carol_key, trusts_helper).await;
+    carol.connect(helper.addr()).await.unwrap();
+    tokio::time::timeout(wait(), async {
+        while carol.peers().len() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("carol connected to the helper");
+    let mut task = LlmTask::new(Provider::Copilot, "find the launch budget");
+    task.share = Some("app".into());
+    task.mcp = vec!["workiq".into()];
+
+    // The offer names no peers: only the owner's own peers may use it.
+    let refused = carol.delegate(helper.id(), task.clone()).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("hasn't named carol-laptop (carol-gh) among the peers that may use it"),
+        "{refused:#}"
+    );
+
+    let mut named = helper.shares();
+    named
+        .set_mcp_peers("app", "workiq", &["carol-laptop".into()])
+        .unwrap();
+    helper.set_shares(named);
+    let out = carol.delegate(helper.id(), task).await.unwrap();
+    assert!(out.starts_with("tools: retrieve, ask\n"), "{out}");
+
+    // The task and each Work IQ call for it are audited with Carol's account.
+    let tasks = tokio::time::timeout(wait(), async {
+        loop {
+            let entries = AuditLog::read(&audit_path, 100).unwrap();
+            if entries.iter().any(|e| !e.mcp.is_empty()) {
+                return entries;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the task was audited");
+    let used = tasks.iter().find(|e| !e.mcp.is_empty()).unwrap();
+    assert_eq!(used.account.as_deref(), Some("carol-gh"));
+    assert_eq!(used.mcp, ["workiq"]);
+    let calls = read(&dir.path().join("profiles/helper/workiq-audit.jsonl")).unwrap();
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .iter()
+            .all(|e| e.audience == "carol-laptop" && e.account.as_deref() == Some("carol-gh")),
+        "{calls:?}"
+    );
+    // The Health card lists them by person.
+    let people = people_as_you(&tasks, &calls);
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].account, "carol-gh");
+    assert_eq!(people[0].peers, ["carol-laptop"]);
+    assert_eq!(people[0].mcp_tasks, 1);
+    assert_eq!(people[0].servers, ["workiq"]);
+    assert_eq!(people[0].workiq_calls, calls.len());
+    for agent in [&carol, &helper] {
         agent.shutdown().await;
     }
 }
@@ -1668,6 +1792,7 @@ impl Team {
         config.executor = Some(model.clone());
         config.shares = shares;
         config.owner = Some("boss".into());
+        config.owner_id = Some(boss_key.public());
         config.workiq_gateway = Some(gateway);
         config.worktrees_dir = dir.path().join("worktrees");
         let (helper, mut helper_events) = Agent::bind(config).await.unwrap();

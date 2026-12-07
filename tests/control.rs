@@ -43,6 +43,7 @@ fn grant(name: &str, addr: iroh::EndpointAddr, can_control: bool) -> TrustedPeer
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }

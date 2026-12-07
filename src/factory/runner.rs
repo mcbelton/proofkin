@@ -830,6 +830,7 @@ pub fn eval_worker(
                 access: Access::Full,
                 shares: Vec::new(),
                 m365: None,
+                own: true,
                 github: None,
                 agents: Vec::new(),
             });

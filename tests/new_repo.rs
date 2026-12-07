@@ -575,6 +575,7 @@ fn a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it()
                             access: Access::Full,
                             shares: vec!["data".into()],
                             m365: None,
+                            own: false,
                             github: None,
                             agents: Vec::new(),
                         });

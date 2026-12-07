@@ -211,6 +211,7 @@ impl JoinArgs {
                 access: Access::Full,
                 shares: invite.setup.shares.iter().map(|f| f.name.clone()).collect(),
                 m365: None,
+                own: true,
                 github: None,
                 agents: Vec::new(),
             });

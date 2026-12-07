@@ -1564,10 +1564,10 @@ impl Recipients {
 
     /// The peers `steps` would run on that are another person's (#1213), by their allowlist
     /// names, sorted: a peer a step names, or a member of a squad one names (`#any`: every
-    /// peer on the allowlist), unless it is one of the owner's digital workers or the
-    /// allowlist gives it the owner's own GitHub account (`github`). A peer the allowlist
-    /// gives no GitHub account counts as another person's. A name not on the allowlist runs
-    /// nothing here, and `@me` is this agent.
+    /// peer on the allowlist), unless it is one of the owner's digital workers, is explicitly
+    /// marked as the owner's own or the allowlist gives it the owner's own GitHub account
+    /// (`github`). A peer the allowlist gives no GitHub account counts as another person's
+    /// unless marked. A name not on the allowlist runs nothing here, and `@me` is this agent.
     pub fn others_peers<'a>(
         &self,
         steps: impl IntoIterator<Item = &'a Step>,
@@ -1590,16 +1590,12 @@ impl Recipients {
                 Target::Workiq => {}
             }
         }
-        let own = |login: &str| {
-            self.github
-                .as_deref()
-                .is_some_and(|own| own.eq_ignore_ascii_case(login))
-        };
         names
             .into_iter()
             .filter(|name| {
                 self.trust.get_by_name(name).is_some_and(|peer| {
-                    !self.workers.contains(&peer.id) && !peer.github.as_deref().is_some_and(own)
+                    !self.workers.contains(&peer.id)
+                        && peer.other_person(self.github.as_deref()).is_some()
                 })
             })
             .collect()
@@ -12292,6 +12288,7 @@ p after a pr @bob:app {option}"
                 access: Access::ReadOnly,
                 shares: Vec::new(),
                 m365: None,
+                own: false,
                 github: github.map(Into::into),
                 agents: Vec::new(),
             });
@@ -12397,6 +12394,7 @@ p after a pr @bob:app {option}"
                 access: Access::ReadOnly,
                 shares: Vec::new(),
                 m365: None,
+                own: false,
                 github: Some(typed.into()),
                 agents: Vec::new(),
             });
@@ -12692,6 +12690,7 @@ p after a pr @bob:app {option}"
             access: Access::ReadOnly,
             shares: Vec::new(),
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });
@@ -15850,6 +15849,7 @@ p after a pr @bob:app {option}"
             access: Access::ReadOnly,
             shares: vec![crate::shares::DATA_SHARE.into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });
@@ -16108,6 +16108,7 @@ p after a pr @bob:app {option}"
                     labels: labels.iter().map(|l| (*l).to_owned()).collect(),
                     tools: false,
                 }),
+                own: false,
                 github: None,
                 agents: Vec::new(),
             });
@@ -16257,6 +16258,7 @@ p after a pr @bob:app {option}"
                 access: Access::ReadOnly,
                 shares: vec![crate::shares::DATA_SHARE.into()],
                 m365,
+                own: false,
                 github: None,
                 agents: Vec::new(),
             });
@@ -16646,15 +16648,19 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
             access: Access::ReadOnly,
             shares: Vec::new(),
             m365: None,
+            own: false,
             github: github.map(str::to_owned),
             agents: Vec::new(),
         };
         let mut trust = TrustStore::default();
+        let mut desk = peer("desk", None);
+        desk.own = true;
         for p in [
             peer("laptop", Some("Alice")),
             peer("carol", Some("carol")),
             peer("dave", None),
             peer("helper", None),
+            desk,
         ] {
             trust.allow(p);
         }
@@ -16673,13 +16679,14 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
             recipients.others_peers(&plan.steps, &squads)
         };
 
-        // The owner's own: this agent, a peer on their GitHub account (without case), their
-        // digital worker and a squad of those; a peer not on the allowlist runs nothing here.
+        // The owner's own: this agent, a peer marked as theirs, one on their GitHub account
+        // (without case), their digital worker and a squad of those; a peer not on the
+        // allowlist runs nothing here.
         assert!(
             others(
                 &recipients,
                 "a approve @me Ship it\nb @laptop do\nc @helper do\nd #mine do\ne @gone do\n\
-                 f @workiq find it"
+                 f @desk do\ng @workiq find it"
             )
             .is_empty()
         );

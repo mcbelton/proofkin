@@ -799,6 +799,7 @@ mod tests {
             access: Access::Full,
             shares: shares.iter().map(|s| (*s).to_owned()).collect(),
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }

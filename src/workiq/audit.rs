@@ -121,6 +121,9 @@ pub struct CallContext {
     pub audience: Audience,
     /// The peer's name; `None` for the owner and its own workers.
     pub peer: Option<String>,
+    /// For another person's peer: that person's GitHub account, as the allowlist names it
+    /// (see [`crate::trust::TrustedPeer::other_person`]); each answer is audited with it.
+    pub account: Option<String>,
 }
 
 impl CallContext {
@@ -129,6 +132,7 @@ impl CallContext {
             purpose,
             audience: Audience::Local,
             peer: None,
+            account: None,
         }
     }
 
@@ -143,7 +147,14 @@ impl CallContext {
             purpose,
             audience: Audience::peer(labels),
             peer: Some(name.to_owned()),
+            account: None,
         }
+    }
+
+    /// The call is for another person's peer, whose account is `account`.
+    pub fn for_account(mut self, account: Option<String>) -> Self {
+        self.account = account;
+        self
     }
 }
 
@@ -163,6 +174,9 @@ pub struct Entry {
     pub step: Option<String>,
     /// `local`, or the peer's name.
     pub audience: String,
+    /// For another person's peer: their GitHub account (see [`CallContext::account`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub query_sha256: String,
     pub query_chars: usize,
     /// `ok`, `refused`, `cancelled`, or the error's class (`throttled`, `denied-by-policy`, ...).
@@ -195,6 +209,7 @@ impl Entry {
             run: context.purpose.run().map(str::to_owned),
             step: context.purpose.step().map(str::to_owned),
             audience: context.peer.clone().unwrap_or_else(|| LOCAL.to_owned()),
+            account: context.account.clone(),
             query_sha256: data_encoding::HEXLOWER.encode(&Sha256::digest(query.as_bytes())),
             query_chars: query.chars().count(),
             outcome: String::new(),

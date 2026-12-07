@@ -501,6 +501,7 @@ async fn helper(boss: EndpointId, dir: &Path) -> (Agent, Arc<Model>) {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -927,6 +928,8 @@ async fn the_work_iq_commands_run_through_the_program_with_a_hosted_account() {
         "boss",
         "--m365",
         "General",
+        // The owner confirms what another person's peer gets as them (#1210).
+        "--yes",
     ])
     .await;
     let plan = home.path().join("launch.plan");

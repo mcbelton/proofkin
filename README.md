@@ -3304,8 +3304,9 @@ plan**) removes either. Peers see only that the folder takes team steps.
 - Without `--approve` too, a plan that would run on another person's peer waits for the
   owner's approval the same way, its request naming those peers: the lead's model never
   runs work on other people's machines without its owner's sign-off. A peer is another
-  person's unless it is one of the owner's digital workers or the allowlist gives it the
-  owner's own GitHub account (see [Security model](#security-model)).
+  person's unless it is one of the owner's digital workers, is marked as the owner's own,
+  or the allowlist gives it the owner's own GitHub account (see [Security
+  model](#security-model)).
 - The team run's plan starts with a comment saying who wrote it, and the lead's answer
   says so too, e.g. *This team plan was written by alice's model (copilot,
   claude-opus-5.5) for boss's team step, and approved by alice after 1 round of changes.*
@@ -7702,6 +7703,14 @@ the answer. The private **Tasks** history is separate from the audit and evidenc
 - Your own agent and digital workers get what Work IQ allows. A peer gets nothing unless you
   grant it sensitivity labels, and then only results with those labels. The plan check
   stops a step that would send more, and the agent checks again when it sends.
+- A grant to another person's peer (one not marked as yours, whose allowlist entry names an
+  account that isn't yours or names none) gives it your content as you, so it says so first:
+  `pal (bob) can receive your Microsoft 365 content labeled General, and use Work IQ as you`.
+  Without a known account it says `pal can receive ...`.
+  `peers allow ... --m365` and `peers github` change nothing until you add `--yes`, and the
+  web UI's allowlist asks you to confirm. Each Work IQ call for that peer is audited with its
+  account when one is known, and the **Health** card lists it by person
+  ([MCP servers as you](#other-peoples-peers-use-a-server-as-you)).
 - What a step got from Microsoft 365 keeps its origin: later steps, knowledge topics and
   outputs built from it are held to the same grants.
 - Every call is audited (`workiq-audit.jsonl`: the tool, purpose, audience, counts and ids,
@@ -8749,6 +8758,22 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   `--m365-tools` also lets its tasks use your Work IQ, read only. `--m365 off` on its own
   removes the grant (among label names, `off` is refused); allowing the peer again without
   `--m365` keeps it. Your own digital workers get everything you can read.
+- MCP servers and Microsoft 365 content act as you, so they are off for other people's peers
+  (allowlist entries not marked as yours and not on the profile's own GitHub sign-in, including
+  entries with no account) until you name or confirm them. An MCP offer reaches only your own
+  peers unless it names others (`mcp add
+  --for`, `mcp peers`), and naming one, granting it Microsoft 365 content or giving a peer
+  with a grant another person's account says what it gets as you (`<peer> (<login>) can use
+  <server> as you`, `<peer> (<login>) can receive your Microsoft 365 content labeled ...`) and
+  changes nothing until you confirm (`--yes`, or the web UI's confirmation). Each task such a
+  peer runs with your MCP servers and each Work IQ call for it is audited with its account
+  when one is known;
+  the **Health** card lists them by person. Existing accountless peers that already used an
+  offer or grant are marked as your own once on upgrade, with a feed item naming them. Other
+  old offers stop for other people's peers, with a feed item that names them
+  ([Other people's peers use a server as you](#other-peoples-peers-use-a-server-as-you)).
+  The account is what the allowlist says for the peer's key; the key is proven by the
+  connection, the account by your allowlist entry.
 - Microsoft 365 content keeps its origin. A knowledge topic with `origin: workiq` and
   `labels: General, HR` in its front matter is Microsoft 365 content (a troubleshooting guide
   can be one too). A plan step that uses such a topic with `context=` is marked with its
@@ -8790,10 +8815,11 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
   [team plan](#team-steps-handing-work-down-a-level) the lead's model writes for one waits
   for the lead's owner even in a folder without `--approve`. A peer is another person's
-  unless it is one of your digital workers or the allowlist gives it your own GitHub account
+  unless it is one of your digital workers, you marked it as your own with `peers allow
+  <ticket> --own` (or in **Change…**), or the allowlist gives it your own GitHub account
   (`peers github <peer> <login>`, compared with the account your profile signs in to GitHub
-  with). A peer with no GitHub account counts as another person's, and a step on a squad
-  counts each of its members (`#any`: every peer on the allowlist).
+  with). A peer with no GitHub account counts as another person's unless marked, and a step
+  on a squad counts each of its members (`#any`: every peer on the allowlist).
 
 ### Shared folders
 
@@ -8996,7 +9022,7 @@ check a web app, a docs or ticket system, an internal API. The owner defines eac
 on a shared folder, like its checks:
 
 ```powershell
-# a local server (stdio): only two of its tools, for any peer with access to 'app'
+# a local server (stdio): only two of its tools, for your own peers with access to 'app'
 proofkin mcp add app browser --access read-only --tool browser_navigate --tool browser_snapshot `
   --description "A headless browser for checking pages" --profile alice -- npx @playwright/mcp@latest --headless
 # a remote server (https): all its tools, for peers with full access; the header stays on this machine
@@ -9026,7 +9052,7 @@ look @alice:app mcp=browser Open http://localhost:3000 and report what the home 
 | | |
 | --- | --- |
 | What peers learn | Only the **names** of the servers they may use, per folder, and what their owner says each is for (`--description`). Never commands, URLs, environment variables or headers. |
-| Who can use a server | Peers whose access in that folder is at least the server's `--access` (default `full`: a server runs with your rights and may reach the network). A paused server, or one whose plugin is off, is offered to nobody. |
+| Who can use a server | Your own peers whose access in that folder is at least the server's `--access` (default `full`: a server runs with your rights and may reach the network), and other people's peers only when you name them (see [Other people's peers use a server as you](#other-peoples-peers-use-a-server-as-you)). A paused server, or one whose plugin is off, is offered to nobody. |
 | What a task gets | Only the servers it asks for, and only their allowed tools (`--tool`, default all). A name the folder doesn't offer, or doesn't offer at the peer's access, is refused before the model starts. |
 | Copilot | The servers are added to the task's session and their allowed tools to its tool allowlist, under the names `mcp-<server>-<tool>`, so no server can pass for a built-in tool. The permission handler approves only those servers and tools. A post-tool hook puts every result in the external-content envelope, and the repository's own hooks never run. |
 | Claude | The servers are passed with `strictMcpConfig` (no other MCP configuration is loaded), their tools are pre-approved as `mcp__<server>__<tool>`, and the tool hook refuses any other. A post-tool hook puts every result in the external-content envelope. Server names can't contain `__`, so no server can pass for another. |
@@ -9035,6 +9061,43 @@ look @alice:app mcp=browser Open http://localhost:3000 and report what the home 
 
 Servers run on your machine with your rights, outside the shell sandbox, so offer only
 servers you trust. Remote URLs must be `https://`, except `http://` on this machine.
+
+#### Other people's peers use a server as you
+
+A server runs with your sign-ins: a ticket or data server signed in as you reaches what you
+can reach, which another person's own account might not. So an offer names the peers (or
+`#squads`) of other people that may use it, on top of its folder:
+
+```powershell
+# only your own peers (the default when you name none)
+proofkin mcp add app tickets --profile alice -- npx tickets-mcp
+# Bob's peer may use it too: says what it gets as you, and changes nothing without --yes
+proofkin mcp add app tickets --for bob-laptop --yes --profile alice -- npx tickets-mcp
+proofkin mcp peers app tickets --profile alice                    # who may use it
+proofkin mcp peers app tickets bob-laptop,#reviewers --yes --profile alice
+proofkin mcp peers app tickets carol-pc --add --yes --profile alice
+proofkin mcp peers app tickets --none --profile alice             # your own peers only
+```
+
+- A peer is **another person's** unless its allowlist entry is marked as one of your own or
+  names your profile's GitHub sign-in (`peers allow ... --github <login>` or `peers github`).
+  With no sign-in, any named account is another person's. A peer with no GitHub account is
+  another person's too until you mark it with `--own` or in **Change…**.
+- With no peers named, only your own peers use a server. Another person's peer is refused
+  before its model starts, with the `mcp peers ... --add` command that names it.
+- Naming another person's peer says, in words, what it gets: `bob-laptop (bob) can use
+  tickets as you`. The CLI changes nothing until you add `--yes`; the web UI's offer and
+  edit forms (**Other people's peers that may use it as you**) ask you to confirm. Naming
+  your own peers, or a peer already named, asks nothing. A name that isn't on your allowlist
+  or in a squad is refused, and so is `#any`.
+- Each task another person's peer runs with your servers is audited with its account when one
+  is known (`account` and `mcp` in `audit.jsonl`), and the web UI's **Health** card lists them by
+  person: **Other people's peers that acted as you**.
+- **After the upgrade**, existing accountless peers that already used an MCP offer or
+  Microsoft 365 grant are marked as your own once, and the feed names them. Servers offered
+  before this change keep working for them and stop for other people's peers. The first start
+  also says once which servers stopped for which peers and the `mcp peers` command that names
+  them again.
 
 #### Argument rules: tools allowed only for some argument values
 

@@ -637,6 +637,7 @@ fn boss_config(
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -891,6 +892,7 @@ impl Fixture {
             access: Access::Full,
             shares: vec!["app".into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });

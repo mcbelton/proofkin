@@ -248,6 +248,7 @@ async fn chat_pages<const COUNT: usize>(
                     access: Access::ReadOnly,
                     shares: Vec::new(),
                     m365: None,
+                    own: false,
                     github: None,
                     agents: Vec::new(),
                 });
@@ -1686,6 +1687,7 @@ async fn model_chat_page(
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -2275,6 +2277,7 @@ async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offl
             vec!["data".into()]
         },
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -3247,6 +3250,7 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -3360,6 +3364,20 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     assert_eq!(bad.status, 400, "{}", bad.body);
     let unknown = SecretKey::generate().public().to_string();
     assert_eq!(put(unknown, r#"{"delegate":false}"#).await.status, 404);
+    assert_eq!(
+        put(peer.to_string(), r#"{"delegate":false,"own":true}"#)
+            .await
+            .status,
+        200
+    );
+    assert!(agent.trusted().get(&peer).unwrap().own);
+    assert_eq!(
+        put(peer.to_string(), r#"{"delegate":false,"own":false}"#)
+            .await
+            .status,
+        200
+    );
+    assert!(!agent.trusted().get(&peer).unwrap().own);
 
     // Change… also sets the GitHub login typed for it (only shown: pull request steps ask
     // the account it proves); without one given, it is kept, also when pal is allowlisted
@@ -4527,6 +4545,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -4831,6 +4850,7 @@ fn pause_trust(name: &str, key: &SecretKey, delegate: bool) -> TrustedPeer {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }
@@ -5737,6 +5757,7 @@ fn signoff_peer_with(name: &str, id: iroh::EndpointId, access: Access) -> Truste
         access,
         shares: vec!["app".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }
@@ -8867,6 +8888,7 @@ async fn a_stopped_run_resumes_through_the_api() {
         access,
         shares: shares.iter().map(|&s| s.to_owned()).collect(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -9149,6 +9171,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -9293,6 +9316,7 @@ fn delegating(name: &str, id: iroh::EndpointId) -> TrustedPeer {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }
@@ -9596,6 +9620,7 @@ async fn ui_runs_plans_and_shows_squads() {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -10165,6 +10190,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
         access: Access::ReadOnly,
         shares: vec!["data".into(), "docs".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -17955,6 +17981,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
             access,
             shares: shares.iter().map(|s| (*s).to_owned()).collect(),
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }
@@ -19856,9 +19883,11 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
     };
     let peer = SecretKey::generate().public();
     let change = format!("/api/trust/{peer}");
-    // Adding pal, with `m365` when given (null too).
+    // Adding pal, with `m365` when given (null too). pal names no GitHub account, so it is
+    // another person's peer: the owner confirms what it gets as them (#1210).
     let add = |m365: Option<Value>| {
-        let mut body = serde_json::json!({ "ticket": peer.to_string(), "name": "pal" });
+        let mut body =
+            serde_json::json!({ "ticket": peer.to_string(), "name": "pal", "confirm": true });
         if let Some(m365) = m365 {
             body["m365"] = m365;
         }
@@ -19879,7 +19908,7 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
 
     // Another grant replaces it, each label once whatever its case.
     let labels = ["Confidential", " confidential ", "unlabeled", ""];
-    let body = serde_json::json!({ "m365": { "labels": labels } });
+    let body = serde_json::json!({ "m365": { "labels": labels }, "confirm": true });
     let other = after("PUT", &change, body).await;
     let once = serde_json::json!({ "labels": ["Confidential", "unlabeled"], "tools": false });
     let said = format!("{chat}; Microsoft 365: Confidential, unlabeled");
@@ -19897,6 +19926,193 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
     let off = after("POST", "/api/trust", add(Some(Value::Null))).await;
     assert_eq!(off, (Value::Null, "Allowlisted pal".to_owned()));
     agent.shutdown().await;
+}
+
+/// Issue #1210: what reaches another person's peer as the owner (a Microsoft 365 grant, an
+/// MCP server) waits for a confirmation that names the peer, its account and what it gets.
+/// Without `confirm` the web UI answers 409 with those words and changes nothing; with it,
+/// the change is saved. Nothing new for another person needs no confirmation.
+#[tokio::test]
+async fn granting_another_persons_peer_microsoft_365_or_an_mcp_server_needs_a_confirmation() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares.add("app", app.path(), Access::Full).unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: String, body: Value| {
+        let token = token.clone();
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let peer = SecretKey::generate().public();
+    let change = format!("/api/trust/{peer}");
+    let general = json!({ "labels": ["General"], "tools": true });
+    let add = |confirm: bool| {
+        json!({ "ticket": peer.to_string(), "name": "pal", "github": "bob-gh",
+                "m365": general, "confirm": confirm })
+    };
+    let m365_said = "pal (bob-gh) can receive your Microsoft 365 content labeled General, and \
+                     use Work IQ as you";
+
+    // Adding Bob's peer with a grant: asked first, in words, and nothing is saved.
+    let asked = call("POST", "/api/trust".into(), add(false)).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    assert_eq!(asked.json()["confirm"], json!([m365_said]));
+    assert!(asked.json()["error"].as_str().unwrap().contains(m365_said));
+    assert!(!profile.trust_path().exists() || profile.trust().unwrap().peers.is_empty());
+    let added = call("POST", "/api/trust".into(), add(true)).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    // The same grant again asks nothing; other labels do.
+    let same = json!({ "m365": general });
+    assert_eq!(call("PUT", change.clone(), same).await.status, 200);
+    let public = json!({ "m365": { "labels": ["Public"] } });
+    let asked = call("PUT", change.clone(), public.clone()).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    assert_eq!(
+        asked.json()["confirm"],
+        json!(["pal (bob-gh) can receive your Microsoft 365 content labeled Public"])
+    );
+    let mut confirmed = public;
+    confirmed["confirm"] = json!(true);
+    assert_eq!(call("PUT", change, confirmed).await.status, 200);
+
+    // An MCP server naming Bob's peer: asked first, then offered to it.
+    let offer = |confirm: bool| {
+        json!({ "share": "app", "name": "tickets", "url": "https://t.example/mcp",
+                "access": "read-only", "peers": ["pal"], "confirm": confirm })
+    };
+    let asked = call("POST", "/api/mcp".into(), offer(false)).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    assert_eq!(
+        asked.json()["confirm"],
+        json!(["pal (bob-gh) can use tickets as you"])
+    );
+    assert!(profile.shares().unwrap().get("app").unwrap().mcp.is_empty());
+    let offered = call("POST", "/api/mcp".into(), offer(true)).await;
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    assert_eq!(offered.json()["server"]["peers"], json!(["pal"]));
+    // Changing who may use it: a name that isn't a peer is refused, fewer names ask nothing.
+    let server = "/api/mcp/app/tickets".to_owned();
+    let unknown = call("PATCH", server.clone(), json!({ "peers": ["nobody"] })).await;
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+    assert!(
+        unknown.body.contains("no peer named 'nobody'"),
+        "{}",
+        unknown.body
+    );
+    let none = call("PATCH", server.clone(), json!({ "peers": [] })).await;
+    assert_eq!(none.status, 200, "{}", none.body);
+    assert_eq!(none.json()["server"]["peers"], json!([]));
+    let asked = call("PATCH", server.clone(), json!({ "peers": ["pal"] })).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    let named = call(
+        "PATCH",
+        server,
+        json!({ "peers": ["pal"], "confirm": true }),
+    )
+    .await;
+    assert_eq!(named.json()["server"]["peers"], json!(["pal"]));
+    let saved = profile.shares().unwrap();
+    assert_eq!(saved.get("app").unwrap().mcp["tickets"].peers, ["pal"]);
+    agent.shutdown().await;
+}
+
+/// Issue #1210: after the upgrade, accountless peers that already used account-backed access
+/// are explicitly marked as the owner's once and named in the feed. Existing MCP offers stop
+/// for other people's peers, once, and the activity says how to name them again.
+#[tokio::test]
+async fn after_the_upgrade_existing_mcp_offers_stop_for_other_peoples_peers_with_a_feed_item() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares.add("app", app.path(), Access::Full).unwrap();
+    let mut tickets = proofkin::mcp::McpServer::remote("https://t.example/mcp", false);
+    tickets.access = Access::ReadOnly;
+    shares.add_mcp("app", "tickets", tickets).unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    assert!(
+        !std::fs::read_to_string(profile.shares_path())
+            .unwrap()
+            .contains("mcp_per_peer")
+    );
+    let peer = |name: &str, github: Option<&str>| TrustedPeer {
+        name: name.into(),
+        id: SecretKey::generate().public(),
+        addrs: Default::default(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: vec!["app".into()],
+        m365: None,
+        own: false,
+        github: github.map(str::to_owned),
+        agents: Vec::new(),
+    };
+    profile
+        .update_trust(|trust| {
+            trust.allow(peer("laptop", None));
+            trust.allow(peer("pal", Some("bob-gh")));
+            trust.peer_owners_migrated = None;
+            Ok(())
+        })
+        .unwrap();
+
+    let feed = |port: u16, token: String| async move {
+        let state = call_ui(port, Some(&token), "GET", "/api/state", Value::Null)
+            .await
+            .json();
+        state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str().map(str::to_owned))
+            .filter(|text| text.contains("MCP servers run with your accounts"))
+            .collect::<Vec<_>>()
+    };
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let said = feed(port, token.clone()).await;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("These stopped for other people's peers: app/tickets: pal (bob-gh)."),
+        "{}",
+        said[0]
+    );
+    assert!(
+        said[0].contains("proofkin mcp peers <folder> <server> <peer> --add --profile boss"),
+        "{}",
+        said[0]
+    );
+    let state = call_ui(port, Some(&token), "GET", "/api/state", Value::Null)
+        .await
+        .json();
+    let ownership: Vec<&str> = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| text.contains("are marked as your own"))
+        .collect();
+    assert_eq!(ownership.len(), 1, "{ownership:?}");
+    assert!(ownership[0].contains("laptop"), "{}", ownership[0]);
+    agent.shutdown().await;
+    let migrated = profile.trust().unwrap();
+    assert!(migrated.get_by_name("laptop").unwrap().own);
+    assert!(!migrated.get_by_name("pal").unwrap().own);
+    assert_eq!(
+        proofkin::trust::upgrade_profile_peer_owners(&profile).unwrap(),
+        None
+    );
+    // Said once: the shares remember it, and the next start says nothing more.
+    assert!(profile.shares().unwrap().mcp_per_peer);
+    assert_eq!(
+        proofkin::shares::upgrade_profile_mcp_offers(&profile).unwrap(),
+        None
+    );
 }
 
 /// The allowlist shows what a peer's tasks used of this agent's accounts, with the caps set
@@ -19997,7 +20213,18 @@ async fn microsoft_365_grants_with_unknown_or_without_labels_are_refused() {
     let (ticket, change) = (peer.to_string(), format!("/api/trust/{peer}"));
     let grant = serde_json::json!({ "labels": ["Public"], "tools": false });
     let body = serde_json::json!({ "ticket": ticket, "name": "pal", "m365": grant });
-    let added = call("POST", "/api/trust", body).await;
+    let asked = call("POST", "/api/trust", body.clone()).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    assert_eq!(
+        asked.json()["confirm"],
+        json!(["pal can receive your Microsoft 365 content labeled Public"])
+    );
+    let added = call(
+        "POST",
+        "/api/trust",
+        json!({ "own": true, "ticket": ticket, "name": "pal", "m365": grant }),
+    )
+    .await;
     assert_eq!(added.status, 200, "{}", added.body);
     let profile = Profile::open_in(home.path(), "boss").unwrap();
     let before = std::fs::read_to_string(profile.trust_path()).unwrap();
@@ -20025,8 +20252,9 @@ async fn microsoft_365_grants_with_unknown_or_without_labels_are_refused() {
     ];
     for (labels, tools, words) in cases {
         let m365 = serde_json::json!({ "labels": labels, "tools": tools });
-        let add_body = serde_json::json!({ "ticket": ticket, "name": "pal", "m365": m365 });
-        let change_body = serde_json::json!({ "m365": m365 });
+        let add_body =
+            serde_json::json!({ "ticket": ticket, "name": "pal", "own": true, "m365": m365 });
+        let change_body = serde_json::json!({ "m365": m365, "own": true });
         for (method, path, body) in [
             ("POST", "/api/trust", add_body),
             ("PUT", change.as_str(), change_body),
@@ -20038,6 +20266,7 @@ async fn microsoft_365_grants_with_unknown_or_without_labels_are_refused() {
     }
     let state = call("GET", "/api/state", Value::Null).await.json();
     assert_eq!(state["trusted"][0]["m365"], grant);
+    assert_eq!(state["trusted"][0]["own"], true);
     let after = std::fs::read_to_string(profile.trust_path()).unwrap();
     assert_eq!(after, before);
     agent.shutdown().await;
@@ -20212,6 +20441,11 @@ async fn the_allowlist_dialog_offers_the_microsoft_365_grant_after_the_folders()
     let error = at(r#"id="add-error""#);
     assert!(at(r#"<dialog id="add-dialog""#) < folders);
     assert!(folders < grant && grant < error);
+    assert!(
+        page.contains(r#"id="add-own""#)
+            && page.contains("This is one of my own machines or agents"),
+        "the dialog must let the owner distinguish an accountless peer"
+    );
     let fieldset = &page[grant..grant + page[grant..].find("</fieldset>").unwrap()];
     for words in [
         "Let this peer receive Microsoft 365 content (Work IQ)",
