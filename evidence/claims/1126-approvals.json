@@ -38,7 +38,7 @@
       "claim": "A running pull request step's card shows an approvals line: the approvals counted of those required, each code-owned path with its owners and when they were asked or who approved it, stale approvals, the last push, who couldn't be asked and what couldn't be read. `proofkin pr approvals <number|url>` and POST /api/pr/approvals print the same line from the running web UI; a step that hasn't read its approvals yet is refused, an unknown pull request isn't found, and without a running web UI the command says to start one.",
       "tests": [
         "ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom",
-        "lib::ui::the_approvals_a_pull_request_needs_are_shown_by_number_or_url",
+        "lib::ui::plan_controls::the_approvals_a_pull_request_needs_are_shown_by_number_or_url",
         "ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile"
       ]
     }

@@ -1,0 +1,967 @@
+use super::*;
+
+/// Lets the oldest finished tasks go until at most `limit` are left (running ones always
+/// stay): first done and cancelled work, oldest first, then, only while that isn't enough,
+/// failed work (see [`failed_work`]), oldest first. A plan's steps go together, once every
+/// one of them has finished.
+pub(super) fn prune_tasks(tasks: &mut Vec<TaskView>, limit: usize) {
+    if tasks.len() <= limit {
+        return;
+    }
+    let running: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| !t.finished())
+        .filter_map(|t| t.plan)
+        .collect();
+    let failed = failed_work(tasks);
+    let mut gone = HashSet::new();
+    let mut left = tasks.len();
+    for failed_too in [false, true] {
+        for t in tasks.iter() {
+            if left <= limit {
+                break;
+            }
+            let held = !failed_too && failed.contains(&t.id);
+            if held || !t.finished() || gone.contains(&t.id) {
+                continue;
+            }
+            match t.plan {
+                None => {
+                    gone.insert(t.id);
+                    left -= 1;
+                }
+                Some(plan) if running.contains(&plan) => {}
+                Some(plan) => {
+                    for step in tasks.iter().filter(|s| s.plan == Some(plan)) {
+                        if gone.insert(step.id) {
+                            left -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tasks.retain(|t| !gone.contains(&t.id));
+}
+
+/// Each plan in `tasks` with the first run of its family: a plan and the runs that resume
+/// it, directly or through other resumes, as Tasks shows them (`planFamilies` in
+/// ui/plan-family.js).
+fn plan_families(tasks: &[TaskView]) -> HashMap<u64, u64> {
+    let plan_of_run: HashMap<&str, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.run.as_deref()?, t.plan?)))
+        .collect();
+    let parent: HashMap<u64, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.plan?, *plan_of_run.get(t.resumes.as_deref()?)?)))
+        .filter(|(plan, parent)| plan != parent)
+        .collect();
+    let mut roots = HashMap::new();
+    for plan in tasks.iter().filter_map(|t| t.plan) {
+        if roots.contains_key(&plan) {
+            continue;
+        }
+        let mut seen = HashSet::from([plan]);
+        let mut root = plan;
+        while let Some(&up) = parent.get(&root) {
+            // Runs can't resume each other in a ring; should the links say so, this one starts.
+            if !seen.insert(up) {
+                root = plan;
+                break;
+            }
+            root = up;
+        }
+        roots.insert(plan, root);
+    }
+    roots
+}
+
+/// The IDs of the failed work in `tasks`: each task on its own that failed, and the steps of
+/// each plan family (see [`plan_families`]) whose newest run has a failed step. A family whose
+/// newest run didn't fail isn't, its earlier failed runs included.
+fn failed_work(tasks: &[TaskView]) -> HashSet<u64> {
+    let roots = plan_families(tasks);
+    let mut newest: HashMap<u64, u64> = HashMap::new();
+    for (&plan, &root) in &roots {
+        let run = newest.entry(root).or_insert(plan);
+        *run = (*run).max(plan);
+    }
+    let failed_plans: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| t.status == "failed")
+        .filter_map(|t| t.plan)
+        .collect();
+    tasks
+        .iter()
+        .filter(|t| match t.plan {
+            None => t.status == "failed",
+            Some(plan) => failed_plans.contains(&newest[&roots[&plan]]),
+        })
+        .map(|t| t.id)
+        .collect()
+}
+
+#[derive(Deserialize)]
+pub(super) struct TaskBody {
+    pub(super) provider: Provider,
+    pub(super) prompt: String,
+    /// "local", "auto" (first peer serving the provider), a peer endpoint id, or
+    /// "#squad" (the squad's least busy member that can run it; "#any": any peer on the
+    /// allowlist).
+    pub(super) target: String,
+    /// For peers: the shared folder to run in (default: their `data` folder).
+    pub(super) share: Option<String>,
+    /// For peers: MCP servers of that folder the model may use.
+    #[serde(default)]
+    pub(super) mcp: Vec<String>,
+    /// For peers: the folder's checks their runtime runs after the model, as evidence.
+    #[serde(default)]
+    pub(super) checks: Vec<String>,
+    /// Model attempts while the checks fail (default 1).
+    #[serde(default)]
+    pub(super) attempts: Option<u32>,
+    /// The model it runs on (default: the agent's or the peer's default).
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    /// The reasoning effort it works at (default: the agent's or the peer's default).
+    #[serde(default)]
+    pub(super) effort: Option<String>,
+}
+
+pub(super) async fn create_task(
+    State(s): State<AppState>,
+    Json(body): Json<TaskBody>,
+) -> Result<Json<Value>, ApiError> {
+    start_task(&s, body, None).map(|view| Json(json!(view)))
+}
+
+/// Starts a task on this agent or a peer; it shows up as a task, updated live.
+/// `via`: another agent started it (over MCP or A2A).
+pub(super) fn start_task(
+    s: &AppState,
+    body: TaskBody,
+    via: Option<&'static str>,
+) -> Result<TaskView, ApiError> {
+    start_task_with(s, body, via, false)
+}
+
+pub(super) fn start_task_with(
+    s: &AppState,
+    body: TaskBody,
+    via: Option<&'static str>,
+    chat: bool,
+) -> Result<TaskView, ApiError> {
+    let prompt = body.prompt.trim().to_owned();
+    if prompt.is_empty() {
+        return Err(bad_request("prompt is empty"));
+    }
+    let mut task = LlmTask::new(body.provider, prompt.clone());
+    task.title = Some(crate::llm::title_of(&prompt));
+    if let Some(model) = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        crate::models::check_name(model).map_err(|e| bad_request(format!("{e:#}")))?;
+        task.model = Some(model.to_owned());
+    }
+    if let Some(effort) = body
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        crate::models::check_effort(effort).map_err(|e| bad_request(format!("{e:#}")))?;
+        task.effort = Some(effort.to_ascii_lowercase());
+    }
+    task.exact_effort = chat && task.effort.is_some();
+    task.question_only = chat;
+    if body.target != "local" {
+        task.mcp = body.mcp;
+    }
+    if !body.checks.is_empty() || body.attempts.is_some() {
+        if body.target == "local" {
+            return Err(bad_request(
+                "checks run on a peer's runtime: pick a peer to run the task on",
+            ));
+        }
+        if body
+            .attempts
+            .is_some_and(|n| !(1..=crate::evidence::MAX_ATTEMPTS).contains(&n))
+        {
+            return Err(bad_request(format!(
+                "attempts must be 1 to {}",
+                crate::evidence::MAX_ATTEMPTS
+            )));
+        }
+        task = task.with_checks(body.checks, body.attempts);
+    }
+    if let Some(share) = body
+        .share
+        .filter(|s| !s.is_empty() && body.target != "local")
+    {
+        task = task.in_share(share);
+    }
+    enum Route {
+        Local(Arc<dyn Executor>),
+        Peer(iroh::EndpointId, String),
+        /// A squad (by name) and where it goes first, including its reason.
+        Squad(String, Box<crate::plan::Choice>),
+    }
+    let route = match body.target.as_str() {
+        "local" => match &s.executor {
+            Some(e) if e.providers().contains(&body.provider) => {
+                if chat {
+                    crate::models::check_chat_selection(
+                        &s.agent.models(),
+                        &s.agent.listed(),
+                        task.provider,
+                        task.model.as_deref(),
+                        task.effort.as_deref(),
+                    )
+                    .map_err(|error| bad_request(error.to_string()))?;
+                }
+                Route::Local(e.clone())
+            }
+            _ => {
+                return Err(bad_request(format!(
+                    "{} is not enabled on this agent",
+                    body.provider
+                )));
+            }
+        },
+        "auto" if !chat => {
+            // A peer that allows the model and reasoning effort it asks for, if one does
+            // (their hello says); else the first, which says why it refuses.
+            let admits = |p: &PeerInfo| {
+                crate::models::choice(&p.models, body.provider)
+                    .admits(task.model.as_deref(), task.effort.as_deref())
+            };
+            let peer = s
+                .agent
+                .peers()
+                .into_iter()
+                .filter(|p| p.capabilities.contains(&body.provider))
+                .min_by_key(|p| (p.pause().is_some(), !admits(p)))
+                .ok_or_else(|| {
+                    bad_request(format!("no connected peer serves {}", body.provider))
+                })?;
+            if let Some(pause) = peer.pause() {
+                return Err(bad_request(pause.to_string()));
+            }
+            Route::Peer(peer.id, peer.name)
+        }
+        squad if !chat && squad.starts_with('#') => {
+            let squad = &squad[1..];
+            let squads = SquadStore::load(&s.info.profile.squads_path()).map_err(internal)?;
+            let choice = crate::plan::squad_choice(
+                &s.agent,
+                &squads,
+                squad,
+                &task,
+                &std::collections::HashSet::new(),
+            )
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+            Route::Squad(squad.to_owned(), Box::new(choice))
+        }
+        id => {
+            let Some(peer) = s.agent.peers().into_iter().find(|p| p.id.to_string() == id) else {
+                if !chat && let Some(pause) = s.agent.local_peer_pause(id) {
+                    return Err(bad_request(pause.to_string()));
+                }
+                return Err(bad_request(if chat {
+                    "That responder is unavailable. Context is unavailable."
+                } else {
+                    "that peer is not connected"
+                }));
+            };
+            if let Some(pause) = peer.pause() {
+                return Err(bad_request(pause.to_string()));
+            }
+            if chat {
+                if !s.agent.chat_context_peers().contains(&peer.id) {
+                    return Err(bad_request(
+                        "This responder can't answer chat questions safely. Context is unavailable.",
+                    ));
+                }
+                if !peer.capabilities.contains(&task.provider) {
+                    return Err(bad_request(format!(
+                        "{} does not serve {}",
+                        peer.name, task.provider
+                    )));
+                }
+                if task.exact_effort && !s.agent.exact_effort_peers().contains(&peer.id) {
+                    return Err(bad_request(
+                        "This responder can't take an exact reasoning effort. Use its default or update it.",
+                    ));
+                }
+                crate::models::check_chat_selection(
+                    &peer.models,
+                    &peer.offers,
+                    task.provider,
+                    task.model.as_deref(),
+                    task.effort.as_deref(),
+                )
+                .map_err(|error| bad_request(error.to_string()))?;
+            }
+            Route::Peer(peer.id, peer.name)
+        }
+    };
+    let active = s.agent.try_work_in_progress().map_err(bad_request)?;
+    let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let target = match &route {
+        Route::Local(_) => "this agent".to_owned(),
+        Route::Peer(_, name) => name.clone(),
+        Route::Squad(_, choice) => choice.peer.name.clone(),
+    };
+    let mut view = standalone_task(id, body.provider, prompt, target, via);
+    if let Route::Squad(squad, choice) = &route {
+        view.squad = Some(squad.clone());
+        // Why the squad picked this member (machine load), until the member reports.
+        view.progress = choice
+            .why
+            .clone()
+            .map(|text| crate::protocol::Progress::new(crate::protocol::Phase::Running, text));
+    }
+    s.add_task(&view);
+
+    let shared = s.clone();
+    let handle = tokio::spawn(async move {
+        let _work = active;
+        let started = crate::runs::unix_now();
+        let settled = match route {
+            Route::Local(executor) => {
+                let label = if task.question_only { "chat" } else { "task" };
+                let _label = shared
+                    .agent
+                    .name_active_work(format!("{label} #{id} ({})", task.provider));
+                let run = async {
+                    let folder = task
+                        .question_only
+                        .then(crate::factory::draft::EmptyFolder::new)
+                        .transpose()?;
+                    let ctx = match &folder {
+                        Some(folder) => TaskContext::new(Access::ReadOnly, folder.path()),
+                        None => TaskContext::new(shared.info.access, shared.info.workspace.clone()),
+                    };
+                    if task.question_only {
+                        crate::models::check_chat_selection(
+                            &shared.agent.models(),
+                            &shared.agent.listed(),
+                            task.provider,
+                            task.model.as_deref(),
+                            task.effort.as_deref(),
+                        )?;
+                    }
+                    executor.execute(&task, &ctx).await
+                };
+                match shared.agent.while_online(run).await {
+                    Ok(ran) => Settled {
+                        model: ran.shown_model(),
+                        usage: ran.usage.clone(),
+                        ..Settled::of(Ok(ran.output))
+                    },
+                    Err(e) => Settled::of(Err(e)),
+                }
+            }
+            Route::Peer(peer, name) => {
+                let delivered = deliver(&shared, id, peer, &task).await;
+                settle(&shared, &name, &task, delivered, started)
+            }
+            Route::Squad(squad, choice) => {
+                let (name, delivered) =
+                    deliver_to_squad(&shared, id, &squad, choice.peer, &task).await;
+                settle(&shared, &name, &task, delivered, started)
+            }
+        };
+        finish_task(&shared, id, settled);
+    });
+    {
+        // The task removes itself when done; insert only if it's still running.
+        let mut running = s.running.lock().unwrap();
+        if !handle.is_finished() {
+            running.insert(id, TaskControl::Standalone(handle.abort_handle()));
+        }
+    }
+    Ok(view)
+}
+
+pub(super) fn standalone_task(
+    id: u64,
+    provider: Provider,
+    prompt: String,
+    target: String,
+    via: Option<&'static str>,
+) -> TaskView {
+    TaskView {
+        id,
+        provider,
+        model: None,
+        usage: None,
+        prompt,
+        target,
+        status: "running",
+        output: None,
+        started_ms: now_ms(),
+        finished_ms: None,
+        plan: None,
+        step: None,
+        after: Vec::new(),
+        approval: false,
+        owner_approval: false,
+        team_step: false,
+        availability: None,
+        pull_request: false,
+        pull: None,
+        workiq: false,
+        workiq_ask: None,
+        evidence: None,
+        preview: None,
+        preview_label: None,
+        via,
+        run: None,
+        progress: None,
+        waiting_since_ms: None,
+        last_round: None,
+        redo: None,
+        approval_wait: None,
+        team: None,
+        for_peer: None,
+        issue: None,
+        plan_issue: None,
+        squad: None,
+        note: None,
+        resumes: None,
+        shape: StepShape::default(),
+        paused: StepPauses::default(),
+    }
+}
+
+/// Page task `id` ended as `settled`: its card says how.
+pub(super) fn finish_task(shared: &Shared, id: u64, settled: Settled) {
+    shared.running.lock().unwrap().remove(&id);
+    shared.update_task(id, |t| {
+        t.finished_ms = Some(now_ms());
+        t.evidence = settled.evidence;
+        t.run = settled.run;
+        t.progress = None;
+        t.model = settled.model;
+        t.usage = settled.usage;
+        match settled.result {
+            Ok(out) => {
+                t.status = "done";
+                t.output = Some(out);
+            }
+            Err(e) => {
+                t.status = "failed";
+                t.output = Some(format!("{e:#}"));
+            }
+        }
+    });
+}
+
+/// How a task ended, for its card: its output (or why it failed), the model that did
+/// it and what it used, whether its peer signed it, and the evidence run kept of it.
+pub(super) struct Settled {
+    pub(super) result: anyhow::Result<String>,
+    model: Option<String>,
+    usage: Option<Usage>,
+    evidence: Option<&'static str>,
+    pub(super) run: Option<String>,
+}
+
+impl Settled {
+    fn of(result: anyhow::Result<String>) -> Self {
+        Self {
+            result,
+            model: None,
+            usage: None,
+            evidence: None,
+            run: None,
+        }
+    }
+}
+
+/// Sends `task` to `peer` as this page's task `id`; what the peer says it is doing
+/// shows on the task's card.
+async fn deliver(
+    shared: &AppState,
+    id: u64,
+    peer: iroh::EndpointId,
+    task: &LlmTask,
+) -> anyhow::Result<crate::agent::Delivered> {
+    let origin = crate::protocol::Origin {
+        task: Some(id),
+        ..Default::default()
+    };
+    deliver_with(shared, id, peer, task, origin).await
+}
+
+/// [`deliver`], saying the task is part of `origin`.
+pub(super) async fn deliver_with(
+    shared: &AppState,
+    id: u64,
+    peer: iroh::EndpointId,
+    task: &LlmTask,
+    origin: crate::protocol::Origin,
+) -> anyhow::Result<crate::agent::Delivered> {
+    let delegation = shared.agent.send_task(peer, task.clone(), Some(origin))?;
+    let progress = shared.clone();
+    delegation
+        .finish(|p| progress.update_task(id, |t| t.progress = Some(p)))
+        .await
+}
+
+/// Sends `task` to `peer`, the member of squad `squad` it went to, and on to another
+/// member while one turns it down or goes away before running it, as a plan step on
+/// the squad moves; its card follows, saying why it moved. Returns who ran it.
+async fn deliver_to_squad(
+    shared: &AppState,
+    id: u64,
+    squad: &str,
+    mut peer: PeerInfo,
+    task: &LlmTask,
+) -> (String, anyhow::Result<crate::agent::Delivered>) {
+    let squads = SquadStore::load(&shared.info.profile.squads_path()).unwrap_or_default();
+    let mut tried = std::collections::HashSet::new();
+    loop {
+        let delivered = deliver(shared, id, peer.id, task).await;
+        if let Some(why) = crate::plan::movable(&delivered) {
+            tried.insert(peer.name.clone());
+            if let Ok(next) = crate::plan::squad_choice(&shared.agent, &squads, squad, task, &tried)
+            {
+                let mut moved = format!("moved here: {}: {why}", peer.name);
+                if let Some(why) = next.why {
+                    moved.push_str("; ");
+                    moved.push_str(&why);
+                }
+                shared.update_task(id, |t| {
+                    t.target = next.peer.name.clone();
+                    t.progress = Some(crate::protocol::Progress::new(
+                        crate::protocol::Phase::Running,
+                        moved,
+                    ));
+                });
+                peer = next.peer;
+                continue;
+            }
+        }
+        return (peer.name, delivered);
+    }
+}
+
+/// What a peer's answer means for its task's card (see [`Settled`]); a task that asked
+/// for checks, or whose peer committed work, is kept as an evidence run.
+pub(super) fn settle(
+    shared: &Shared,
+    peer: &str,
+    task: &LlmTask,
+    delivered: anyhow::Result<crate::agent::Delivered>,
+    started: u64,
+) -> Settled {
+    let d = match delivered {
+        Ok(d) => d,
+        Err(e) => return Settled::of(Err(e)),
+    };
+    let evidence =
+        d.evidence
+            .is_some()
+            .then_some(if d.verified { "verified" } else { "unverified" });
+    let run = if RunRecord::worth_keeping(task, &d) {
+        save_task_run(shared, peer, task, d.clone(), started)
+    } else {
+        None
+    };
+    Settled {
+        model: d.model.clone(),
+        usage: d.usage.clone(),
+        evidence,
+        run,
+        result: if d.ok {
+            Ok(d.output)
+        } else {
+            Err(anyhow::anyhow!("{}", d.output))
+        },
+    }
+}
+
+/// Saves a task delegated on its own as a one-step evidence run (see
+/// [`RunRecord::for_task`]); the run's id, if it was saved.
+fn save_task_run(
+    shared: &Shared,
+    peer: &str,
+    task: &LlmTask,
+    delivered: crate::agent::Delivered,
+    started: u64,
+) -> Option<String> {
+    let mut run = RunRecord::for_task(
+        shared.agent.name(),
+        &shared.agent.id().to_string(),
+        peer,
+        task,
+        delivered,
+        started,
+    );
+    run.peer_ids = crate::runs::peer_ids(&shared.agent);
+    match run.save(&shared.info.profile.runs_dir()) {
+        Ok(_) => {
+            let (level, text) = if run.claims.is_empty() {
+                ("info", format!("{peer}'s signed commit is saved"))
+            } else if run.passed() {
+                ("info", run.verdict_line())
+            } else {
+                ("warn", run.verdict_line())
+            };
+            shared.system(level, format!("Evidence run {}: {text}", run.id));
+            shared.runs_changed();
+            shared.send(json!({ "type": "ops" }));
+            Some(run.id)
+        }
+        Err(e) => {
+            shared.system(
+                "warn",
+                format!("Could not save the task's evidence run: {e:#}"),
+            );
+            None
+        }
+    }
+}
+
+/// Cancels a running task, or the whole plan a step belongs to. Dropping a
+/// delegation tells the peer to stop it; a local task's provider run is aborted.
+pub(super) async fn cancel_task(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    if !cancel_running(&s, id, s.agent.name())
+        .await
+        .map_err(internal)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "that task is not running" })),
+        ));
+    }
+    let run = s
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.run.clone());
+    let mut result = json!({ "cancelled": id });
+    if let Some(run) = run {
+        result["run"] = json!(run);
+    }
+    Ok(Json(result))
+}
+
+/// Stops a task or plan. A peer's answer can win the race with a cancellation request.
+pub(super) async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result<bool, String> {
+    let saved = {
+        let mut running = shared.running.lock().unwrap();
+        match running.get(&id) {
+            Some(TaskControl::Plan {
+                cancellation,
+                saved,
+            }) if cancellation.request(by) => Some(saved.clone()),
+            Some(TaskControl::Standalone(handle)) => {
+                handle.abort();
+                running.remove(&id);
+                None
+            }
+            _ => return Ok(false),
+        }
+    };
+    if let Some(mut saved) = saved {
+        // Wait for the runner to save the evidence and link the tasks before acknowledging.
+        let end = saved
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "the plan stopped before its run was saved".to_owned())?;
+        return end
+            .as_ref()
+            .expect("the run has stopped")
+            .as_ref()
+            .map(|&end| end == PlanEnd::Cancelled)
+            .map_err(Clone::clone);
+    }
+    shared.update_task(id, |t| {
+        t.finished_ms = Some(now_ms());
+        t.status = "cancelled";
+        t.output = Some(if t.workiq {
+            chat::workiq_stopped(shared, by)
+        } else {
+            cancelled_by(shared, by)
+        });
+        t.progress = None;
+        t.clear_review();
+    });
+    Ok(true)
+}
+
+pub(super) fn cancelled_by(shared: &Shared, by: &str) -> String {
+    let who = if by == shared.agent.name() { "you" } else { by };
+    format!("Cancelled by {who}.")
+}
+
+/// The finished plans and tasks `DELETE /api/tasks` clears, by ID: a plan with all its
+/// steps, and tasks on their own.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearTasksBody {
+    #[serde(default)]
+    plans: Vec<u64>,
+    #[serde(default)]
+    tasks: Vec<u64>,
+}
+
+/// Lets finished tasks go: without a body, every done, cancelled or skipped task (a plan's
+/// steps once the whole plan has ended) but failed work (see [`finished_tasks`]), while
+/// running ones stay; with a list of plans and tasks, only those, failed ones included (see
+/// [`chosen_tasks`]). Other agents can no longer look up work of theirs that is let go.
+/// Evidence runs stay.
+pub(super) async fn clear_tasks(
+    State(s): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let chosen = if body.trim_ascii().is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_slice::<ClearTasksBody>(&body)
+                .map_err(|e| bad_request(format!("the plans and tasks to clear: {e}")))?,
+        )
+    };
+    let (cleared, tasks) = {
+        let mut tasks = s.tasks.lock().unwrap();
+        let gone = match &chosen {
+            None => finished_tasks(&tasks),
+            Some(chosen) => chosen_tasks(&tasks, chosen)?,
+        };
+        tasks.retain(|t| !gone.contains(&t.id));
+        s.send(json!({ "type": "tasks", "tasks": tasks.as_slice() }));
+        (gone.len(), tasks.clone())
+    };
+    s.unsaved.notify_one();
+    Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
+}
+
+/// The IDs of every finished task but failed work (see [`failed_work`]: a failed task on its
+/// own, and a plan family whose newest run failed, which stay until the owner clears them by
+/// name) and the steps of a plan that goes on, or that a plan going on resumes, directly or
+/// through other resumes: a plan and its resumes go together. A family whose newest run is
+/// done or cancelled goes whole, its earlier failed runs with it.
+fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
+    let failed = failed_work(tasks);
+    let mut going: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| !t.finished())
+        .filter_map(|t| t.plan)
+        .collect();
+    let plan_of_run: HashMap<&str, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.run.as_deref()?, t.plan?)))
+        .collect();
+    loop {
+        let earlier: Vec<u64> = tasks
+            .iter()
+            .filter(|t| t.plan.is_some_and(|p| going.contains(&p)))
+            .filter_map(|t| plan_of_run.get(t.resumes.as_deref()?).copied())
+            .filter(|p| !going.contains(p))
+            .collect();
+        if earlier.is_empty() {
+            break;
+        }
+        going.extend(earlier);
+    }
+    tasks
+        .iter()
+        .filter(|t| t.finished() && !failed.contains(&t.id))
+        .filter(|t| !t.plan.is_some_and(|p| going.contains(&p)))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// The IDs of the tasks `chosen` names: each plan's steps and each task on its own. It
+/// refuses the whole list, clearing nothing, when it names nothing, a plan or task the
+/// list doesn't have, a plan's step (it goes with its plan), or a plan or task that
+/// hasn't finished.
+fn chosen_tasks(tasks: &[TaskView], chosen: &ClearTasksBody) -> Result<HashSet<u64>, ApiError> {
+    if chosen.plans.is_empty() && chosen.tasks.is_empty() {
+        return Err(bad_request("name the plans and tasks to clear"));
+    }
+    let missing = |what: String| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no {what} in the task list") })),
+        )
+    };
+    let mut gone = HashSet::new();
+    let mut going = Vec::new();
+    for &plan in &chosen.plans {
+        let steps: Vec<&TaskView> = tasks.iter().filter(|t| t.plan == Some(plan)).collect();
+        if steps.is_empty() {
+            return Err(missing(format!("plan {plan}")));
+        }
+        if steps.iter().any(|t| !t.finished()) {
+            going.push(format!("plan {plan}"));
+        }
+        gone.extend(steps.iter().map(|t| t.id));
+    }
+    for &id in &chosen.tasks {
+        let Some(t) = tasks.iter().find(|t| t.id == id) else {
+            return Err(missing(format!("task #{id}")));
+        };
+        if let Some(plan) = t.plan {
+            return Err(bad_request(format!(
+                "task #{id} is a step of plan {plan}: clear the plan"
+            )));
+        }
+        if !t.finished() {
+            going.push(format!("task #{id}"));
+        }
+        gone.insert(id);
+    }
+    if !going.is_empty() {
+        let verb = if going.len() == 1 {
+            "hasn't"
+        } else {
+            "haven't"
+        };
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "{} {verb} finished: only finished plans and tasks can be cleared",
+                    going.join(", ")
+                )
+            })),
+        ));
+    }
+    Ok(gone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::task;
+    use super::*;
+
+    #[test]
+    fn the_oldest_finished_tasks_go_first_and_a_plans_steps_together() {
+        let mut tasks = vec![
+            task(1, "running", None),
+            task(2, "done", Some(10)),
+            task(3, "failed", Some(10)),
+            task(4, "done", None),
+            task(5, "done", Some(20)),
+            task(6, "running", Some(20)),
+            task(7, "cancelled", None),
+            task(8, "done", Some(30)),
+            task(9, "skipped", Some(30)),
+        ];
+        prune_tasks(&mut tasks, 5);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        // Task 4, task 7 and plan 30 (both its steps) go; failed plan 10 waits, though older,
+        // and plan 20 still runs.
+        assert_eq!(ids, [1, 2, 3, 5, 6]);
+        prune_tasks(&mut tasks, 1);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [1, 5, 6], "running tasks and running plans stay");
+    }
+
+    fn resume_step(
+        id: u64,
+        status: &'static str,
+        plan: u64,
+        run: Option<&str>,
+        resumes: Option<&str>,
+    ) -> TaskView {
+        TaskView {
+            run: run.map(str::to_owned),
+            resumes: resumes.map(str::to_owned),
+            ..task(id, status, Some(plan))
+        }
+    }
+
+    #[test]
+    fn prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work() {
+        let mut tasks = vec![
+            // Plan 10, the oldest, failed.
+            task(1, "done", Some(10)),
+            task(2, "failed", Some(10)),
+            task(3, "failed", None),
+            // Plan 40 failed, but plan 50 resumed it and is done: the family ended done.
+            resume_step(4, "failed", 40, Some("r4"), None),
+            task(5, "done", None),
+            resume_step(6, "done", 50, Some("r5"), Some("r4")),
+            task(7, "cancelled", None),
+            task(8, "running", None),
+        ];
+        prune_tasks(&mut tasks, 4);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [1, 2, 3, 8], "done and cancelled work goes first");
+        prune_tasks(&mut tasks, 3);
+        let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [3, 8], "then the oldest failed plan");
+    }
+
+    #[test]
+    fn clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go() {
+        let tasks = vec![
+            // Failed plan 10 and failed task 3 stay.
+            task(1, "done", Some(10)),
+            task(2, "failed", Some(10)),
+            task(3, "failed", None),
+            // Plan 30 resumed plan 20 and failed too: the family stays whole.
+            resume_step(4, "failed", 20, Some("r2"), None),
+            resume_step(5, "done", 30, Some("r3"), Some("r2")),
+            resume_step(6, "failed", 30, Some("r3"), Some("r2")),
+            // A done plan with a skipped step, a cancelled task and a cancelled plan go.
+            task(7, "done", Some(40)),
+            task(8, "skipped", Some(40)),
+            task(9, "cancelled", None),
+            task(10, "cancelled", Some(70)),
+            // Plan 60 resumed failed plan 50 and is done: the family goes whole.
+            resume_step(11, "failed", 50, Some("r5"), None),
+            resume_step(12, "done", 60, Some("r6"), Some("r5")),
+            task(13, "done", None),
+            task(14, "running", None),
+        ];
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [7, 8, 9, 10, 11, 12, 13]);
+
+        // Chosen by name, failed ones go.
+        let chosen = ClearTasksBody {
+            plans: vec![10, 20, 30],
+            tasks: vec![3],
+        };
+        let mut gone: Vec<u64> = chosen_tasks(&tasks, &chosen).unwrap().into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on() {
+        let step = resume_step;
+        let tasks = vec![
+            // Plan 10 stopped; plan 20 resumed it and stopped; plan 30 resumes that and goes on.
+            step(1, "done", 10, Some("r1"), None),
+            step(2, "failed", 10, Some("r1"), None),
+            step(3, "done", 20, Some("r2"), Some("r1")),
+            step(4, "failed", 20, Some("r2"), Some("r1")),
+            step(5, "done", 30, None, Some("r2")),
+            step(6, "running", 30, None, Some("r2")),
+            // Plan 40 stopped and plan 50, which resumed it, has ended: they go.
+            step(7, "failed", 40, Some("r4"), None),
+            step(8, "done", 50, Some("r5"), Some("r4")),
+            task(9, "done", None),
+        ];
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [7, 8, 9]);
+    }
+}

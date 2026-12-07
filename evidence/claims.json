@@ -943,10 +943,10 @@
             "area": "web ui",
             "claim": "Clear finished keeps failed work until the owner clears it by name: DELETE /api/tasks without a body lets done and cancelled plans and tasks go, with their skipped steps, but keeps a task on its own that failed and a plan family (a plan and the runs that resume it) whose newest run failed; a family whose newest run is done or cancelled goes whole, its earlier failed runs with it, and a plan that goes on, or that a going resume continues, stays. Clearing chosen plans and tasks still clears failed ones. The Clear finished button stays in the Tasks head, enabled only when something that didn't fail can go and otherwise disabled saying why (TASKS-CLEAR-HEAD-1173), its confirmation says failed plans and tasks stay until they are ticked (or picked with Select failed) and cleared with Clear selected, and afterwards the failed ones are left. When the task list grows past its limit (500, and 200 kept across restarts), done and cancelled work goes first, oldest first, and failed work goes, oldest first, only when that isn't enough.",
             "tests": [
-              "lib::ui::clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go",
-              "lib::ui::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on",
-              "lib::ui::prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work",
-              "lib::ui::the_oldest_finished_tasks_go_first_and_a_plans_steps_together",
+              "lib::ui::tasks::clear_finished_keeps_failed_work_and_lets_done_and_cancelled_work_go",
+              "lib::ui::tasks::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on",
+              "lib::ui::tasks::prune_tasks_lets_done_and_cancelled_work_go_before_older_failed_work",
+              "lib::ui::tasks::the_oldest_finished_tasks_go_first_and_a_plans_steps_together",
               "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
             ]
           },
@@ -1302,7 +1302,7 @@
       "area": "plans",
       "claim": "The agent keeps the run links and pending automatic resumes that GET /api/state and GET /api/runs answer, and reads them from the runs again only when runs change (a run starts, is saved or ends) or a pending resume's ticket is made, taken over or given up: two GET /api/state calls with no run change between them read the run records once, a run resumed or saved between calls is in the next call's lists, and the owner's automatic-resume setting is read on each call.",
       "tests": [
-        "lib::ui::the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved",
+        "lib::ui::live::the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved",
         "ui::a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists",
         "ui::the_state_and_the_runs_list_name_each_automatic_try_and_the_next_one"
       ]
@@ -1314,7 +1314,7 @@
       "tests": [
         "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume",
         "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card",
-        "lib::ui::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on"
+        "lib::ui::tasks::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on"
       ]
     },
     {
@@ -1379,7 +1379,7 @@
         {"test": "lib::keep_awake::a_single_unix_inhibitor_survives_overlapping_work_and_stops_when_released", "os": "unix"},
         "lib::keep_awake::a_sleep_warning_needs_active_work_and_plugged_in_mode",
         "lib::keep_awake::sleep_risks_share_one_warning_until_idle_and_include_work_for_peers",
-        "lib::ui::the_feed_and_notice_warn_once_on_battery_and_again_after_holding",
+        "lib::ui::watchers::the_feed_and_notice_warn_once_on_battery_and_again_after_holding",
         "plan_draft::plans_keep_awake_round_trips_the_profile_setting",
         "ui::the_keep_awake_card_round_trips_mode_and_updates_its_work_counts",
         "ui::the_sleep_warning_button_sets_always_in_the_plans_card"
@@ -1913,7 +1913,7 @@
               "connect::mcp_clients_follow_a_task_with_progress_notifications",
         "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a",
         "lib::ui::connect::secrets_compare_whole_and_headers_decode",
-        "lib::ui::the_oldest_finished_tasks_go_first_and_a_plans_steps_together",
+        "lib::ui::tasks::the_oldest_finished_tasks_go_first_and_a_plans_steps_together",
         "secret_files::file_secret_store_keeps_identity_and_tokens_in_the_profile",
         "ui::the_page_follows_the_ux_guidelines"
       ],
@@ -2061,7 +2061,7 @@
       "tests": [
         "lib::plan::parsing::availability_steps_round_trip_without_a_task",
         "lib::plan::parsing::availability_steps_refuse_bad_targets_options_text_and_reserved_names",
-        "lib::ui::availability_step_cards_keep_the_controlled_peer_as_the_target",
+        "lib::ui::kept_tasks::availability_step_cards_keep_the_controlled_peer_as_the_target",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::running_task_cards_show_activity_and_warn_after_ten_minutes_without_events",
         "control::a_plan_pauses_a_peer_until_an_online_step_brings_it_back",
@@ -2889,7 +2889,7 @@
       "area": "web ui",
       "claim": "A page's live streams (/api/events, and the private chat's /api/private-chat/events) go on past what a page too slow to keep up missed, and end once their channel closes rather than waiting on it again (issue #855): /api/events leaves out what the page missed and sends the rest; the private chat's sends a refresh event, so the page reads the history again, then the rest.",
       "tests": [
-        "lib::ui::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
+        "lib::ui::live::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
         "lib::ui::chat::the_chat_stream_tells_a_slow_page_to_catch_up_and_ends_when_its_channel_closes"
       ]
     },
@@ -2933,7 +2933,7 @@
         "ui::each_live_stream_sends_its_opening_within_a_second_with_no_event_sent",
         "ui::a_signed_out_sessions_stream_sends_nothing",
         "lib::ui::sessions::a_stream_whose_session_has_ended_sends_nothing_not_even_its_opening",
-        "lib::ui::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
+        "lib::ui::live::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
         "connect::mcp_clients_follow_a_task_with_progress_notifications",
         "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a"
       ]

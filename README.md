@@ -3689,7 +3689,7 @@ ship after ok pr @alice:shop
   classic branch protection: …"); GitHub's `reviewDecision` and merge state still decide.
   Tests: `lib::pulls::approvals::*`,
   `pull_reviews::a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved`,
-  `lib::ui::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
+  `lib::ui::plan_controls::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
   `ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom` and
   `ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile`.
 - **Peers that review.** A teammate's agent can review a repository's pull requests for

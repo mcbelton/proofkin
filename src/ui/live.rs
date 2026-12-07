@@ -1,0 +1,247 @@
+use super::*;
+
+pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
+    // Serialize the task and peer snapshots with their publishers. Read the watermark
+    // before the other fields so it cannot cover an update the snapshot missed.
+    let listed = s.listed_peers.lock().unwrap();
+    let (seq, tasks) = {
+        let tasks = s.tasks.lock().unwrap();
+        let seq = *s.event_seq.lock().unwrap();
+        (seq, tasks.clone())
+    };
+    let listing = s.peer_listing();
+    let mut v = s.peers_json(&listing);
+    drop(listed);
+    v["seq"] = json!(seq);
+    v["me"] = s.me_json();
+    v["feed"] = {
+        let mut feed = s.feed.lock().unwrap();
+        listing.prune_ignored_refusals(&mut feed);
+        json!(*feed)
+    };
+    v["tasks"] = json!(tasks);
+    v["approvals"] = approvals_json(&s);
+    let profile = s.profile_now();
+    let (links, auto_resumes) = s.run_lists(&profile);
+    v["auto_resumes"] = auto_resumes;
+    v["run_links"] = links;
+    v["builtin_checks"] = crate::spec::BUILT_IN_CHECKS
+        .iter()
+        .map(|name| json!({ "name": name, "about": crate::spec::about(name) }))
+        .collect();
+    Json(v)
+}
+
+pub(super) async fn events_stream(
+    State(s): State<AppState>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    live_events(s.tx.subscribe())
+}
+
+/// A page's live stream: the messages sent from now on, until the channel closes or the
+/// stream's lifetime is up (see [`page_stream`]). A page too slow to keep up misses those it
+/// fell behind on and goes on with the rest.
+fn live_events(
+    rx: broadcast::Receiver<String>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let stream = BroadcastStream::new(rx)
+        .filter_map(|msg| msg.ok())
+        .map(|msg| Ok(SseEvent::default().data(msg)));
+    page_stream(stream).keep_alive(page_keep_alive())
+}
+
+/// A page's stream says it is still open every 15 seconds while nothing else is sent, as a
+/// `keepalive` event: a page sees an event, but not a comment, so it can tell a stream a
+/// relay holds back from a quiet one (#1080).
+pub(super) fn page_keep_alive() -> KeepAlive {
+    KeepAlive::new().interval(Duration::from_secs(15)).event(
+        SseEvent::default()
+            .event("keepalive")
+            .data(r#"{"type":"keepalive"}"#),
+    )
+}
+
+/// How long a page waits before it opens a live stream again once it drops.
+const STREAM_RETRY: Duration = Duration::from_secs(3);
+
+/// How long a live stream stays open by default (see [`stream_lifetime`]).
+const STREAM_LIFETIME: Duration = Duration::from_secs(600);
+
+/// How long each live stream stays open before the agent ends it:
+/// `PROOFKIN_UI_STREAM_SECS` seconds, or 10 minutes. A relay such as a Dev Tunnel may never
+/// say that a tab went away, and would carry every event to it until the relay restarts; a
+/// bounded stream stops within this time (#1080).
+fn stream_lifetime() -> Duration {
+    static LIFETIME: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LIFETIME.get_or_init(|| {
+        crate::profile::env_setting("UI_STREAM_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .map_or(STREAM_LIFETIME, Duration::from_secs)
+    })
+}
+
+/// Every live stream (`text/event-stream`): an opening message, then `events` until the
+/// stream's lifetime is up (see [`stream_lifetime`]). The opening (the comment `: open` and
+/// `retry: 3000`) goes out as soon as the stream opens, before any event, so a proxy that
+/// holds a response's headers until its first body chunk, such as a Dev Tunnel, passes them
+/// on at once rather than with the first event (#1000). An A2A client subscribes again to a
+/// task still running.
+pub(super) fn live_stream<S>(events: S) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+{
+    bounded_stream(events, None)
+}
+
+/// A page's live stream: [`live_stream`], ending with a `reopen` event, on which the page
+/// opens the stream again at once and reloads what it shows, so it misses no change made
+/// while the stream was closed.
+pub(super) fn page_stream<S>(events: S) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+{
+    bounded_stream(
+        events,
+        Some(
+            SseEvent::default()
+                .event("reopen")
+                .data(r#"{"type":"reopen"}"#),
+        ),
+    )
+}
+
+fn bounded_stream<S>(
+    events: S,
+    last: Option<SseEvent>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+{
+    let opening = SseEvent::default().comment("open").retry(STREAM_RETRY);
+    let events = futures_util::StreamExt::take_until(events, tokio::time::sleep(stream_lifetime()));
+    Sse::new(
+        tokio_stream::once(Ok(opening))
+            .chain(events)
+            .chain(tokio_stream::iter(last.map(Ok))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::sent_until_it_ends;
+    use super::*;
+
+    /// Cancels plan step `task` once a sign-off is open; the id of the run saved.
+    async fn cancel_at_signoff(s: &AppState, task: &Value) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let task = task.as_u64().unwrap();
+        let Json(cancelled) = cancel_task(State(s.clone()), Path(task)).await.unwrap();
+        cancelled["run"].as_str().unwrap().to_owned()
+    }
+
+    /// `GET /api/state` keeps the run links and pending automatic resumes (#1003): two calls
+    /// with no run change between them read the runs once, and a run resumed, then saved,
+    /// between calls is in the next call's links, which `GET /api/runs` answers too.
+    #[tokio::test]
+    async fn the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved() {
+        use crate::agent::AgentConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let reads = || s.run_lists.reads.load(Ordering::Relaxed);
+        let lists = || {
+            let s = s.clone();
+            async move {
+                let Json(state) = state(State(s)).await;
+                (state["run_links"].clone(), state["auto_resumes"].clone())
+            }
+        };
+
+        let text = "retro: off\nwork approve @me Do it".to_owned();
+        let Json(plan) = create_plan(State(s.clone()), Json(PlanBody { text }))
+            .await
+            .unwrap();
+        let first = cancel_at_signoff(&s, &plan["steps"]["work"]).await;
+        let before = reads();
+        assert_eq!(lists().await, (json!([]), json!([])));
+        assert_eq!(lists().await, (json!([]), json!([])));
+        assert_eq!(reads(), before + 1, "the second call reads no run");
+
+        let Json(resumed) = resume_run(
+            State(s.clone()),
+            Path(first.clone()),
+            Json(crate::resume::Ask::default()),
+        )
+        .await
+        .unwrap();
+        let next = resumed["run"].as_str().unwrap().to_owned();
+        let links = json!([
+            { "id": next, "resumes": first },
+            { "id": first, "resumed_by": [next] },
+        ]);
+        assert_eq!(lists().await, (links.clone(), json!([])), "resumed");
+        assert_eq!(reads(), before + 2);
+
+        assert_eq!(cancel_at_signoff(&s, &resumed["steps"]["work"]).await, next);
+        let going = std::fs::read_dir(profile.runs_in_progress_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .count();
+        assert_eq!(going, 0, "the links come from the saved run");
+        assert_eq!(lists().await, (links.clone(), json!([])), "saved");
+        let Json(runs) = list_runs(State(s.clone())).await.unwrap();
+        assert_eq!(runs["run_links"], links);
+        assert_eq!(runs["auto_resumes"], json!([]));
+        assert_eq!(reads(), before + 3);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A page's live stream goes on past what a page too slow to keep up missed, and ends once
+    /// its channel closes rather than trying it again (#855), with the `reopen` that tells the
+    /// page to open it again and reload what it shows (#1080).
+    #[tokio::test]
+    async fn the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes() {
+        let (tx, rx) = broadcast::channel(2);
+        for message in ["one", "two", "three"] {
+            tx.send(message.to_owned()).unwrap();
+        }
+        drop(tx);
+        assert_eq!(
+            sent_until_it_ends(live_events(rx)).await,
+            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\nevent: reopen\ndata: {\"type\":\"reopen\"}\n\n"
+        );
+    }
+}

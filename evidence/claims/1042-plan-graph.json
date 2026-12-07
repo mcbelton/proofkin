@@ -13,7 +13,7 @@
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks",
         "ui::the_page_follows_the_ux_guidelines",
         "lib::runs::a_runs_graph_gives_each_step_its_kind_links_model_checks_and_status",
-        "lib::ui::a_plan_steps_card_carries_what_its_graph_node_shows_and_keeps_it_saved"
+        "lib::ui::kept_tasks::a_plan_steps_card_carries_what_its_graph_node_shows_and_keeps_it_saved"
       ]
     }
   ]

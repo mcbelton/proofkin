@@ -1,0 +1,379 @@
+use super::*;
+
+/// The health dashboard: monitors against their SLOs (last 24 hours), incident
+/// events, peer task statistics, evidence runs and the knowledge base topics.
+pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    use crate::ops::{MonitorStore, monitor_stats, task_stats};
+    let profile = &s.info.profile;
+    let since = crate::runs::unix_now().saturating_sub(24 * 3600);
+    let monitors = MonitorStore::load(&profile.monitors_path())
+        .map_err(internal)?
+        .monitors;
+    let store = profile.ops_store();
+    let incidents = store.incidents(since);
+    // The whole log: an incident opened days ago may still be open.
+    let stats = monitor_stats(
+        &monitors,
+        &store.samples(since),
+        &store.incidents(0),
+        &s.agent.shares(),
+    );
+    let audit: Vec<_> = AuditLog::read(&profile.audit_path(), 10_000)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.ts_ms >= since * 1000)
+        .collect();
+    let runs: Vec<_> = RunRecord::list(&profile.runs_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.started_unix >= since)
+        .collect();
+    let recent: Vec<_> = incidents.iter().rev().take(30).cloned().collect();
+    // Other people whose peers acted with this owner's accounts (#1210).
+    let workiq: Vec<_> = crate::workiq::audit::read(&profile.dir.join(crate::workiq::audit::FILE))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.ts_ms >= since as i64 * 1000)
+        .collect();
+    let people = crate::audit::people_as_you(&audit, &workiq);
+    // Folders with checks: what a new monitor can run.
+    let checks: Vec<Value> = s
+        .agent
+        .shares()
+        .shares
+        .iter()
+        .filter(|share| !share.checks.is_empty())
+        .map(|share| json!({ "folder": share.name, "checks": share.checks }))
+        .collect();
+    // Each monitor's health, and what it checks how often.
+    let listed: Vec<Value> = stats
+        .iter()
+        .map(|stat| {
+            let mut v = json!(stat);
+            if let Some(m) = monitors.iter().find(|m| m.name == stat.name) {
+                v["share"] = json!(m.share);
+                v["check"] = json!(m.check);
+                v["every_secs"] = json!(m.every_secs);
+                v["fail_after"] = json!(m.fail_after);
+            }
+            v
+        })
+        .collect();
+    // Monitors with an open incident (one ongoing problem each), and factory agents whose
+    // drift watch has one.
+    let open: std::collections::BTreeSet<String> = crate::ops::open_incidents(&store.incidents(0))
+        .into_values()
+        .filter(|m| m.starts_with("factory:") || monitors.iter().any(|x| &x.name == m))
+        .collect();
+    Ok(Json(json!({
+        "open_incidents": open.len(),
+        "monitors": listed,
+        "checks": checks,
+        "incidents": recent,
+        "tasks": task_stats(&audit),
+        "people": people,
+        // A run without claims proves nothing, so it neither passed nor failed.
+        "runs": {
+            "total": runs.len(),
+            "passed": runs.iter().filter(|r| r.passed).count(),
+            "failed": runs.iter().filter(|r| !r.passed && r.claims > 0).count(),
+            "unclaimed": runs.iter().filter(|r| r.claims == 0).count(),
+        },
+        "knowledge": profile.knowledge().list(),
+        // Requesters that delegated well above their usual in the last day, newest first.
+        "unusual_delegation": s.agent.unusual_delegations(),
+    })))
+}
+
+/// Adds a monitor of one of this agent's folders' checks; the agent starts checking it
+/// within seconds.
+pub(super) async fn add_monitor(
+    State(s): State<AppState>,
+    Json(monitor): Json<crate::ops::Monitor>,
+) -> Result<Json<Value>, ApiError> {
+    let name = monitor.name.clone();
+    let every = monitor.every_secs;
+    let shares = s.agent.shares();
+    crate::ops::MonitorStore::update(&s.info.profile.monitors_path(), |store| {
+        if store.monitors.iter().any(|m| m.name == monitor.name) {
+            bail!(
+                "there is already a monitor '{}': pick another name, or remove that one first",
+                monitor.name
+            );
+        }
+        store.set(monitor, &shares)
+    })
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!(
+            "Monitor {name} added: checked every {} while this agent runs",
+            interval(every)
+        ),
+    );
+    s.send(json!({ "type": "ops" }));
+    Ok(Json(json!({ "added": name })))
+}
+
+/// How often, in words ("minute", "5 minutes").
+fn interval(secs: u64) -> String {
+    match secs {
+        60 => "minute".to_owned(),
+        3600 => "hour".to_owned(),
+        s if s % 3600 == 0 => format!("{} hours", s / 3600),
+        s if s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
+}
+
+/// Removes a monitor (its history stays; its open incidents are closed).
+pub(super) async fn delete_monitor(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = &s.info.profile;
+    let removed = crate::ops::remove_monitor(&profile.monitors_path(), &profile.ops_store(), &name)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no monitor '{name}'") })),
+        ));
+    }
+    s.system("info", format!("Monitor {name} removed"));
+    s.send(json!({ "type": "ops" }));
+    Ok(Json(json!({ "removed": name })))
+}
+
+/// Parses a plan and checks it against the connected peers, their folders and
+/// checks, squads, knowledge and skills, without running it.
+pub(super) async fn check_plan(
+    State(s): State<AppState>,
+    Json(body): Json<PlanBody>,
+) -> Json<Value> {
+    s.agent.settle_peers().await;
+    Json(plan_check(&s, &body.text).await)
+}
+
+/// What's wrong with plan `text` before it runs: its syntax, and the peers, folders,
+/// checks, squads, skills and knowledge it uses.
+pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
+    let plan = match Plan::parse(text) {
+        Ok(plan) => plan,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "problems": [{ "step": null, "error": true, "message": format!("{e:#}") }],
+            });
+        }
+    };
+    let squads = s.squads.lock().unwrap().clone();
+    let profile = s.profile_now();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let peers = s.agent.peers();
+    let mut problems = crate::plan::preflight(
+        &plan,
+        &peers,
+        &squads,
+        &profile.knowledge(),
+        &profile.skills(),
+        &recipients,
+    );
+    problems.extend(tracker::check(&profile, &plan).await);
+    problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
+    // Where a project's plan works, and whether its pull requests merge in its order (#1158).
+    if let Ok(Some(project)) = crate::project::of_plan(&profile, &plan) {
+        problems.extend(crate::project::warnings(&project, &plan, &peers, &squads));
+    }
+    // Its waits, and the running plans and open pull requests that touch its files (#1094).
+    problems.extend(
+        wait_problems(s, &profile, &plan)
+            .into_iter()
+            .map(|message| crate::plan::Problem {
+                step: None,
+                claim: None,
+                code: Some("plan_wait"),
+                error: true,
+                message,
+                fixes: Vec::new(),
+            }),
+    );
+    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
+    problems.extend(
+        plan_overlaps(s, &plan, None, tracker_repo.as_deref())
+            .await
+            .iter()
+            .map(crate::plan::Overlap::problem),
+    );
+    json!({
+        "ok": !problems.iter().any(|p| p.error),
+        "problems": problems,
+        "steps": plan.steps.len(),
+        "claims": plan.claims.len(),
+    })
+}
+
+#[derive(Serialize)]
+pub(super) struct PlanDraftOptions {
+    providers: Vec<Value>,
+    tracker: Option<String>,
+    github_signed_in: bool,
+    max_goal: usize,
+    #[serde(flatten)]
+    model_lists: crate::agent::OfferListStatus,
+}
+
+/// What the Plan editor's Describe view offers: the providers the profile is signed in
+/// to, each with its default model, the tracker's repository and any lists still loading.
+pub(super) async fn plan_draft_options(State(shared): State<AppState>) -> Json<PlanDraftOptions> {
+    let profile = shared.profile_now();
+    let signed_in = crate::plan_draft::signed_in(&profile);
+    let model_lists = models::list_in_background(&shared, &profile, &signed_in);
+    let models = profile.models();
+    let providers = signed_in
+        .into_iter()
+        .map(|p| {
+            let model = crate::models::choice(&models, p).pick(None).ok().flatten();
+            json!({ "provider": p, "model": model })
+        })
+        .collect();
+    let tracker = crate::tracker::TrackerConfig::load(&profile.tracker_path())
+        .ok()
+        .flatten()
+        .map(|c| c.repo);
+    Json(PlanDraftOptions {
+        providers,
+        tracker,
+        github_signed_in: profile.github_user().is_some(),
+        max_goal: crate::plan_draft::MAX_GOAL,
+        model_lists,
+    })
+}
+
+pub(super) async fn draft_plan_route(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<crate::plan_draft::Drafted>, ApiError> {
+    let ask = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    let by = factory::owner(&s);
+    draft_plan(&s, ask, &by).await.map(Json)
+}
+
+/// The plan `ask` asks for, which `by` asked for: drafted by the profile's own model (see
+/// [`crate::plan_draft`]), checked as Run plan checks it, and recorded in the activity and
+/// the audit. Its progress goes out as `plan-draft` events. It runs nothing.
+pub(super) async fn draft_plan(
+    s: &Shared,
+    ask: crate::plan_draft::Ask,
+    by: &str,
+) -> Result<crate::plan_draft::Drafted, ApiError> {
+    use crate::plan_draft;
+    let started = SystemTime::now();
+    ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    let profile = s.profile_now();
+    let project = ask
+        .project(&profile)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let provider = plan_draft::provider_for(&profile, ask.provider).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    let model = ask
+        .pick_model(&profile, provider)
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    let issue = match &ask.issue {
+        Some(n) => Some(
+            plan_draft::read_issue(&profile, n)
+                .await
+                .map_err(|e| bad_request(format!("{e:#}")))?,
+        ),
+        None => None,
+    };
+    s.agent.settle_peers().await;
+    let squads = s.squads.lock().unwrap().clone();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let available = plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+    let (executor, own) = factory::executor_for(s, provider).await?;
+    let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
+    let drafted = plan_draft::write(
+        executor.as_ref(),
+        model,
+        &plan_draft::Request {
+            project,
+            ..ask.request(issue)
+        },
+        &available,
+        &progress,
+    )
+    .await;
+    if let Some(own) = own {
+        own.stop().await;
+    }
+    let drafted = drafted.map_err(|e| internal(format!("{e:#}")))?;
+    plan_draft::record(&profile, &drafted, by, &s.agent.id().to_string(), started);
+    s.system("info", plan_draft::activity(&drafted, by));
+    Ok(drafted)
+}
+
+/// Changes the profile's own model suggests to a plan (see [`crate::plan_improve`]), having
+/// read its last run's results and timings if it ran: the run asked for, or else the newest
+/// saved run of this very plan. Its progress goes out as `plan-draft` events. It changes
+/// nothing: the owner accepts or rejects each suggestion on the page.
+pub(super) async fn improve_plan(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<crate::plan_improve::Improved>, ApiError> {
+    use crate::{plan_draft, plan_improve};
+    let ask: plan_improve::Ask =
+        serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    let profile = s.profile_now();
+    let provider = plan_draft::provider_for(&profile, ask.provider).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    let model = crate::factory::draft::DraftModel::pick(
+        &profile.models(),
+        provider,
+        ask.model.as_deref(),
+        ask.effort.as_deref(),
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let runs_dir = profile.runs_dir();
+    let (asked, plan) = (ask.run.clone(), ask.plan.clone());
+    let run = tokio::task::spawn_blocking(move || match asked {
+        Some(id) => crate::runs::RunRecord::load(&runs_dir, &id).map(Some),
+        None => Ok(plan_improve::last_run(&runs_dir, &plan)),
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.agent.settle_peers().await;
+    let squads = s.squads.lock().unwrap().clone();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let available = plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+    let (executor, own) = factory::executor_for(&s, provider).await?;
+    let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
+    let improved = plan_improve::improve(
+        executor.as_ref(),
+        model,
+        &ask.plan,
+        run.as_ref(),
+        &available,
+        &progress,
+    )
+    .await;
+    if let Some(own) = own {
+        own.stop().await;
+    }
+    let improved = improved.map_err(|e| internal(format!("{e:#}")))?;
+    s.system(
+        "info",
+        plan_improve::activity(&improved, &factory::owner(&s)),
+    );
+    Ok(Json(improved))
+}
