@@ -86,6 +86,12 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             refused: _,
         }
         | Message::CapacityProposal { proposal: _ }
+        | Message::AccountChallenge { nonce: _ }
+        | Message::AccountProof {
+            nonce: _,
+            proof: _,
+            error: _,
+        }
         | Message::Load {
             running: _,
             queued: _,

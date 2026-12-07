@@ -3361,8 +3361,9 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     let unknown = SecretKey::generate().public().to_string();
     assert_eq!(put(unknown, r#"{"delegate":false}"#).await.status, 404);
 
-    // Change… also sets its GitHub account (pull request steps ask it to review); without
-    // one given, it is kept, also when pal is allowlisted again; empty forgets it.
+    // Change… also sets the GitHub login typed for it (only shown: pull request steps ask
+    // the account it proves); without one given, it is kept, also when pal is allowlisted
+    // again; empty forgets it.
     let github = |id: &iroh::EndpointId| agent.trusted().get(id).and_then(|p| p.github.clone());
     let set = put(
         peer.to_string(),

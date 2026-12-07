@@ -1193,7 +1193,15 @@ function renderPeers() {
           el("span", { class: "name", text: t.name, title: t.name }),
           t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
           t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
-          t.paused ? el("span", { class: "badge paused", title: "Paused by you: this agent sends it no new work", text: "paused" }) : null),
+          t.paused || t.hold
+            ? el("span", {
+              class: "badge paused",
+              title: t.hold
+                ? "Paused until it proves its GitHub account again: it gets no tasks, folders or grants"
+                : "Paused by you: this agent sends it no new work",
+              text: "paused",
+            })
+            : null),
         el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
         // What it may ask of this agent, when it may run tasks here (the note above the list
         // says the rest only chat).
@@ -1210,8 +1218,31 @@ function renderPeers() {
             text: `M365: ${(t.m365.labels ?? []).join(", ")}${t.m365.tools ? " · Work IQ tools" : ""}`,
           })
           : null,
-        t.github
-          ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
+        // The GitHub account it proved to this agent, which pull request steps ask; the login
+        // typed for it is only shown, and flagged when it isn't that one.
+        t.proven
+          ? el("span", {
+            class: "trust-github",
+            title: "The GitHub account it proved to this agent: pull request steps ask it to review",
+            text: `GitHub ${t.proven.host}/${t.proven.login} · proven ${stamp(t.proven.proven_ms)}${t.owners_own ? " · yours" : ""}`,
+          })
+          : null,
+        t.github && (t.github_flagged || !t.proven)
+          ? el("span", {
+            class: `trust-github${t.github_flagged ? " trust-flagged" : ""}`,
+            title: t.github_flagged
+              ? "The login typed for it isn't the account it proved, so it isn't used"
+              : "The login typed for it: pull request steps ask only an account it proves",
+            text: t.github_flagged
+              ? `Typed GitHub ${t.github} isn't the proven account: not used`
+              : `Typed GitHub ${t.github} · not proven`,
+          })
+          : null,
+        t.hold
+          ? el("span", {
+            class: "trust-hold",
+            text: `Paused since ${stamp(t.hold.since_ms)} until it proves its GitHub account again: ${t.hold.reason}`,
+          })
           : null,
         trustUsage(t),
         el("div", { class: "peer-actions" },
@@ -10136,6 +10167,14 @@ async function loadAudit() {
         el("div", { class: "task-meta" }, stamp(e.ts_ms),
           e.url ? " · " : null,
           e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approving review on GitHub") : null)));
+      continue;
+    }
+    // Not a task: a peer proved its GitHub account, or was paused until it proves it again (#1204).
+    if (e.peer_account) {
+      const paused = e.peer_account === "paused";
+      list.append(el("li", { class: `audit-item${paused ? " peer-account-paused" : ""}` },
+        el("span", { class: "task-title", text: e.peer_account_text ?? `${e.peer}: GitHub account ${e.peer_account}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
     if (e.requested_by || e.event) {
