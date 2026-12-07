@@ -687,6 +687,8 @@ function renderMe() {
               onclick: (e) => openTeamDialog(s, e.currentTarget),
             }, "Team plan…"),
             teamLine(s) ? el("span", { class: "small muted", text: teamLine(s) }) : null),
+          s.no_ci ? el("div", { class: "share-team" }, addCiButton(s.name),
+            el("span", { class: "muted small", text: noCiLine(s) })) : null,
           s.worktrees && ["workspace-write", "full"].includes(s.max_access) ? el("div", { class: "share-team" }, pullRequestsToggle(s)) : null))));
     }
   } else {
@@ -810,6 +812,8 @@ function peerState(peer, tasks) {
     `${running} running in ${slots} task slots; ${queued} queued for a slot${limit != null ? `; at most ${limit} may wait` : ""}${yours ? `; ${yours} of those are yours` : ""}`,
   ] : [];
   if (full) lines.push("Its queue is full: a task sent now is refused, and a plan's step waits here for room.");
+  // Another person's peer that shares only its slots and whether it has room (#1214).
+  if (load.machine_withheld) lines.push(load.room ? "It has room for a task now." : "It has no room for a task now.");
   lines.push(...waits.map(([n, where]) => `${n} waiting ${where} (not using a slot)`));
   if (inferred) lines.push("This peer hasn't reported what your tasks are waiting for.");
   for (const t of own) {
@@ -1204,6 +1208,7 @@ function renderPeers() {
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: t.name, title: t.name }),
           t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
+          t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
           t.paused ? el("span", { class: "badge paused", title: "Paused by you: this agent sends it no new work", text: "paused" }) : null),
         el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
         // What it may ask of this agent, when it may run tasks here (the note above the list
@@ -1454,10 +1459,13 @@ function machineCosts(peers) {
 }
 
 /** Each of `peers` on a release that reports less, with the release to upgrade to:
- * "w2 (v0.53.0): history and check costs not reported: v0.54.0; upgrade to report them". */
+ * "w2 (v0.53.0): history and check costs not reported: v0.54.0; upgrade to report them", and
+ * each whose owner withholds its machine's readings from this agent (#1214). */
 function machineNotes(peers) {
   return peers.filter((p) => p.telemetry_note)
-    .map((p) => `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
+    .map((p) => p.load?.machine_withheld
+      ? `${p.name}: ${p.telemetry_note}`
+      : `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
 }
 
 /** The floors or ceiling one agent's machine report crosses, by its own limits or the
@@ -2576,7 +2584,8 @@ function connectPrivateChat() {
 const GET_STARTED_KEY = "proofkin-get-started";
 
 /** First steps for a new agent (no peer on its allowlist yet): share the ticket, add a
- * teammate's, or create a digital worker; null once it has a peer or was hidden. */
+ * teammate's, or create a digital worker, and, when a linked repository has no CI, add CI
+ * or let the boss merge on this agent's checks; null once it has a peer or was hidden. */
 function getStartedNode() {
   if (state.trusted.length || localStorage.getItem(GET_STARTED_KEY) === "hidden") return null;
   const canOwn = typeof workerState === "undefined" || !workerState.loaded || workerState.canOwn;
@@ -2585,6 +2594,9 @@ function getStartedNode() {
     el("span", { class: "step-mark", "aria-hidden": "true", text: done ? "✓" : String(n) }),
     el("span", { class: "step-text" }, el("strong", { text: title }), el("span", { text })),
     button);
+  // A linked repository without CI: plans' pull requests don't merge there by themselves (#1153).
+  const noCi = (state.me?.shares ?? []).find((s) => s.no_ci);
+  const mergesOnChecks = Boolean(noCi?.pull_requests && noCi.merge_without_ci);
   return el("section", { class: "get-started", "aria-labelledby": "get-started-h" },
     el("h2", { id: "get-started-h", text: "Get started: connect an agent to work with" }),
     el("ol", {},
@@ -2601,7 +2613,13 @@ function getStartedNode() {
         el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
       step(canOwn ? 5 : 4, (state.projects ?? []).length > 0, "An app of several repositories? Make it a project",
         "Its web app, API and infrastructure planned together: each step goes to its repository, and the pull requests merge in order.",
-        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project"))),
+        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project")),
+      noCi ? step(canOwn ? 6 : 5, mergesOnChecks, `${noCi.name} has no CI`,
+        mergesOnChecks ? "The boss merges its pull requests on this agent's signed checks. Add CI to run them on GitHub too."
+          : noCi.pull_requests ? "Its pull requests don't merge by themselves: add a workflow that runs its checks, or let the boss merge them on this agent's signed checks."
+          : "Add a workflow that runs its checks, so plans' pull requests there merge once CI has run.",
+        el("span", { class: "row-actions" }, addCiButton(noCi.name),
+          noCi.pull_requests && !mergesOnChecks ? mergeOnChecksButton(noCi) : null)) : null),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
       " and pick the checks its runtime runs: the work is proven only if they pass, with a signed record."),
     el("button", {
@@ -2615,6 +2633,23 @@ function copyTicket() {
   copy(state.me.ticket, "Ticket");
   localStorage.setItem(`${GET_STARTED_KEY}-ticket`, "copied");
   if ($("#feed .get-started")) renderFeed();
+}
+
+/** Lets the boss merge pull requests in shared folder `s`, whose repository has no CI, on
+ * the checks this agent runs on them (#1153). */
+function mergeOnChecksButton(s) {
+  const label = "Merge on checks";
+  const button = el("button", {
+    type: "button", class: "btn small", "aria-label": `Let the boss merge ${s.name}'s pull requests on this agent's checks`,
+    title: "In a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request",
+  }, label);
+  button.addEventListener("click", async () => {
+    button.textContent = "Saving…";
+    await savePullRequests(s.name, { on: true, merge_without_ci: true },
+      `Without CI, the boss merges ${s.name}'s pull requests on this agent's checks`, [button]);
+    button.textContent = label;
+  });
+  return button;
 }
 
 const openResults = new Map();
@@ -4221,33 +4256,55 @@ function teamLine(s) {
   return `Takes team steps (${n} ${n === 1 ? "step" : "steps"})`;
 }
 
+/** What a linked shared folder `s` without a CI workflow means for its pull requests (#1153). */
+function noCiLine(s) {
+  if (s.pull_requests && s.merge_without_ci) return "No CI workflow: the boss merges its pull requests on this agent's checks";
+  if (s.pull_requests) return "No CI workflow: its pull requests wait for you, unless you add CI or let the boss merge on this agent's checks";
+  return "No CI workflow: add one that runs this folder's checks on GitHub";
+}
+
+/** Saves how shared folder `name` takes pull request steps (`body`, as PUT
+ * /api/shares/{name}/pull-requests takes it), with `inputs` disabled meanwhile; toasts
+ * `done`, or the server's error. */
+async function savePullRequests(name, body, done, inputs) {
+  for (const i of inputs) i.disabled = true;
+  try {
+    await api(`/api/shares/${encodeURIComponent(name)}/pull-requests`, { method: "PUT", body: JSON.stringify(body) });
+    toast(done);
+    await loadState();
+  } catch (err) {
+    toast(err.message, "error");
+    await loadState();
+  } finally {
+    for (const i of inputs) i.disabled = false;
+  }
+}
+
 /** Whether peers may end a plan with a pull request step in shared folder `s`: this agent
  * then pushes their tasks' branch and opens the pull request with its GitHub account,
- * each one once you approve it if you tick that too. */
+ * each one once you approve it if you tick that too, and, in a repository without CI,
+ * whether the boss may merge them on the checks this agent ran. */
 function pullRequestsToggle(s) {
-  const save = async (body, done, inputs) => {
-    for (const i of inputs) i.disabled = true;
-    try {
-      await api(`/api/shares/${encodeURIComponent(s.name)}/pull-requests`, { method: "PUT", body: JSON.stringify(body) });
-      toast(done);
-      await loadState();
-    } catch (err) {
-      toast(err.message, "error");
-      await loadState();
-    } finally {
-      for (const i of inputs) i.disabled = false;
-    }
-  };
+  const save = (body, done, inputs) => savePullRequests(s.name, body, done, inputs);
   const input = el("input", { type: "checkbox", checked: Boolean(s.pull_requests) });
   const approve = el("input", { type: "checkbox", checked: Boolean(s.pull_request_approval) });
+  const withoutCi = el("input", { type: "checkbox", checked: Boolean(s.merge_without_ci) });
+  const inputs = [input, approve, withoutCi];
   input.addEventListener("change", () => {
     const on = input.checked;
-    save({ on }, on ? `${s.name} takes pull request steps` : `${s.name} no longer takes pull request steps`, [input, approve]);
+    save({ on }, on ? `${s.name} takes pull request steps` : `${s.name} no longer takes pull request steps`, inputs);
   });
   approve.addEventListener("change", () => {
     const approval = approve.checked;
     save({ on: true, approval }, approval ? `You approve each pull request in ${s.name} before it is opened`
-      : `${s.name} opens pull requests without asking you`, [input, approve]);
+      : `${s.name} opens pull requests without asking you`, inputs);
+  });
+  // In a repository without CI, the boss merges on the checks this agent ran (#1153).
+  withoutCi.addEventListener("change", () => {
+    const on = withoutCi.checked;
+    save({ on: true, merge_without_ci: on }, on
+      ? `Without CI, the boss merges ${s.name}'s pull requests on this agent's checks`
+      : `Without CI, ${s.name}'s pull requests wait for you`, inputs);
   });
   return el("span", { class: "pr-toggles" },
     el("label", {
@@ -4259,6 +4316,12 @@ function pullRequestsToggle(s) {
         class: "check small",
         title: "Each request waits under Approvals until you approve it; the pull request says you did",
       }, approve, el("span", { text: "Ask me to approve each one" }))
+      : null,
+    s.pull_requests
+      ? el("label", {
+        class: "check small",
+        title: "In a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request. Off: it waits for you, as without CI",
+      }, withoutCi, el("span", { text: "Without CI, let the boss merge on this agent's checks" }))
       : null);
 }
 
@@ -8355,9 +8418,15 @@ async function loadGithub() {
     box.append(el("div", { class: "repo" },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: `${r.name} · ${r.slug}` }),
-        el("span", { class: "badge neutral", text: r.branch })),
+        el("span", { class: "badge neutral", text: r.branch }),
+        r.no_ci ? el("span", {
+          class: "badge neutral",
+          title: "Its default branch has no GitHub Actions workflow, so the boss doesn't merge plans' pull requests here by itself: add CI, or let it merge on the checks of the agent that opened them",
+          text: "No CI",
+        }) : null),
       el("div", { class: "repo-actions" },
         el("button", { type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
+        r.no_ci ? addCiButton(r.name) : null,
         el("button", {
           type: "button", class: "btn small", "aria-label": `Documents of ${r.slug}`,
           title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
@@ -8399,6 +8468,55 @@ function githubCopilotReview() {
     el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request"),
     el("p", { class: "muted small", id: "github-copilot-review-hint", text: "For pull requests opened by this agent's plan steps. Your repository must support Copilot code review." }),
     saving, error);
+}
+
+/** The Add CI button of linked repository `name`, which has no CI workflow (#1153). */
+function addCiButton(name) {
+  return el("button", {
+    type: "button", class: "btn small", "aria-label": `Add CI to ${name}`,
+    title: "Open a pull request that adds a GitHub Actions workflow running this folder's checks on pull requests and on its default branch",
+    onclick: (e) => openAddCi(name, e.currentTarget),
+  }, "Add CI…");
+}
+
+/** Add CI (#1153): says what the workflow for linked repository `name` runs, and opens the
+ * pull request that adds it once confirmed. `button` says what it is doing meanwhile. */
+async function openAddCi(name, button) {
+  const label = button.textContent;
+  const busy = (text) => {
+    button.disabled = Boolean(text);
+    button.textContent = text || label;
+  };
+  const path = `/api/repos/${encodeURIComponent(name)}/add-ci`;
+  let res;
+  busy("Checking…");
+  try {
+    res = await api(path);
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  } finally {
+    busy(null);
+  }
+  if (!res.offer) {
+    toast(`${name} has a CI workflow already`);
+    loadState().catch(() => {});
+    if (github) loadGithub().catch(() => {});
+    return;
+  }
+  const ok = await confirmDialog({
+    title: `Add CI to ${name}?`, body: res.summary, confirm: "Open pull request", focusFallback: () => button,
+  });
+  if (!ok) return;
+  busy("Opening…");
+  try {
+    const opened = await api(path, { method: "POST" });
+    toast(`Opened ${opened.url}: it adds CI to ${name}`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    busy(null);
+  }
 }
 
 /// Says where each listed task branch's work is (a pull request open or merged, its
@@ -8841,7 +8959,7 @@ function repoNewDevelop() {
   const made = repoNew.made;
   repoNew.opener = null;
   $("#repo-new-dialog").close();
-  if (location.hash.startsWith("#settings")) location.hash = "";
+  if (location.hash.startsWith("#settings") || location.hash === "#start") location.hash = "";
   document.querySelector('[data-mode="develop"]')?.click();
   const folder = $("#develop-folder");
   if (made && [...folder.options].some((o) => o.value === made.folder)) folder.value = made.folder;
@@ -8853,7 +8971,7 @@ function repoNewIdea() {
   const made = repoNew.made;
   repoNew.opener = null;
   $("#repo-new-dialog").close();
-  if (location.hash.startsWith("#settings")) location.hash = "";
+  if (location.hash.startsWith("#settings") || location.hash === "#start") location.hash = "";
   if (typeof openIdeaNew !== "function") return;
   openIdeaNew();
   if (!made?.peer) return;
@@ -9436,60 +9554,150 @@ async function syncTracker(button) {
   }
 }
 
+// Board items as GET /api/tracker/items gave them last; the trees the owner opened or closed
+// (by item), and whether the All sub-issues done group is open, until the dialog opens again.
+let trackerBoard = null;
+const trackerTreeOpen = new Map();
+let trackerDoneOpen = false;
+// Whether Board items shows closed sub-issues ("shown"), remembered by the page.
+const TRACKER_CLOSED_KEY = "p2pagents-board-closed";
+// The most open sub-issues a tree shows open at first.
+const TRACKER_TREE_OPEN = 5;
+
 async function openTrackerItems() {
   const list = $("#tracker-items");
   list.replaceChildren(el("li", { class: "muted small", text: "Loading…" }));
   $("#tracker-items-desc").textContent = "";
+  $("#tracker-items-status").textContent = "";
+  $("#tracker-items-filter").value = "";
+  $("#tracker-items-closed").checked = localStorage.getItem(TRACKER_CLOSED_KEY) === "shown";
+  trackerBoard = null;
+  trackerTreeOpen.clear();
+  trackerDoneOpen = false;
   $("#tracker-items-dialog").showModal();
   $("#tracker-items-close").focus();
   try {
     const res = await api("/api/tracker/items");
     const open = res.items.filter((i) => i.open);
     $("#tracker-items-h").textContent = res.board ? "Board items" : "Open issues";
-    const plans = "Each issue shows its sub-issues, three levels down, with their status and what they need. Plan it starts a plan that works on the issue: a step per open sub-issue at the bottom of its tree, after the steps for what each needs.";
     $("#tracker-items-desc").textContent = res.board
-      ? `${nOf(open.length, "open item")} on ${res.board.title}. ${plans}`
-      : `${nOf(open.length, "open issue")} of ${res.repo} (no board). ${plans}`;
+      ? `${nOf(open.length, "open item")} on ${res.board.title}.`
+      : `${nOf(open.length, "open issue")} of ${res.repo} (no board).`;
     if (res.notes?.length) {
       const sentences = res.notes.map((n) => (/[.!?]$/.test(n) ? n : `${n}.`));
       $("#tracker-items-desc").textContent += ` ${sentences.join(" ")}`;
     }
-    const groups = new Map();
-    for (const i of open) {
-      const key = res.board ? i.status || "No status" : "Open";
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(i);
-    }
-    list.replaceChildren(...(groups.size ? [...groups].map(([status, items]) => el("li", { class: "tracker-group" },
-      el("h3", { text: `${status} (${items.length})` }),
-      el("ul", { class: "list" }, ...items.map((i) => trackerItemNode(i, res.items, res.repo)))))
-      : [el("li", { class: "muted small", text: "Nothing open." })]));
+    trackerBoard = res;
+    renderTrackerItems();
   } catch (err) {
     list.replaceChildren(el("li", { class: "form-error", role: "alert", text: err.message }));
   }
 }
 
-/** Board items' row for item `i` (of `all`, on the tracker `repo`): its title line with
- * Plan it and Draft with a model… for an issue of the tracker's repository, its facts and
- * what it needs, then its sub-issue tree. */
-function trackerItemNode(i, all, repo) {
+/** Board items' filter and Show closed sub-issues switch redraw the list as they change;
+ * the page remembers the switch. */
+function wireTrackerItems() {
+  $("#tracker-items-filter").addEventListener("input", renderTrackerItems);
+  $("#tracker-items-closed").addEventListener("change", () => {
+    localStorage.setItem(TRACKER_CLOSED_KEY, $("#tracker-items-closed").checked ? "shown" : "hidden");
+    renderTrackerItems();
+  });
+}
+
+/** Board items' list: the open items the filter keeps, by status (or all as Open without a
+ * board), then those with every sub-issue done in a last group, closed at first. */
+function renderTrackerItems() {
+  const res = trackerBoard;
+  if (!res) return;
+  const list = $("#tracker-items");
+  const shows = { closed: $("#tracker-items-closed").checked, query: $("#tracker-items-filter").value };
+  const groups = new Map();
+  const done = [];
+  for (const i of res.items.filter((item) => item.open)) {
+    const row = trackerItemNode(i, res.items, res.repo, shows);
+    if (!row) continue;
+    if (i.sub_issues && i.sub_issues[1] > 0 && i.sub_issues[0] >= i.sub_issues[1]) {
+      done.push(row);
+      continue;
+    }
+    const key = res.board ? i.status || "No status" : "Open";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const shown = [...groups].map(([status, rows]) => el("li", { class: "tracker-group" },
+    el("h3", { text: `${status} (${rows.length})` }),
+    el("ul", { class: "list" }, ...rows)));
+  if (done.length) {
+    const rows = el("ul", { class: "list", id: "tracker-items-done", hidden: !trackerDoneOpen }, ...done);
+    const toggle = el("button", {
+      type: "button", class: "btn link small tracker-toggle", "aria-expanded": String(trackerDoneOpen),
+      "aria-controls": "tracker-items-done",
+      title: "Items still open with every sub-issue done: they can be closed",
+      onclick: () => {
+        trackerDoneOpen = !trackerDoneOpen;
+        rows.hidden = !trackerDoneOpen;
+        toggle.setAttribute("aria-expanded", String(trackerDoneOpen));
+      },
+    }, `All sub-issues done (${done.length})`);
+    shown.push(el("li", { class: "tracker-group" }, el("h3", {}, toggle), rows));
+  }
+  const empty = planTree.matches("", shows.query) ? "Nothing open." : "No item or open sub-issue matches the filter.";
+  list.replaceChildren(...(shown.length ? shown : [el("li", { class: "muted small", text: empty })]));
+  const kept = [...groups.values()].reduce((n, rows) => n + rows.length, done.length);
+  $("#tracker-items-status").textContent = shows.query.trim()
+    ? `${nOf(kept, "item")} ${kept === 1 ? "matches" : "match"} the filter.` : "";
+}
+
+/** Board items' row for item `i` (of `all`, on the tracker `repo`), on one line: a toggle
+ * for its sub-issue tree, its number and title (cut, the whole in its tooltip), how many of
+ * its sub-issues are done, its facts and open needs, and Plan it and Draft with a model…
+ * for an issue of the tracker's repository; then its tree, as `shows` says (its `closed`
+ * switch and filter `query`). Null when the filter keeps neither it nor a sub-issue. */
+function trackerItemNode(i, all, repo, shows = {}) {
+  const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo) : null;
+  const seen = tree ? planTree.visible(tree, shows) : null;
+  if (!(seen ? seen.matches : planTree.matches(name, shows.query))) return null;
   const facts = [
     i.kind === "pull_request" ? "pull request" : i.kind === "draft" ? "draft" : "",
     i.repo ?? "",
     i.agent ? `agent ${i.agent}` : "",
     i.assignees.length ? `assigned to ${i.assignees.join(", ")}` : "",
-    i.sub_issues ? `${i.sub_issues[0]} of ${i.sub_issues[1]} sub-issues done` : "",
     i.parent ? `part of #${i.parent}` : "",
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
     tree ? planTree.needsWords(tree.needs) : "",
   ].filter(Boolean).join(" · ");
-  const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const plannable = i.kind === "issue" && !i.repo;
+  const key = `${i.repo ?? ""}#${i.number}`;
+  const id = `tracker-tree-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  const subs = seen ? trackerTreeNode(seen.tree, `Sub-issues of ${tree.ref}`, seen.hidden) : null;
   const row = el("li", { class: "tracker-item" });
+  let toggle = el("span", { class: "tracker-toggle-space", "aria-hidden": "true" });
+  if (subs) {
+    const open = trackerTreeOpen.get(key) ?? (seen.rows > 0 && seen.open <= TRACKER_TREE_OPEN);
+    subs.id = id;
+    subs.hidden = !open;
+    toggle = el("button", {
+      type: "button", class: "btn link small tracker-toggle", "aria-expanded": String(open), "aria-controls": id,
+      "aria-label": `Sub-issues of ${tree.ref}`, title: "Show or hide its sub-issues",
+      onclick: () => {
+        const now = subs.hidden;
+        subs.hidden = !now;
+        toggle.setAttribute("aria-expanded", String(now));
+        trackerTreeOpen.set(key, now);
+      },
+    });
+  }
+  const sub = i.sub_issues;
   row.append(
-    el("div", { class: "task-top" },
-      i.url ? externalLink(i.url, name, name, { class: "task-title" }) : el("span", { class: "task-title", text: name }),
+    el("div", { class: "tracker-item-line" },
+      toggle,
+      i.url ? externalLink(i.url, name, name, { class: "task-title tracker-item-title", title: name })
+        : el("span", { class: "task-title tracker-item-title", text: name, title: name }),
+      sub ? el("span", { class: "tracker-item-done muted small" },
+        el("progress", { max: sub[1], value: sub[0], "aria-hidden": "true" }),
+        `${sub[0]} of ${sub[1]} done`) : null,
+      facts ? el("span", { class: "tracker-item-facts muted small", text: facts, title: facts }) : null,
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
@@ -9501,35 +9709,34 @@ function trackerItemNode(i, all, repo) {
           title: "Your profile's model reads the issue, its sub-issues and what they need, and writes a plan for it, for you to review and run",
           onclick: () => draftFromItem(i, all, repo),
         }, "Draft with a model…")) : null));
-  if (facts) row.append(el("p", { class: "muted small", text: facts }));
-  const subs = tree ? trackerTreeNode(tree, `Sub-issues of ${tree.ref}`) : null;
   if (subs) row.append(subs);
   return row;
 }
 
-/** The sub-issues of `node` (planTree.shown) as nested lists, so Tab walks them in tree
- * order and screen readers say each list's level: each a link to the issue on GitHub with
- * its status and what it needs, then its own; and how many aren't shown. `label` names the
- * list. Null for none. */
-function trackerTreeNode(node, label = null) {
+/** The sub-issues of `node` (planTree.visible's tree) as nested lists, so Tab walks them in
+ * tree order and screen readers say each list's level: each a link to the issue on GitHub
+ * (its title cut, the whole in its tooltip) with its status and open needs, then its own;
+ * how many aren't shown, and at the top level how many closed ones are `hidden`. `label`
+ * names the list. Null for none. */
+function trackerTreeNode(node, label = null, hidden = 0) {
   const kids = node.children.map((c) => {
     const name = `${c.ref} ${c.title}`;
     const facts = [c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs)].filter(Boolean).join(" · ");
     return el("li", { class: c.open ? "tracker-node" : "tracker-node closed" },
       el("span", { class: "tracker-node-line" },
-        c.url ? externalLink(c.url, name) : el("span", { text: name }),
+        c.url ? externalLink(c.url, name, name, { title: name }) : el("span", { text: name, title: name }),
         el("span", { class: "muted small", text: facts })),
       trackerTreeNode(c));
   });
-  if (node.more) {
+  if (node.unread > 0) {
     kids.push(el("li", { class: "tracker-node muted small", text: node.below
-      ? `${nOf(node.more, "more sub-issue")} below the third level, not shown`
-      : `${nOf(node.more, "more sub-issue")} not read from GitHub` }));
+      ? `${nOf(node.unread, "more sub-issue")} below the third level, not shown`
+      : `${nOf(node.unread, "more sub-issue")} not read from GitHub` }));
   }
+  if (hidden) kids.push(el("li", { class: "tracker-node tracker-hidden muted small", text: `${hidden} closed hidden` }));
   if (!kids.length) return null;
   return el("ul", { class: "tracker-tree", "aria-label": label }, ...kids);
 }
-
 /** The plan kind an issue's labels say (bug, feature, enhancement, documentation, task). */
 function kindOfLabels(labels = []) {
   const names = labels.map((l) => l.toLowerCase());
@@ -10057,6 +10264,8 @@ function syncDelegateFields() {
   const chosen = $("#add-access").value;
   // Full access for another person's peer needs an explicit choice (#1211).
   $("#shell-field").hidden = !(on && chosen === "full" && $("#add-other").checked);
+  // Only another person's peer can go without this machine's readings (#1214).
+  $("#readings-field").hidden = !$("#add-other").checked;
   const hint = [];
   if (chosen === "full") {
     hint.push("Shell commands run in an OS sandbox: writes only in the folder, no network.");
@@ -10135,6 +10344,7 @@ function openGrantDialog(peer, opener) {
   renderShareChecks(peer.shares?.length ? peer.shares : ["data"]);
   $("#add-delegate").checked = !!peer.can_delegate;
   $("#add-other").checked = !!peer.other_person;
+  $("#add-readings").checked = !!peer.other_person && !!peer.machine_readings;
   // Full access it already has was chosen explicitly.
   $("#add-allow-shell").checked = !!peer.other_person && !!peer.can_delegate && peer.access === "full";
   $("#add-rate").value = peer.tasks_per_hour ?? 20;
@@ -10176,6 +10386,7 @@ async function submitAdd(e) {
     access: delegate ? $("#add-access").value : "read-only",
     shares: delegate ? [...document.querySelectorAll("#add-shares input:checked")].map((i) => i.value) : null,
     other_person: other,
+    machine_readings: other && $("#add-readings").checked,
     allow_shell: !$("#shell-field").hidden && $("#add-allow-shell").checked,
   };
   // Empty forgets a peer's account when changing it; adding a peer again keeps the one it had.
@@ -10214,6 +10425,8 @@ async function submitAdd(e) {
         limits: !!peer.can_control && peer.control_scope?.limits !== false,
       };
       const scopeChanged = availability !== had.availability || limits !== had.limits;
+      const readings = grant.machine_readings;
+      const hadReadings = !!peer.other_person && !!peer.machine_readings;
       const saved = await confirmAsYou((confirm) => api(`/api/trust/${encodeURIComponent(peer.id)}`, {
         method: "PUT",
         body: JSON.stringify({
@@ -10222,6 +10435,7 @@ async function submitAdd(e) {
           can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
           can_control: control !== !!peer.can_control ? control : undefined,
           control_scope: control && scopeChanged ? { availability, limits } : undefined,
+          machine_readings: readings !== hadReadings ? readings : undefined,
         }),
       }));
       if (!saved) return;
@@ -10913,6 +11127,7 @@ function init() {
   $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
   $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
   $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
+  wireTrackerItems();
   $("#link-repo-btn").addEventListener("click", openRepoDialog);
   $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
   $("#repo-new-form").addEventListener("submit", submitRepoNew);

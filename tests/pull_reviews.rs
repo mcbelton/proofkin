@@ -397,6 +397,10 @@ impl PullRequests for FastPulls {
         self.0.cancel_ci(share, number, head).await
     }
 
+    async fn has_workflows(&self, share: &str) -> Result<bool> {
+        self.0.has_workflows(share).await
+    }
+
     async fn copilot_review(
         &self,
         share: &str,
@@ -1174,11 +1178,13 @@ fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
 fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
     const DIR: &str = "PROOFKIN_TEST_PULL_GH_DIR";
     if let Some(gh) = std::env::var_os(DIR) {
+        // Boxed: `block_on` keeps its future on this test thread's stack (2 MiB), and the
+        // agents' futures it awaits inline are large in debug builds; spawned ones are boxed.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run(Path::new(&gh)));
+            .block_on(Box::pin(run(Path::new(&gh))));
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -2225,6 +2231,168 @@ fn a_clean_pull_request_without_ci_checks_is_not_ready_and_needs_a_person_after_
                     .unwrap();
                 assert_eq!(ready.head, f.signed);
                 f.waits_for_owner(run, "ready for you to merge").await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Lets the boss merge folder `app`'s pull requests in a repository without CI on the checks
+/// its agent runs (#1153).
+fn merge_without_ci(f: &Fixture) {
+    let mut shares = f.worker.shares();
+    shares.set_merge_without_ci("app", true).unwrap();
+    f.worker.set_shares(shares);
+}
+
+#[test]
+fn with_the_opt_in_a_step_in_a_repository_without_ci_merges_on_the_workers_passing_checks() {
+    with_fake_gh(
+        "with_the_opt_in_a_step_in_a_repository_without_ci_merges_on_the_workers_passing_checks",
+        async |gh| {
+            // No workflow, so no check ever starts; main moved on since the work. Without the
+            // strict merge queue, the boss merges the head as it is.
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["ci"] = Value::Null;
+            let base = f.advance_main("base.txt", "Added to the base\n");
+            merge_without_ci(&f);
+            f.queue_profile(PlanMergeQueue::Off);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            let short = f.signed[..7].to_owned();
+            run.says(&format!(
+                "this repository has no CI: running the folder's checks on `{short}` merged with \
+                 its base"
+            ))
+            .await;
+            run.says("this repository has no CI, so boss merges it on the checks this agent ran")
+                .await;
+            // The step's agent ran the folder's checks on the head merged with the current main.
+            let ready = run
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|p| p.ready_pull_request.clone())
+                .unwrap();
+            assert_eq!(ready.head, f.signed);
+            let record = ready.without_ci.as_deref().unwrap().clone();
+            record.verify_record().unwrap();
+            assert_eq!(record.signer_id, f.worker.id().to_string());
+            assert_eq!(record.requester_id, f.boss.id().to_string());
+            assert_eq!(record.share.as_deref(), Some("app"));
+            let git = record.git.as_ref().unwrap();
+            assert_eq!(git.commit.as_deref(), Some(f.signed.as_str()));
+            assert_eq!(git.base, base);
+            let names: Vec<&str> = record.checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, [CHECK]);
+            assert!(record.checks_passed());
+
+            let StepState::Done { output, .. } = run.finish().await else {
+                panic!("the step didn't finish");
+            };
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            let decided = format!(
+                "This repository has no CI: it merged on the checks worker ran on `{short}` \
+                 merged with its base `{}`: ✅ `{CHECK}`: exit 0 in ",
+                &base[..7]
+            );
+            assert!(
+                output.contains("was merged") && output.contains(&decided),
+                "{output}"
+            );
+            // Its signed record is attached to the pull request ...
+            let attached: Vec<String> = f
+                .calls("PullRequestUpdateComment")
+                .into_iter()
+                .filter_map(|call| call["body"].as_str().map(str::to_owned))
+                .filter(|body| body.contains("<!-- proofkin-checks-without-ci: "))
+                .collect();
+            assert_eq!(attached.len(), 1, "{attached:?}");
+            assert!(
+                attached[0].contains("its folder lets boss, the Proofkin boss, merge it on")
+                    && attached[0].contains(&record.signature)
+                    && attached[0].ends_with(&format!(
+                        "<!-- proofkin-checks-without-ci: {} -->",
+                        f.signed
+                    )),
+                "{}",
+                attached[0]
+            );
+            // ... and the boss's comment and audit say CI was absent and which checks decided.
+            let comments = f.calls("BossPullRequestUpdateComment");
+            assert_eq!(comments.len(), 1);
+            let said = comments[0]["body"].as_str().unwrap();
+            assert!(
+                said.starts_with("The Proofkin boss merged this pull request for its owner.")
+                    && said.contains(&decided),
+                "{said}"
+            );
+            let audits = AuditLog::read(&profile.audit_path(), 10).unwrap();
+            assert!(
+                audits.iter().any(|audit| audit.automatic_merge
+                    && audit
+                        .origin
+                        .as_deref()
+                        .is_some_and(|text| text.contains(&decided))),
+                "{audits:?}"
+            );
+            // Both made sure the repository has no CI workflow.
+            assert!(!f.calls("WorkerReadWorkflows").is_empty());
+            assert!(!f.calls("ReadWorkflows").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_workflow() {
+    with_fake_gh(
+        "a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_workflow",
+        async |gh| {
+            for opted in [false, true] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                f.state["ci"] = Value::Null;
+                if opted {
+                    // A workflow that doesn't run on this pull request is still CI.
+                    merge_without_ci(&f);
+                    f.state["workflows"] = json!({"ci.yml": "on: push\n"});
+                }
+                let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+                let short = f.signed[..7].to_owned();
+                run.says(&format!("waiting for GitHub checks to start on `{short}`"))
+                    .await;
+                f.wait_polls(2).await;
+                f.checks_start_wait.store(1, Ordering::SeqCst);
+                let stalled = format!(
+                    "no GitHub checks started on `{short}` in 1 second: merge it yourself if this \
+                     repository has no CI"
+                );
+                let offer = "It has no CI workflow: add one with `proofkin repo add-ci app`, or \
+                             let the boss merge on this agent's checks with `proofkin share \
+                             pull-requests app --merge-without-ci`";
+                if opted {
+                    run.says(&stalled).await;
+                } else {
+                    // Without workflows, the step offers both ways out.
+                    run.says(&format!("{stalled}. {offer}")).await;
+                }
+                f.wait_polls(2).await;
+                {
+                    let updates = run.updates.lock().unwrap();
+                    assert!(
+                        updates.iter().all(|p| p.ready_pull_request.is_none()
+                            && !p.text.contains("running the folder's checks")
+                            && (!opted || !p.text.contains(offer))),
+                        "{updates:?}"
+                    );
+                }
+                assert!(f.calls("PullRequestUpdateComment").iter().all(|call| {
+                    !call["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("proofkin-checks-without-ci")
+                }));
+                f.waits_for_owner(run, &stalled).await;
                 f.shutdown().await;
             }
         },

@@ -301,8 +301,30 @@ examples:
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Get started: from a model sign-in to the first plan on your repository. Shows each
+    /// step, done or what's missing, and asks for what's missing in a terminal; with --repo,
+    /// links the repository with its checks without questions (for scripts).
+    Start {
+        #[command(flatten)]
+        profile: ProfileArg,
+        /// Repository to link without questions: owner/repo, host/owner/repo or an https URL.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// Folder name peers use (default: the repository name).
+        #[arg(long = "as", value_name = "NAME", requires = "repo")]
+        name: Option<String>,
+        /// A check that proves the work in the repository (repeatable).
+        #[arg(long = "check", value_name = "NAME=COMMAND", requires = "repo")]
+        checks: Vec<String>,
+    },
     /// Show the tasks peers ran on a profile's agents (who, provider, access, outcome).
-    /// Prompts are not stored, only their SHA-256 and length.
+    /// Prompts are not stored, only their SHA-256 and length. With --export, send its audit
+    /// records to a file share, syslog or an HTTPS endpoint as they're written.
+    #[command(after_help = "examples:
+  proofkin audit --export https://logs.example.com/ingest --header \"Authorization=Bearer KEY\" --profile alice
+  proofkin audit --export syslog://logs.example.com:514 --profile alice
+  proofkin audit --export \\\\fileserver\\audit\\ --profile alice    (a file per agent in that folder)
+  proofkin audit --export off --profile alice    (stop; the enterprise default then applies)")]
     Audit {
         #[command(flatten)]
         profile: ProfileArg,
@@ -312,6 +334,16 @@ examples:
         /// Print the raw JSON lines.
         #[arg(long)]
         json: bool,
+        /// Send this agent's audit records, as they're written, to SINK: an https:// URL (such
+        /// as a log ingestion API; http:// only on this machine), syslog://host[:port] (TCP),
+        /// or the absolute path of a file or folder (such as on a file share). Each event
+        /// carries this agent's proven account and the requester's. `off` stops it, and the
+        /// enterprise default PROOFKIN_AUDIT_SINK applies again.
+        #[arg(long, value_name = "SINK", conflicts_with = "json")]
+        export: Option<String>,
+        /// The header an HTTPS sink needs; its value is kept in the profile's secret store.
+        #[arg(long, value_name = "NAME=VALUE", requires = "export")]
+        header: Option<String>,
     },
     /// List a profile's numbered task worktrees: whether a task works in each, the space it
     /// and its build caches take, and when a task last used it.
@@ -2055,6 +2087,28 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Add CI to a repository without a GitHub Actions workflow: open a pull request that adds
+    /// .github/workflows/proofkin-checks.yml, which runs the folder's checks, a job each, on
+    /// pull requests and on pushes to the default branch, on the OS and with the toolchains of
+    /// its stack. It shows the workflow and asks before pushing anything (--yes answers for
+    /// you).
+    #[command(after_help = "\
+Once it has merged, the boss merges a plan's pull request there once CI has run on its head,
+as in any repository with CI. Pushing a workflow needs the GitHub account's workflow scope.
+Without CI, the boss can instead merge on the checks the step's worker ran and signed:
+proofkin share pull-requests <folder> --merge-without-ci.
+
+examples:
+  proofkin repo add-ci shop --profile alice
+  proofkin repo add-ci shop --yes --profile alice")]
+    AddCi {
+        name: String,
+        /// Don't ask: you confirm the workflow.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Stop sharing a repository and forget it (--delete also removes the clone).
     Unlink {
         name: String,
@@ -3160,11 +3214,17 @@ Review rounds act on comments from GitHub's Copilot code review, your account, t
 of the person whose plan asked, and the reviewers the step asked. --review-from names more
 GitHub accounts whose comments they act on (--review-from \"\" clears them); threads with
 anyone else's comments wait on the step's card for a person.
+The boss merges a pull request once CI ran on its head. In a repository without a CI
+workflow, a step waits for you after 30 minutes; `proofkin repo add-ci <folder>` opens a
+pull request that adds one. With --merge-without-ci, your agent instead runs the folder's
+pull request checks on the head merged with its base, attaches their signed record to the
+pull request, and the boss merges on them once they pass (left out, it is off).
 examples:
   proofkin share pull-requests app --profile alice
   proofkin share pull-requests app --approve --profile alice
   proofkin share pull-requests app --checks fmt,clippy,claims --profile alice
-  proofkin share pull-requests app --review-from carol,dave --profile alice")]
+  proofkin share pull-requests app --review-from carol,dave --profile alice
+  proofkin share pull-requests app --merge-without-ci --profile alice")]
     PullRequests {
         /// The shared folder (a repository linked with `repo link`).
         name: String,
@@ -3182,6 +3242,10 @@ examples:
         /// ("" clears them; left out, they stay as they are).
         #[arg(long, value_name = "LOGINS", conflicts_with = "off")]
         review_from: Option<String>,
+        /// In a repository without a CI workflow, the boss merges on the folder's pull
+        /// request checks your agent ran on the head merged with its base, once they pass.
+        #[arg(long, conflicts_with = "off")]
+        merge_without_ci: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3778,6 +3842,22 @@ examples:
     },
     /// Allow or refuse upgrade requests from an allowlisted peer (default: off).
     Upgrades {
+        peer: String,
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Share this machine's readings with another person's peer, or stop (default: off).
+    /// Your own peers always get them: processor, memory and disk readings and their last
+    /// hour, which can show when someone is at this machine. Another person's peer gets only
+    /// this agent's free task slots and whether it has room, unless this is on.
+    #[command(after_help = "\
+examples:
+  proofkin peers machine-readings carol on --profile worker
+  proofkin peers machine-readings carol off --profile worker")]
+    MachineReadings {
+        /// Peer name or endpoint id.
         peer: String,
         #[arg(value_enum)]
         setting: Switch,
@@ -4471,11 +4551,28 @@ async fn main() -> Result<ExitCode> {
             }
             Ok(())
         }
+        Some(Command::Start {
+            profile,
+            repo,
+            name,
+            checks,
+        }) => {
+            let args = proofkin::start::StartArgs { repo, name, checks };
+            proofkin::start::run(&profile.name, args).await
+        }
         Some(Command::Audit {
             profile,
             limit,
             json,
-        }) => run_audit(&profile.name, limit, json),
+            export,
+            header,
+        }) => run_audit(
+            &profile.name,
+            limit,
+            json,
+            export.as_deref(),
+            header.as_deref(),
+        ),
         Some(Command::Worktrees { profile }) => run_worktrees(&profile.name),
         Some(Command::TaskChecks { dir, checks, deps }) => {
             proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?, deps).await
@@ -4594,8 +4691,26 @@ async fn run_upgrade(version: Option<Version>, allow_unattested: bool) -> Result
     Ok(())
 }
 
-fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
+fn run_audit(
+    profile: &str,
+    limit: usize,
+    json: bool,
+    export: Option<&str>,
+    header: Option<&str>,
+) -> Result<()> {
     let profile = Profile::open(profile)?;
+    if let Some(sink) = export {
+        println!(
+            "{}",
+            proofkin::audit_export::configure(&profile, sink, header)?
+        );
+        return Ok(());
+    }
+    let export_status = || {
+        if let Some(status) = proofkin::audit_export::status(&profile) {
+            println!("{status}");
+        }
+    };
     let entries = AuditLog::read_records(&profile.audit_path(), limit)?;
     if json {
         for entry in &entries {
@@ -4605,6 +4720,7 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
     }
     if entries.is_empty() {
         println!("profile '{}': no peer tasks recorded yet", profile.name);
+        export_status();
         return Ok(());
     }
     println!(
@@ -4741,6 +4857,7 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
         }
     }
     println!("log: {}", profile.audit_path().display());
+    export_status();
     Ok(())
 }
 
@@ -6909,6 +7026,25 @@ async fn run_repo(command: RepoCommand) -> Result<()> {
                 }
             }
             println!("{}", creds.create_pr(&repo, &branch, &title, &body).await?);
+        }
+        RepoCommand::AddCi { name, yes, profile } => {
+            use proofkin::add_ci;
+            let profile = Profile::open(&profile.name)?;
+            let Some(offer) = add_ci::offer_for(&profile, &name)? else {
+                println!(
+                    "'{name}' has a CI workflow already: the boss merges a pull request there \
+                     once CI has run on its head"
+                );
+                return Ok(());
+            };
+            println!("{}", offer.summary(&name));
+            println!("{}:\n{}", offer.path, offer.workflow);
+            if !confirmed(yes, "Open the pull request?")? {
+                println!("Nothing was pushed.");
+                return Ok(());
+            }
+            let (_, url) = add_ci::open_pull_request(&profile, &name).await?;
+            println!("opened: {url}");
         }
         RepoCommand::Unlink {
             name,
@@ -9094,6 +9230,7 @@ async fn run_share(command: ShareCommand) -> Result<()> {
             approve,
             checks,
             review_from,
+            merge_without_ci,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -9110,6 +9247,9 @@ async fn run_share(command: ShareCommand) -> Result<()> {
             let ((round_checks, review_logins), _) =
                 proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
                     shares.set_pull_requests(&name, !off, approve)?;
+                    if !off {
+                        shares.set_merge_without_ci(&name, merge_without_ci)?;
+                    }
                     if let Some(checks) = &checks {
                         let names: Vec<String> = checks.split(',').map(str::to_owned).collect();
                         shares.set_pull_request_checks(&name, &names)?;
@@ -9160,6 +9300,11 @@ async fn run_share(command: ShareCommand) -> Result<()> {
                     println!(
                         "review rounds act on comments from Copilot, you, the person who asked, the reviewers the step asked and: {}",
                         review_logins.join(", ")
+                    );
+                }
+                if merge_without_ci {
+                    println!(
+                        "in a repository without a CI workflow, the boss merges its pull requests on the folder's pull request checks this agent ran on the head merged with its base, once they pass"
                     );
                 }
             }
@@ -10329,10 +10474,13 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, true) => "; paused by its owner",
                     (false, false) => "",
                 };
-                let person = if trust.others.contains(&p.id) {
-                    "; another person's peer"
-                } else {
-                    ""
+                let person = match (
+                    trust.others.contains(&p.id),
+                    trust.machine_readings.contains(&p.id),
+                ) {
+                    (true, true) => "; another person's peer; gets this machine's readings",
+                    (true, false) => "; another person's peer",
+                    (false, _) => "",
                 };
                 println!(
                     "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{own}{pause}{person}",
@@ -10414,6 +10562,44 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             println!(
                 "profile '{}': upgrades from {name} are {state}",
                 profile.name
+            );
+        }
+        PeersCommand::MachineReadings {
+            peer,
+            setting,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let share = setting == Switch::On;
+            let (name, _) = profile.update_trust(|trust| {
+                let Some(entry) = trust
+                    .peers
+                    .iter()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                else {
+                    bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
+                };
+                let (id, name) = (entry.id, entry.name.clone());
+                if !trust.is_other_person(&id) {
+                    bail!("{name} is your own peer: it gets this machine's readings already");
+                }
+                trust.set_machine_readings(id, share);
+                Ok(name)
+            })?;
+            if share {
+                println!(
+                    "profile '{}': {name} gets this machine's readings and their last hour",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "profile '{}': {name} gets only this agent's free task slots and whether it \
+                     has room, not this machine's readings",
+                    profile.name
+                );
+            }
+            println!(
+                "A running agent uses it once it restarts (the web UI's Change… sets it at once)."
             );
         }
         PeersCommand::Upgrade { peer, profile } => {
@@ -11208,6 +11394,10 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // The stand-in's log keeps questions for its retention period only: pruned now, then
     // once a day while the agent runs.
     tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));
+
+    // Audit records go, as they're written, to the sink the owner or the enterprise default
+    // names; while it fails, they wait in the audit log.
+    tokio::spawn(proofkin::audit_export::drive(profile.clone()));
 
     for peer in &args.peers {
         let result = match Ticket::parse(peer) {

@@ -4991,6 +4991,7 @@ mod tests {
                 url: pull().url,
                 number: 12,
                 head: "0123456789abcdef".to_owned(),
+                without_ci: None,
             }),
             ..Default::default()
         });

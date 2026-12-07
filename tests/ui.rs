@@ -13706,6 +13706,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/docs.js",
         "/idea.js",
         "/repo-skill.js",
+        "/start.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -14167,12 +14168,14 @@ fn draft_with_a_model_from_a_board_item_gets_its_tree_and_needs() {
     plan_tree_cases("draft");
 }
 
-/// Board items shows each issue's sub-issue tree on a fake board: nested lists, three
-/// levels down, each sub-issue a link (reached by Tab in tree order) with its board status
-/// (or open or closed) and what it needs, the done needs with their state, and how many
-/// sub-issues aren't shown; the item's facts say what it needs. Plan it and Draft with a
-/// model… stay on the item's line and work on the tree; a cycle shows in its row and an
-/// error in the dialog (tests/board_items.test.cjs, run in node).
+/// Board items shows each item on one line on a fake board, with its open sub-issues in
+/// nested lists three levels down (a closed one only above an open one, and "N closed
+/// hidden"), each a link (reached by Tab in tree order) with its board status and open
+/// needs; Show closed sub-issues shows them all and is remembered; items with every
+/// sub-issue done go last; the filter keeps matching items and sub-issues and the counts
+/// follow it; a tree with more than 5 open sub-issues starts closed and opens with its
+/// toggle. Plan it and Draft with a model… stay on the item's line and work on the tree; a
+/// cycle shows in its row and an error in the dialog (tests/board_items.test.cjs, in node).
 #[test]
 fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_items.test.cjs");
@@ -17331,6 +17334,115 @@ async fn a_plan_saved_as_a_playbook_is_offered_with_its_variables() {
         builder
             .body
             .contains(r#"api("/api/playbooks", { method: "POST""#)
+    );
+    agent.shutdown().await;
+}
+
+/// #1151: Get started shows for an agent without folders, with its five steps (the repository
+/// one missing), and hides once a repository is linked, whose step then names it with its
+/// checks; choosing this machine marks where work runs as done. The page has it, opened from
+/// the header.
+#[tokio::test]
+async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked() {
+    let home = tempfile::tempdir().unwrap();
+    // Profiles one level down, so the linked clone stays in `home` (beside the profiles).
+    let root = home.path().join("profiles");
+    std::fs::create_dir_all(&root).unwrap();
+    let (agent, port, token) = ui_of(&root, "solo").await;
+    let host = format!("127.0.0.1:{port}");
+    let start = async || {
+        let res = request(port, "GET", "/api/start", &host, Some(&token), None).await;
+        assert_eq!(res.status, 200, "{}", res.body);
+        res.json()
+    };
+    let step = |state: &Value, id: &str| {
+        state["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {state}"))
+            .clone()
+    };
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    assert!(page.contains(
+        r#"<section class="start-page" id="start" aria-labelledby="start-title" hidden>"#
+    ));
+    assert!(page.contains(r##"id="start-open" href="#start""##));
+
+    let new = start().await;
+    assert_eq!(new["show"], true, "{new}");
+    let ids: Vec<&str> = new["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["provider", "github", "repository", "machines", "build"]
+    );
+    let repository = step(&new, "repository");
+    assert_eq!(repository["done"], false);
+    assert!(
+        repository["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("No repository linked and no folder shared"),
+        "{repository}"
+    );
+
+    let origin = git_repo();
+    let profile = Profile::open_in(&root, "solo").unwrap();
+    let creds = proofkin::github::GithubCredentials {
+        user: "solo".into(),
+        host: "github.com".into(),
+        token: "t0k3n".into(),
+    };
+    proofkin::github::link_url(
+        &profile,
+        &creds,
+        &origin.path().to_string_lossy(),
+        "github.com",
+        "acme/app",
+        None,
+        Access::WorkspaceWrite,
+        [("test".to_owned(), "git status".to_owned())].into(),
+    )
+    .await
+    .unwrap();
+    let linked = start().await;
+    assert_eq!(linked["show"], false, "{linked}");
+    let repository = step(&linked, "repository");
+    assert_eq!(repository["done"], true);
+    assert_eq!(
+        repository["detail"],
+        "acme/app as folder app, checked with test"
+    );
+    assert_eq!(
+        step(&linked, "build")["detail"],
+        "Say what you want to build: Develop opens on app with your text"
+    );
+    assert_eq!(step(&linked, "machines")["done"], false);
+
+    let chosen = request(
+        port,
+        "PUT",
+        "/api/start/machine",
+        &host,
+        Some(&token),
+        Some(r#"{"here":true}"#),
+    )
+    .await;
+    assert_eq!(chosen.status, 200, "{}", chosen.body);
+    let machines = step(&chosen.json(), "machines");
+    assert_eq!(machines["done"], true);
+    assert!(
+        machines["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("This machine ("),
+        "{machines}"
     );
     agent.shutdown().await;
 }
@@ -24418,4 +24530,129 @@ fn share_checks_detect_try_reports_a_check_failing_on_the_default_branch_and_lea
         "{said}"
     );
     assert_eq!(checks(), only_version);
+}
+
+/// Issue #1153: a shared folder whose linked repository has no CI workflow says so, and Add CI
+/// offers the workflow that runs the folder's checks with its stack's toolchain, saying what
+/// the owner confirms before anything is pushed; once the repository has a workflow, nothing
+/// is offered. The owner may let the boss merge the folder's pull requests there on this
+/// agent's checks: off by default, kept when left out, and cleared when the folder stops
+/// taking pull request steps.
+#[tokio::test]
+async fn a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_agents_checks() {
+    use proofkin::github::{Repo, RepoStore};
+
+    async fn shown(page: &ChatPage) -> Value {
+        let state = page.call("GET", "/api/state", None).await.json();
+        let app = state["me"]["shares"]
+            .as_array()
+            .and_then(|shares| shares.iter().find(|s| s["name"] == "app"))
+            .cloned();
+        app.unwrap_or_else(|| panic!("no folder app in {state}"))
+    }
+    async fn pull_requests(page: &ChatPage, body: Value) -> Value {
+        let set = page
+            .call("PUT", "/api/shares/app/pull-requests", Some(body))
+            .await;
+        assert_eq!(set.status, 200, "{}", set.body);
+        set.json()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(repo.path().join("package.json"), "{\"name\": \"app\"}\n").unwrap();
+    let (agent, port, token) = ui_of(home.path(), "owner").await;
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let checks: std::collections::BTreeMap<String, String> =
+        [("test".to_owned(), "npm test".to_owned())].into();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add_with("app", repo.path(), Access::Full, checks.clone(), true)?;
+            Ok(())
+        })
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: shares.get("app").unwrap().path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    agent.set_shares(shares);
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+
+    // No workflow: the folder says so, and Add CI offers one that runs its checks.
+    assert_eq!(shown(&page).await["no_ci"], true);
+    let offered = page.call("GET", "/api/repos/app/add-ci", None).await;
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    let offered = offered.json();
+    let offer = &offered["offer"];
+    assert_eq!(offer["path"], ".github/workflows/proofkin-checks.yml");
+    assert_eq!(offer["runs_on"], "ubuntu-latest");
+    assert_eq!(offer["toolchains"], json!(["Node.js"]));
+    assert_eq!(offer["checks"], json!({ "test": "npm test" }));
+    let workflow = offer["workflow"].as_str().unwrap();
+    for text in [
+        "    branches: [\"main\", \"proofkin/queue/**\"]\n  pull_request:\n",
+        "      - uses: actions/setup-node@v4\n",
+        "node-version: lts/*\n",
+        "        run: |\n          npm test\n",
+    ] {
+        assert!(workflow.contains(text), "missing {text:?} in {workflow}");
+    }
+    let summary = offered["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("'app' has no CI workflow. Add CI opens a pull request that adds")
+            && summary.contains("runs the checks test on pull requests"),
+        "{summary}"
+    );
+    // Asking writes nothing.
+    assert!(!repo.path().join(".github").exists());
+
+    // Merging on this agent's checks is off by default ...
+    let on = pull_requests(&page, json!({ "on": true })).await;
+    assert_eq!(on["merge_without_ci"], false, "{on}");
+    // ... until the owner opts in, which stays when left out ...
+    let opt_in = json!({ "on": true, "merge_without_ci": true });
+    let opted = pull_requests(&page, opt_in).await;
+    assert_eq!(opted["merge_without_ci"], true, "{opted}");
+    let kept = pull_requests(&page, json!({ "on": true, "approval": true })).await;
+    assert_eq!(kept["merge_without_ci"], true, "{kept}");
+    assert_eq!(shown(&page).await["merge_without_ci"], true);
+    // ... and goes with the folder's pull request steps.
+    let off = pull_requests(&page, json!({ "on": false })).await;
+    assert_eq!(off["merge_without_ci"], false, "{off}");
+    assert!(shown(&page).await.get("merge_without_ci").is_none());
+    let saved = profile.shares().unwrap();
+    assert!(!saved.get("app").unwrap().merge_without_ci);
+
+    // With a workflow, nothing is offered.
+    let workflows = repo.path().join(".github").join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("ci.yml"), "on: push\n").unwrap();
+    assert_eq!(shown(&page).await["no_ci"], false);
+    let none = page.call("GET", "/api/repos/app/add-ci", None).await;
+    assert_eq!(none.status, 200, "{}", none.body);
+    assert_eq!(none.json(), json!({ "offer": null, "summary": null }));
+    // A folder that isn't a linked repository is refused in the server's words.
+    let unknown = page.call("GET", "/api/repos/nope/add-ci", None).await;
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+    assert!(
+        unknown.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("no linked repository 'nope'"),
+        "{}",
+        unknown.body
+    );
+    page.agent.shutdown().await;
 }

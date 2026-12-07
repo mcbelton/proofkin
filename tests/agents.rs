@@ -8024,6 +8024,85 @@ fn redirect_join_repo(
     );
 }
 
+/// #1151: `proofkin start --repo owner/repo --check NAME=COMMAND` asks nothing, for scripts
+/// (its stdin is closed): it uses the GitHub CLI's account for the profile, links the
+/// repository with its checks, runs the work on this machine and shows the steps. Run again,
+/// it leaves the link as it is.
+#[tokio::test]
+async fn proofkin_start_with_flags_links_a_repository_without_questions() {
+    let home = tempfile::tempdir().unwrap();
+    let (_seed, _origin, git_config) = join_test_repo(home.path());
+    let args = [
+        "start",
+        "--profile",
+        "me",
+        "--repo",
+        "acme/app",
+        "--check",
+        "test=git status",
+    ];
+    let start = async || {
+        let out = join_output(join_repo_command(home.path(), &args, &git_config)).await;
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !stdout.contains("[Y/n]") && !stdout.contains("Enter to skip"),
+            "it asked: {stdout}"
+        );
+        stdout
+    };
+    let step = |out: &str, title: &str| {
+        out.lines()
+            .find(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("{title} in {out}"))
+            .to_owned()
+    };
+
+    let first = start().await;
+    for said in [
+        "GitHub: using the GitHub CLI's account test-user on github.com.",
+        "Linked acme/app as folder app (main), with a worktree per task.",
+        "Work runs on this machine (",
+    ] {
+        assert!(first.contains(said), "{said:?} in {first}");
+    }
+    let linked = step(&first, "3. Link a repository");
+    assert!(
+        linked.starts_with("  OK") && linked.ends_with("acme/app as folder app, checked with test"),
+        "{linked}"
+    );
+    assert!(step(&first, "4. Choose where work runs").starts_with("  OK"));
+    assert!(step(&first, "5. What do you want to build?").starts_with("  MISS"));
+    let profile = Profile::open_in(&home.path().join("profiles"), "me").unwrap();
+    assert!(
+        matches!(&profile.config.github, Some(proofkin::profile::GithubAuth::Gh { user, host })
+            if user == "test-user" && host == "github.com"),
+        "{:?}",
+        profile.config.github
+    );
+    let shares = profile.shares().unwrap();
+    let share = shares.get("app").unwrap();
+    assert_eq!(share.checks["test"], "git status");
+    assert!(share.worktrees && share.max_access == Access::WorkspaceWrite);
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    assert_eq!(repos.get("app").unwrap().slug, "acme/app");
+    assert!(proofkin::start::here(&profile));
+
+    let again = start().await;
+    assert!(
+        again.contains("acme/app is linked already, as folder app."),
+        "{again}"
+    );
+    assert!(
+        !again.contains("Linked acme/app") && !again.contains("GitHub: using"),
+        "{again}"
+    );
+}
+
 #[tokio::test]
 async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     use std::io::Write as _;
@@ -12712,6 +12791,58 @@ async fn a_serving_agent_reports_its_machine_to_the_boss_history() {
         !note.as_deref().is_some_and(|n| n.starts_with("resources")),
         "{note:?}"
     );
+}
+
+/// Issue #1214: a serving agent shares its machine's readings with its owner's own bosses
+/// only. Another person's boss gets its free task slots and whether it has room, but no
+/// machine and no machine history, until the owner opts it in; then it gets both at once.
+#[tokio::test]
+async fn another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    worker.machine_home = Some(home.path().to_path_buf());
+    mutual(&mut worker, &mut boss);
+    worker.trust.set_other_person(boss.id(), true);
+    let boss_id = boss.id();
+    let (boss, _be) = boss.start().await;
+    let (worker, _we) = worker.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    wait_until(|| {
+        let peers = boss.peers();
+        peers[0]
+            .load
+            .is_some_and(|l| l.machine_withheld && l.room.is_some())
+    })
+    .await;
+    let peers = boss.peers();
+    let load = peers[0].load.unwrap();
+    let slots = proofkin::agent::MAX_CONCURRENT_TASKS as u32;
+    assert_eq!((load.slots, load.room), (slots, Some(true)), "{load:?}");
+    assert!(peers[0].machine.is_none(), "{:?}", peers[0].machine);
+    // It samples its machine every second it has someone to report to: nobody gets them.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(boss.machine_history().is_empty());
+    assert!(boss.peers()[0].machine.is_none());
+    let report = boss.machines_report();
+    assert!(report.peers[0].withheld);
+    let text = proofkin::telemetry::machines_text(&report, proofkin::check_history::now_ms());
+    let note = format!("worker: {}", proofkin::telemetry::WITHHELD_NOTE);
+    assert!(text.contains(&note), "{text}");
+
+    // Opted in, the boss gets its machine and the samples from then on.
+    worker.set_machine_readings(boss_id, true);
+    wait_until(|| {
+        let peers = boss.peers();
+        let load = peers[0].load.unwrap_or_default();
+        peers[0].machine.is_some()
+            && !load.machine_withheld
+            && load.room.is_none()
+            && !boss.machine_history().is_empty()
+    })
+    .await;
+    assert!(!boss.machines_report().peers[0].withheld);
 }
 
 #[tokio::test]
