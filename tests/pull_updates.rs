@@ -2586,6 +2586,7 @@ async fn run_case(gh: &Path, case: Case) {
         boss_merges: false,
         people: Default::default(),
         requester_github: None,
+        copilot_review: false,
     }));
     let original_ask = task.clone();
     let pending = boss

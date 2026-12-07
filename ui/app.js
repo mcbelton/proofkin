@@ -8656,8 +8656,8 @@ function githubCopilotReview() {
     }
   });
   return el("div", { class: "github-review" },
-    el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request"),
-    el("p", { class: "muted small", id: "github-copilot-review-hint", text: "For pull requests opened by this agent's plan steps. Your repository must support Copilot code review." }),
+    el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request your plans open, on any of your peers"),
+    el("p", { class: "muted small", id: "github-copilot-review-hint", text: "Each of your peers asks with its own GitHub account, and waits for the review. Another person's peers follow their own setting. Your repository must support Copilot code review." }),
     saving, error);
 }
 

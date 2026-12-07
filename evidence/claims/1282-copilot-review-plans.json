@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "COPILOT-REVIEW-PLANS-1282",
+      "area": "pull-requests",
+      "claim": "The boss's Ask Copilot to review each pull request your plans open, on any of your peers covers its plans' pull request steps on its owner's own peers: the step tells the peer that runs it to ask, the peer asks Copilot with its own GitHub sign-in, and its review rounds wait for Copilot's review before calling the pull request ready. A peer's own switch still covers the plans it runs for itself. Another person's peer, as #1204's proven GitHub accounts tell it apart, follows only its own switch. A peer on a release before 0.56.0 still opens the pull request, and the step's card says Copilot wasn't asked there because of the peer's version. The GitHub card's label says where the setting applies (issue #1282).",
+      "tests": [
+        "pull_reviews::the_boss_switch_has_its_own_worker_ask_copilot_on_a_plans_pull_request_and_wait_for_it",
+        "pull_reviews::with_the_boss_switch_off_the_workers_own_switch_still_asks_copilot_for_its_plans",
+        "pull_reviews::another_persons_peer_follows_its_own_copilot_switch_not_the_boss",
+        "pull_reviews::a_worker_on_an_older_release_opens_the_pull_request_and_its_card_says_copilot_was_not_asked",
+        "ui::the_github_card_switch_and_cli_save_the_same_profile_copilot_setting"
+      ]
+    }
+  ]
+}

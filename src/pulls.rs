@@ -172,7 +172,16 @@ pub struct PullRequestAsk {
     /// review rounds act on that account's comments (#1213). Older bosses don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_github: Option<String>,
+    /// The boss that asks has **Ask Copilot to review each pull request** on: the step asks
+    /// Copilot as if its agent's own switch were on, when the boss is its owner's own peer
+    /// (#1282). Agents before [`COPILOT_ASK_SINCE`] ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copilot_review: bool,
 }
+
+/// The first release whose pull request steps ask Copilot on their boss's switch
+/// ([`PullRequestAsk::copilot_review`]).
+pub const COPILOT_ASK_SINCE: &str = "0.56.0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullTakeover {
@@ -706,12 +715,14 @@ pub trait PullRequests: Send + Sync {
     }
 
     /// Restores the Copilot request across attempts. After a step's own push, `head`
-    /// also gives permission to ask on that commit, if this profile has opted in.
+    /// also gives permission to ask on that commit, if this profile has opted in or
+    /// `boss_asks`: the step's boss, its owner's own peer, has (#1282).
     async fn copilot_review(
         &self,
         _share: &str,
         _number: u64,
         _head: Option<&str>,
+        _boss_asks: bool,
     ) -> Result<(CopilotReview, Option<String>)> {
         Ok((CopilotReview::default(), None))
     }
@@ -1238,10 +1249,11 @@ impl PullRequests for ProfilePulls {
         share: &str,
         number: u64,
         head: Option<&str>,
+        boss_asks: bool,
     ) -> Result<(CopilotReview, Option<String>)> {
         let profile = self.profile.reload()?;
         let repo = Self::repository(&profile, share)?;
-        copilot::update(&profile, &repo, number, head).await
+        copilot::update(&profile, &repo, number, head, boss_asks).await
     }
 
     async fn copilot_reviewed(
@@ -1491,6 +1503,7 @@ mod tests {
             boss_merges: false,
             people: approvals::PeopleAsk::Now,
             requester_github: None,
+            copilot_review: false,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

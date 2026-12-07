@@ -5136,6 +5136,16 @@ impl Inner {
             .repos)
     }
 
+    /// Whether peer `id` is this agent's owner's own (see
+    /// [`crate::repo_access::RepoAccess::owns`]: among them peers that proved the owner's
+    /// GitHub account, #1204), not another person's. Without those checks, none is.
+    fn owns_peer(&self, id: &EndpointId) -> bool {
+        self.repo_access.as_ref().is_some_and(|access| {
+            let trust = access.trust_now(&self.trust.lock().unwrap());
+            access.owns(&trust, id)
+        })
+    }
+
     /// Before a task or pull request step from `id` runs in a folder shared with it that
     /// holds a linked repository: unless `id` is the owner's own, checks again that its
     /// GitHub account may still read the repository (and write it, for a pull request step)
@@ -7497,6 +7507,9 @@ impl Inner {
         );
         // The boss that merges it on its own once it's green, if it does.
         let merger = ask.boss_merges.then_some(boss);
+        // Its boss's switch asks Copilot here only when the boss is this owner's own peer:
+        // another person's would have this owner's account pay for the review (#1282).
+        let boss_copilot = ask.copilot_review && self.owns_peer(id);
         let report = |previous: &mut String, note: &str, waiting: Waiting| {
             if previous != note {
                 self.pull_wait(id, task_id, opened, note, waiting);
@@ -7511,6 +7524,7 @@ impl Inner {
                 share,
                 opened,
                 (!opened.existed).then_some(&head),
+                boss_copilot,
             )
             .await;
         let mut copilot_head = head.clone();
@@ -7671,7 +7685,10 @@ impl Inner {
             let mut copilot_wait = None;
             if copilot_head != tip.commit || copilot.is_none() {
                 // Another attempt watching this PR may have pushed and asked on this head.
-                match pulls.copilot_review(&share.name, opened.number, None).await {
+                match pulls
+                    .copilot_review(&share.name, opened.number, None, false)
+                    .await
+                {
                     Ok((review, _)) => {
                         copilot = Some(review);
                         copilot_head.clone_from(&tip.commit);
@@ -7739,7 +7756,7 @@ impl Inner {
                 unasked_push = false;
                 if !rounds.exhausted() {
                     copilot = self
-                        .pull_copilot(pulls, id, task_id, share, opened, Some(&head))
+                        .pull_copilot(pulls, id, task_id, share, opened, Some(&head), boss_copilot)
                         .await;
                     copilot_head.clone_from(&head);
                     last_wait.clear();
@@ -8005,7 +8022,15 @@ impl Inner {
                 if rounds.loaded {
                     if !rounds.exhausted() {
                         copilot = self
-                            .pull_copilot(pulls, id, task_id, share, opened, Some(&head))
+                            .pull_copilot(
+                                pulls,
+                                id,
+                                task_id,
+                                share,
+                                opened,
+                                Some(&head),
+                                boss_copilot,
+                            )
                             .await;
                         copilot_head.clone_from(&head);
                     }
@@ -8313,6 +8338,7 @@ impl Inner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn pull_copilot(
         &self,
         pulls: &dyn PullRequests,
@@ -8321,8 +8347,12 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         head: Option<&str>,
+        boss_asks: bool,
     ) -> Option<CopilotReview> {
-        let (review, notice) = match pulls.copilot_review(&share.name, opened.number, head).await {
+        let (review, notice) = match pulls
+            .copilot_review(&share.name, opened.number, head, boss_asks)
+            .await
+        {
             Ok((review, notice)) => (Some(review), notice),
             Err(error) => (
                 None,

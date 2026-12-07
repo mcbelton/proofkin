@@ -4704,6 +4704,7 @@ async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_
         boss_merges: false,
         people: Default::default(),
         requester_github: None,
+        copilot_review: false,
     }));
     let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
     assert!(
@@ -6212,6 +6213,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         boss_merges: false,
         people: Default::default(),
         requester_github: None,
+        copilot_review: false,
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await

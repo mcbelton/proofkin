@@ -3962,10 +3962,18 @@ ship after ok pr @alice:shop
   status on the head says why. Descriptions are redacted and limited to 140 characters.
   Proofkin doesn't make this a required check. If GitHub refuses the status, the step
   reports that once in its progress and keeps working.
-- **Ask Copilot to review each pull request** on the GitHub card (or
-  `proofkin github copilot-review on --profile P`) is off by default. When on, the folder's
-  agent asks GitHub Copilot to review each pull request it opens as a plan step and each
-  update it pushes while review rounds remain. An already-requested review is fine. If
+- **Ask Copilot to review each pull request your plans open, on any of your peers** on the
+  GitHub card (or `proofkin github copilot-review on --profile P`) is off by default. When
+  on, the agent that runs the step asks GitHub Copilot to review each pull request it opens
+  as a plan step and each update it pushes while review rounds remain, and its review rounds
+  wait for Copilot's review. The boss's setting covers its plans' pull request steps on any of
+  its owner's own peers, as their proven GitHub accounts tell them apart: the step tells the
+  peer that runs it to ask, and the peer asks with its own GitHub sign-in. A peer's own
+  setting still covers the plans it runs for itself. Another person's peer follows only its
+  own setting, since its account would pay for the review. A peer on a release before 0.56.0
+  can't take the boss's request: it still opens the pull request, and the step's card says
+  Copilot wasn't asked there because of the peer's version. An already-requested review is
+  fine. If
   GitHub refuses with HTTP 403 or 422, the step says so once and doesn't ask again on that
   pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
 - The step says what it is waiting for, including GitHub checks that failed rather than
@@ -6565,7 +6573,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | `proofkin ui github-users add\|remove\|list [<LOGIN>] --profile <NAME>` | the profile's own github.com account | GitHub accounts that may sign in there besides the profile's own |
 | `proofkin ui tunnel status\|setup\|start\|stop\|check\|replace\|remove [--yes] --profile <NAME>` | none | Through the running agent, as **Settings** › **Remote access** does: set up a private Dev Tunnel to the web UI and allow its host, host it as a supervised child process, check it end to end, replace one whose port the relay wedged, or remove it (replace and remove need `--yes`) ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
-| `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
+| `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests this profile's plans open and update, on any of its owner's own peers |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|usage|caps|remove`,
 `proofkin invite`, `proofkin join`,
@@ -8849,9 +8857,12 @@ A worker decides exactly what each peer can see:
   once they passed, with their record signed by your agent and attached to the pull request,
   which the boss verifies first ([Repositories without CI](#repositories-without-ci)).
 - `proofkin github copilot-review on|off --profile P` (GitHub card: **Ask Copilot to
-  review each pull request**) is a separate, off-by-default opt-in for the profile that
-  opens the pull request step. It asks GitHub's Copilot code review service to review
-  the branch using the GitHub account the profile uses for repositories. Neither this
+  review each pull request your plans open, on any of your peers**) is a separate,
+  off-by-default opt-in for the profile whose plans open pull request steps. The peer that
+  runs the step asks GitHub's Copilot code review service to review the branch using the
+  GitHub account it uses for repositories. A peer asks on its boss's setting only when the
+  boss is its owner's own peer, so another person's setting never spends your account on
+  Copilot reviews. Neither this
   setting nor `draft=on` gives peers more folder access, bypasses opening approval,
   or lets the agent merge a pull request.
 - `proofkin share reviews … --approve auto` lets a peer's agent approve its pull requests

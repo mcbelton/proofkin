@@ -49,6 +49,7 @@ pub(super) async fn update(
     repo: &Repo,
     number: u64,
     pushed: Option<&str>,
+    boss_asks: bool,
 ) -> Result<(CopilotReview, Option<String>)> {
     let key = format!("{}/{}/{}", repo.host, repo.slug, number).to_ascii_lowercase();
     let file = profile.dir.join("copilot-reviews").join(format!(
@@ -60,9 +61,10 @@ pub(super) async fn update(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => CopilotReview::default(),
         Err(error) => return Err(error).context("reading the last Copilot request"),
     };
-    let Some(head) =
-        pushed.filter(|head| profile.config.copilot_review && previous.can_ask_at(head))
-    else {
+    // This profile's own switch covers every pull request it opens; its boss's covers those
+    // of its plans, when the boss is its owner's own (#1282). It asks with its own account.
+    let asks = profile.config.copilot_review || boss_asks;
+    let Some(head) = pushed.filter(|head| asks && previous.can_ask_at(head)) else {
         return Ok((previous, None));
     };
     let start = Utc::now().timestamp();
