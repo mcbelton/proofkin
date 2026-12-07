@@ -5,8 +5,8 @@
       "area": "workiq",
       "claim": "The Work IQ client asks for progress with _meta.progressToken on its ask call and reads Work IQ's event stream as it arrives, passing each progress message and any partial answer text on before the answer (issue #1279). An ask waits up to three minutes, past the transport's 60 s request timeout, and is never sent again after a timeout; past its limit it fails once, saying Microsoft 365 took too long to answer.",
       "tests": [
-        "lib::workiq::client::an_ask_passes_on_work_iq_progress_while_it_streams_the_answer",
-        "lib::workiq::client::an_ask_waits_past_the_request_timeout_up_to_its_limit_and_is_sent_once"
+        "lib::workiq::client::transport::an_ask_passes_on_work_iq_progress_while_it_streams_the_answer",
+        "lib::workiq::client::calls::an_ask_waits_past_the_request_timeout_up_to_its_limit_and_is_sent_once"
       ]
     },
     {
