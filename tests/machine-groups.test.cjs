@@ -1,21 +1,14 @@
 // The connected peers list by machine: each machine's resources, its tasks out of its budget,
 // its checks out of its slots and the floors or ceiling it crosses; older agents last.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
-const code = section("function machineGib(", "function machineResources(")
-  + section("function peerRows(", "function resolvedRefusal(");
-const vmApi = vm.runInNewContext(
+const code = slice("function machineGib(", "function machineResources(")
+  + slice("function peerRows(", "function resolvedRefusal(");
+const vmApi = vm.runInContext(
   `${code};({ peerRows, peerMachineGroups, machineGroupRow })`,
-  { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) },
+  Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
 );
 // Values from the vm's realm, as plain data here.
 const plain = (value) => JSON.parse(JSON.stringify(value));

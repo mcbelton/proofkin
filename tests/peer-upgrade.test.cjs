@@ -3,12 +3,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const menu = fs.readFileSync(path.join(path.dirname(process.argv[2]), "menu.js"), "utf8");
-const start = app.indexOf("const peerUpgradePending =");
-const end = app.indexOf("function resolvedRefusal(", start);
-assert(start >= 0 && end > start, "read the web UI's connected peer cards");
+const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
+const cards = slice("const peerUpgradePending =", "function resolvedRefusal(");
 
 const list = () => ({
   rows: [],
@@ -19,7 +17,7 @@ const list = () => ({
 const peers = list();
 const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": list() };
 const state = { me: { name: "release-boss" }, peers: [], trusted: [] };
-const renderPeers = vm.runInNewContext(`${menu};${app.slice(start, end)};renderPeers`, {
+const renderPeers = vm.runInContext(`${menu};${cards};renderPeers`, Object.assign(loadApp({}), {
   state,
   $: (sel) => elements[sel],
   el: (tag, attrs, ...children) => ({
@@ -32,7 +30,7 @@ const renderPeers = vm.runInNewContext(`${menu};${app.slice(start, end)};renderP
   hideResolvedRefusals() {},
   renderTaskOptions() {},
   syncEditorModels() {},
-});
+}));
 
 const text = (n) => typeof n === "string" ? n : (n.attrs.text ?? "") + n.children.map(text).join("");
 const find = (n, tag) => typeof n === "string" ? [] :

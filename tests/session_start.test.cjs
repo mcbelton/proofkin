@@ -2,26 +2,22 @@
 // in its feed alone. Once signed in it loads its panels, and a load that fails says so in a
 // toast, except one the sign-in's end stopped: the banner already says the tab is signed out.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, statement, take } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2] ?? path.join(__dirname, "..", "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const constant = (name) => `const ${name} = ${app.split(`const ${name} = `)[1].split(eol)[0]}`;
-const fn = (head) => `${head}${app.split(head)[1].split(`${eol}}`)[0]}${eol}}`;
 const LOADS = {
   loadPlaybooks: "/api/playbooks", loadSkills: "/api/skills", loadGithub: "/api/github",
   loadWorkiq: "/api/workiq", loadTracker: "/api/tracker",
 };
 
 // init() leaves the loads to startSession, which makes them only once the tab is signed in.
-const init = fn("function init() {");
+const init = take("init");
 for (const load of Object.keys(LOADS)) assert.ok(!init.includes(`${load}()`), `init() calls ${load}()`);
 
 function page(token, answer) {
   const seen = { toasts: [], fetched: [], feed: null, connected: 0, stateLoads: 0 };
-  const context = vm.createContext({
+  const context = Object.assign(loadApp({}), {
     signIn: Promise.resolve(null), authLost: false, token,
     fetch: async (url) => { seen.fetched.push(url); return answer(url); },
     toast: (text, kind) => seen.toasts.push({ text, kind }),
@@ -31,10 +27,9 @@ function page(token, answer) {
     loadState: async () => { seen.stateLoads++; },
   });
   vm.runInContext([
-    constant("SESSION_ENDED"), constant("UNREACHABLE"), fn("async function api(path, options = {}) {"),
+    statement("const SESSION_ENDED ="), statement("const UNREACHABLE ="),
     'function showAuthError() { if (authLost) return; authLost = true; token = ""; }',
     ...Object.entries(LOADS).map(([name, url]) => `async function ${name}() { return api(${JSON.stringify(url)}); }`),
-    fn("async function startSession() {"),
   ].join(eol), context);
   return { context, seen };
 }

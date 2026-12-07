@@ -2,20 +2,13 @@
 // account (SAML single sign-on, an IP allow list, the enterprise boundary), in the words its
 // agent sent, and where its owner checks again (#1205).
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
-const code = section("function peerGithubWarnings(", "/** The peer whose machine limits");
-const vmApi = vm.runInNewContext(
+const code = slice("function peerGithubWarnings(", "/** The peer whose machine limits");
+const vmApi = vm.runInContext(
   `${code};({ peerGithubWarnings })`,
-  { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) },
+  Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
 );
 const chips = (peer) => JSON.parse(JSON.stringify(vmApi.peerGithubWarnings(peer) ?? null));
 
@@ -51,7 +44,7 @@ assert.equal(chips({ name: "carol", github_warnings: [] }), null);
 assert.equal(chips({ name: "dave" }), null);
 
 // Each connected peer's row shows them under its toolchain warnings.
-const render = section("function renderPeers(", "function peerRows(");
+const render = slice("function renderPeers(", "function peerRows(");
 assert.match(render, /peerToolchainWarnings\(p\),\s*peerGithubWarnings\(p\),/);
 
 console.log("ok: peer GitHub chips");

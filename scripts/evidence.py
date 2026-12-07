@@ -8,6 +8,9 @@ to target/evidence/:
 
   report.md    human-readable: gates, every claim with the evidence that proves it
   report.json  the same, machine-readable
+  summary.md   short, for CI's run summary page (at most 1024 KB): the gates, the claims
+               counted by status with only the unproven ones in full, the failed and slowest
+               tests, and how much evidence isn't tied to a claim
   logs/*.log   raw output of each step
 
 Fails (exit 1) when a gate fails, a claim has missing or failing evidence, or a test or
@@ -483,6 +486,8 @@ def main():
         json.dump(report, f, indent=1)
     with open(os.path.join(OUT, "report.md"), "w", encoding="utf-8") as f:
         f.write(render_markdown(report))
+    with open(os.path.join(OUT, "summary.md"), "w", encoding="utf-8") as f:
+        f.write(render_summary(report))
 
     print()
     for claim in report_claims:
@@ -514,10 +519,11 @@ def main():
     return 0 if ok else 1
 
 
-def render_markdown(report):
+def markdown_head(report, title):
+    """The title with the result, the meta table and the gates."""
     meta = report["meta"]
-    lines = [
-        f"# proofkin evidence report: {meta['result']}",
+    return [
+        f"# proofkin {title}: {meta['result']}",
         "",
         "| | |", "| --- | --- |",
         *[f"| {k.replace('_', ' ')} | {v} |" for k, v in meta.items() if k != "result"],
@@ -526,17 +532,19 @@ def render_markdown(report):
         "| Gate | Result |", "| --- | --- |",
         *[f"| {g['gate']} | {'pass' if g['ok'] else '**FAIL**'} |" for g in report["gates"]],
         "",
-        "## Claims", "",
-        "| Claim | Area | Status | Statement |", "| --- | --- | --- | --- |",
-        *[f"| {c['id']} | {c['area']} | {c['status'] if c['status'] != 'unproven' else '**unproven**'} | {c['claim']} |"
-          for c in report["claims"]],
-        "",
-        "## Evidence per claim", "",
     ]
-    for claim in report["claims"]:
-        lines += [f"### {claim['id']}: {claim['claim']}", ""]
-        lines += [f"- {e['kind']} `{e['id']}`: {e['status']}" for e in claim["evidence"]]
-        lines.append("")
+
+
+def markdown_claim_evidence(claim):
+    lines = [f"### {claim['id']}: {claim['claim']}", ""]
+    lines += [f"- {e['kind']} `{e['id']}`: {e['status']}" for e in claim["evidence"]]
+    lines.append("")
+    return lines
+
+
+def markdown_tests(report):
+    """The failed tests with the first 30 lines of their output, and the slowest tests."""
+    lines = []
     if report.get("failed_tests"):
         lines += ["## Failed tests", ""]
         for failed in report["failed_tests"]:
@@ -547,11 +555,68 @@ def render_markdown(report):
                   *[f"| `{t['id']}` | {t['seconds']:.2f} |" for t in report["slowest_tests"]], ""]
     else:
         lines += ["Not timed: `cargo test` doesn't time each test (cargo-nextest does).", ""]
+    return lines
+
+
+def render_markdown(report):
+    lines = [
+        *markdown_head(report, "evidence report"),
+        "## Claims", "",
+        "| Claim | Area | Status | Statement |", "| --- | --- | --- | --- |",
+        *[f"| {c['id']} | {c['area']} | {c['status'] if c['status'] != 'unproven' else '**unproven**'} | {c['claim']} |"
+          for c in report["claims"]],
+        "",
+        "## Evidence per claim", "",
+    ]
+    for claim in report["claims"]:
+        lines += markdown_claim_evidence(claim)
+    lines += markdown_tests(report)
     if report["orphan_tests"] or report["orphan_live_checks"]:
         lines += ["## Evidence not tied to a claim", ""]
         lines += [f"- test `{t}`" for t in report["orphan_tests"]]
         lines += [f"- live check `{t}`" for t in report["orphan_live_checks"]]
         lines.append("")
+    return "\n".join(lines)
+
+
+def plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def render_summary(report):
+    """A short report for CI's run summary page, which takes at most 1024 KB: the gates, the
+    claims counted by status with only the unproven ones in full, the failed and slowest
+    tests, and how much evidence isn't tied to a claim. report.md has everything."""
+    counts = {}
+    for claim in report["claims"]:
+        counts[claim["status"]] = counts.get(claim["status"], 0) + 1
+    unproven = [c for c in report["claims"] if c["status"] == "unproven"]
+    lines = [
+        *markdown_head(report, "evidence summary"),
+        "## Claims", "",
+        "| Status | Claims |", "| --- | --- |",
+        *[f"| {status if status != 'unproven' else '**unproven**'} | {count} |"
+          for status, count in counts.items()],
+        "",
+    ]
+    if unproven:
+        lines += ["## Claims not proven", ""]
+        for claim in unproven:
+            lines += markdown_claim_evidence(claim)
+    else:
+        lines += [f"Every claim is proven ({plural(len(report['claims']), 'claim')}).", ""]
+    lines += markdown_tests(report)
+    lines += ["## Evidence not tied to a claim", ""]
+    orphans, orphan_live = len(report["orphan_tests"]), len(report["orphan_live_checks"])
+    if orphans or orphan_live:
+        lines += [f"{plural(orphans, 'test')} and {plural(orphan_live, 'live check')} prove no claim; "
+                  "the full report names them.", ""]
+    else:
+        lines += ["None: every test and live check proves a claim.", ""]
+    artifact = "evidence-report-windows" if os.name == "nt" else "evidence-report"
+    lines += ["---", "",
+              f"The full report, every claim with its evidence, is `report.md` in the run's `{artifact}` artifact.",
+              ""]
     return "\n".join(lines)
 
 

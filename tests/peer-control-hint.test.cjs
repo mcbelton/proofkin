@@ -8,27 +8,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Node, document, mount } = require("./fake-page.cjs");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const menu = fs.readFileSync(path.join(ui, "menu.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const start = app.indexOf("const peerUpgradePending =");
-const end = app.indexOf("function resolvedRefusal(", start);
-assert.ok(start >= 0 && end > start, "app.js draws the connected peer cards");
-const take = (source, name) => {
-  const found = new RegExp(`^function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(source);
-  assert.ok(found, `the web UI defines ${name}`);
-  return found[0];
-};
-const dollar = /^const \$ = .*$/m.exec(app);
-assert.ok(dollar, "app.js defines $");
+const menuButton = /^function menuButton\([\s\S]*?\r?\n\}\r?\n/m.exec(menu);
+assert.ok(menuButton, "menu.js defines menuButton");
 
 mount(index, "section", 'class="card" aria-labelledby="peers-h"');
 mount(index, "section", 'class="card" aria-labelledby="trust-h"');
 
 const state = { me: { name: "release-boss" }, peers: [], trusted: [] };
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document, Node, state,
   avatar: () => null,
   loadBadge: () => null,
@@ -39,10 +31,9 @@ const sandbox = {
   hideResolvedRefusals() {},
   renderTaskOptions() {},
   syncEditorModels() {},
-};
-vm.createContext(sandbox);
-vm.runInContext(["\"use strict\";", dollar[0], take(app, "el"), take(menu, "menuButton"),
-  app.slice(start, end)].join("\n"), sandbox, { filename: "app.js" });
+});
+vm.runInContext(["\"use strict\";", menuButton[0],
+  slice("const peerUpgradePending =", "function resolvedRefusal(")].join("\n"), sandbox, { filename: "app.js" });
 
 const hex = (c) => c.repeat(64);
 const peer = (id, name, fields) => ({

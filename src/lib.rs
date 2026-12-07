@@ -7,7 +7,9 @@
 pub mod add_ci;
 pub mod agent;
 pub mod audit;
+pub mod audit_export;
 pub mod auth;
+pub mod authorship;
 pub mod awake;
 pub mod boundary;
 pub mod capacity;
@@ -18,6 +20,7 @@ pub mod check_detect;
 pub mod check_history;
 pub mod check_run;
 mod check_slots;
+pub mod check_tools;
 pub mod checks_mcp;
 pub mod design;
 pub mod develop;

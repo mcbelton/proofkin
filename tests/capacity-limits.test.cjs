@@ -18,30 +18,16 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const PARTS = ["dialog", "card", "grant"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: capacity-limits.test.cjs <${PARTS.join("|")}>`);
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const eol = String.fromCharCode(10);
 const GIB = 2 ** 30;
 
-/// The source of app.js from `start` up to (not with) `end`.
-function slice(start, end) {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first + start.length);
-  assert.ok(first >= 0 && last > first, `app.js has ${start} … ${end}`);
-  return app.slice(first, last);
-}
-const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^function focusLost\(\)[\s\S]*?\r?\n\}\r?\n/m]
-  .map((re) => {
-    const found = re.exec(app);
-    assert.ok(found, `app.js has ${re}`);
-    return found[0];
-  });
 const words = (n) => n.textContent.replace(/\s+/g, " ").trim();
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -50,17 +36,15 @@ async function dialogCases() {
   mount(index, "dialog", 'id="peer-limits-dialog"');
   const requests = [];
   const toasts = [];
-  const sandbox = {
-    document, Node, console,
+  const sandbox = { document, Node, console };
+  loadApp(sandbox, slice("let peerLimitsPeer = null;", "function resolvedRefusal("));
+  Object.assign(sandbox, {
     api: async (url, { method, body }) => {
       requests.push({ url, method, body: JSON.parse(body) });
       return {};
     },
     toast: (text) => toasts.push(text),
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(`"use strict";${eol}${helpers.join(eol)}${eol}${slice("let peerLimitsPeer = null;", "function resolvedRefusal(")}`
-    + `${eol}({ openPeerLimits, submitPeerLimits, peerLimitsButton })`, sandbox, { filename: "app.js" });
+  });
   const { openPeerLimits, submitPeerLimits, peerLimitsButton } = vm.runInContext(
     "({ openPeerLimits, submitPeerLimits, peerLimitsButton })", sandbox);
   $("#peer-limits-form").addEventListener("submit", submitPeerLimits);
@@ -144,9 +128,7 @@ async function dialogCases() {
 async function cardCases() {
   const state = { tasks: [], peers: [] };
   const sandbox = { state, document, Node, console };
-  vm.createContext(sandbox);
-  vm.runInContext(`"use strict";${eol}${helpers.join(eol)}${eol}${slice("function availabilityNotice(", "function loadBadge(")}`,
-    sandbox, { filename: "app.js" });
+  loadApp(sandbox, slice("function availabilityNotice(", "function loadBadge("));
   const peerState = vm.runInContext("peerState", sandbox);
   const peer = { id: "1", name: "worker", capabilities: ["copilot"] };
   const show = (load) => plain(peerState({ ...peer, load }, []));
@@ -178,18 +160,15 @@ async function cardCases() {
 async function grantCases() {
   mount(index, "dialog", 'id="add-dialog"');
   const requests = [];
-  const sandbox = {
-    document, Node, console, HTMLElement: Element,
-    state: { me: { shares: [] } },
+  const sandbox = { document, Node, console, HTMLElement: Element, state: { me: { shares: [] } } };
+  loadApp(sandbox, slice("// ---------- allowlist ----------", "async function removePeer("));
+  Object.assign(sandbox, {
     api: async (url, { method, body }) => {
       requests.push({ url, method, body: JSON.parse(body) });
       return { name: "release-boss" };
     },
     toast() {},
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(`"use strict";${eol}${helpers.join(eol)}${eol}${slice("// ---------- allowlist ----------", "async function removePeer(")}`,
-    sandbox, { filename: "app.js" });
+  });
   const { openGrantDialog, submitAdd } = vm.runInContext("({ openGrantDialog, submitAdd })", sandbox);
   Element.prototype.reset ??= function reset() {
     for (const n of this.querySelectorAll("input")) {
