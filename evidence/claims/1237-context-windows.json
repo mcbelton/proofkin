@@ -31,8 +31,8 @@
       "area": "cli",
       "claim": "/ask and /delegate take --context max|default before the prompt, like --effort, and refuse a name that isn't a window or two windows. proofkin models default <provider> <model> --context sets the window a profile's tasks that ask for none run on, and proofkin models allow <provider> --contexts default|max|any the windows they may run on; a default that isn't allowed is refused.",
       "tests": [
-        "bin::ask_and_delegate_take_a_context_window_like_effort",
-        "bin::models_default_and_allow_take_context_windows_like_efforts",
+        "bin::agent::ask_and_delegate_take_a_context_window_like_effort",
+        "bin::models::models_default_and_allow_take_context_windows_like_efforts",
         "lib::models::a_task_runs_on_the_largest_context_window_allowed_unless_it_asks_for_another"
       ]
     },

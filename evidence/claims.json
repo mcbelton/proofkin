@@ -122,7 +122,7 @@
       "area": "install",
       "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. On Windows the entry starts the supervisor through conhost --headless so no window opens. Ending the task stops the supervisor and agent, and status gives the command, with its saved start arguments, to reinstall an older entry. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",
       "tests": [
-        "bin::service_install_accepts_agent_options_after_double_dash_for_its_profile",
+        "bin::service::service_install_accepts_agent_options_after_double_dash_for_its_profile",
         "lib::service::the_reinstall_command_keeps_the_saved_start_arguments",
         "lib::service::legacy_service_settings_read_without_a_saved_path",
         "lib::service::service_settings_alone_do_not_make_a_listed_profile",
@@ -529,7 +529,7 @@
         "ui::the_page_exchanges_only_this_agents_link_and_stores_the_session",
         "ui::a_signed_out_tab_shows_the_banner_and_stops_its_requests",
         "ui::no_count_shows_a_number_before_its_list_loads",
-        "bin::the_web_ui_reuses_its_saved_port_unless_it_is_missing_unreadable_or_taken",
+        "bin::web_ui::the_web_ui_reuses_its_saved_port_unless_it_is_missing_unreadable_or_taken",
         "ui::the_page_says_when_it_cant_reach_the_agent",
         "ui::the_page_loads_its_panels_only_once_signed_in"
       ]
@@ -568,7 +568,7 @@
       "tests": [
         "lib::audit::records_outcomes_without_the_prompt",
         "agents::delegation_needs_permission_and_respects_the_hourly_limit",
-        "bin::civil_dates"
+        "bin::audit::civil_dates"
       ],
       "live": [
         "worker1 audited boss's tasks",
@@ -1696,7 +1696,7 @@
         "lib::design::a_complete_design_package_passes_every_check",
         "lib::playbooks::every_playbook_renders_to_a_valid_plan_with_claims",
         "lib::playbooks::outlines_say_what_a_playbook_does_before_it_is_filled_in",
-        "bin::all_checks_include_the_rehearsal_only_once_there_is_one"
+        "bin::spec::all_checks_include_the_rehearsal_only_once_there_is_one"
       ],
       "live": ["design init scaffolds a design package and review pack that pass every check"]
     },
@@ -1879,7 +1879,7 @@
       "id": "CLI-1",
       "area": "cli",
       "claim": "The command line definition is valid (no conflicting flags or subcommands).",
-      "tests": ["bin::cli_definition_is_valid", "bin::runs_verify_takes_a_folder_alone_or_an_id_with_a_profile"]
+      "tests": ["bin::cli_definition_is_valid", "bin::runs::runs_verify_takes_a_folder_alone_or_an_id_with_a_profile"]
     },
     {
       "id": "NAME-1",
@@ -2846,7 +2846,7 @@
       "tests": [
         "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
         "lib::models::a_task_runs_on_the_model_it_asks_for_if_allowed_else_the_default",
-        "bin::delegated_tasks_may_name_their_model_right_after_the_target",
+        "bin::agent::delegated_tasks_may_name_their_model_right_after_the_target",
         "agents::owners_set_the_default_model_and_which_ones_tasks_may_ask_for",
         "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a",
         "ui::the_plan_editor_keeps_plans_valid",
@@ -3324,7 +3324,7 @@
         "lib::llm::copilot::the_models_that_answered_come_from_the_agents_own_usage_events",
         "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
         "lib::protocol::hello_with_addresses_round_trips",
-        "bin::delegated_tasks_may_name_their_model_right_after_the_target",
+        "bin::agent::delegated_tasks_may_name_their_model_right_after_the_target",
         "agents::tasks_work_at_the_owners_reasoning_effort_unless_they_ask_for_another",
         "bridge::sends_task_fields_and_returns_text",
         "bridge::claude_tool_policy_confines_paths_and_tools",
@@ -3492,7 +3492,7 @@
         "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
         "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member",
         "agents::workers_allow_only_some_efforts_and_tell_peers_the_models_they_offer",
-        "bin::models_allow_takes_the_models_the_efforts_or_both"
+        "bin::models::models_allow_takes_the_models_the_efforts_or_both"
       ],
       "live": ["models allow --efforts saved", "a level worker1 no longer allows is refused", "an allowed level runs at it", "any level again"]
     },
