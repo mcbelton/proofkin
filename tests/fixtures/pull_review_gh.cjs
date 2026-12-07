@@ -197,7 +197,8 @@ if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const n = prior.filter((call) => call.op === "RequestCopilot").length;
   const code = state.copilotResponses[n] ?? 201;
-  record({ op: "RequestCopilot", variables: { head: head(), code } });
+  // The boss's own account asking shows apart: the step's agent asks with its own.
+  record({ op: boss ? "BossRequestCopilot" : "RequestCopilot", variables: { head: head(), code } });
   fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
   process.exit(code >= 400 ? 1 : 0);
 }

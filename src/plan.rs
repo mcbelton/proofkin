@@ -3070,6 +3070,18 @@ fn pull_request_version_warning(step: &Step, peer: &PeerInfo) -> Option<String> 
     Some(warning)
 }
 
+/// What a pull request step's card says when its boss's **Ask Copilot to review each pull
+/// request** is on but `peer` runs a release from before [`crate::pulls::COPILOT_ASK_SINCE`],
+/// which opens the pull request without asking Copilot on that switch (#1282).
+fn copilot_version_note(peer: &PeerInfo) -> Option<String> {
+    let since = crate::pulls::COPILOT_ASK_SINCE;
+    let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
+    Some(format!(
+        "Copilot wasn't asked to review on your setting: {} runs v{version} (v{since} asks)",
+        peer.name
+    ))
+}
+
 fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Option<String> {
     if !step.pr {
         return None;
@@ -5295,6 +5307,7 @@ pub(crate) fn pr_ask(
         boss_merges: false,
         people: crate::pulls::approvals::PeopleAsk::Now,
         requester_github: None,
+        copilot_review: false,
     })
 }
 
@@ -5642,6 +5655,7 @@ pub fn run_pull_request(
         boss_merges: false,
         people: crate::pulls::approvals::PeopleAsk::Now,
         requester_github: recipients.github.clone(),
+        copilot_review: false,
     };
     Ok((work, ask))
 }
@@ -8741,6 +8755,22 @@ pub(crate) async fn run_plan_reporting(
                                             profile.config.plan_cancel_ci_on_conflict_off
                                         })
                                     });
+                                // So is asking Copilot to review, on its owner's own peers
+                                // (#1282); an older peer ignores it, and the card says so.
+                                ask.copilot_review =
+                                    ctx.owner_profile.as_ref().is_some_and(|profile| {
+                                        profile
+                                            .reload()
+                                            .is_ok_and(|profile| profile.config.copilot_review)
+                                    });
+                                if let Some(old) =
+                                    copilot_version_note(&peer).filter(|_| ask.copilot_review)
+                                {
+                                    note = Some(match note.take() {
+                                        Some(note) => format!("{note}; {old}"),
+                                        None => old,
+                                    });
+                                }
                                 task.title = Some(ask.title.clone());
                                 // People are asked for approvals after the peers that
                                 // approve for this boss, or never with approvers=none (#1128);

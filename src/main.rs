@@ -1846,7 +1846,8 @@ enum GithubCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Ask Copilot to review pull requests opened by this profile's plan steps (default: off).
+    /// Ask Copilot to review pull requests this profile's plans open, on any of its owner's
+    /// peers (default: off).
     CopilotReview {
         #[arg(value_parser = ["on", "off"])]
         setting: String,

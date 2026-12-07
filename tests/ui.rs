@@ -10982,7 +10982,11 @@ async fn the_github_card_switch_and_cli_save_the_same_profile_copilot_setting() 
     let (mut child, port, token) = fixture.start_ui("60").await;
     let host = format!("127.0.0.1:{port}");
     let app = request(port, "GET", "/app.js", &host, None, None).await;
-    assert!(app.body.contains("Ask Copilot to review each pull request"));
+    assert!(
+        app.body.contains(
+            "Ask Copilot to review each pull request your plans open, on any of your peers"
+        )
+    );
     assert!(app.body.contains(r#"role: "switch""#));
     let state = || request(port, "GET", "/api/github", &host, Some(&token), None);
     assert_eq!(state().await.json()["copilot_review"], false);
