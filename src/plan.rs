@@ -1838,7 +1838,11 @@ others are given once:
 (they need full access in it) or built-in ones (most need only read access). For Rust \
 dependency changes, list the built-in `deps` first, e.g. `verify=deps,fmt,clippy`. The \
 runtime updates Cargo.lock before the other checks run. `deps` needs full access in a \
-folder shared with --worktrees and a committed Cargo.lock at its root.
+folder shared with --worktrees and a committed Cargo.lock at its root. The built-in `changed` \
+runs the Rust tests the step's change adds or edits and the unit tests of the source files it \
+changes, never a whole integration test file nor the whole suite (CI runs that); a model step \
+whose work goes to a pull request uses `verify=fmt,clippy,changed` to run them before the pull \
+request opens. `changed` needs full access.
 - `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
 that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.
@@ -3167,6 +3171,20 @@ fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
             crate::shares::deps_refusal(share.access, share.worktrees, || share.cargo_lock)
     {
         return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+    }
+    if step.checks.iter().any(|c| c == crate::spec::CHANGED) {
+        if peer.older_than(crate::changed_tests::SINCE) {
+            return Some(format!(
+                "{} runs v{}: it has no check {} (v{} does)",
+                peer.name,
+                peer.version.as_deref().unwrap_or_default(),
+                crate::spec::CHANGED,
+                crate::changed_tests::SINCE
+            ));
+        }
+        if let Some(reason) = crate::shares::changed_refusal(share.access) {
+            return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+        }
     }
     let missing: Vec<&str> = step
         .checks
@@ -12096,6 +12114,37 @@ ship after build pr #any:app",
             worker.version = Some(version.into());
             assert_eq!(unable(&ship, &worker), None, "v{version}");
         }
+    }
+
+    /// Issue #1319: the plan check accepts `changed` in `verify=` where the folder can run
+    /// it (a worker on v0.56.0 or later, with full access in it), and says why elsewhere.
+    #[test]
+    fn the_plan_check_accepts_the_changed_check_where_the_folder_can_run_it() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        worker.shares[0].checks = vec!["fmt".into(), "clippy".into()];
+        let step = Plan::parse("fix @worker:app verify=fmt,clippy,changed Fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        for version in [None, Some("0.56.0"), Some("0.100.0")] {
+            worker.version = version.map(str::to_owned);
+            assert_eq!(unable(&step, &worker), None, "{version:?}");
+        }
+        worker.version = Some("0.55.1".into());
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some("worker runs v0.55.1: it has no check changed (v0.56.0 does)")
+        );
+        worker.version = None;
+        worker.shares[0].access = Access::WorkspaceWrite;
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some(
+                "folder 'app' on worker: check changed runs the folder's tests, so it needs \
+                 full access"
+            )
+        );
     }
 
     #[test]

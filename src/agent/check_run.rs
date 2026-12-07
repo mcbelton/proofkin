@@ -47,6 +47,14 @@ impl Inner {
                 crate::spec::DEPS
             );
         }
+        if task.checks.iter().any(|c| c == crate::spec::CHANGED) {
+            bail!(
+                "{} runs '{}' only in a model's step: it runs the tests the step's change adds \
+                 or edits",
+                self.name,
+                crate::spec::CHANGED
+            );
+        }
         if task.patch.is_some()
             || task.team.is_some()
             || task.pull_request.is_some()

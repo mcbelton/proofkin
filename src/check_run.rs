@@ -71,6 +71,12 @@ pub fn task_for(
         if check == crate::spec::DEPS {
             bail!("'{check}' updates the folder's Cargo.lock, so it runs only in a model's step");
         }
+        if check == crate::spec::CHANGED {
+            bail!(
+                "'{check}' runs the tests a step's change adds or edits, so it runs only in a \
+                 model's step"
+            );
+        }
         if !folder.checks.contains(check) && !crate::spec::is_built_in(check) {
             bail!(
                 "folder '{share}' on {} has no check named '{check}' (it has: {})",

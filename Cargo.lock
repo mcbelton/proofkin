@@ -3083,6 +3083,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "cc",
  "chrono",
  "clap",
  "copilot-sdk",

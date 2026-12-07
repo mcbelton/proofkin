@@ -30,10 +30,15 @@ pub const SPEC_CHECKS: &[&str] = &["spec:spec", "spec:api", "spec:ux", "spec:tra
 /// The runtime check that updates a Rust repository's lockfile.
 pub const DEPS: &str = "deps";
 
-/// Every built-in check: the Cargo lockfile check and the read-only spec, design,
-/// review and agent-as-code checks.
+/// The runtime check that runs the Rust tests a step's change adds or edits, and the unit
+/// tests of the source files it changes (see [`crate::changed_tests`]).
+pub const CHANGED: &str = "changed";
+
+/// Every built-in check: the Cargo lockfile check, the check of a change's tests and the
+/// read-only spec, design, review and agent-as-code checks.
 pub const BUILT_IN_CHECKS: &[&str] = &[
     DEPS,
+    CHANGED,
     "spec:spec",
     "spec:api",
     "spec:ux",
@@ -91,6 +96,9 @@ pub fn group_hint(missing: &[&str]) -> String {
 pub fn about(check: &str) -> &'static str {
     match check {
         DEPS => "updates Cargo.lock for changed Rust dependencies before other checks",
+        CHANGED => {
+            "runs the tests a change adds or edits and the unit tests of the Rust files it changes"
+        }
         "spec:spec" => "spec/SPEC.md has user stories with testable acceptance criteria",
         "spec:api" => {
             "spec/openapi.json is a REST API contract serving the acceptance criteria, with examples"
@@ -159,7 +167,8 @@ impl Report {
     }
 }
 
-/// Runs a read-only built-in check on folder `dir`; `deps` is run by the worker runtime.
+/// Runs a read-only built-in check on folder `dir`; `deps` and `changed` are run by the
+/// worker runtime.
 pub fn run(name: &str, dir: &Path) -> Report {
     match name {
         "spec:spec" => check_spec(dir),

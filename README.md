@@ -3384,6 +3384,13 @@ ship after ok pr @alice:shop
   branches. An attempt that leaves the branch with no changes fails at the model step,
   before checks. A title after the folder names the pull request; without one it takes
   the title of the step that started the work.
+- **Run the tests a step adds before its pull request opens.** In a Rust folder, a model
+  step whose work goes to a pull request uses `verify=fmt,clippy,changed`: its worker runs
+  `fmt`, `clippy` and the tests the change adds or edits, with the unit tests of the source
+  files it changes ([the `changed` check](#the-changed-check)), so no pull request opens
+  with new tests that never ran, while the whole suite stays with CI. Once it is open, a
+  conflict round pushes once `fmt` and `clippy` accept its merge and lets CI run the tests
+  (see **A conflict round pushes once fmt and clippy accept its merge** below).
 - To build another feature in the same folder, make its work step run `after` the earlier
   pull request step, not `apply=` it. It waits for the merge, fetches the latest commit
   before creating its worktree, and names that commit in progress. Its own pull request
@@ -3758,7 +3765,18 @@ ship after ok pr @alice:shop
   and moves the claims the pull request added to a new
   `evidence/claims/<issue>-<name>.json` (the issue from the work's `Refs:` trailer, else
   the pull request's number), renumbering a claim whose id is already used; the claims
-  gate still checks for duplicate ids. It rechecks the pull request
+  gate still checks for duplicate ids. **A conflict round pushes once fmt and clippy
+  accept its merge** (issue #1319): when the round's checks include the folder's lint
+  checks (named `fmt` or `clippy`, or whose command only runs `cargo fmt` or
+  `cargo clippy`), the resolution and a fix commit after it run only those, the
+  built-in checks that run no tests and the folder's pull request checks (`--checks`,
+  which every round runs), and leave the rest (`test`, `claims`, the suite) to the pull
+  request's CI, which judges the merge as it judges a CI fix. The model is told
+  so: it doesn't build or run the tests, nor try other toolchains or other ways to run
+  them. The round's comment says "CI verifies the merge: this round left `test` to the
+  pull request's CI, which runs the tests on the new head." A round in a folder without
+  lint checks runs its checks as before; no merge round runs `changed`, since a merge's
+  changes are its base's. It rechecks the pull request
   before pushing so it doesn't update a branch for a conflict that's out of date.
   The step's progress and a pull request comment name the fetched base commit and say
   what happened. For a model resolution, the comment names the files, the model and
@@ -3945,7 +3963,9 @@ ship after ok pr @alice:shop
   cargo's `N targets failed:`), and the head CI ran declares each of those tests. A local
   failure in one of CI's failing tests or in a test CI didn't run (such as one the fix adds),
   or any other failed check (`fmt`, `clippy`, a build error, a timeout), still stops the
-  round with `CI needs a person: <job>`. Review and conflict rounds are unchanged.
+  round with `CI needs a person: <job>`. Review rounds are unchanged; a conflict round
+  leaves the tests to CI too (see **A conflict round pushes once fmt and clippy accept its
+  merge** above).
 - GitHub's CI builds a pull request's head merged into its current base. So when the base
   has commits the head lacks, a review round or CI fix first merges the fetched base into
   its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
@@ -4264,7 +4284,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 | Step option | What it does |
 | --- | --- |
-| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. |
+| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
@@ -4303,6 +4323,36 @@ without the change too, so the pull request's CI decides" (without "so the pull 
 decides" when it blocked its step). A check that passed keeps ✅, and a failure the change
 caused keeps ❌. When the pull request step sees the pull request merged, its result (kept in
 the run's record) says which of the merged head's CI checks decided and whether they passed.
+
+<a id="the-changed-check"></a>
+
+**The `changed` check: the tests a change adds or edits** (issue #1319). A Rust suite can
+take 20 minutes or more on a worker, so plans leave it to the pull request's CI; but a
+change's own new tests should run before its pull request opens. The built-in `changed`
+check does that: `fix @alice:app verify=fmt,clippy,changed ...`. After the model finishes,
+the worker's runtime runs it outside the model's sandbox, as it runs `fmt` and `clippy`,
+and it runs only:
+
+- the Rust test functions (`#[test]`, `#[tokio::test]`, ...) the step's change adds or
+  edits, compared with the commit the step started from;
+- the unit tests of the source files under `src/` the change touches: every test function
+  in such a file, which is where its `#[cfg(test)]` modules are.
+
+It never runs a whole integration test file under `tests/`, even one the change touches:
+there it runs only the test functions the change adds or edits (`tests/ui.rs` alone has
+hundreds of tests). Nor does it run the whole suite: CI still does. Each test runs by its
+exact name (`cargo test --locked --test ui -- --exact new_test`, `--lib` or `--bins` for
+unit tests, `--manifest-path` for a package in a subfolder). When a test fails, the check
+runs it on a clean checkout of the commit the step started from too (built into the step's
+`target` folder unless `CARGO_TARGET_DIR` says where): a test that fails there as well (a
+Windows-only failure, say) doesn't fail the check, which passes saying "Failed on the
+commit the step started from (`abc123`) too, so not counted: `tests::x`." A test the change
+adds isn't on that commit, so its failure always counts; any other failing test, or a build
+error, fails the check, and the step fails before its pull request opens, its model told
+what failed when attempts are left. With nothing to run it passes, saying "Nothing to run:
+the change adds or edits no Rust test, and changes no source file with unit tests." It
+needs full access in the folder and a worker on v0.56.0 or later, which the plan check
+says; it isn't run on demand, nor by a merge round. Its output names the tests it ran.
 
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options
 go before the task text (the plan check warns about one typed after it, but not text in
@@ -9451,6 +9501,32 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 - **The same Node.js as the agent**: a Copilot model's shell finds the Node.js the agent's
   own `node` runs, put first on its `PATH`, even when `node` is a version manager's shim
   (nvm for Windows, Volta) that can't find which version to run inside the sandbox.
+- **The linker, the Windows SDK and Node.js, read and run only** (Copilot on Windows,
+  issue #1319): rustc's MSVC target links with `link.exe` and the Windows SDK's libraries,
+  in folders the sandbox otherwise hides, so a model's `cargo test` stopped at
+  `linker 'link.exe' not found`. Proofkin finds the linker as rustc does (the `cc` crate's
+  MSVC discovery) and grants read-only, which lets the shell read and run but never write:
+  the linker's own folder and the folders on the `LIB` and `PATH` it runs with that lie in
+  Visual Studio (a folder named `Microsoft Visual Studio…`) or Windows Kits, nothing else
+  of that `LIB` and `PATH`; and Node.js's own folder, where `node` is found on `PATH` (its
+  link followed). A folder that is, holds or lies in a credential folder or file above
+  isn't granted, so those stay denied. On Linux and macOS, whose sandboxes read system
+  folders anyway, nothing is added.
+- **A temp folder of the model's own**: each shell command runs with `TMP` and `TEMP`
+  (and in bash `TMPDIR`) set to `.proofkin-tmp` in the task's workspace, made if missing,
+  since the sandbox's own temp folder can be out of reach (the linker writes there). It
+  needs no new grant, as the model may write in its workspace anyway; a task's commit
+  always leaves it out, like a build cache, and it is removed when the model's run ends
+  unless it was there before.
+- **`proofkin doctor` says whether a model can link here** (Windows): a line such as
+  `OK   model linking (Rust) a model step can link and run tests: its sandbox reads
+  C:\...\link.exe and 7 folders of Visual Studio and Windows Kits; Node.js in C:\Program
+  Files\nodejs`, or `MISS` with why not: no MSVC linker found (install Visual Studio Build
+  Tools with the C++ workload and a Windows SDK), a linker outside Visual Studio and
+  Windows Kits or in a credential folder, or no Windows SDK. It doesn't count against
+  **Ready.**: only Rust steps need it. Crates whose build scripts compile C code (with
+  `cl.exe`, in the linker's folder) also need the SDK's and Visual C++'s `include`
+  folders, which aren't granted.
 
 On top of the sandbox, commands that name a URL, a path outside the workspace (other than
 the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
@@ -9701,7 +9777,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/trust.rs](src/trust.rs): allowlist (`peers.json`) and `p2pa1...` tickets
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`), with per-access tool allowlists and the path-checking permission handler
-- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan
+- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker, the Windows SDK and Node.js, and the model's temp folder
+- [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach
 - [src/auth.rs](src/auth.rs): `auth login/status/logout` for Copilot, Claude and Codex

@@ -15,6 +15,7 @@ pub mod awake;
 pub mod boundary;
 pub mod capacity;
 mod cargo_deps;
+pub mod changed_tests;
 mod chat_context;
 mod check_cost;
 pub mod check_detect;

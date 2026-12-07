@@ -1,0 +1,1150 @@
+//! The built-in `changed` check (issue #1319): the Rust tests a step's change adds or edits,
+//! run before its pull request opens. The runtime runs it outside the model's sandbox, as it
+//! runs the folder's other checks, and it compares the step's folder with the commit the step
+//! started from. It runs two kinds of test only:
+//!
+//! - the test functions the change adds or edits, wherever they are;
+//! - the unit tests of the source files under `src/` it changes: every test function in such a
+//!   file, which is how its `#[cfg(test)]` modules hold them.
+//!
+//! It never runs a whole integration test file under `tests/`, even one the change touches,
+//! nor the whole suite: the pull request's CI does. A test that fails is run on the commit the
+//! step started from too: one that fails there as well (a test that fails on this worker
+//! without the change, a Windows-only failure say) doesn't fail the check, which names it. A
+//! test the change adds isn't on that commit, so its failure always counts.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::evidence::{CheckProgress, CheckResult};
+use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::spec::CHANGED;
+
+/// The first release whose workers run the `changed` check: a plan check refuses it on
+/// older ones, which don't know it.
+pub const SINCE: &str = "0.56.0";
+
+/// Characters of the check's output kept: its summary, after the end of each failed run.
+const OUTPUT_KEPT: usize = 8_000;
+/// Characters kept of each failed run's output.
+const RUN_KEPT: usize = 3_000;
+/// The longest command line one run may have: Windows' shell takes up to 8191 characters, so
+/// many tests are run a share at a time.
+const MAX_COMMAND: usize = 6_000;
+
+/// A Cargo target whose tests the check runs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Target {
+    /// The package's library (`--lib`): the unit tests of the files under `src/`.
+    Lib,
+    /// Its binaries (`--bins`), where it has no library or the file is a binary's.
+    Bins,
+    /// The integration test target of this name under `tests/` (`--test NAME`).
+    Test(String),
+}
+
+impl Target {
+    fn args(&self) -> String {
+        match self {
+            Self::Lib => "--lib".to_owned(),
+            Self::Bins => "--bins".to_owned(),
+            Self::Test(name) => format!("--test {name}"),
+        }
+    }
+}
+
+/// Where a test runs: the package (its folder in the step's folder, empty for the folder
+/// itself) and its target there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unit {
+    pub package: String,
+    pub target: Target,
+}
+
+/// A test the check runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+    pub unit: Unit,
+    /// Its name as the test harness prints it, which `--exact` matches.
+    pub name: String,
+    /// The commit the step started from doesn't have it.
+    pub added: bool,
+}
+
+/// A Rust file the change adds, edits, moves or deletes, as it was on the commit the step
+/// started from and as it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// Its path in the step's folder now (with `/`).
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// The tests the check runs for `changes` in the step's folder `dir`, and the files with
+/// tests it can't tell the target of (a module of the integration tests that isn't one, say),
+/// which it doesn't run.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub tests: Vec<Selected>,
+    pub unmapped: Vec<String>,
+}
+
+/// The test functions in Rust source `text`: each one's path in its file (`tests::adds` for
+/// `fn adds` in `mod tests`) with its text, from its first attribute to its closing brace.
+/// A test function is one with an attribute named `test` (`#[test]`, `#[tokio::test]`).
+pub fn test_functions(text: &str) -> Vec<(String, String)> {
+    let tokens = tokens(text);
+    let mut found = Vec::new();
+    let mut mods: Vec<(&str, usize)> = Vec::new();
+    let mut depth = 0usize;
+    // Where the attributes before the next item start, and whether one marks a test.
+    let mut attributes: Option<usize> = None;
+    let mut test = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let (start, token) = tokens[i];
+        let at = i;
+        let next = |n: usize| tokens.get(at + n).map(|(_, t)| *t);
+        match token {
+            Token::Punct('#') if matches!(next(1), Some(Token::Punct('[' | '!'))) => {
+                let open = if next(1) == Some(Token::Punct('!')) {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                let Some(close) = matching(&tokens, open, '[', ']') else {
+                    break;
+                };
+                let path: Vec<&str> = tokens[open + 1..close]
+                    .iter()
+                    .map_while(|(_, t)| match t {
+                        Token::Ident(name) => Some(Some(*name)),
+                        Token::Punct(':') => Some(None),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                test |= path.last() == Some(&"test") && path.first() != Some(&"cfg");
+                attributes.get_or_insert(start);
+                i = close + 1;
+                continue;
+            }
+            Token::Ident("mod") => {
+                if let (Some(Token::Ident(name)), Some(Token::Punct('{'))) = (next(1), next(2)) {
+                    depth += 1;
+                    mods.push((name, depth));
+                    i += 3;
+                    (attributes, test) = (None, false);
+                    continue;
+                }
+            }
+            Token::Ident("fn") if test => {
+                if let Some(Token::Ident(name)) = next(1)
+                    && let Some(open) = (i + 2..tokens.len())
+                        .find(|&j| matches!(tokens[j].1, Token::Punct('{' | ';')))
+                        .filter(|&j| tokens[j].1 == Token::Punct('{'))
+                    && let Some(close) = matching(&tokens, open, '{', '}')
+                {
+                    let mut path: Vec<&str> = mods.iter().map(|(m, _)| *m).collect();
+                    path.push(name);
+                    let from = attributes.unwrap_or(start);
+                    let to = tokens[close].0 + 1;
+                    found.push((path.join("::"), text[from..to].to_owned()));
+                    i = close + 1;
+                    (attributes, test) = (None, false);
+                    continue;
+                }
+            }
+            Token::Punct('{') => {
+                depth += 1;
+                (attributes, test) = (None, false);
+            }
+            Token::Punct('}') => {
+                if mods.last().is_some_and(|(_, d)| *d == depth) {
+                    mods.pop();
+                }
+                depth = depth.saturating_sub(1);
+                (attributes, test) = (None, false);
+            }
+            Token::Punct(';') => (attributes, test) = (None, false),
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token<'a> {
+    Ident(&'a str),
+    Punct(char),
+}
+
+/// The index of the token that closes the `open` one at `from` (`[` with `]`, `{` with `}`).
+fn matching(tokens: &[(usize, Token<'_>)], from: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, (_, token)) in tokens.iter().enumerate().skip(from) {
+        match token {
+            Token::Punct(c) if *c == open => depth += 1,
+            Token::Punct(c) if *c == close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Rust source's identifiers and punctuation, with their byte offsets: comments, strings,
+/// raw strings, byte strings and character literals are skipped, so a brace in one doesn't
+/// count.
+fn tokens(text: &str) -> Vec<(usize, Token<'_>)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Only a malformed escape can leave `i` inside a character: go on to its end.
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let c = bytes[i];
+        if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'"' {
+            i = after_string(bytes, i + 1);
+        } else if c == b'\'' {
+            i = after_quote(text, i);
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            // A raw string (`r"…"`, `br#"…"#`, `cr"…"`) or a byte or C string (`b"…"`).
+            let hashes = bytes[i..].iter().take_while(|b| **b == b'#').count();
+            if matches!(word, "r" | "br" | "cr") && bytes.get(i + hashes) == Some(&b'"') {
+                let end = format!("\"{}", "#".repeat(hashes));
+                let body = i + hashes + 1;
+                i = text[body..]
+                    .find(&end)
+                    .map_or(bytes.len(), |n| body + n + end.len());
+            } else if matches!(word, "b" | "c") && bytes.get(i) == Some(&b'"') {
+                i = after_string(bytes, i + 1);
+            } else if word == "b" && bytes.get(i) == Some(&b'\'') {
+                i = after_quote(text, i);
+            } else {
+                out.push((start, Token::Ident(word)));
+            }
+        } else {
+            if c.is_ascii_punctuation() {
+                out.push((i, Token::Punct(char::from(c))));
+            }
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out
+}
+
+/// Where a string whose text starts at `from` ends: after its closing quote.
+fn after_string(bytes: &[u8], mut from: usize) -> usize {
+    while from < bytes.len() {
+        match bytes[from] {
+            b'\\' => from += 2,
+            b'"' => return from + 1,
+            _ => from += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Where what starts with the quote at `at` ends: after a character literal (`'a'`, `'\n'`,
+/// `'\u{7f}'`), or after the quote of a lifetime (`'a`).
+fn after_quote(text: &str, at: usize) -> usize {
+    let rest = &text[at + 1..];
+    if let Some(escaped) = rest.strip_prefix('\\') {
+        let skip = escaped.chars().next().map_or(0, char::len_utf8);
+        return escaped[skip..]
+            .find('\'')
+            .map_or(text.len(), |n| at + 2 + skip + n + 1);
+    }
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), Some('\'')) => at + 1 + c.len_utf8() + 1,
+        _ => at + 1,
+    }
+}
+
+/// The tests the check runs for `changes` in the step's folder `dir` (see the module's
+/// documentation): every test function of a file under a package's `src/` it changes, and of
+/// other files only the test functions it adds or edits.
+pub fn select(dir: &Path, changes: &[FileChange]) -> Selection {
+    let mut selection = Selection::default();
+    for change in changes {
+        let Some(after) = &change.after else {
+            continue;
+        };
+        // Git may check a file out with CRLF line ends that it stores with LF.
+        let now = test_functions(&after.replace('\r', ""));
+        if now.is_empty() {
+            continue;
+        }
+        let place = package_of(dir, &change.path).and_then(|(package, rel)| {
+            let (target, prefix, integration) = target_of(&dir.join(&package), &rel)?;
+            Some((Unit { package, target }, prefix, integration))
+        });
+        let Some((unit, prefix, integration)) = place else {
+            selection.unmapped.push(change.path.clone());
+            continue;
+        };
+        let before: BTreeMap<String, String> = change
+            .before
+            .as_deref()
+            .map(|text| test_functions(&text.replace('\r', "")))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for (path, text) in now {
+            let was = before.get(&path);
+            if integration && was == Some(&text) {
+                continue;
+            }
+            let name = if prefix.is_empty() {
+                path
+            } else {
+                format!("{prefix}::{path}")
+            };
+            selection.tests.push(Selected {
+                unit: unit.clone(),
+                name,
+                added: was.is_none(),
+            });
+        }
+    }
+    selection
+}
+
+/// The package `file` (a path in `dir`) belongs to: the nearest folder above it in `dir` with
+/// a `Cargo.toml` (empty for `dir` itself), and the file's path in it.
+fn package_of(dir: &Path, file: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = file.split('/').collect();
+    (0..parts.len()).rev().find_map(|n| {
+        let package = parts[..n].join("/");
+        dir.join(&package)
+            .join("Cargo.toml")
+            .is_file()
+            .then(|| (package, parts[n..].join("/")))
+    })
+}
+
+/// The target whose tests a package's file at `rel` holds, the module path of the file in it,
+/// and whether it is an integration test's; none for a file of no target the check knows.
+fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bool)> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let unit = |target, rest: &[&str]| Some((target, module_path(rest), false));
+    match parts.as_slice() {
+        ["src", "lib.rs"] => unit(Target::Lib, &[]),
+        ["src", "main.rs"] | ["src", "bin", _] | ["src", "bin", _, "main.rs"] => {
+            unit(Target::Bins, &[])
+        }
+        ["src", "bin", _, rest @ ..] => unit(Target::Bins, rest),
+        ["src", rest @ ..] if package.join("src").join("lib.rs").is_file() => {
+            unit(Target::Lib, rest)
+        }
+        ["src", rest @ ..] => unit(Target::Bins, rest),
+        ["tests", file] => Some((
+            Target::Test(file.strip_suffix(".rs")?.to_owned()),
+            String::new(),
+            true,
+        )),
+        ["tests", name, "main.rs"] => Some((Target::Test((*name).to_owned()), String::new(), true)),
+        ["tests", name, rest @ ..]
+            if package.join("tests").join(name).join("main.rs").is_file() =>
+        {
+            Some((Target::Test((*name).to_owned()), module_path(rest), true))
+        }
+        _ => None,
+    }
+}
+
+/// The module path of a file at `rest` under its target's root folder: `a::b` for `a/b.rs`
+/// and `a/b/mod.rs`.
+fn module_path(rest: &[&str]) -> String {
+    let mut names: Vec<&str> = rest.to_vec();
+    if let Some(last) = names.pop() {
+        let stem = last.strip_suffix(".rs").unwrap_or(last);
+        if stem != "mod" {
+            names.push(stem);
+        }
+    }
+    names.join("::")
+}
+
+/// The Rust files of the step's folder `dir` that differ from commit `base`: changed,
+/// added, moved or deleted, and new files Git doesn't ignore, each as it was and as it is.
+pub async fn changes(dir: &Path, base: &str) -> Result<Vec<FileChange>> {
+    let listed = git(
+        dir,
+        &[
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            "--relative",
+            "--no-ext-diff",
+            base,
+            "--",
+        ],
+    )
+    .await?;
+    let mut fields = listed.split('\0').filter(|f| !f.is_empty());
+    // (path then, path now)
+    let mut paths: Vec<(Option<String>, String)> = Vec::new();
+    while let Some(status) = fields.next() {
+        let first = fields.next().context("git didn't name a changed file")?;
+        match status.chars().next() {
+            Some('R' | 'C') => {
+                let now = fields.next().context("git didn't name a moved file")?;
+                let then = status.starts_with('R').then(|| first.to_owned());
+                paths.push((then, now.to_owned()));
+            }
+            Some('A') => paths.push((None, first.to_owned())),
+            _ => paths.push((Some(first.to_owned()), first.to_owned())),
+        }
+    }
+    let untracked = git(dir, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    paths.extend(
+        untracked
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(|f| (None, f.to_owned())),
+    );
+    let mut changes = Vec::new();
+    for (then, now) in paths.into_iter().filter(|(_, now)| now.ends_with(".rs")) {
+        let before = match &then {
+            Some(path) => Some(git(dir, &["show", &format!("{base}:./{path}")]).await?),
+            None => None,
+        };
+        let after = tokio::fs::read_to_string(dir.join(&now)).await.ok();
+        changes.push(FileChange {
+            path: now,
+            before,
+            after,
+        });
+    }
+    Ok(changes)
+}
+
+async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotepath=off"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for var in INHERITED_CREDENTIAL_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().await.context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What a run of tests said of each: passed, failed or ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Ignored,
+}
+
+/// The tests `cargo test` output names with their outcome: from its `test NAME ... ok`
+/// lines, and the `failures:` list at its end, which names the failed ones even when the
+/// output kept was cut before their lines.
+pub fn outcomes(output: &str) -> BTreeMap<String, Outcome> {
+    let mut found = BTreeMap::new();
+    let mut listing = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if listing {
+            if line.starts_with(char::is_whitespace) && plain_name(trimmed) {
+                found.insert(trimmed.to_owned(), Outcome::Failed);
+                continue;
+            }
+            listing = false;
+        }
+        if trimmed == "failures:" {
+            listing = true;
+        } else if let Some(rest) = trimmed.strip_prefix("test ")
+            && let Some((name, outcome)) = rest.split_once(" ... ")
+            && plain_name(name)
+        {
+            let outcome = match outcome.split([',', ' ']).next() {
+                Some("ok") => Outcome::Passed,
+                Some("FAILED") => Outcome::Failed,
+                Some("ignored") => Outcome::Ignored,
+                _ => continue,
+            };
+            found.insert(name.to_owned(), outcome);
+        }
+    }
+    found
+}
+
+/// Whether `name` is a plain test path, such as `shares::tests::keeps_ci_checks`.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(':')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+
+/// The `cargo test` commands that run `names` of `unit`, each short enough for any shell:
+/// `--exact`, so a name runs only the test of that name.
+fn commands(unit: &Unit, names: &[&str], locked: bool) -> Vec<String> {
+    let mut head = "cargo test".to_owned();
+    if locked {
+        head += " --locked";
+    }
+    if !unit.package.is_empty() {
+        head += &format!(" --manifest-path \"{}/Cargo.toml\"", unit.package);
+    }
+    head += &format!(" {} -- --exact", unit.target.args());
+    let mut commands = Vec::new();
+    let mut command = head.clone();
+    for name in names {
+        if command.len() + name.len() + 1 > MAX_COMMAND && command != head {
+            commands.push(std::mem::replace(&mut command, head.clone()));
+        }
+        command += &format!(" {name}");
+    }
+    commands.push(command);
+    commands
+}
+
+/// The commit a step started from, and where to check a failing test on it: the folder's
+/// path in its checkout (empty: its root), its repository, and the folder its checkouts for
+/// checks go in.
+pub struct Start<'a> {
+    pub commit: &'a str,
+    pub prefix: &'a Path,
+    pub repo: &'a Path,
+    pub root: &'a Path,
+}
+
+/// What the runs of some tests found.
+struct Ran {
+    outcomes: BTreeMap<String, Outcome>,
+    /// The end of the output of each run that failed, with its command.
+    failed_runs: Vec<String>,
+    /// A run that failed without saying which tests failed (a build error, say).
+    unexplained: bool,
+    /// Why the runs stopped before they finished (a timeout, or the machine), if they did.
+    stopped: Option<CheckResult>,
+}
+
+/// Runs `tests` in `dir`, by unit, with the environment variables `env`, until `deadline`.
+async fn run_tests(
+    dir: &Path,
+    tests: &[&Selected],
+    env: &[(String, String)],
+    deadline: Instant,
+    progress: &mut impl FnMut(CheckProgress),
+) -> Ran {
+    let locked = dir.join("Cargo.lock").is_file();
+    let mut by_unit: BTreeMap<&Unit, Vec<&str>> = BTreeMap::new();
+    for test in tests {
+        by_unit.entry(&test.unit).or_default().push(&test.name);
+    }
+    let mut ran = Ran {
+        outcomes: BTreeMap::new(),
+        failed_runs: Vec::new(),
+        unexplained: false,
+        stopped: None,
+    };
+    let options = crate::evidence::CheckOptions {
+        env: env.to_vec(),
+        ..Default::default()
+    };
+    let slots = crate::check_slots::CheckSlots::for_user();
+    for (unit, names) in by_unit {
+        for command in commands(unit, &names, locked) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (result, _) = crate::evidence::run_check_options(
+                slots.as_ref(),
+                CHANGED,
+                &command,
+                dir,
+                left.max(Duration::from_secs(1)),
+                &options,
+                &mut *progress,
+            )
+            .await;
+            if result.stop_reason().is_some() {
+                ran.stopped = Some(result);
+                return ran;
+            }
+            let found = outcomes(&result.output);
+            if !result.passed {
+                ran.unexplained |= !found.values().any(|o| *o == Outcome::Failed);
+                ran.failed_runs.push(format!(
+                    "$ {command}\n{}",
+                    crate::evidence::tail(&result.output, RUN_KEPT)
+                ));
+            }
+            ran.outcomes.extend(found);
+        }
+    }
+    ran
+}
+
+/// Runs the `changed` check in the step's folder `dir`: the tests its change adds or edits
+/// since the commit it started from (`start`), and the unit tests of the source files it
+/// changes (see [`select`]), for at most `timeout`, with the environment variables `env`. A
+/// test that fails and was on that commit is run there too; one that fails there as well
+/// doesn't fail the check, which names it. Passes, saying so, when there is nothing to run.
+pub(crate) async fn run(
+    dir: &Path,
+    start: Option<Start<'_>>,
+    timeout: Duration,
+    env: &[(String, String)],
+    mut progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let done = |passed: bool, output: String| CheckResult {
+        name: CHANGED.to_owned(),
+        command: format!("built-in {CHANGED}"),
+        exit_code: Some(i32::from(!passed)),
+        passed,
+        fails_without_change: false,
+        millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        output: crate::evidence::tail(&crate::redact::redact(&output).0, OUTPUT_KEPT),
+        cost: None,
+    };
+    let Some(start) = start else {
+        return done(
+            false,
+            "check changed needs the Git commit the step started from, to tell which tests its \
+             change adds or edits; this folder has none"
+                .to_owned(),
+        );
+    };
+    progress(CheckProgress::Starting);
+    let changes = match changes(dir, start.commit).await {
+        Ok(changes) => changes,
+        Err(error) => {
+            return done(
+                false,
+                format!("could not tell what the change changed: {error:#}"),
+            );
+        }
+    };
+    let selection = select(dir, &changes);
+    let mut notes = Vec::new();
+    if !selection.unmapped.is_empty() {
+        notes.push(format!(
+            "Not run: the tests in {}, which no Cargo target is known to hold.",
+            named(&selection.unmapped)
+        ));
+    }
+    let tests: Vec<&Selected> = selection.tests.iter().collect();
+    if tests.is_empty() {
+        notes.insert(
+            0,
+            "Nothing to run: the change adds or edits no Rust test, and changes no source file \
+             with unit tests."
+                .to_owned(),
+        );
+        return done(true, notes.join("\n"));
+    }
+    let ran = run_tests(dir, &tests, env, deadline, &mut progress).await;
+    if let Some(mut stopped) = ran.stopped {
+        stopped.name = CHANGED.to_owned();
+        return stopped;
+    }
+    let names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
+    let mut summary = vec![format!(
+        "Ran the {} test{} the change adds or edits, or of the source files it changes: {}.",
+        names.len(),
+        if names.len() == 1 { "" } else { "s" },
+        named(&names)
+    )];
+    if ran.unexplained {
+        summary.push("A run failed before it said which tests failed (see above).".to_owned());
+        summary.extend(notes);
+        let output = [ran.failed_runs.join("\n\n"), summary.join("\n")].join("\n\n");
+        return done(false, output);
+    }
+    let failed: Vec<&Selected> = tests
+        .iter()
+        .copied()
+        .filter(|t| ran.outcomes.get(&t.name) == Some(&Outcome::Failed))
+        .collect();
+    let missing: Vec<String> = tests
+        .iter()
+        .filter(|t| !ran.outcomes.contains_key(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
+    if !missing.is_empty() {
+        notes.push(format!(
+            "Not found by name in their targets, so not run: {}.",
+            named(&missing)
+        ));
+    }
+    // A failed test the commit the step started from has may fail there too.
+    let (added, existing): (Vec<&Selected>, Vec<&Selected>) =
+        failed.iter().copied().partition(|t| t.added);
+    let mut anyway: Vec<String> = Vec::new();
+    let mut counted: Vec<String> = added.iter().map(|t| t.name.clone()).collect();
+    if !existing.is_empty() {
+        match on_start(dir, &start, &existing, env, deadline, &mut progress).await {
+            Ok(before) => {
+                for test in &existing {
+                    if before.get(&test.name) == Some(&Outcome::Failed) {
+                        anyway.push(test.name.clone());
+                    } else {
+                        counted.push(test.name.clone());
+                    }
+                }
+            }
+            Err(why) => {
+                notes.push(format!(
+                    "Could not run the failed tests on the commit the step started from: {why}"
+                ));
+                counted.extend(existing.iter().map(|t| t.name.clone()));
+            }
+        }
+    }
+    if !anyway.is_empty() {
+        let short: String = start.commit.chars().take(12).collect();
+        summary.push(format!(
+            "Failed on the commit the step started from (`{short}`) too, so not counted: {}.",
+            named(&anyway)
+        ));
+    }
+    if !counted.is_empty() {
+        summary.push(format!("Failed: {}.", named(&counted)));
+    }
+    summary.extend(notes);
+    let passed = counted.is_empty();
+    let output = if ran.failed_runs.is_empty() {
+        summary.join("\n")
+    } else {
+        [ran.failed_runs.join("\n\n"), summary.join("\n")].join("\n\n")
+    };
+    done(passed, output)
+}
+
+/// The outcomes of `tests` on the commit the step started from, in a clean checkout of it.
+/// It builds into the step's folder's `target` unless `CARGO_TARGET_DIR` says where, so
+/// what both share is built once.
+async fn on_start(
+    dir: &Path,
+    start: &Start<'_>,
+    tests: &[&Selected],
+    env: &[(String, String)],
+    deadline: Instant,
+    progress: &mut impl FnMut(CheckProgress),
+) -> Result<BTreeMap<String, Outcome>, String> {
+    let wt = crate::worktree::Worktree::for_check(start.repo, start.root, start.commit)
+        .await
+        .map_err(|e| crate::runs::one_line(&format!("{e:#}")))?;
+    let base_dir = wt.path.join(start.prefix);
+    let mut env = env.to_vec();
+    let target_set = env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
+        || std::env::var_os("CARGO_TARGET_DIR").is_some();
+    let target = dir.join("target");
+    if !target_set && let Some(target) = target.to_str() {
+        env.push(("CARGO_TARGET_DIR".to_owned(), target.to_owned()));
+    }
+    let ran = run_tests(&base_dir, tests, &env, deadline, progress).await;
+    if let Some(stopped) = ran.stopped {
+        return Err(crate::runs::one_line(&stopped.output));
+    }
+    if ran.unexplained {
+        return Err("a run there failed before it said which tests failed".to_owned());
+    }
+    Ok(ran.outcomes)
+}
+
+/// Names as Markdown code, the first 20 of them, then how many more.
+fn named(names: &[String]) -> String {
+    const LISTED: usize = 20;
+    let listed = names.len().min(LISTED);
+    let mut text = crate::worktree::conflicts_named(&names[..listed]);
+    if names.len() > listed {
+        text += &format!(", and {} more", names.len() - listed);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_functions_are_found_by_their_attribute_with_their_module_path_and_text() {
+        let source = r##"
+//! A file with tests.
+pub fn add(a: u32, b: u32) -> u32 { a + b }
+
+#[test]
+fn top() { assert_eq!(add(1, 1), 2); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Doc comments aren't part of the text.
+    #[test]
+    #[should_panic]
+    fn panics() {
+        let brace = "}"; let open = '{'; let raw = r#"}}"#; // a } in a comment
+        /* and { in /* a nested */ one */
+        panic!("{brace}{open}{raw}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits() -> Result<(), String> { Ok(()) }
+
+    fn helper<'a>(x: &'a str) -> &'a str { x }
+
+    mod inner {
+        #[test]
+        fn deep() { let b = b'}'; let _ = b; }
+    }
+}
+
+#[cfg(test)]
+mod more;
+"##;
+        let found = test_functions(source);
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["top", "tests::panics", "tests::waits", "tests::inner::deep"]
+        );
+        assert_eq!(
+            found[0].1,
+            "#[test]\nfn top() { assert_eq!(add(1, 1), 2); }"
+        );
+        assert!(
+            found[1]
+                .1
+                .starts_with("#[test]\n    #[should_panic]\n    fn panics()")
+        );
+        assert!(
+            found[1]
+                .1
+                .ends_with("panic!(\"{brace}{open}{raw}\");\n    }")
+        );
+        assert!(
+            found[2]
+                .1
+                .starts_with("#[tokio::test(flavor = \"multi_thread\")]")
+        );
+    }
+
+    /// Issue #1319: of an integration test file only the tests the change adds or edits run;
+    /// of a source file every unit test; nothing of files without tests or of no target.
+    #[test]
+    fn the_changed_check_picks_the_tests_a_change_adds_or_edits_and_a_source_files_units() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["src/shares", "tests/cli", "tests/common"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        for file in ["Cargo.toml", "src/lib.rs", "tests/cli/main.rs"] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        let ui_before = "#[test]\nfn kept() {}\n#[test]\nfn edited() { one(); }\n";
+        let ui_after = "#[test]\r\nfn kept() {}\r\n#[test]\r\nfn edited() { two(); }\r\n\
+                        #[test]\r\nfn added() {}\r\n";
+        let units = "pub fn x() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn old() {}\n}\n";
+        let change = |path: &str, before: Option<&str>, after: Option<&str>| FileChange {
+            path: path.to_owned(),
+            before: before.map(str::to_owned),
+            after: after.map(str::to_owned),
+        };
+        let changes = [
+            change("tests/ui.rs", Some(ui_before), Some(ui_after)),
+            change(
+                "src/shares/mod.rs",
+                Some(units),
+                Some(&units.replace("{}\n}", "{ }\n}")),
+            ),
+            change(
+                "src/plan.rs",
+                Some(units),
+                Some(&format!("{units}// more\n")),
+            ),
+            change("tests/cli/args.rs", None, Some("#[test]\nfn parses() {}\n")),
+            change(
+                "tests/common/mod.rs",
+                None,
+                Some("#[test]\nfn helper() {}\n"),
+            ),
+            change("src/gone.rs", Some(units), None),
+            change("src/no_tests.rs", None, Some("pub fn y() {}\n")),
+            change("build.rs", None, Some("#[test]\nfn odd() {}\n")),
+        ];
+        let selection = select(dir.path(), &changes);
+        let unit = |target: Target| Unit {
+            package: String::new(),
+            target,
+        };
+        let test = |target: Target, name: &str, added: bool| Selected {
+            unit: unit(target),
+            name: name.to_owned(),
+            added,
+        };
+        let ui = Target::Test("ui".into());
+        assert_eq!(
+            selection.tests,
+            [
+                test(ui.clone(), "edited", false),
+                test(ui, "added", true),
+                test(Target::Lib, "shares::tests::old", false),
+                test(Target::Lib, "plan::tests::old", false),
+                test(Target::Test("cli".into()), "args::parses", true),
+            ]
+        );
+        assert_eq!(selection.unmapped, ["tests/common/mod.rs", "build.rs"]);
+        assert_eq!(
+            commands(&unit(Target::Test("ui".into())), &["a", "b::c"], true),
+            ["cargo test --locked --test ui -- --exact a b::c"]
+        );
+        let many: Vec<String> = (0..400)
+            .map(|n| format!("module::tests::case_{n}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let split = commands(&unit(Target::Lib), &many, false);
+        assert!(split.len() > 1, "{}", split.len());
+        assert!(split.iter().all(|c| c.len() <= MAX_COMMAND));
+        assert!(
+            split
+                .iter()
+                .all(|c| c.starts_with("cargo test --lib -- --exact "))
+        );
+    }
+
+    #[test]
+    fn the_changed_check_reads_each_tests_outcome_even_from_output_cut_before_its_line() {
+        let output = concat!(
+            "[... 900 characters cut]\n",
+            "test tests::fine ... ok\n",
+            "test tests::skipped ... ignored, slow\n\n",
+            "failures:\n\n---- tests::broken stdout ----\nassertion failed\n\n",
+            "failures:\n    tests::broken\n    tests::cut\n\n",
+            "test result: FAILED. 1 passed; 2 failed; 1 ignored; 0 measured\n",
+        );
+        let found = outcomes(output);
+        assert_eq!(found["tests::fine"], Outcome::Passed);
+        assert_eq!(found["tests::skipped"], Outcome::Ignored);
+        assert_eq!(found["tests::broken"], Outcome::Failed);
+        assert_eq!(found["tests::cut"], Outcome::Failed);
+        assert_eq!(found.len(), 4);
+    }
+
+    /// A Git repository at `dir` whose package has a library with unit tests and an
+    /// integration test file whose test always fails; its first commit.
+    fn package_at(dir: &Path) -> String {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (".gitignore", "/target\n"),
+            ("src/lib.rs", LIB),
+            ("src/other.rs", OTHER),
+            ("tests/api.rs", API),
+        ];
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "start"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    const LIB: &str = "pub mod other;\n\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\n\
+                       #[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        \
+                       assert_eq!(super::add(2, 2), 4);\n    }\n}\n";
+    /// A file the change doesn't touch, with a unit test that always fails.
+    const OTHER: &str = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn untouched_fails() {\n        \
+                         panic!(\"never run\");\n    }\n}\n";
+    /// An integration test file whose test always fails.
+    const API: &str = "#[test]\nfn old_api_fails() {\n    panic!(\"never run\");\n}\n";
+
+    async fn run_changed(dir: &Path, base: &str, root: &Path) -> CheckResult {
+        // A target folder of the test's own, apart from the one this test runs from.
+        let env = [(
+            "CARGO_TARGET_DIR".to_owned(),
+            root.join("target").to_string_lossy().into_owned(),
+        )];
+        let start = Start {
+            commit: base,
+            prefix: Path::new(""),
+            repo: dir,
+            root,
+        };
+        run(
+            dir,
+            Some(start),
+            crate::evidence::CHECK_TIMEOUT,
+            &env,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Issue #1319: a step whose change adds a failing test fails the `changed` check, and
+    /// passes once the test is fixed. It runs the unit tests of a source file the change
+    /// touches, and of an integration test file it touches only the test functions it adds or
+    /// edits: a failing test there that the change doesn't add or edit never runs, nor does a
+    /// failing test in a file the change doesn't touch.
+    #[tokio::test]
+    async fn a_change_that_adds_a_failing_test_fails_the_changed_check_until_it_is_fixed() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+
+        let nothing = run_changed(dir, &base, root.path()).await;
+        assert!(nothing.passed, "{}", nothing.output);
+        assert!(
+            nothing.output.starts_with("Nothing to run"),
+            "{}",
+            nothing.output
+        );
+
+        // The change edits the library (whose unit test passes) and adds a failing test to the
+        // integration test file whose own test always fails.
+        let lib = LIB.replace("a + b\n", "b + a\n");
+        std::fs::write(dir.join("src/lib.rs"), &lib).unwrap();
+        let added = "\n#[test]\nfn new_api_works() {\n    assert_eq!(sample::add(1, 2), 4);\n}\n";
+        std::fs::write(dir.join("tests/api.rs"), format!("{API}{added}")).unwrap();
+        let failing = run_changed(dir, &base, root.path()).await;
+        assert!(!failing.passed, "{}", failing.output);
+        let output = &failing.output;
+        assert!(
+            output.contains(
+                "Ran the 2 tests the change adds or edits, or of the source files \
+                             it changes: `tests::adds`, `new_api_works`."
+            ),
+            "{output}"
+        );
+        assert!(output.contains("Failed: `new_api_works`."), "{output}");
+        assert!(output.contains("test new_api_works ... FAILED"), "{output}");
+        assert!(!output.contains("Not found"), "{output}");
+        for never in ["old_api_fails", "untouched_fails", "never run"] {
+            assert!(!output.contains(never), "{never} ran: {output}");
+        }
+
+        std::fs::write(
+            dir.join("tests/api.rs"),
+            format!("{API}{}", added.replace("4)", "3)")),
+        )
+        .unwrap();
+        let fixed = run_changed(dir, &base, root.path()).await;
+        assert!(fixed.passed, "{}", fixed.output);
+        assert!(fixed.output.contains("`new_api_works`"), "{}", fixed.output);
+        assert!(!fixed.output.contains("Failed"), "{}", fixed.output);
+    }
+
+    /// Issue #1319: a test that fails with the change and on the commit the step started from
+    /// too doesn't fail the `changed` check, which says so and names it; one the change made
+    /// fail does.
+    #[tokio::test]
+    async fn a_test_that_fails_without_the_change_too_does_not_fail_the_changed_check() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+        // The change touches the file whose unit test always fails.
+        std::fs::write(
+            dir.join("src/other.rs"),
+            format!("{OTHER}\npub fn more() {{}}\n"),
+        )
+        .unwrap();
+        let anyway = run_changed(dir, &base, root.path()).await;
+        assert!(anyway.passed, "{}", anyway.output);
+        let short: String = base.chars().take(12).collect();
+        assert!(
+            anyway.output.contains(&format!(
+                "Failed on the commit the step started from (`{short}`) too, so not counted: \
+                 `other::tests::untouched_fails`."
+            )),
+            "{}",
+            anyway.output
+        );
+
+        // A test that passed on that commit and fails with the change counts.
+        let broken = LIB.replace("a + b\n", "a * b + 1\n");
+        std::fs::write(dir.join("src/lib.rs"), broken).unwrap();
+        let counted = run_changed(dir, &base, root.path()).await;
+        assert!(!counted.passed, "{}", counted.output);
+        assert!(
+            counted.output.contains("Failed: `tests::adds`."),
+            "{}",
+            counted.output
+        );
+        assert!(
+            counted
+                .output
+                .contains("too, so not counted: `other::tests::untouched_fails`."),
+            "{}",
+            counted.output
+        );
+    }
+}

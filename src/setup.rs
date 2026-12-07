@@ -116,6 +116,17 @@ pub(crate) fn report_line(ok: bool, what: &str, detail: &str) -> String {
     format!("  {} {what:<22} {detail}", if ok { "OK  " } else { "MISS" })
 }
 
+/// Doctor's line on whether a model step's sandboxed shell can link Rust code, and so build
+/// and run tests, on a Windows worker with these build tools and denied paths (issue #1319),
+/// with whether it can. It doesn't make the machine unready: only Rust steps need it.
+pub fn model_linking_line(
+    tools: &crate::llm::policy::BuildTools,
+    denied: &[PathBuf],
+) -> (bool, String) {
+    let (ok, detail) = tools.link_readiness(denied);
+    (ok, report_line(ok, "model linking (Rust)", &detail))
+}
+
 /// Doctor's lines for GitHub's answers about each of `repos` with `user`'s account: its
 /// access, and a refusal for SAML single sign-on (with the authorization link), an IP allow
 /// list or conditional access, or the enterprise boundary, each saying what to do (#1205).
@@ -1071,6 +1082,14 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "optional; for claude/codex: install Node.js 18+, then proofkin setup",
         ),
     };
+    // Whether a model's sandboxed shell can link Rust code here, to build and run tests.
+    #[cfg(windows)]
+    {
+        use crate::llm::policy::{BuildTools, RustToolchain, home_secret_paths};
+        let mut denied = home_secret_paths();
+        denied.extend(RustToolchain::from_env().cargo_credentials());
+        println!("{}", model_linking_line(&BuildTools::from_env(), &denied).1);
+    }
     azure_data_explorer_ready().await;
     ready &= e2e_ready(profile.as_ref());
     let bridge_ok = bridge.is_file()
@@ -1337,6 +1356,62 @@ mod tests {
         let (ready, _) = signing_lines(&repos[1..], &hub).await;
         assert!(ready);
     }
+
+    /// Issue #1319: on a Windows worker, doctor says whether a model step can link Rust code
+    /// in its sandbox, and why not: no linker found, the linker outside the folders the
+    /// sandbox grants, or no Windows SDK.
+    #[test]
+    fn doctor_says_a_model_cant_link_when_no_linker_is_found() {
+        use crate::llm::policy::{BuildTools, FoundLinker};
+        let (ok, line) = model_linking_line(&BuildTools::default(), &[]);
+        assert!(!ok);
+        assert!(line.starts_with("  MISS model linking (Rust)"), "{line}");
+        for want in [
+            "a model step can't link Rust code, so it can't run tests",
+            "no MSVC linker (link.exe) was found",
+            "install Visual Studio Build Tools with the C++ workload",
+        ] {
+            assert!(line.contains(want), "{want:?} in {line}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let vs = root
+            .path()
+            .join("Microsoft Visual Studio")
+            .join("BuildTools");
+        let (bin, sdk) = (vs.join("bin"), root.path().join("Windows Kits").join("um"));
+        let elsewhere = root.path().join("linker");
+        for folder in [&bin, &sdk, &elsewhere] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let tools = |linker: &Path, lib: &[&Path]| {
+            let found = FoundLinker {
+                linker: linker.join("link.exe"),
+                lib: lib.iter().map(|p| p.to_path_buf()).collect(),
+                path: Vec::new(),
+            };
+            BuildTools::locate(Some(found), None)
+        };
+        let (ok, line) = model_linking_line(&tools(&elsewhere, &[sdk.as_path()]), &[]);
+        assert!(!ok && line.contains("isn't in one"), "{line}");
+        let (ok, line) = model_linking_line(&tools(&bin, &[]), &[]);
+        assert!(!ok && line.contains("found no Windows SDK"), "{line}");
+        let denied = std::slice::from_ref(&vs);
+        let (ok, line) = model_linking_line(&tools(&bin, &[sdk.as_path()]), denied);
+        assert!(
+            !ok && line.contains("isn't in one"),
+            "a denied linker: {line}"
+        );
+        let (ok, line) = model_linking_line(&tools(&bin, &[sdk.as_path()]), &[]);
+        assert!(ok, "{line}");
+        assert!(line.starts_with("  OK   model linking (Rust)"), "{line}");
+        assert!(
+            line.contains("a model step can link and run tests"),
+            "{line}"
+        );
+        assert!(line.contains("no Node.js found on PATH"), "{line}");
+    }
+
     #[test]
     fn doctor_says_how_to_get_node_and_playwrights_browsers_for_e2e_checks() {
         let home = tempfile::tempdir().unwrap();

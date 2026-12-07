@@ -215,6 +215,221 @@ fn is_within(path: &Path, folder: &Path) -> bool {
     fold(path).starts_with(fold(folder))
 }
 
+/// The folder in a task's workspace that is its model's own temp folder: its shell's `TMP` and
+/// `TEMP` point there. It is in the workspace, which the model may write anyway, so it needs
+/// no grant of its own, and a task's commit always leaves it out, as it does build caches.
+pub const TEMP_DIR: &str = ".proofkin-tmp";
+
+/// The temp folder of the model whose workspace is `workspace` (see [`TEMP_DIR`]).
+pub fn temp_folder(workspace: &Path) -> PathBuf {
+    workspace.join(TEMP_DIR)
+}
+
+/// How Node.js's program is named in its folder.
+const NODE_PROGRAM: &str = if cfg!(windows) { "node.exe" } else { "node" };
+
+/// The MSVC linker rustc's MSVC target links with, as the cc crate finds it (the way rustc
+/// finds it): the linker, and the folders on the `LIB` and `PATH` it runs with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FoundLinker {
+    pub linker: PathBuf,
+    pub lib: Vec<PathBuf>,
+    pub path: Vec<PathBuf>,
+}
+
+impl FoundLinker {
+    /// The `link.exe` for this machine's architecture, if Visual Studio (or its Build Tools)
+    /// has one.
+    #[cfg(windows)]
+    pub fn discover() -> Option<Self> {
+        let tool = cc::windows_registry::find_tool(std::env::consts::ARCH, "link.exe")?;
+        // A later value of a variable wins over an earlier one, as when the tool runs.
+        let folders = |name: &str| -> Vec<PathBuf> {
+            tool.get_envs()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| std::env::split_paths(value).collect())
+                .unwrap_or_default()
+        };
+        Some(Self {
+            linker: tool.path().to_path_buf(),
+            lib: folders("LIB"),
+            path: folders("PATH"),
+        })
+    }
+}
+
+/// What a model's shell runs besides the Rust toolchain to build and test a project on a
+/// Windows worker, whose sandbox grants only what it is told to: the MSVC linker and Windows
+/// SDK rustc links with, and Node.js.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildTools {
+    /// The MSVC linker found, if one was.
+    pub linker: Option<PathBuf>,
+    /// The folders in Visual Studio and Windows Kits the linker needs: its own, and those on
+    /// the `LIB` and `PATH` it runs with.
+    pub linker_folders: Vec<PathBuf>,
+    /// Node.js's own folder, where `node` is found on `PATH` (links followed).
+    pub node: Option<PathBuf>,
+}
+
+impl BuildTools {
+    /// This machine's: on Windows, the linker the cc crate finds and the Node.js on this
+    /// process's `PATH`; elsewhere none, since the sandboxes there read system folders anyway.
+    pub fn from_env() -> Self {
+        #[cfg(windows)]
+        let (found, path) = (FoundLinker::discover(), std::env::var_os("PATH"));
+        #[cfg(not(windows))]
+        let (found, path): (Option<FoundLinker>, Option<std::ffi::OsString>) = (None, None);
+        Self::locate(found, path.as_deref())
+    }
+
+    /// The build tools of linker discovery `found` and of `PATH` `path`. Of what the linker
+    /// runs with, only folders in Visual Studio or Windows Kits are kept (a folder that lies
+    /// in one named `Microsoft Visual Studio…` or `Windows Kits`): its `LIB` and `PATH` hold
+    /// the rest of the machine's too. Each kept folder is an existing one at an absolute path
+    /// in Unicode, which a sandbox policy can name.
+    pub fn locate(found: Option<FoundLinker>, path: Option<&OsStr>) -> Self {
+        let mut tools = Self {
+            node: path.and_then(node_folder),
+            ..Self::default()
+        };
+        if let Some(found) = found {
+            let own = found.linker.parent().map(Path::to_path_buf);
+            for folder in own.into_iter().chain(found.lib).chain(found.path) {
+                let known = tools
+                    .linker_folders
+                    .iter()
+                    .any(|kept| is_within(kept, &folder) && is_within(&folder, kept));
+                if !known && in_build_tools(&folder) && nameable_folder(&folder) {
+                    tools.linker_folders.push(folder);
+                }
+            }
+            tools.linker = Some(found.linker);
+        }
+        tools
+    }
+
+    /// What a sandboxed shell may read and run of these tools, never write: the linker's
+    /// folders and Node.js's, except one that is, holds or lies in a `denied` path.
+    pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
+        self.linker_folders
+            .iter()
+            .chain(&self.node)
+            .filter(|folder| {
+                !denied
+                    .iter()
+                    .any(|secret| is_within(secret, folder) || is_within(folder, secret))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a model step's shell can link Rust code, and so build and run its tests, in
+    /// the sandbox on this machine, under these denials; and why not when it can't.
+    pub fn link_readiness(&self, denied: &[PathBuf]) -> (bool, String) {
+        const CANT: &str = "a model step can't link Rust code, so it can't run tests";
+        let Some(linker) = &self.linker else {
+            return (
+                false,
+                format!(
+                    "{CANT}: no MSVC linker (link.exe) was found; install Visual Studio Build \
+                     Tools with the C++ workload (Desktop development with C++) and a Windows SDK"
+                ),
+            );
+        };
+        let readable = self.readable(denied);
+        let granted = |folder: &Path| {
+            readable
+                .iter()
+                .any(|kept| is_within(kept, folder) && is_within(folder, kept))
+        };
+        if !linker.parent().is_some_and(granted) {
+            return (
+                false,
+                format!(
+                    "{CANT}: the sandbox grants only folders in Visual Studio and Windows Kits, \
+                     outside credential folders, and the linker {} isn't in one",
+                    linker.display()
+                ),
+            );
+        }
+        let sdk = readable
+            .iter()
+            .filter(|folder| !self.node.as_ref().is_some_and(|node| node == *folder))
+            .any(|folder| in_folder_named(folder, |name| name == "windows kits"));
+        if !sdk {
+            return (
+                false,
+                format!(
+                    "{CANT}: the linker {} found no Windows SDK (Windows Kits) to link with; \
+                     install a Windows SDK with Visual Studio's installer",
+                    linker.display()
+                ),
+            );
+        }
+        let node = match &self.node {
+            Some(node) if granted(node) => format!("; Node.js in {}", node.display()),
+            _ => "; no Node.js found on PATH".to_owned(),
+        };
+        (
+            true,
+            format!(
+                "a model step can link and run tests: its sandbox reads {} and {} folders of \
+                 Visual Studio and Windows Kits{node}",
+                linker.display(),
+                self.linker_folders.len()
+            ),
+        )
+    }
+}
+
+/// Whether `folder` lies in one named `Microsoft Visual Studio…` or `Windows Kits`.
+fn in_build_tools(folder: &Path) -> bool {
+    in_folder_named(folder, |name| {
+        name == "windows kits" || name.starts_with("microsoft visual studio")
+    })
+}
+
+/// Whether `folder` lies in a folder whose lowercase name `named` accepts.
+fn in_folder_named(folder: &Path, named: impl Fn(&str) -> bool) -> bool {
+    let names: Vec<String> = folder
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(lower(name)),
+            _ => None,
+        })
+        .collect();
+    names
+        .split_last()
+        .is_some_and(|(_, above)| above.iter().any(|name| named(name)))
+}
+
+/// Whether `folder` is an existing folder at an absolute path in Unicode.
+fn nameable_folder(folder: &Path) -> bool {
+    folder.is_absolute() && folder.to_str().is_some() && folder.is_dir()
+}
+
+/// Node.js's own folder: where its program is, in the first folder on `path` that has it,
+/// links followed (a version manager's link to the version it uses).
+fn node_folder(path: &OsStr) -> Option<PathBuf> {
+    let program = std::env::split_paths(path)
+        .map(|dir| dir.join(NODE_PROGRAM))
+        .find(|program| program.is_file())?;
+    let real = without_verbatim(std::fs::canonicalize(program).ok()?);
+    let folder = real.parent()?;
+    (folder.parent().is_some() && nameable_folder(folder)).then(|| folder.to_path_buf())
+}
+
+/// `path` without the `\\?\` that canonicalizing gives a path on a Windows drive.
+fn without_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// A toolchain home: the variable's value unless it is empty, else `default` in the home
 /// folder. Kept only if it is an existing folder at an absolute path in Unicode, which a
 /// sandbox policy can name: Cargo resolves a relative one against each command's folder.

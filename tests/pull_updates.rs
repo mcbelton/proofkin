@@ -110,6 +110,9 @@ enum Case {
     OutsideGuard,
     /// The model fails in both attempts.
     ModelFails,
+    /// The folder has `fmt` and `clippy` checks besides the suite (`both-intents`, which
+    /// fails if it runs): the conflict round runs only those two and leaves the suite to CI.
+    LintsOnly,
 }
 
 impl Case {
@@ -168,6 +171,17 @@ impl Executor for Resolver {
         assert_eq!(task.attempts, Some(2));
         if self.case == Case::OutsideGuard {
             assert!(task.checks.is_empty());
+        } else if self.case == Case::LintsOnly {
+            assert_eq!(task.checks, ["fmt", "clippy"]);
+            assert!(
+                task.prompt.contains(
+                    "After you finish, the worker checks the merge with `fmt`, `clippy`, and \
+                     the pull request's CI runs the tests. Don't build or run the tests \
+                     yourself, and don't try other toolchains or other ways to run them."
+                ),
+                "{}",
+                task.prompt
+            );
         } else {
             assert_eq!(task.checks, [CHECK]);
         }
@@ -261,7 +275,8 @@ impl Executor for Resolver {
             | Case::StatusRefused
             | Case::Retargeted
             | Case::FixCommit
-            | Case::FixFails => {
+            | Case::FixFails
+            | Case::LintsOnly => {
                 fs::write(readme, readme_with("both intents", "last"))?;
                 if self.case == Case::Retargeted {
                     let path = self.gh.join("answer.json");
@@ -818,6 +833,17 @@ fn a_conflict_round_whose_model_failed_says_so_and_offers_another_round() {
     with_fake_gh(
         "a_conflict_round_whose_model_failed_says_so_and_offers_another_round",
         &[Case::ModelFails],
+    );
+}
+
+/// Issue #1319: a conflict round whose merge `fmt` and `clippy` accept pushes it without
+/// running the suite, which it leaves to the pull request's CI, and tells its model not to
+/// run the tests or try other ways to.
+#[test]
+fn a_conflict_round_whose_merge_passes_fmt_and_clippy_pushes_without_running_the_suite() {
+    with_fake_gh(
+        "a_conflict_round_whose_merge_passes_fmt_and_clippy_pushes_without_running_the_suite",
+        &[Case::LintsOnly],
     );
 }
 
@@ -2347,8 +2373,19 @@ async fn run_case(gh: &Path, case: Case) {
     }
     let initial = git(&clone, &["rev-parse", "HEAD"]);
     let logged_ci_check;
+    let logged_suite;
+    let lint = if cfg!(windows) {
+        r#"findstr /c:"both intents" README.md"#
+    } else {
+        "grep -F 'both intents' README.md"
+    };
     let check = match case {
         Case::ReviewBaseline => WORKER_FAILURE,
+        // The suite: it fails, and logs that it ran, if it runs.
+        Case::LintsOnly => {
+            logged_suite = logged_check(temp.path(), "true", true);
+            logged_suite.as_str()
+        }
         Case::CiBaseline => {
             logged_ci_check = logged_check(
                 temp.path(),
@@ -2383,6 +2420,12 @@ async fn run_case(gh: &Path, case: Case) {
         }
         _ if cfg!(windows) => r#"findstr /c:"both intents" README.md"#,
         _ => "grep -F 'both intents' README.md",
+    };
+    // `fmt` and `clippy` beside the suite, which a conflict round then leaves to CI.
+    let lints: &[&str] = if case == Case::LintsOnly {
+        &["fmt", "clippy"]
+    } else {
+        &[]
     };
     let wt = Worktree::create(&clone, &temp.path().join("worktrees"), BRANCH)
         .await
@@ -2443,6 +2486,18 @@ async fn run_case(gh: &Path, case: Case) {
             cost: None,
         });
     }
+    for name in lints {
+        record.checks.push(CheckResult {
+            name: (*name).into(),
+            command: lint.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        });
+    }
     let record = record.sign("Signed work", &worker_key);
     let note = serde_json::to_string(&record).unwrap();
     wt.note(&signed, &note).await.unwrap();
@@ -2465,15 +2520,14 @@ async fn run_case(gh: &Path, case: Case) {
     if !matches!(case, Case::NoModel | Case::Clean | Case::Claims) {
         worker.executor = Some(resolver.clone());
     }
+    let mut checks: std::collections::BTreeMap<String, String> =
+        [(CHECK.to_owned(), check.to_owned())].into();
+    for name in lints {
+        checks.insert((*name).to_owned(), lint.to_owned());
+    }
     let share = worker
         .shares
-        .add_with(
-            "app",
-            &clone,
-            Access::Full,
-            [(CHECK.to_owned(), check.to_owned())].into(),
-            true,
-        )
+        .add_with("app", &clone, Access::Full, checks, true)
         .unwrap();
     let (pulls, repos_path) = test_pulls(&home, share, case);
     worker.pulls = Some(pulls.clone());
@@ -2897,6 +2951,7 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::CheckTimeout
             | Case::FixCommit
             | Case::Claims
+            | Case::LintsOnly
     );
     let head = bare_git(&origin, &["rev-parse", BRANCH]);
     let posted = comments(gh);
@@ -2930,6 +2985,7 @@ async fn run_case(gh: &Path, case: Case) {
                 description,
                 format!("Merged main; {CHECK} passed after a fix commit")
             ),
+            Case::LintsOnly => assert_eq!(description, "Merged main; fmt, clippy passed"),
             Case::Resolved
             | Case::Paused
             | Case::StaleBase
@@ -3032,6 +3088,23 @@ async fn run_case(gh: &Path, case: Case) {
                 "{file}"
             );
             assert!(posted[0].contains("cleanly and pushed"), "{posted:?}");
+        } else if case == Case::LintsOnly {
+            assert!(
+                file.starts_with("both intents") && !file.contains("<<<<<<<"),
+                "{file}"
+            );
+            for want in [
+                "after resolving `README.md`",
+                "Checks passed: `fmt`, `clippy`.",
+                "CI verifies the merge: this round left `both-intents` to the pull request's \
+                 CI, which runs the tests on the new head.",
+            ] {
+                assert!(posted[0].contains(want), "missing {want:?} in {posted:?}");
+            }
+            assert!(
+                !temp.path().join("check-runs.txt").exists(),
+                "the conflict round ran the suite"
+            );
         } else {
             assert!(
                 file.starts_with("both intents") && !file.contains("<<<<<<<"),
@@ -3133,7 +3206,8 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::StaleBase
             | Case::StatusRefused
             | Case::Retargeted
-            | Case::OutsideGuard => 1,
+            | Case::OutsideGuard
+            | Case::LintsOnly => 1,
             Case::Markers
             | Case::CheckTimeout
             | Case::RetryOnNewBase
@@ -3531,7 +3605,7 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::StatusRefused
             | Case::Retargeted
             | Case::RetryOnNewHead => 1,
-            Case::CheckTimeout | Case::FixCommit | Case::OutsideFails => 2,
+            Case::CheckTimeout | Case::FixCommit | Case::OutsideFails | Case::LintsOnly => 2,
             Case::CheckFailure | Case::FixFails => 3,
             Case::ManualRetry | Case::RetryProgress => 4,
             _ => 0,

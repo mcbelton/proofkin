@@ -25,7 +25,9 @@ use copilot_sdk::{Client, ClientMode, ClientOptions, RuntimeConnection, SpawnedP
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::policy::{RustToolchain, Workspace, home_secret_paths, patch_paths};
+use super::policy::{
+    BuildTools, RustToolchain, Workspace, home_secret_paths, patch_paths, temp_folder,
+};
 use super::{Access, ActivityReporter, LlmTask, Ran, Usage};
 use crate::mcp::McpServer;
 use crate::profile::{
@@ -142,7 +144,9 @@ impl SandboxSupport {
 /// (where the backend enforces it) can't read the home folder's credential stores or
 /// Cargo's credential files. Of the Rust toolchain they may read what the CLI grants
 /// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files, the
-/// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself.
+/// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself. On
+/// Windows they may also read and run, not write, the MSVC linker and Windows SDK folders
+/// rustc links with, and Node.js's folder ([`BuildTools`]).
 /// The MCP servers a task may use (its folder owner's, and the one that runs the task's
 /// checks) run outside it, with the owner's rights, as at the other access levels and as the
 /// checks after the model do.
@@ -151,6 +155,7 @@ pub(crate) fn sandbox_config(deny_secrets: bool) -> SandboxConfig {
         deny_secrets,
         home_secret_paths(),
         &RustToolchain::from_env(),
+        &BuildTools::from_env(),
     )
 }
 
@@ -161,16 +166,19 @@ fn denied_paths(secrets: Vec<PathBuf>, rust: &RustToolchain) -> Vec<PathBuf> {
     denied
 }
 
-/// [`sandbox_config`] with these credential stores and this toolchain. No path it grants
-/// is or holds Cargo's home, or is, holds or lies in a credential store or Cargo's
-/// credential files, whether or not the backend can deny paths.
+/// [`sandbox_config`] with these credential stores, this toolchain and these build tools. No
+/// path it grants is or holds Cargo's home, or is, holds or lies in a credential store or
+/// Cargo's credential files, whether or not the backend can deny paths. It grants no write
+/// anywhere beyond the workspace: the model's temp folder is in it ([`temp_folder`]).
 fn sandbox_policy(
     deny_secrets: bool,
     secrets: Vec<PathBuf>,
     rust: &RustToolchain,
+    tools: &BuildTools,
 ) -> SandboxConfig {
     let denied = denied_paths(secrets, rust);
-    let readable = rust.readable(&denied);
+    let mut readable = rust.readable(&denied);
+    readable.extend(tools.readable(&denied));
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
         filesystem.insert("readonlyPaths".to_owned(), json!(readable));
@@ -371,6 +379,9 @@ impl CopilotBackend {
             mcp: mcp.clone(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
+        // The model's temp folder goes when its run does, unless it was there before.
+        let _temp = (access == Access::Full && !task.question_only)
+            .then(|| TempFolderGuard::new(temp_folder(workspace)));
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
@@ -626,12 +637,17 @@ fn session_options(
     tools.extend(mcp_tool_allowlist(mcp));
     let sandbox = (access == Access::Full).then(|| sandbox_config(deny_paths));
     let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
+    // The shell's temp folder is the model's own, in its workspace.
+    let temp = (access == Access::Full && !task.question_only)
+        .then(|| std::path::absolute(temp_folder(dir)).ok())
+        .flatten();
     let handler: Arc<dyn PermissionHandler> = policy.clone();
-    let hooks: Option<Arc<dyn SessionHooks>> = if patches || !mcp.is_empty() {
+    let hooks: Option<Arc<dyn SessionHooks>> = if patches || !mcp.is_empty() || temp.is_some() {
         Some(Arc::new(TaskHooks {
             access,
             workspace: policy.workspace.clone(),
             mcp: mcp.clone(),
+            temp,
         }))
     } else {
         None
@@ -902,6 +918,24 @@ impl CheckCalls {
 
 /// Stops a background task when dropped.
 struct AbortTaskOnDrop(tokio::task::JoinHandle<()>);
+
+/// Removes the model's temp folder ([`temp_folder`]) when dropped, unless it was there
+/// before: what the model's tools left there isn't part of its work.
+struct TempFolderGuard(Option<PathBuf>);
+
+impl TempFolderGuard {
+    fn new(folder: PathBuf) -> Self {
+        Self((!folder.exists()).then_some(folder))
+    }
+}
+
+impl Drop for TempFolderGuard {
+    fn drop(&mut self) {
+        if let Some(folder) = &self.0 {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
 
 impl Drop for AbortTaskOnDrop {
     fn drop(&mut self) {
@@ -1398,17 +1432,29 @@ pub async fn check_cli() -> Result<CliCheck> {
 /// tool call before it reaches its server if it breaks the owner's argument rules
 /// ([`mcp_arg_refusal`]). And the results of the task's MCP tools go in the
 /// external-content envelope (see [`crate::boundary`]): they come from outside the task,
-/// e.g. a web page.
+/// e.g. a web page. At `full` access, each shell command runs with its temp folder the
+/// model's own ([`with_temp_folder`]).
 struct TaskHooks {
     access: Access,
     workspace: Workspace,
     mcp: BTreeMap<String, McpServer>,
+    /// The model's temp folder, for its shell commands.
+    temp: Option<PathBuf>,
 }
 
 impl TaskHooks {
     /// The decision on a call of `tool` with the arguments `args` before it runs: a refused
-    /// patch or MCP call is denied; `None` leaves the call to the permission handler.
+    /// patch or MCP call is denied, and a shell command gets its temp folder; `None` leaves
+    /// the call to the permission handler as it is.
     fn before_tool(&self, tool: &str, args: &Value) -> Option<PreToolUseOutput> {
+        if let Some(temp) = &self.temp
+            && let Some(args) = with_temp_folder(tool, args, temp)
+        {
+            return Some(PreToolUseOutput {
+                modified_args: Some(args),
+                ..Default::default()
+            });
+        }
         let reason = if tool == PATCH_TOOL {
             patch_refusal(self.access, &self.workspace, args)?
         } else {
@@ -1752,6 +1798,37 @@ fn patch_refusal(access: Access, workspace: &Workspace, args: &Value) -> Option<
         return Some(format!("{access} access does not allow editing files"));
     }
     workspace.check_patch(&patch_text(args))
+}
+
+/// The arguments `args` of a call of the shell tool `tool` with its command run with `TMP`
+/// and `TEMP` (and in bash `TMPDIR`) set to the model's temp folder `temp`, which it creates
+/// if it is missing: the sandbox's own temp folder may be out of its reach (on Windows), and
+/// tools such as the MSVC linker write there. None for another tool, or a call without a
+/// command.
+fn with_temp_folder(tool: &str, args: &Value, temp: &Path) -> Option<Value> {
+    let mut args = json_args(args);
+    let command = args.get("command")?.as_str()?;
+    let temp = temp.to_str()?;
+    let prefix = match tool {
+        "powershell" => {
+            let temp = temp.replace('\'', "''");
+            format!(
+                "$null = New-Item -ItemType Directory -Force -Path '{temp}'; \
+                 $env:TMP = '{temp}'; $env:TEMP = '{temp}'; "
+            )
+        }
+        "bash" => {
+            let temp = temp.replace('\'', r"'\''");
+            format!("mkdir -p '{temp}'; export TMP='{temp}' TEMP='{temp}' TMPDIR='{temp}'; ")
+        }
+        _ => return None,
+    };
+    if command.starts_with(&prefix) {
+        return None;
+    }
+    let command = format!("{prefix}{command}");
+    args["command"] = Value::String(command);
+    Some(args)
 }
 
 #[async_trait]
@@ -2309,6 +2386,7 @@ mod tests {
             access: Access::WorkspaceWrite,
             workspace: ws.clone(),
             mcp: BTreeMap::new(),
+            temp: None,
         };
         let body = |refused: &str| {
             format!(
@@ -2485,6 +2563,7 @@ mod tests {
             access: Access::ReadOnly,
             workspace: ws,
             mcp: mcp.clone(),
+            temp: None,
         };
         let mut server = FakeMcpServer::start(&log);
         // What Copilot does with a call: the pre-tool hook, then the permission handler,
@@ -2592,6 +2671,7 @@ mod tests {
             access: Access::ReadOnly,
             workspace: ws,
             mcp: mcp.clone(),
+            temp: None,
         };
         let mut server = FakeMcpServer::start(&log);
         let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
@@ -2680,6 +2760,7 @@ mod tests {
             access: Access::ReadOnly,
             workspace: ws,
             mcp: mcp.clone(),
+            temp: None,
         };
         let mut server = FakeMcpServer::start(&log);
         let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
@@ -3409,7 +3490,12 @@ mod tests {
         }
         let ssh = home.path().join(".ssh");
         let policy = |deny_secrets: bool, rust: &RustToolchain| {
-            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], rust);
+            let config = sandbox_policy(
+                deny_secrets,
+                vec![ssh.clone()],
+                rust,
+                &BuildTools::default(),
+            );
             serde_json::to_value(config).unwrap()
         };
         let rust = RustToolchain::locate(None, None, Some(home.path()));
@@ -3511,8 +3597,9 @@ mod tests {
                 std::fs::write(file, "").unwrap();
             }
             let rust = RustToolchain::locate(var, None, Some(home.path()));
-            let config = serde_json::to_value(sandbox_policy(true, vec![ssh.clone()], &rust));
-            let config = config.unwrap();
+            let tools = BuildTools::default();
+            let config = sandbox_policy(true, vec![ssh.clone()], &rust, &tools);
+            let config = serde_json::to_value(config).unwrap();
             let [registry_src, checkouts] = sources.clone();
             assert_eq!(
                 policy_paths(&config, "readonlyPaths"),
@@ -3567,5 +3654,140 @@ mod tests {
             let ws = task_workspace(dir.path(), access, vec![ssh.clone()], &rust).unwrap();
             assert!(refusal(access, &ws, Some(&Read), &read(&path)).is_some());
         }
+    }
+
+    /// Issue #1319: from the linker a discovery found and the `PATH` Node.js is on, the
+    /// sandbox lets the shell read and run, never write, the linker's folders in Visual Studio
+    /// and Windows Kits and Node.js's folder, and nothing else of them; a credential store
+    /// stays denied, even inside such a folder. Each shell command gets the model's temp
+    /// folder, which is in its workspace.
+    #[test]
+    fn the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let vs = root.path().join("Microsoft Visual Studio").join("2022");
+        let msvc = vs.join("BuildTools").join("VC").join("Tools").join("MSVC");
+        let (linker_bin, vc_lib) = (msvc.join("bin").join("x64"), msvc.join("lib").join("x64"));
+        let kits = root.path().join("Windows Kits").join("10");
+        let (ucrt, um) = (kits.join("Lib").join("ucrt"), kits.join("Lib").join("um"));
+        let sdk_bin = kits.join("bin").join("x64");
+        // What the linker's LIB and PATH hold of the rest of the machine.
+        let (tools_bin, git_bin) = (root.path().join("tools"), root.path().join("Git"));
+        let node_dir = root.path().join("nodejs");
+        for folder in [
+            &linker_bin,
+            &vc_lib,
+            &ucrt,
+            &um,
+            &sdk_bin,
+            &tools_bin,
+            &git_bin,
+            &node_dir,
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        std::fs::write(node_dir.join(node_name), "").unwrap();
+        let found = crate::llm::policy::FoundLinker {
+            linker: linker_bin.join("link.exe"),
+            lib: vec![vc_lib.clone(), ucrt.clone(), um.clone(), tools_bin.clone()],
+            path: vec![
+                linker_bin.clone(),
+                sdk_bin.clone(),
+                vs.join("missing"),
+                git_bin.clone(),
+                root.path().to_path_buf(),
+            ],
+        };
+        let path = std::env::join_paths([&git_bin, &node_dir]).unwrap();
+        let tools = BuildTools::locate(Some(found), Some(path.as_os_str()));
+        let linker_folders = [
+            linker_bin.clone(),
+            vc_lib.clone(),
+            ucrt.clone(),
+            um.clone(),
+            sdk_bin.clone(),
+        ];
+        assert_eq!(tools.linker_folders, linker_folders);
+        let node = tools.node.clone().expect("Node.js's folder");
+        assert_eq!(
+            std::fs::canonicalize(&node).unwrap(),
+            std::fs::canonicalize(&node_dir).unwrap()
+        );
+
+        // A credential store in the SDK's folder keeps it from being granted.
+        let ssh = root.path().join("home").join(".ssh");
+        let token = um.join(".azure");
+        let rust = RustToolchain::default();
+        let config = sandbox_policy(true, vec![ssh.clone(), token.clone()], &rust, &tools);
+        let config = serde_json::to_value(config).unwrap();
+        let readable = [linker_bin.clone(), vc_lib, ucrt, sdk_bin, node.clone()];
+        assert_eq!(policy_paths(&config, "readonlyPaths"), readable);
+        assert_eq!(policy_paths(&config, "deniedPaths"), [ssh.clone(), token]);
+        assert!(
+            policy_paths(&config, "readwritePaths").is_empty(),
+            "no write grant: the temp folder is in the workspace"
+        );
+        let config = sandbox_policy(false, vec![ssh], &rust, &tools);
+        let config = serde_json::to_value(config).unwrap();
+        assert!(policy_paths(&config, "readonlyPaths").contains(&um));
+        assert!(policy_paths(&config, "deniedPaths").is_empty());
+        let config = sandbox_policy(true, Vec::new(), &rust, &BuildTools::default());
+        let config = serde_json::to_value(config).unwrap();
+        assert!(policy_paths(&config, "readonlyPaths").is_empty());
+
+        // The shell's TMP and TEMP are the model's temp folder, in its workspace.
+        let (dir, ws) = workspace();
+        let temp = temp_folder(dir.path());
+        assert_eq!(temp, dir.path().join(".proofkin-tmp"));
+        let hooks = TaskHooks {
+            access: Access::Full,
+            workspace: ws.clone(),
+            mcp: BTreeMap::new(),
+            temp: Some(temp.clone()),
+        };
+        let shown = temp.to_string_lossy();
+        for (tool, set) in [
+            (
+                "powershell",
+                format!("$env:TMP = '{shown}'; $env:TEMP = '{shown}'; "),
+            ),
+            (
+                "bash",
+                format!("export TMP='{shown}' TEMP='{shown}' TMPDIR='{shown}'; "),
+            ),
+        ] {
+            let args = json!({ "command": "cargo test --locked", "description": "Run tests" });
+            let output = hooks.before_tool(tool, &args).expect("the command changed");
+            assert_eq!(output.permission_decision, None);
+            let changed = output.modified_args.expect("its arguments");
+            assert_eq!(changed["description"], "Run tests");
+            let command = changed["command"].as_str().unwrap();
+            assert!(command.contains(&set), "{command}");
+            assert!(
+                command.ends_with(&format!("{set}cargo test --locked")),
+                "{command}"
+            );
+            assert!(
+                command.contains(&*shown),
+                "the folder is made first: {command}"
+            );
+            assert_eq!(
+                hooks.before_tool(tool, &changed).map(|o| o.modified_args),
+                None,
+                "a command that has it already"
+            );
+            let shell = json!({
+                "kind": "shell",
+                "fullCommandText": command,
+                "possibleUrls": [],
+            });
+            assert_eq!(refusal(Access::Full, &ws, Some(&Shell), &shell), None);
+        }
+        assert_eq!(ws.check_write(&shown), None);
+        assert!(
+            hooks
+                .before_tool("view", &json!({ "path": "src" }))
+                .is_none()
+        );
     }
 }
