@@ -5452,7 +5452,9 @@ The tree says how many open sub-issues it doesn't show, and the item's
 own line what it still needs. Tab walks the tree in order, and screen readers hear each list's
 level; text and dimmed titles use the theme's colors, AA in both themes, as
 [docs/ux-guidelines.md](docs/ux-guidelines.md) asks. **Plan it** and **Draft with a
-model…** stay on the item's own line. **Plan it** starts a plan on an
+model…** are on the item's own line, and each open sub-issue has its own **Plan…** menu
+button with both, named for it (*Plan #838*) and reached by Tab after its link. They plan
+just that issue's open tree and what it needs. **Plan it** starts a plan on an
 item, of the kind its labels say (`bug`, `feature`, `enhancement`, `documentation` or
 `task`). With open sub-issues, the run is tracked on the item. It gets a step for each open
 issue at the bottom of the item's open sub-issue tree, each with `issue=` on `#any:<folder>`
@@ -5480,6 +5482,16 @@ make of them, as external content of at most 12,000 characters (**Plan › From 
 issue…** opens the same list). The cycle message is plain text in an alert in the item's
 row, and the buttons are labelled and reachable from the keyboard, as in
 [docs/ux-guidelines.md](docs/ux-guidelines.md).
+An issue is planned with its sub-issues only when they are one piece of work: it has one
+open sub-issue, or they all need one another, directly or through each other. Otherwise it
+has no **Plan it**, and its line says why (*Its 3 open sub-issues are separate pieces of
+work: plan each one.*). Sub-issues that need one another show next to each other as a group
+with one **Plan it**, which plans just them. Work a plan has isn't planned again: an issue
+a running or waiting plan works on (a step has `issue=#N`) and a step issue a run made
+(*Pull request: …*, *Sign-off: …*) have no **Plan it**. Each says which plan has it
+(*plan 443 works on it*), with a link to that plan's card in Tasks, and a parent's plan
+leaves it out and says so in its comment. An issue whose plan failed or was cancelled can
+be planned again, and says so (*plan 408 failed on it*).
 **Add existing issues** (`tracker add`) puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already

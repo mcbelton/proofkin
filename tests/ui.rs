@@ -14142,19 +14142,22 @@ fn draft_with_a_model_from_a_board_item_gets_its_tree_and_needs() {
     plan_tree_cases("draft");
 }
 
-/// Board items shows each item on one line on a fake board, with its open sub-issues in
-/// nested lists three levels down (a closed one only above an open one, and "N closed
-/// hidden"), each a link (reached by Tab in tree order) with its board status and open
-/// needs; Show closed sub-issues shows them all and is remembered; items with every
-/// sub-issue done go last; the filter keeps matching items and sub-issues and the counts
-/// follow it; a tree with more than 5 open sub-issues starts closed and opens with its
-/// toggle. Plan it and Draft with a model… stay on the item's line and work on the tree; a
-/// cycle shows in its row and an error in the dialog (tests/board_items.test.cjs, in node).
+/// An issue's open sub-issues split into units of work by what they need: one sub-issue is
+/// one unit, sub-issues that need nothing of each other are several, and a chain through a
+/// third sub-issue (or through the issues under them) is one. What a running plan works on
+/// or a run made for its step is left out (a failed plan's issue isn't), and Plan it says so.
 #[test]
-fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
+fn plan_it_splits_open_sub_issues_into_units_by_what_they_need() {
+    plan_tree_cases("units");
+}
+
+/// Runs one section of Board items' cases (tests/board_items.test.cjs) in node, on a fake
+/// board that GET /api/tracker/items answers.
+fn board_items_cases(section: &str) {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_items.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
+        .arg(section)
         .output()
         .expect("node must be installed to run the Board items tests");
     let (stdout, stderr) = (
@@ -14163,6 +14166,42 @@ fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Board items shows each item on one line on a fake board, with its open sub-issues in
+/// nested lists three levels down (a closed one only above an open one, and "N closed
+/// hidden"), each a link (reached by Tab in tree order) with its board status and open
+/// needs; Show closed sub-issues shows them all and is remembered; items with every
+/// sub-issue done go last; the filter keeps matching items and sub-issues and the counts
+/// follow it; a tree with more than 5 open sub-issues starts closed and opens with its
+/// toggle. Plan it and Draft with a model… on the item's line work on the tree; a cycle
+/// shows in its row and an error in the dialog.
+#[test]
+fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
+    board_items_cases("shown");
+}
+
+/// Each open sub-issue in Board items has its own Plan… menu button, named for it, with
+/// Plan it and Draft with a model…, which plan just its open tree and what it needs.
+#[test]
+fn board_items_plan_each_open_sub_issue_on_its_own() {
+    board_items_cases("subs");
+}
+
+/// A parent in Board items has Plan it only when its open sub-issues are one unit of work;
+/// otherwise its line says they are separate pieces of work, and those that need one
+/// another show together with one Plan it that plans just them.
+#[test]
+fn board_items_plan_a_parent_only_when_its_open_sub_issues_are_one_unit() {
+    board_items_cases("units");
+}
+
+/// In Board items, an issue a running plan works on and a run's step issue have no Plan it,
+/// say which plan has them with a link to its card, and are left out of their parent's
+/// plan; one whose plan failed or was cancelled can be planned again and says so.
+#[test]
+fn board_items_never_plan_work_a_plan_has_again() {
+    board_items_cases("claims");
 }
 
 /// Runs one section of the plan colors' cases (tests/plan_colors.test.cjs) in node, which
