@@ -41,7 +41,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
-const { app, loadApp, slice } = require("./app-loader.cjs");
+const { app, loadApp, parts, slice } = require("./app-loader.cjs");
 
 const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held"];
 const [part] = process.argv.slice(2);
@@ -705,8 +705,10 @@ async function mainCases() {
   assert.equal(setup.getAttribute("href"), "#settings/github");
   assert.equal(words(setup), "Set up GitHub");
   // The links the page's scripts draw (the empty peers list's Add a peer, and others) too.
-  for (const file of fs.readdirSync(ui).filter((f) => f.endsWith(".js"))) {
-    for (const [, section] of read(file).matchAll(/"#settings\/([\w-]+)"/g)) {
+  const scripts = fs.readdirSync(ui).filter((f) => f.endsWith(".js")).map((file) => [file, read(file)]);
+  for (const { name, source } of parts) scripts.push([`app/${name}`, source]);
+  for (const [file, source] of scripts) {
+    for (const [, section] of source.matchAll(/"#settings\/([\w-]+)"/g)) {
       assert.ok(S.SETTINGS_SECTIONS.some((s) => s.id === section), `${file} links to #settings/${section}, a section that exists`);
     }
   }

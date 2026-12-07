@@ -1,0 +1,1463 @@
+// ---------- first steps ----------
+const GET_STARTED_KEY = "proofkin-get-started";
+
+/** First steps for a new agent (no peer on its allowlist yet): share the ticket, add a
+ * teammate's, or create a digital worker, and, when a linked repository has no CI, add CI
+ * or let the boss merge on this agent's checks; null once it has a peer or was hidden. */
+function getStartedNode() {
+  if (state.trusted.length || localStorage.getItem(GET_STARTED_KEY) === "hidden") return null;
+  const canOwn = typeof workerState === "undefined" || !workerState.loaded || workerState.canOwn;
+  const copied = localStorage.getItem(`${GET_STARTED_KEY}-ticket`) === "copied";
+  const step = (n, done, title, text, button) => el("li", { "data-done": String(done) },
+    el("span", { class: "step-mark", "aria-hidden": "true", text: done ? "✓" : String(n) }),
+    el("span", { class: "step-text" }, el("strong", { text: title }), el("span", { text })),
+    button);
+  // A linked repository without CI: plans' pull requests don't merge there by themselves (#1153).
+  const noCi = (state.me?.shares ?? []).find((s) => s.no_ci);
+  const mergesOnChecks = Boolean(noCi?.pull_requests && noCi.merge_without_ci);
+  return el("section", { class: "get-started", "aria-labelledby": "get-started-h" },
+    el("h2", { id: "get-started-h", text: "Get started: connect an agent to work with" }),
+    el("ol", {},
+      step(1, copied, "Share your ticket", "Teammates add it to their allowlist to work with you.",
+        el("button", { type: "button", class: "btn small", onclick: copyTicket }, copied ? "Copy again" : "Copy ticket")),
+      step(2, false, "Add a teammate's ticket", "Only peers on your allowlist connect and take your tasks.",
+        el("button", { type: "button", class: "btn small primary", onclick: (e) => {
+          openAddDialog();
+          grantOpener = e.currentTarget;
+        } }, "Add peer")),
+      canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
+        el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null,
+      step(canOwn ? 4 : 3, false, "Starting an app? Make its repository", "A new GitHub repository from a starter, with its checks and CI, linked here or on your worker.",
+        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
+      step(canOwn ? 5 : 4, (state.projects ?? []).length > 0, "An app of several repositories? Make it a project",
+        "Its web app, API and infrastructure planned together: each step goes to its repository, and the pull requests merge in order.",
+        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project")),
+      noCi ? step(canOwn ? 6 : 5, mergesOnChecks, `${noCi.name} has no CI`,
+        mergesOnChecks ? "The boss merges its pull requests on this agent's signed checks. Add CI to run them on GitHub too."
+          : noCi.pull_requests ? "Its pull requests don't merge by themselves: add a workflow that runs its checks, or let the boss merge them on this agent's signed checks."
+          : "Add a workflow that runs its checks, so plans' pull requests there merge once CI has run.",
+        el("span", { class: "row-actions" }, addCiButton(noCi.name),
+          noCi.pull_requests && !mergesOnChecks ? mergeOnChecksButton(noCi) : null)) : null),
+    el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
+      " and pick the checks its runtime runs: the work is proven only if they pass, with a signed record."),
+    el("button", {
+      type: "button", class: "btn small dismiss",
+      onclick: () => { localStorage.setItem(GET_STARTED_KEY, "hidden"); renderFeed(); },
+    }, "Hide"));
+}
+
+function copyTicket() {
+  if (!state.me) return;
+  copy(state.me.ticket, "Ticket");
+  localStorage.setItem(`${GET_STARTED_KEY}-ticket`, "copied");
+  if ($("#feed .get-started")) renderFeed();
+}
+
+/** Lets the boss merge pull requests in shared folder `s`, whose repository has no CI, on
+ * the checks this agent runs on them (#1153). */
+function mergeOnChecksButton(s) {
+  const label = "Merge on checks";
+  const button = el("button", {
+    type: "button", class: "btn small", "aria-label": `Let the boss merge ${s.name}'s pull requests on this agent's checks`,
+    title: "In a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request",
+  }, label);
+  button.addEventListener("click", async () => {
+    button.textContent = "Saving…";
+    await savePullRequests(s.name, { on: true, merge_without_ci: true },
+      `Without CI, the boss merges ${s.name}'s pull requests on this agent's checks`, [button]);
+    button.textContent = label;
+  });
+  return button;
+}
+
+const openResults = new Map();
+const expandedPrompts = new Set();
+const PROMPT_LINES = 4;
+
+function promptNode(t) {
+  // A pull request step without a title of its own takes that of the work it opens.
+  if (t.pull_request && !t.prompt.trim()) {
+    return el("div", { class: "task-prompt muted", text: "Opens the pull request with the work before it, titled as that work" });
+  }
+  const text = markdownShown.task(t.prompt);
+  const long = t.prompt.split("\n").length > PROMPT_LINES || t.prompt.length > PROMPT_LINES * 80;
+  if (!long) return text;
+  const open = expandedPrompts.has(t.id);
+  text.classList.toggle("clamped", !open);
+  const more = el("button", { type: "button", class: "btn small link", "aria-expanded": String(open) },
+    open ? "Show less" : "Show all");
+  const setOpen = (on) => {
+    text.classList.toggle("clamped", !on);
+    if (on) expandedPrompts.add(t.id); else expandedPrompts.delete(t.id);
+    more.setAttribute("aria-expanded", String(on));
+    more.textContent = on ? "Show less" : "Show all";
+  };
+  more.addEventListener("click", () => setOpen(more.getAttribute("aria-expanded") !== "true"));
+  // Keyboard focus never stays on something clipped out of sight.
+  text.addEventListener("focusin", () => setOpen(true));
+  return el("div", { class: "task-prompt-box" }, text, more);
+}
+const openPlans = new Map();
+const STATUS_TEXT = {
+  running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", waiting: "Waiting", skipped: "Skipped",
+};
+// What a running step waits for outside its peer (`progress.waiting`), for the badge's title.
+const WAITING_ON = {
+  github: "Waiting on GitHub: its checks, a review or what it reports",
+  merge: "Waiting for the pull request to be merged",
+  person: "Waiting for a person",
+  signoff: "Waiting for a sign-off",
+  retry: "Waiting to try again",
+  peer: "Waiting for the peer to finish its work",
+  folder: "Waiting for a free folder: it runs as many tasks as it may",
+};
+
+/** What a task's card says it's doing. A running step that only waits for something
+ * outside it (GitHub, the merge, a person, a sign-off, a peer finishing its work before
+ * an availability step changes it, or a free folder), or for a free task slot on its peer,
+ * is waiting: no model or check runs for it. Peers that don't say what they wait for show
+ * running. */
+function shownStatus(t) {
+  return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
+}
+
+function waitKind(t) {
+  return taskWait(t)?.kind ?? null;
+}
+
+function taskWait(t) {
+  if (t.approval_wait?.kind === "answer") {
+    return { kind: "person", text: t.approval_wait.owner ? "Waiting for you" : `Waiting for ${t.target}` };
+  }
+  if (t.status !== "running") return null;
+  const { waiting, phase } = t.progress ?? {};
+  switch (waiting) {
+    case "github": return { kind: "external", text: "Waiting on GitHub" };
+    case "merge": return { kind: "external", text: "Waiting to merge" };
+    case "retry": return { kind: "external", text: "Waiting to retry" };
+    case "peer": return { kind: "external", text: "Waiting for its peer" };
+    case "folder": return { kind: "external", text: "Waiting for a folder" };
+    case "person": return { kind: "person", text: "Waiting for a person" };
+    case "signoff": return { kind: "person", text: "Waiting for a sign-off" };
+    default: return !waiting && phase === "queued" ? { kind: "external", text: "Queued for a slot" } : null;
+  }
+}
+
+/** What a waiting step waits for, for its badge's tooltip. */
+function waitingTitle(progress) {
+  if (!progress?.waiting && progress?.phase === "queued") return "Waiting for a free task slot on its peer";
+  return WAITING_ON[progress?.waiting] ?? "Waiting for something outside its peer";
+}
+
+function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined, wait = null) {
+  return el("span", { class: `status ${status}`, title, "data-wait": wait },
+    status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, label);
+}
+
+function taskStatusText(t) {
+  const status = shownStatus(t);
+  return taskWait(t)?.text ?? STATUS_TEXT[status] ?? status;
+}
+
+const openRounds = new Set();
+
+/** A pull request step's latest maintenance round, as posted on its pull request: the
+ * status line says what the step waits for now. Its words are partly the model's, so
+ * nothing in them is linked. */
+function lastRoundNode(t) {
+  const details = el("details", { class: "task-round", open: openRounds.has(t.id) || undefined },
+    el("summary", { text: "Last maintenance round" }),
+    el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Last maintenance round of step ${t.step}` },
+      renderMarkdown(t.last_round)));
+  details.addEventListener("toggle", () => {
+    if (details.open) openRounds.add(t.id); else openRounds.delete(t.id);
+  });
+  return details;
+}
+
+/** What a pull request step's pull request still needs approved, and by whom (#1126):
+ * "Approvals: 1 of 2 · src/: needs @alice or @bob (asked 12 minutes ago) · docs/: ✓ @carol",
+ * as `proofkin pr approvals` prints it. */
+function approvalsNode(a) {
+  const mentions = (names) => names.map((name) => `@${name}`).join(" or ");
+  const approved = a.approved ?? [];
+  const first = a.required > 0 ? `Approvals: ${approved.length} of ${a.required}`
+    : a.decision === "APPROVED" ? "Approvals: ✓ approved"
+    : a.decision === "CHANGES_REQUESTED" ? "Approvals: changes requested"
+    : a.decision ? `Approvals: ${approved.length}, GitHub requires more`
+    : "Approvals: none required";
+  const parts = [[first]];
+  if (a.required > 0 && a.decision === "CHANGES_REQUESTED") parts.push(["changes requested"]);
+  for (const path of a.paths ?? []) {
+    if (path.approved_by) {
+      parts.push([`${path.pattern}: ✓ @${path.approved_by}`]);
+      continue;
+    }
+    const part = [`${path.pattern}: needs ${mentions(path.owners ?? [])}`];
+    if (path.asked_ms) {
+      part.push(" (asked ", el("time", {
+        datetime: new Date(path.asked_ms).toISOString(),
+        title: stamp(path.asked_ms),
+        text: fromNow(path.asked_ms / 1000),
+      }), ")");
+    }
+    parts.push(part);
+  }
+  if (a.stale?.length) parts.push([`stale after a push: ${a.stale.map((n) => `@${n}`).join(", ")}`]);
+  if (a.last_push && !a.last_push.approved) {
+    const again = a.last_push.asked_again ?? [];
+    parts.push([again.length
+      ? `last push by @${a.last_push.pusher}: waits for a review of the new push from ${mentions(again)}`
+      : `last push by @${a.last_push.pusher}: needs someone else's approval`]);
+  }
+  for (const why of a.not_asked ?? []) parts.push([`couldn't ask ${why}`]);
+  for (const what of a.unreadable ?? []) parts.push([`couldn't read ${what}`]);
+  const line = parts.flatMap((part, i) => (i ? [" · ", ...part] : part));
+  return el("p", { class: `task-progress approvals${a.ready ? " ready" : ""}` }, ...line);
+}
+
+/** How long, in whole minutes, for a peer review's line: "3 min", "under a minute". */
+function reviewMinutes(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  return minutes < 1 ? "under a minute" : minutes < 120 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`;
+}
+
+/** A peer's review of a pull request step's pull request (#1127): "belton-devbox reviewing
+ * (claude-opus-5.5, code-review), 3 min", then what it posted, with a link to its review. */
+function peerReviewNode(r) {
+  const what = [r.model, r.engine].filter(Boolean).join(", ");
+  const how = what ? ` (${what})` : "";
+  const comments = r.findings ? `, ${r.findings} comment${r.findings === 1 ? "" : "s"}` : "";
+  const again = r.round ? ` · re-review ${r.round}` : "";
+  const text = {
+    reviewing: `${r.peer} reviewing${how}, ${reviewMinutes(Date.now() - r.since_ms)}${again}`,
+    commented: `${r.peer} reviewed${how}: commented${comments}${again}`,
+    changes_requested: `${r.peer} reviewed${how}: changes requested${comments}${again}`,
+    copilot_requested: `${r.peer} asked GitHub's Copilot code review${again}`,
+    refused: `${r.peer} didn't review: ${r.error ?? "it doesn't review this repository for this agent"}`,
+    failed: `${r.peer} couldn't review${how}: ${r.error ?? "no reason given"}`,
+  }[r.state] ?? `${r.peer}: ${r.state}`;
+  const problem = r.state === "refused" || r.state === "failed";
+  return el("p", { class: `task-progress peer-review ${r.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(r.since_ms)}` },
+    text,
+    r.url ? " · " : null,
+    r.url ? externalLink(r.url, r.state === "copilot_requested" ? "pull request" : "review",
+      `${r.peer}'s review on GitHub`) : null);
+}
+
+/** A peer asked to approve a pull request step's pull request (#1128): "src/: belton-devbox
+ * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval.
+ * A comment-only peer's decision is a comment, which approves nothing (#1209). */
+function peerApprovalNode(a) {
+  const how = a.mode === "ask" ? "approves if its owner agrees"
+    : a.comment_only ? "comments automatically (comment-only)" : "approves automatically";
+  const what = a.what === "approvals" ? "an approval" : a.what === "last push" ? "the last push" : a.what;
+  const since = reviewMinutes(Date.now() - a.since_ms);
+  // Every condition held, and it posted a comment instead of approving, as its owner set.
+  const commented = a.state === "declined" && Boolean(a.comment_only && a.url);
+  const state = commented ? "commented, not an approval" : {
+    reviewing: `reviewing, ${since}`,
+    waiting_owner: `waiting for its owner, ${since}`,
+    approved: "approved",
+    declined: `declined: ${a.reason ?? "no reason given"}`,
+    timed_out: `no answer: ${a.reason ?? "it timed out"}`,
+    failed: `couldn't approve: ${a.reason ?? "no reason given"}`,
+  }[a.state] ?? a.state;
+  const problem = !commented && ["declined", "timed_out", "failed"].includes(a.state);
+  const posted = commented ? "comment" : "approval";
+  return el("p", { class: `task-progress peer-approval ${a.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(a.since_ms)}` },
+    `${what}: ${a.peer} ${how}: ${state}`,
+    a.url ? " · " : null,
+    a.url ? externalLink(a.url, posted, `${a.peer}'s ${posted} on GitHub`) : null);
+}
+
+/** The review threads of a pull request step that no round acts on, for a person (#1213):
+ * "Review comments for you to act on: README.md:1 from @carol · src/lib.rs from @dave". */
+function heldReviewsNode(held) {
+  const line = held.flatMap((h, i) => [i ? " · " : "",
+    el("span", { class: "mono", text: h.location }),
+    ` from ${h.authors.map((login) => `@${login}`).join(", ")}`]);
+  return el("p", {
+    class: "task-progress held-reviews",
+    title: "Its rounds act only on comments from Copilot, the folder's owner, the person who asked, the step's reviewers and the accounts the folder's owner names",
+  }, "Review comments for you to act on: ", ...line);
+}
+
+/** What a step can do now, or where its run went on. Active resumptions have a plan card
+ * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
+function stepRetryChoice(task, progress, runs) {
+  if (task.plan == null) return null;
+  if (task.status === "running") {
+    const pr = progress?.pull?.url ?? task.pull?.url;
+    if (!task.pull_request || !pr) return null;
+    // The boss left the merge to its owner, who may ask it to try again (#1132).
+    if (progress?.merge_left === true) return { kind: "merge", url: "/api/pr/merge", body: { pr } };
+    return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
+  }
+  if (task.status !== "failed" && task.status !== "cancelled") return null;
+  const run = runs.find((r) => r.id === task.run);
+  const active = task.run && runs.find((r) => r.plan != null && r.resumes === task.run);
+  const resumed = run?.resumed_by?.[0] ?? active?.id;
+  if (resumed) {
+    const next = runs.find((r) => r.id === resumed);
+    const outcome = next?.step_outcomes?.[task.step];
+    return { kind: "resumed", run: resumed, plan: next?.plan ?? null,
+      outcome: typeof outcome === "string" ? outcome : null };
+  }
+  if (task.for_peer) return { kind: "unavailable", reason: `${task.for_peer} can resume the plan that this team step is in.` };
+  if (task.planGoing) return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
+  if (!run) return { kind: "unavailable", reason: "This run has no saved record to resume." };
+  if (task.pull_request) return { kind: "resume", url: "/api/pr/retry", body: { run: run.id } };
+  return { kind: "resume", url: `/api/runs/${encodeURIComponent(run.id)}/resume`, body: {} };
+}
+
+const stepRetryRequests = new Set();
+const stepRetryErrors = new Map();
+
+function stepRetryKey(t, choice) {
+  return choice.kind === "resume" ? `run:${t.run}` : `step:${t.id}`;
+}
+
+function stepRetryNode(t, choice) {
+  if (!choice) return null;
+  if (choice.kind === "resumed") {
+    const plan = choice.plan ?? state.tasks.find((s) => s.run === choice.run)?.plan;
+    const link = el("a", {
+      href: plan == null ? `#run-${choice.run}` : `#plan-${plan}`,
+      onclick: (event) => {
+        if (plan != null && document.getElementById(`plan-${plan}`)) return;
+        event.preventDefault();
+        openRun(choice.run);
+      },
+    }, plan == null ? `run ${choice.run}` : `plan ${plan}`);
+    return el("p", { class: "task-meta", role: "status" }, "Resumed in ", link,
+      choice.outcome ? ` · ${choice.outcome}` : null);
+  }
+  if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
+  const round = choice.kind === "round";
+  const merge = choice.kind === "merge";
+  const busy = stepRetryRequests.has(stepRetryKey(t, choice));
+  const label = merge ? (busy ? "Merging…" : "Try the merge again")
+    : round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+  const title = merge ? "Ask the boss to check the pull request and merge it again"
+    : round ? "Ask this pull request step to try another round" : "Resume the run this step is in";
+  return el("div", { class: "task-actions" },
+    el("button", {
+      type: "button", class: "btn small", disabled: busy, title,
+      onclick: () => retryStep(t, choice),
+    }, label),
+    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) }));
+}
+
+function reviewText(t) {
+  if (t.approval_wait?.kind === "redo") return t.approval_wait.text;
+  return t.redo ? `Redoing for review (round ${t.redo.round} of ${t.redo.allowed})` : "";
+}
+
+/** A team run's steps as its lead reports them: each one's status, who runs it and
+ * what it is doing; a team step's own team run nested a level further down. */
+function teamStepsNode(steps, label) {
+  return el("ol", { class: "team-steps", "aria-label": label },
+    ...steps.map((s) => el("li", { class: `team-step ${s.status}` },
+      el("div", { class: "team-step-top" },
+        statusNode(s.status),
+        el("span", { class: "mono", text: s.id }),
+        el("span", { class: "muted small", text: `on ${s.target}${s.signed ? " · signed ✓" : ""}` })),
+      s.text ? el("div", { class: "team-step-text" }, renderMarkdown(s.text)) : null,
+      s.steps?.length ? teamStepsNode(s.steps, `Team run of step ${s.id}`) : null)));
+}
+
+/** A team step's result without the summary of its team run at the top (its card
+ * shows the run and its steps above it); Copy still copies all of it. */
+function teamResult(t) {
+  if (!t.team || !t.output.startsWith("Team run ")) return t.output;
+  const at = t.output.indexOf("\n### ");
+  return at < 0 ? t.output : t.output.slice(at + 1);
+}
+
+/** A progress line's text, with the pull request it names (a pull request step) as a link. */
+function progressParts(text) {
+  text = text.replace(/trying again at ([0-9-]{10}) ([0-9:]{8}) UTC:/,
+    (_, day, time) => `trying again at ${stamp(Date.parse(`${day}T${time}Z`))}:`);
+  const parts = [];
+  let at = 0;
+  for (const m of text.matchAll(/https:\/\/[^\s()]+\/pull\/(\d+)/g)) {
+    parts.push(text.slice(at, m.index), externalLink(m[0], m[0], `Pull request #${m[1]} on GitHub`));
+    at = m.index + m[0].length;
+  }
+  parts.push(text.slice(at));
+  return parts.filter((p) => p !== "");
+}
+
+/** `ms` in words, as the CLI says it: "3.1 s", "12 s", "4 min 5 s", "12 min", "1 h 5 min". */
+function spanText(ms) {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)} s`;
+  const secs = Math.floor((ms + 500) / 1000);
+  if (secs < 60) return `${secs} s`;
+  if (secs < 600) return secs % 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs / 60} min`;
+  const mins = Math.floor((secs + 30) / 60);
+  const [h, m] = [Math.floor(mins / 60), mins % 60];
+  return h === 0 ? `${m} min` : m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+/** What a step's progress line says after its text, as of `now`: how long that has gone on
+ * (since the boss got the text) and, for a check, how long it usually takes on its member;
+ * past twice that and at least 10 min over it, a warning (#1109). Null without a time. */
+function progressTime(progress, now) {
+  if (progress?.since_ms == null) return null;
+  const elapsed = Math.max(0, now - progress.since_ms);
+  const usual = progress.usual;
+  if (!usual) return { text: ` for ${spanText(elapsed)}`, long: false };
+  const usually = `${usual.again ? "the whole check again, " : ""}usually ${spanText(usual.millis)} on ${usual.peer}`;
+  if (elapsed > 2 * usual.millis && elapsed - usual.millis >= 10 * 60_000) {
+    return { text: `longer than usual: ${spanText(elapsed)}, ${usually}`, long: true };
+  }
+  return { text: ` for ${spanText(elapsed)} · ${usually}`, long: false };
+}
+
+/** progressTime's words, kept up to date by the page's timer (see elapsedTicker). */
+function progressTimeNode(progress, now = Date.now()) {
+  const time = progressTime(progress, now);
+  if (!time) return null;
+  const usual = progress.usual;
+  const data = {
+    class: "progress-time", "data-since": progress.since_ms, "data-usual": usual?.millis,
+    "data-peer": usual?.peer, "data-again": usual?.again || null,
+  };
+  return time.long
+    ? el("span", data, " · ", el("span", { class: "long-run", text: time.text }))
+    : el("span", { ...data, text: time.text });
+}
+
+/** The progress a progressTimeNode shows, from its data. */
+function progressTimeOf(span) {
+  const { since, usual, peer, again } = span.dataset;
+  return {
+    since_ms: Number(since),
+    usual: usual === undefined ? null : { millis: Number(usual), peer, again: again !== undefined },
+  };
+}
+
+/** `node` with the pull requests a pull request step's result names as links: its words are
+ * its agent's, not a model's (the Markdown of results never links). */
+function linkPullRequests(node) {
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+  const texts = [];
+  while (walker.nextNode()) texts.push(walker.currentNode);
+  for (const text of texts) {
+    if (text.parentElement?.closest("code")) continue;
+    const parts = progressParts(text.textContent);
+    if (parts.some((p) => typeof p !== "string")) text.replaceWith(...parts);
+  }
+  return node;
+}
+
+/** What work used, as its provider reported it, in the browser's locale: "12,345 tokens
+ * in (10,000 cached), 678 tokens out, 1 premium request, $0.0123". Only what it reported. */
+function usageText(u) {
+  if (!u) return "";
+  const n = (x) => x.toLocaleString();
+  const parts = [];
+  if (u.input_tokens != null) {
+    parts.push(`${n(u.input_tokens)} tokens in${u.cached_input_tokens != null ? ` (${n(u.cached_input_tokens)} cached)` : ""}`);
+  } else if (u.cached_input_tokens != null) {
+    parts.push(`${n(u.cached_input_tokens)} cached tokens in`);
+  }
+  if (u.output_tokens != null) parts.push(`${n(u.output_tokens)} tokens out`);
+  if (u.premium_requests != null) {
+    const p = Number(u.premium_requests.toFixed(2));
+    parts.push(`${n(p)} premium request${p === 1 ? "" : "s"}`);
+  }
+  if (u.cost_usd != null) {
+    parts.push(new Intl.NumberFormat(undefined, {
+      style: "currency", currency: "USD", maximumFractionDigits: u.cost_usd < 1 ? 4 : 2,
+    }).format(u.cost_usd));
+  }
+  return parts.join(", ");
+}
+
+function taskActivityNode(activity) {
+  const count = (value, word) => `${value} ${word}${value === 1 ? "" : "s"}`;
+  const parts = [activity.edits
+    ? `${count(activity.files.length, "file")} changed (${count(activity.edits, "edit")})`
+    : count(activity.tool_calls, "tool call")];
+  if (activity.checks?.length) {
+    const marks = { passed: "✓", failed: "✗", running: "…" };
+    parts.push(`checks: ${activity.checks.map((check) => `${check.name} ${marks[check.status] ?? "?"}`).join(", ")}`);
+  }
+  const seconds = activity.idle_secs;
+  const age = seconds < 60 ? `${seconds}\u00a0s` : `${Math.floor(seconds / 60)}\u00a0min`;
+  const idle = seconds >= 600;
+  parts.push(idle ? `no activity for ${age}` : `active ${age} ago`);
+  const line = el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
+  if (!activity.note) return [line];
+  // What its model said last, on a line of its own.
+  return [line, el("p", { class: "task-note", title: "What its model said last", text: activity.note })];
+}
+
+function taskNode(t, planGoing = false) {
+  const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
+  const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
+  // The model that did the work, after the provider, once its provider (or peer) said.
+  const runs = (label) => t.model ? `${label} · ${t.model}` : label;
+  const stepLabel = () => {
+    switch (t.availability?.state) {
+      case "online": return "Bring online";
+      case "paused": return "Pause";
+      case "offline": return t.availability.now ? "Take offline now" : "Take offline";
+    }
+    return t.approval ? "Approval" : t.team_step ? "Team" : t.pull_request ? "Pull request" : runs(providerLabel(t.provider));
+  };
+  const title = t.workiq
+    ? `${t.step ? `Step ${t.step}` : `#${t.id}`} · ${workiqWho(t.target)}`
+    : t.step
+      ? `Step ${t.step} · ${stepLabel()} → ${t.target}`
+      : `#${t.id} · ${runs(providerLabel(t.provider))} → ${t.target}${t.squad ? ` · #${t.squad}` : ""}`;
+  // Started by another agent (over MCP or A2A) or a lead session, not in this UI; or a
+  // step of a team run this agent leads for a peer.
+  const via = t.via === "Develop" ? " · asked by a lead session"
+    : t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
+  // A task the agent stopped in the middle (it restarted since) has no end time.
+  // A step that waits (see shownStatus) has been under way that long, not running.
+  const status = shownStatus(t);
+  const waits = t.status === "running" && status === "waiting";
+  const ran = t.status === "running" ? (waits ? `${duration(elapsed)} so far` : `running ${duration(elapsed)}`)
+    : t.finished_ms ? `took ${duration(elapsed)}` : null;
+  const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
+  const meta = t.status === "waiting"
+    ? t.approval_wait || paused ? null
+      : el("div", { class: "task-meta", text: (t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via })
+    : el("div", { class: "task-meta" }, `Started ${stamp(t.started_ms)}`,
+      ran ? " · " : null,
+      ran ? el("span", { class: "elapsed", "data-start": t.status === "running" ? t.started_ms : null, "data-waiting": waits || null }, ran) : null,
+      t.usage ? " · " : null,
+      t.usage ? el("span", { title: "What the work used, as its provider reported it" }, `used ${usageText(t.usage)}`) : null,
+      t.after?.length ? ` · after ${t.after.join(", ")}` : null, via || null);
+  const node = el("li", { class: `task ${t.status}`, id: `task-${t.id}`, "data-task": t.id, tabindex: "-1" },
+    el("div", { class: "task-top" },
+      el("span", { class: "task-title", text: title }),
+      t.issue ? externalLink(t.issue.url, `#${t.issue.number}`, `Its issue, #${t.issue.number}, on GitHub`, { class: "issue-link" }) : null,
+      t.evidence ? el("span", {
+        class: `badge evidence ${t.redo ? "earlier" : t.evidence}`,
+        title: t.redo ? "This evidence is for the earlier result, not this redo"
+          : t.evidence === "verified" ? "The result carries evidence signed by the peer that did the work"
+          : "The evidence is NOT validly signed by that peer",
+        text: t.redo ? (t.evidence === "verified" ? "Signed (earlier result)" : "Unverified (earlier result)")
+          : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
+      }) : null,
+      retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
+        : statusNode(status, taskStatusText(t), status === t.status ? undefined : waitingTitle(t.progress), waitKind(t))),
+    promptNode(t),
+    meta);
+  const review = reviewText(t);
+  if (review) {
+    const signoff = t.redo && t.approval_wait?.kind !== "redo" ? t.redo : null;
+    node.append(el("p", { class: "task-progress review" }, review,
+      signoff?.note ? `: ${signoff.note}` : null,
+      signoff ? " · " : null,
+      signoff ? el("a", {
+        href: `#task-${signoff.signoff_task}`,
+        onclick: (e) => { e.preventDefault(); showStep(signoff.signoff_task); },
+      }, `Sign-off ${signoff.signoff}`) : null));
+  }
+  // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
+  if ((t.status === "running" || paused) && t.progress?.text) {
+    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
+      progressTimeNode(t.progress)));
+    // What the model is doing, only while one works: while the step waits, since when.
+    if (status !== t.status) {
+      if (t.waiting_since_ms) node.append(el("p", { class: "task-activity", text: `waiting since ${stamp(t.waiting_since_ms)}` }));
+    } else if (t.progress.activity) {
+      node.append(...taskActivityNode(t.progress.activity));
+    }
+  }
+  if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
+  // A ready pull request's turn in the boss's merge queue for its repository.
+  if (t.status === "running" && t.progress?.merge_queue) {
+    node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+    // While its base is merged in: since when the queue waits for it (#1164).
+    if (t.progress.merge_queue_since_ms) {
+      node.append(el("p", { class: "task-activity merge-queue-since",
+        text: `waiting since ${stamp(t.progress.merge_queue_since_ms)}` }));
+    }
+  }
+  // What its pull request still needs approved, and by whom (#1126).
+  if (t.status === "running" && t.pull_request && t.progress?.approvals) {
+    node.append(approvalsNode(t.progress.approvals));
+  }
+  // The peers reviewing its pull request for this boss, and how each review stands (#1127).
+  if (t.status === "running" && t.pull_request && t.progress?.peer_reviews?.length) {
+    node.append(...t.progress.peer_reviews.map(peerReviewNode));
+  }
+  // The peers asked to approve it for this boss, and how each request stands (#1128).
+  if (t.status === "running" && t.pull_request && t.progress?.peer_approvals?.length) {
+    node.append(...t.progress.peer_approvals.map(peerApprovalNode));
+  }
+  // Review threads with comments from collaborators its rounds don't act on (#1213).
+  if (t.status === "running" && t.pull_request && t.progress?.held_reviews?.length) {
+    node.append(heldReviewsNode(t.progress.held_reviews));
+  }
+  // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
+  if (t.status === "running" && t.progress?.output) {
+    const live = el("pre", { class: "check-live", tabindex: "0", "aria-label": `Output of task #${t.id} so far`, text: t.progress.output });
+    node.append(live);
+    requestAnimationFrame(() => { live.scrollTop = live.scrollHeight; });
+  }
+  const retryNode = stepRetryNode(t, retry);
+  if (retryNode) node.append(retryNode);
+  if (paused && t.plan && !t.for_peer) {
+    node.append(el("button", {
+      type: "button", class: "btn small", title: "Resume this plan on another peer or squad",
+      onclick: (event) => resumeWaitingStep(t, event.currentTarget),
+    }, "Resume…"));
+  }
+  // Its owner holds, stops or pauses a step of a running plan, and resumes it (#1035).
+  const stepPause = t.paused?.step;
+  const pullRounds = t.pull_request && t.status === "running";
+  if (stepPause) {
+    node.append(pausedLine(stepPause, pullRounds
+      ? "It makes no review, conflict or CI round and doesn't merge until you resume it."
+      : "It doesn't start until you resume it; the steps after it wait."));
+  }
+  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms ? null
+    : stepPause ? { pause: false, label: "Resume step", busy: "Resuming…", title: pullRounds ? "Go on with its rounds" : "Start it again, alone, once the steps before it are done" }
+    : pullRounds && pullRoundRunning(t) ? { pause: true, label: "Pause step", busy: "Pausing…", title: "Stop the round in progress; no other round and no merge until you resume it", round: t.progress.text }
+    : pullRounds ? { pause: true, label: "Pause step", busy: "Pausing…", title: "No review, conflict or CI round and no merge until you resume it" }
+    : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
+    : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
+    : null;
+  // Its owner holds its pull request's merge, and releases it from the notice of the hold,
+  // after asking (#1125, #1198); or every merge is held.
+  const mergeOpen = t.pull_request && t.plan && !t.for_peer && !t.finished_ms;
+  const mergeHeld = mergeOpen ? t.paused?.merge : null;
+  const allHeld = mergeOpen ? state.mergeFreeze : null;
+  const mergeGoing = mergeOpen && planGoing && ["running", "waiting"].includes(t.status);
+  if (mergeHeld) {
+    const since = `${mergeHeld.by} since ${stamp(mergeHeld.at_ms)}`;
+    const releasing = mergeGoing && mergeReleases.has(`${t.plan}:${t.step}`);
+    node.append(el("p", { class: "task-meta merge-held" },
+      el("span", { class: "badge paused", text: "Merge held" }),
+      t.status === "running" && t.progress?.ready_pull_request
+        ? ` Ready, held by ${since}. The boss merges it once you release the hold.`
+        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`,
+      mergeGoing ? el("button", {
+        type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
+        title: "Asks first: the boss then merges it as soon as it's ready",
+        "aria-label": `${releasing ? "Releasing" : "Release"} the hold on step ${t.step}`,
+        disabled: releasing || undefined,
+        onclick: () => releaseMergeHold(t),
+      }, releasing ? "Releasing…" : "Release hold…") : null));
+  }
+  if (allHeld) {
+    node.append(el("p", { class: "task-meta merge-held" },
+      el("span", { class: "badge paused", text: "All merges held" }),
+      ` By ${allHeld.by} since ${stamp(allHeld.at_ms)}: the boss merges no pull request until they are released.`));
+  }
+  const holdOffer = !mergeGoing || mergeHeld ? null
+    : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
+  // A step moves to another peer or squad (#1050); a running one stops on its peer first, and
+  // a pull request step takes its pull request over there (#1309).
+  const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
+  if (pauseOffer || holdOffer || moveOffer) {
+    node.append(el("div", { class: "task-actions" },
+      pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
+      holdOffer ? pauseButton(t.plan, t.step, holdOffer) : null,
+      moveOffer ? moveStepButton(t) : null));
+  }
+  // A step that checks another step's work, run on the peer that made it: no other member could run it.
+  if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
+  // A team step: its lead's team, live, then as the team run ended.
+  const team = t.status === "running" ? t.progress?.steps : t.redo ? null : t.team?.steps;
+  if (team?.length) {
+    node.append(el("div", { class: "team-run" },
+      el("p", { class: "task-meta", text: t.team ? `${t.team.lead}'s team run ${t.team.run}: ${t.team.verdict}` : `${t.target}'s team:` }),
+      teamStepsNode(team, `The team steps of ${t.step ? `step ${t.step}` : `task #${t.id}`}`)));
+  }
+  // Why it was cancelled or skipped (by you, a failed step, or the agent stopping).
+  if (t.output && ["cancelled", "skipped"].includes(t.status)) {
+    node.append(el("p", { class: "task-meta task-why", text: t.output }));
+  }
+  if (t.preview) {
+    const pack = t.preview_label === "review pack";
+    node.append(el("div", { class: "task-actions" },
+      previewLink(t.preview, previewText(t.preview_label)),
+      el("span", {
+        class: "task-meta",
+        text: pack
+          ? "Sandboxed preview of the decks, design documents and prototype this step created"
+          : "Sandboxed preview of the UX prototype this step created",
+      })));
+  }
+  // A plan's steps are cancelled, and open their evidence run, from the plan.
+  if (!t.plan && t.status === "running") {
+    node.append(el("button", {
+      type: "button", class: "btn small", "aria-label": `Cancel task #${t.id}`,
+      onclick: (e) => cancelTask(t, e.currentTarget),
+    }, icon(ICONS.stop), "Cancel"));
+  }
+  if (!t.plan && t.run) {
+    node.append(el("div", { class: "task-actions" },
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Open the evidence run of task #${t.id}`,
+        onclick: () => openRun(t.run),
+      }, "Evidence run")));
+  }
+  if (t.output !== null && t.output !== undefined && !["cancelled", "skipped"].includes(t.status)) {
+    const open = openResults.has(t.id) ? openResults.get(t.id) : true;
+    const heading = t.redo ? "Earlier result" : t.status === "failed" ? "Error" : "Result";
+    const details = el("details", { open: open || undefined },
+      el("summary", { text: heading }),
+      resultContent(t, `${heading} of ${title}`),
+      el("div", { class: "task-actions" },
+        el("button", {
+          type: "button", class: "btn small", "aria-label": `Open the ${heading.toLowerCase()} of ${title} in a large view`,
+          onclick: (e) => openResultView(t, heading, title, e.currentTarget),
+        }, icon(ICONS.expand), "Open"),
+        el("button", { type: "button", class: "btn small", onclick: () => copy(t.output, t.redo ? heading : "Result") }, icon(ICONS.copy), "Copy")));
+    details.addEventListener("toggle", () => openResults.set(t.id, details.open));
+    node.append(details);
+  }
+  return node;
+}
+
+/** A task's result as its card and the large view show it. A pull request step's ending is in
+ * its own words (its pull request was closed), with the link: shown as written, not as raw text. */
+function resultContent(t, label) {
+  return t.status === "failed" && !t.pull_request
+    ? el("pre", { text: t.output, tabindex: "0", "aria-label": label })
+    : t.workiq_ask ? workiqAnswerNode(t)
+      : t.pull_request
+        ? linkPullRequests(el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(t.output)))
+        : el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(teamResult(t)));
+}
+
+/** A task's whole result in a large view, to read, copy or save as a file. */
+function openResultView(t, heading, title, opener) {
+  const dialog = $("#result-dialog");
+  $("#result-h").textContent = heading;
+  $("#result-desc").textContent = title;
+  $("#result-body").replaceChildren(resultContent(t, `${heading} of ${title}`));
+  const name = `${t.step ? `step-${t.step}` : `task-${t.id}`}-${t.status === "failed" ? "error" : "result"}.md`;
+  $("#result-copy").onclick = () => copy(t.output, t.redo ? heading : "Result");
+  $("#result-download").onclick = () => {
+    const link = el("a", { href: URL.createObjectURL(new Blob([t.output], { type: "text/markdown" })), download: name });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  };
+  dialog.addEventListener("close", () => {
+    // Its card may have redrawn while it was open.
+    const back = opener.isConnected ? opener
+      : document.querySelector(`[data-task="${t.id}"] button[aria-label^="Open the"]`);
+    (back ?? $("#tasks-h")).focus();
+  }, { once: true });
+  dialog.showModal();
+  $("#result-body").focus();
+}
+
+/** The step of a plan, shown: its plan's steps open, and it in view and focused. */
+function showStep(id) {
+  const card = document.querySelector(`[data-task="${id}"]`);
+  if (!card) return;
+  const details = card.closest("details");
+  if (details) details.open = true;
+  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  card.focus({ preventScroll: true });
+}
+
+/** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
+ * and when it started. */
+function planTitle(planId, steps) {
+  const resumes = steps.find((s) => s.resumes)?.resumes;
+  const earlier = resumes ? state.runs.find((r) => r.id === resumes)?.plan : null;
+  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(steps[0].started_ms)}`;
+}
+
+/** A plan run (here, or a team run this agent leads for a peer): how far it is, its
+ * steps in the order they can run, then each step. In a family (`plans`, see planFamilies)
+ * the runs that resume it show inside its card, and the outer card sums up the newest run. */
+function planNode(planId, steps, plans = null) {
+  const fam = plans?.get(planId) ?? null;
+  const child = fam?.parent != null;
+  // Running steps that only wait for something outside their peers count as waiting.
+  const statusOf = (s) => (fam ? planFamilyStatus(s, fam, shownStatus) : shownStatus(s));
+  const count = (status) => steps.filter((s) => statusOf(s) === status).length;
+  const [done, running, waiting] = [count("done"), count("running"), count("waiting")];
+  const ended = !running && !waiting;
+  const lead = steps.find((s) => s.for_peer)?.for_peer;
+  const words = [
+    `${done} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`,
+    running ? `${running} running` : "", waiting ? `${waiting} waiting` : "",
+    ...["failed", "skipped", "cancelled", "resumed"].map((s) => (count(s) ? `${count(s)} ${s}` : "")),
+  ].filter(Boolean).join(" · ");
+  // A family's outer card shows its newest run's state; its resumes, their own words.
+  const newest = fam && !child && fam.children.length ? planFamilyNewest(plans, planId) : null;
+  const barSteps = newest?.steps ?? steps;
+  const barCount = (status) => barSteps.filter((s) => (newest ? planFamilyStatus(s, newest, shownStatus) : statusOf(s)) === status).length;
+  const summary = newest ? planFamilySummary(plans, planId, shownStatus) : words;
+  const bar = child ? null : el("div", {
+    class: "plan-bar", role: "progressbar", "aria-label": lead ? `Team run for ${lead}` : "Plan progress",
+    "aria-valuemin": "0", "aria-valuemax": String(barSteps.length),
+    "aria-valuenow": String(barSteps.length - barCount("running") - barCount("waiting")),
+    "aria-valuetext": summary,
+  });
+  for (const status of ["done", "failed", "skipped", "cancelled", "running", "waiting"]) {
+    if (!bar || !barCount(status)) continue;
+    const seg = el("span", { class: `seg ${status}` });
+    seg.style.flexGrow = String(barCount(status));
+    bar.append(seg);
+  }
+  // Columns by how long each step waits: those in a column can run side by side.
+  const byStep = new Map(steps.map((s) => [s.step, s]));
+  const depth = new Map();
+  const depthOf = (s, path = new Set()) => {
+    if (depth.has(s.step)) return depth.get(s.step);
+    if (path.has(s.step)) return 0;
+    path.add(s.step);
+    const deps = (s.after ?? []).map((d) => byStep.get(d)).filter(Boolean);
+    const d = deps.length ? 1 + Math.max(...deps.map((x) => depthOf(x, path))) : 0;
+    depth.set(s.step, d);
+    return d;
+  };
+  const columns = [];
+  for (const s of steps) (columns[depthOf(s)] ??= []).push(s);
+  const graph = el("ol", { class: "plan-graph", "aria-label": "Its steps in the order they can run: each column waits for the one before" },
+    ...columns.map((col) => el("li", { class: "plan-col" },
+      ...col.map((s) => {
+        const resumedIn = statusOf(s) === "resumed" ? fam.children.at(-1) : null;
+        const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
+        const review = reviewText(s);
+        const stepPause = s.paused?.step;
+        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, review]
+          .filter(Boolean).join(" · ");
+        const target = s.approval_wait ? "" : ` on ${s.target}`;
+        const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
+        const detail = [stepPause ? `paused by ${stepPause.by}` : null, review, redo?.note, s.status === "running" ? s.progress?.text : null]
+          .filter(Boolean).join(" · ");
+        const chip = el("button", {
+          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
+          "data-wait": waitKind(s),
+          title: s.approval_wait ? chipText : detail || s.prompt,
+          "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
+          onclick: () => showStep(s.id),
+        }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
+        el("span", { class: "chip-who", text: s.target }),
+        chipText ? el("span", { class: "chip-review", text: chipText }) : null);
+        // A step moves from its chip too (#1050, #1309).
+        return !ended && !lead && typeof stepMovable === "function" && stepMovable(s)
+          ? el("span", { class: "step-chip-move" }, chip, moveStepButton(s, true))
+          : chip;
+      }))));
+  const active = steps.find((s) => s.status === "running" || s.status === "waiting");
+  // Its owner paused it (#1035): every step's card carries who and when.
+  const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
+  const runId = steps.find((s) => s.run)?.run;
+  // A run that stopped is resumed from here; the runs it resumes and that resume it link.
+  // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
+  const resume = resumeOffer(steps, state.tasks, state.runs);
+  const resumeParts = planResumeParts(fam ?? { id: planId, steps, children: [] }, plans, resume);
+  const head = el("div", { class: "plan-head" },
+    el("span", {
+      class: "task-title",
+      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps),
+    }),
+    el("span", { class: "head-actions" },
+      ...planIssueLinks(steps),
+      runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
+      el("button", {
+        type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
+        onclick: (e) => openPlanGraph(planId, e.currentTarget),
+      }, "View graph"),
+      ...resumeParts.actions,
+      active && !lead ? pauseButton(planId, null, planPause
+        ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
+        : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
+      // All its steps that haven't ended move at once (#1309).
+      active && !lead && typeof stepMovable === "function" && steps.some(stepMovable)
+        ? movePlanButton(planId, steps) : null,
+      active && !lead ? el("button", {
+        type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
+      }, icon(ICONS.stop), "Cancel plan") : null));
+  const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
+  const details = el("details", { class: "plan-steps", open: open || undefined },
+    el("summary", { text: `Steps (${steps.length})` }),
+    el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended))));
+  details.addEventListener("toggle", () => openPlans.set(planId, details.open));
+  // Its resumes, inside it: a second resume inside the first.
+  const children = fam?.children.length ? el("ol", {
+    class: "plan-children", "aria-label": `Runs that resume ${child ? `plan ${planId}` : "this plan"}`,
+  }, ...fam.children.map((id) => planNode(id, plans.get(id).steps, plans))) : null;
+  return el("li", {
+    class: `plan-group${ended ? " ended" : ""}${child ? " plan-child" : ""}`, "data-plan": planId, id: `plan-${planId}`,
+    tabindex: "-1",
+  },
+    head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
+    ...(active && !lead ? planWaitParts(planId, steps) : []),
+    fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,
+    typeof planPullGroups === "function" ? planPullGroups(steps) : null, details, children);
+}
+
+/** A plan card's links to GitHub (#1171): the issue the plan is for (the one a step names
+ * with `issue=`) as Issue #N, and the issue the boss keeps the plan's record in (from
+ * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue. */
+function planIssueLinks(steps) {
+  const record = steps.find((s) => s.plan_issue)?.plan_issue;
+  const own = steps.find((s) => s.shape?.named_issue && s.issue)?.issue;
+  const link = (issue, text, label) => externalLink(issue.url, text, label, { class: "btn small" });
+  if (!own) return record ? [link(record, `Issue #${record.number}`, `The plan's issue, #${record.number}, on GitHub`)] : [];
+  return [
+    link(own, `Issue #${own.number}`, `The issue this plan is for, #${own.number}, on GitHub`),
+    record && record.number !== own.number
+      ? link(record, `Plan record #${record.number}`, `The issue where the boss keeps the plan's record, #${record.number}, on GitHub`)
+      : null,
+  ];
+}
+
+/** A project plan's pull requests (#1158), grouped by repository in the order the project's
+ * changes land (repositories it doesn't list last): each one's step, how it stands, its pull
+ * request and, while it waits, its turn. Null for a plan outside a project. */
+function planPullGroups(steps) {
+  const pulls = steps.filter((s) => s.pull_request && s.shape?.project && s.shape?.repo);
+  if (!pulls.length) return null;
+  const name = pulls[0].shape.project;
+  const order = (state.projects ?? []).find((p) => p.name === name)?.repos.map((r) => r.repo.toLowerCase()) ?? [];
+  const rank = (repo) => {
+    const i = order.indexOf(repo.toLowerCase());
+    return i < 0 ? order.length : i;
+  };
+  const repos = [...new Set(pulls.map((s) => s.shape.repo))].sort((a, b) => rank(a) - rank(b));
+  return el("div", { class: "plan-pulls" },
+    el("p", { class: "task-meta", text: `Project ${name}: its pull requests by repository, in the order they merge` }),
+    el("ol", { class: "plan-pull-repos" }, ...repos.map((repo) => el("li", {},
+      el("span", { class: "mono", text: repo }),
+      el("ul", { class: "plan-pull-steps" }, ...pulls.filter((s) => s.shape.repo === repo).map((s) => el("li", {},
+        el("a", { href: `#task-${s.id}`, onclick: (e) => { e.preventDefault(); showStep(s.id); } }, `Step ${s.step}`),
+        ` · ${taskStatusText(s)}`,
+        s.pull ? " · " : null,
+        s.pull ? externalLink(s.pull.url, `#${s.pull.number}`, `Its pull request, #${s.pull.number}, on GitHub`) : null,
+        s.status === "running" && s.progress?.merge_queue ? ` · ${s.progress.merge_queue}` : null)))))));
+}
+
+/** Plans whose overlap Details are open: the cards are drawn again on each change. */
+const openOverlaps = new Set();
+
+/** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting,
+ * and the running plans and open pull requests that change the same files on one line
+ * (#1171), whose Details list each with Run after it when the plan can wait for it. */
+function planWaitParts(planId, steps) {
+  const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
+  const waits = paused.waits ?? [];
+  const overlaps = paused.overlaps ?? [];
+  const parts = waits.map((w, i) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
+    `${w.text}.`,
+    i === waits.length - 1 ? waitButton(planId, null, {
+      label: "Start without waiting", busy: "Starting…",
+      title: "Start the plan's steps now, without waiting for what it waits for",
+    }) : null));
+  if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
+  return parts;
+}
+
+/** Who else changes a file: `plan 284, #1167`, `plan 241` or `#1090`. */
+function overlapWho(o) {
+  if (o.plan == null) return `#${o.pull}`;
+  return o.pull == null ? `plan ${o.plan}` : `plan ${o.plan}, #${o.pull}`;
+}
+
+/** The overlaps of plan `planId` on one line: each file once with who else changes it, those
+ * both sides change for sure (a commit or a pull request's diff) first; Details lists each
+ * overlap with Run after it. */
+function planOverlaps(planId, overlaps) {
+  const files = new Map();
+  for (const o of overlaps) {
+    for (const file of o.files) {
+      const seen = files.get(file) ?? { sure: 0, who: [], order: files.size };
+      const sure = o.sure?.[file] ?? 0;
+      seen.sure = Math.max(seen.sure, sure);
+      seen.who.push({ name: overlapWho(o), sure });
+      files.set(file, seen);
+    }
+  }
+  const who = (list) => [...list].sort((a, b) => b.sure - a.sure).map((w) => w.name).join("; ");
+  const listed = [...files].sort(([, a], [, b]) => b.sure - a.sure || a.order - b.order)
+    .map(([file, seen]) => `${file} (${who(seen.who)})`).join(", ");
+  const plans = overlaps.filter((o) => o.plan != null).length;
+  const pulls = overlaps.length - plans;
+  const count = (n, what) => n ? `${n} ${what}${n === 1 ? "" : "s"}` : null;
+  const sharers = [count(plans, "plan"), count(pulls, "pull request")].filter(Boolean).join(" and ");
+  const details = el("details", { class: "plan-overlaps-details", open: openOverlaps.has(planId) || undefined },
+    el("summary", { text: "Details" }),
+    el("p", {
+      class: "muted small",
+      text: "Run after it holds this plan's steps that haven't started until that plan or pull request has merged; steps already running finish.",
+    }),
+    el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
+      ...overlaps.map((o) => el("li", { class: "task-meta" },
+        `${o.message}.`,
+        o.wait ? waitButton(planId, o.wait, {
+          label: "Run after it", busy: "Adding…",
+          title: `No step that hasn't started starts until ${o.wait} has merged`,
+        }) : null))));
+  details.addEventListener("toggle", () => {
+    if (details.open) openOverlaps.add(planId);
+    else openOverlaps.delete(planId);
+  });
+  return el("div", { class: "plan-overlap" },
+    el("p", { class: "task-meta" },
+      el("span", { class: "badge warn", text: "Warning" }),
+      `Shares files with ${sharers}: ${listed}. Both run: their pull requests may conflict.`),
+    details);
+}
+
+/** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting): their
+ * button stays disabled and says so while the cards are drawn again. */
+const waitRequests = new Map();
+
+/** The button that has plan `planId` wait for `wait` (a `wait:` line's value), or, without
+ * one, start without waiting. */
+function waitButton(planId, wait, { label, busy, title }) {
+  const key = `${planId}:${wait ?? ""}`;
+  const going = waitRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-wait-for": key, title,
+    "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
+    disabled: going ? true : undefined,
+    onclick: () => setWait(planId, wait, busy),
+  }, going ?? label);
+}
+
+/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. */
+async function setWait(planId, wait, busy) {
+  const key = `${planId}:${wait ?? ""}`;
+  if (waitRequests.has(key)) return;
+  const refocus = () => document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+  waitRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const result = await api(`/api/plans/${planId}/waits`, wait
+      ? { method: "POST", body: JSON.stringify({ wait }) }
+      : { method: "DELETE" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    waitRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
+}
+
+/** Who paused a plan or a step and when, with what that means. */
+function pausedLine(pause, means) {
+  return el("p", { class: "task-meta plan-paused" },
+    el("span", { class: "badge paused", text: "Paused" }),
+    ` by ${pause.by} · ${stamp(pause.at_ms)}. ${means}`);
+}
+
+/** Pause and resume requests under way, by plan and step (`7:` for the plan itself): their
+ * button stays disabled and says so while the cards are drawn again. */
+const pauseRequests = new Map();
+
+/** The button that pauses or resumes plan `planId`, or its step `step` (with `merge`, holds
+ * or releases the merge of its pull request, #1125): `label` is what it says, `title` what it
+ * does. With `round`, what a pull request step's round in progress does: pausing stops it,
+ * after asking (#1309). */
+function pauseButton(planId, step, { pause, label, busy, title, stop = false, merge = false, round = null }) {
+  const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
+  const going = pauseRequests.get(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-pause": key, title,
+    "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
+    disabled: going ? true : undefined,
+    onclick: () => setPause(planId, step, { pause, busy, stop, merge, round }),
+  }, stop ? icon(ICONS.stop) : null, going ?? label);
+}
+
+/** Whether pull request step `t`'s peer runs a round on its open pull request now (#1309):
+ * it works (a conflict, review or CI round, or checks), rather than waiting for something. */
+function pullRoundRunning(t) {
+  const working = ["pull_request", "running", "checking", "committing"];
+  return Boolean(t.pull_request && t.status === "running" && t.pull && t.progress
+    && !t.progress.waiting && working.includes(t.progress.phase));
+}
+
+/** Pauses or resumes a plan, or one of its steps (stopping a running one, or a pull request
+ * step's round in progress, asks first); with `merge`, holds or releases its pull request's
+ * merge. */
+async function setPause(planId, step, { pause, busy, stop, merge = false, round = null }) {
+  const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
+  if (pauseRequests.has(key)) return;
+  if (stop && !(await confirmDialog({
+    title: `Stop step ${step}?`,
+    body: `Its peer stops the step now; what it did so far is dropped. The rest of the plan goes on, and the steps after it wait. Resume step starts it again, reusing the plan's finished steps.`,
+    confirm: "Stop step",
+    danger: true,
+  }))) return;
+  if (round && !(await confirmDialog({
+    title: `Pause step ${step} and stop its round?`,
+    body: `Its peer stops the round in progress now (${round}): its model and checks stop, and what it changed and hasn't committed is dropped. It makes no other round and doesn't merge until you resume it; Resume step goes on with a new round.`,
+    confirm: "Pause and stop round",
+    danger: true,
+  }))) return;
+  const refocus = () => document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
+  pauseRequests.set(key, busy);
+  renderTasks();
+  refocus();
+  try {
+    const action = merge ? (pause ? "hold" : "release") : pause ? "pause" : "resume";
+    const path = step == null
+      ? `/api/plans/${planId}/${action}`
+      : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${action}`;
+    const result = await api(path, { method: "POST" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    pauseRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
+}
+
+const MOVE_WAITING_PHASES = ["queued", "peer_paused", "reconnecting"];
+
+/** Whether plan step `t` can move to another peer or squad (#1050): a step a model runs,
+ * waiting or running (a running one stops on its peer first, #1309), or a running pull
+ * request step whose pull request is open, which takes it over where it goes. */
+function stepMovable(t) {
+  if (!t.plan || t.step == null || t.for_peer || t.finished_ms) return false;
+  if (t.approval || t.team_step || t.availability || t.workiq) return false;
+  if (t.pull_request) return t.status === "running" && Boolean(t.pull);
+  return t.status === "waiting" || t.status === "running";
+}
+
+/** Whether plan step `t` started on its peer: moving it stops it there first (#1309). */
+function stepStarted(t) {
+  if (t.status !== "running") return false;
+  return Boolean(t.pull_request && t.pull)
+    || Boolean(t.progress?.phase && !MOVE_WAITING_PHASES.includes(t.progress.phase));
+}
+
+/** The peer plan step `t` runs on now, from its card's target (`peer:folder`). */
+function stepPeer(t) {
+  return t.target.split(":")[0];
+}
+
+/** Where plan step `t` goes now: `@peer` or `#squad`, without its folder. */
+function stepGoesTo(t) {
+  const who = t.target.split(":")[0];
+  return who.startsWith("#") || who.startsWith("@") ? who : `@${who}`;
+}
+
+/** The peers and squads plan step `t` could move to: connected peers that offer its folder,
+ * and squads, leaving out where it goes now. The server checks the rest. */
+function moveChoices(t) {
+  const colon = t.target.indexOf(":");
+  const folder = colon < 0 ? "" : t.target.slice(colon + 1);
+  const offers = (p) => !folder || folder === "data" || (p.shares ?? []).some((s) => s.name === folder);
+  const now = stepGoesTo(t);
+  const peers = state.peers.filter((p) => p.capabilities.length && offers(p))
+    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+  const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run it`]);
+  return [...peers, ...squads].filter(([value]) => value !== now);
+}
+
+const moveDialog = { task: null, opener: null, busy: false, group: null };
+
+/** The steps of a plan running here that are on peer `name` (#1309): they run there, or wait
+ * to go there, and haven't ended. */
+function peerSteps(name) {
+  return (state.tasks ?? []).filter((t) => t.plan && t.step != null && !t.for_peer && !t.finished_ms
+    && !t.availability && !t.workiq && stepPeer(t).replace(/^@/, "") === name);
+}
+
+/** The button on a plan's card that moves all its steps that haven't ended (#1309). */
+function movePlanButton(planId, steps) {
+  const live = steps.filter((s) => !s.finished_ms);
+  return el("button", {
+    type: "button", class: "btn small", "data-move": `plan:${planId}`,
+    title: "Send its steps that haven't ended to another peer or squad; running ones stop on their peer first",
+    "aria-label": `Move plan ${planId}'s steps to another peer or squad`,
+    onclick: (event) => openGroupMoveDialog({ plan: planId, steps: live }, event.currentTarget),
+  }, "Move to…");
+}
+
+/** The button on peer `p`'s card that moves every plan step on it (#1309), for when its
+ * machine must go away or is overloaded; null when none is. */
+function movePeerStepsButton(p) {
+  const steps = peerSteps(p.name);
+  if (!steps.some(stepMovable)) return null;
+  return el("button", {
+    type: "button", class: "btn small", "data-move": `peer:${p.id}`,
+    title: `Send the ${steps.length} plan step${steps.length === 1 ? "" : "s"} on ${p.name} to another peer or squad; running ones stop there first`,
+    "aria-label": `Move ${p.name}'s plan steps to another peer or squad`,
+    onclick: (event) => openGroupMoveDialog({ peer: p, steps }, event.currentTarget),
+  }, "Move its steps to…");
+}
+
+/** What the Move dialog says it does to a plan's or a peer's steps (#1309). */
+function groupMoveIntro(group) {
+  const n = group.steps.length;
+  const steps = `${n} step${n === 1 ? "" : "s"}`;
+  const running = group.steps.filter(stepStarted).length;
+  const whose = group.peer
+    ? `the ${steps} of plans running here on ${group.peer.name}`
+    : `the ${steps} of plan ${group.plan} that haven't ended`;
+  const stop = running
+    ? ` ${running} running stop${running === 1 ? "s" : ""} first, dropping what ${running === 1 ? "it hasn't" : "they haven't"} committed; a pull request step takes its open pull request over there.`
+    : "";
+  return `Send ${whose} to another peer or squad. Each keeps its folder.${stop} Steps that can't move stay where they are, and Proofkin says why.`;
+}
+
+/** Opens the Move dialog for a plan's steps (`{ plan, steps }`) or a peer's
+ * (`{ peer, steps }`), #1309. */
+function openGroupMoveDialog(group, opener) {
+  Object.assign(moveDialog, { task: null, group, opener, busy: false });
+  $("#move-h").textContent = group.peer ? `Move ${group.peer.name}'s steps` : `Move plan ${group.plan}'s steps`;
+  $("#move-intro").textContent = groupMoveIntro(group);
+  const peers = state.peers.filter((p) => p.capabilities.length && p.name !== group.peer?.name)
+    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+  const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run each`]);
+  const choices = [...peers, ...squads];
+  const select = $("#move-to");
+  select.replaceChildren(...(choices.length
+    ? choices.map(([value, label]) => el("option", { value }, label))
+    : [el("option", { value: "" }, "No other peer or squad is connected")]));
+  $("#move-why").value = "";
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  $("#move-dialog").showModal();
+  select.focus();
+}
+
+/** The button that opens the Move dialog for plan step `t` (`chip`: the one beside its chip
+ * in the plan's graph). */
+function moveStepButton(t, chip = false) {
+  const started = stepStarted(t);
+  return el("button", {
+    type: "button", class: `btn small${chip ? " chip-move" : ""}`,
+    "data-move": `${chip ? "chip:" : ""}${t.plan}:${t.step}`,
+    title: started
+      ? `Stop this step on ${stepPeer(t)} and run it on another peer or squad`
+      : "Send this step, which hasn't started, to another peer or squad",
+    "aria-label": `Move step ${t.step} to another peer or squad`,
+    onclick: (event) => openMoveDialog(t, event.currentTarget),
+  }, chip ? "Move…" : "Move to…");
+}
+
+function renderMoveSubmit() {
+  const submit = $("#move-submit");
+  submit.disabled = moveDialog.busy || !$("#move-to").value;
+  const started = moveDialog.task && stepStarted(moveDialog.task);
+  submit.textContent = moveDialog.busy ? "Moving…"
+    : moveDialog.group ? "Move steps" : started ? "Stop and move" : "Move step";
+}
+
+/** What the Move dialog says it does to plan step `t`: a running one stops on its peer first,
+ * and a pull request step takes its pull request over where it goes (#1309). */
+function moveIntro(t) {
+  if (!stepStarted(t)) {
+    return "Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.";
+  }
+  const peer = stepPeer(t);
+  if (t.pull_request) {
+    return `${peer} stops the step now: a round in progress stops, and what it changed and hasn't committed is dropped. `
+      + `The peer or squad you pick takes over pull request #${t.pull.number} and goes on with the next round.`;
+  }
+  return `${peer} stops the step now, its model and checks, and what it hasn't committed is dropped. `
+    + "It then runs on the peer or squad you pick, in the same folder.";
+}
+
+function openMoveDialog(t, opener) {
+  Object.assign(moveDialog, { task: t, group: null, opener, busy: false });
+  $("#move-h").textContent = `Move step ${t.step} of plan ${t.plan}`;
+  $("#move-intro").textContent = moveIntro(t);
+  const choices = moveChoices(t);
+  const select = $("#move-to");
+  select.replaceChildren(...(choices.length
+    ? choices.map(([value, label]) => el("option", { value }, label))
+    : [el("option", { value: "" }, "No other peer or squad is connected")]));
+  $("#move-why").value = "";
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  $("#move-dialog").showModal();
+  select.focus();
+}
+
+async function submitMove(e) {
+  e.preventDefault();
+  const { task: t, group } = moveDialog;
+  const to = $("#move-to").value;
+  if ((!t && !group) || !to || moveDialog.busy) return;
+  const why = $("#move-why").value.trim();
+  // One step, or a plan's or a peer's steps (#1309).
+  const route = group?.peer ? `/api/peers/${encodeURIComponent(group.peer.id)}/steps/move`
+    : group ? `/api/plans/${group.plan}/move`
+    : `/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`;
+  moveDialog.busy = true;
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  try {
+    const result = await api(route, {
+      method: "POST", body: JSON.stringify(why ? { to, why } : { to }),
+    });
+    moveDialog.busy = false;
+    $("#move-dialog").close();
+    if (result.message) toast(result.message);
+  } catch (err) {
+    $("#move-error").textContent = err.message;
+  } finally {
+    moveDialog.busy = false;
+    if ($("#move-dialog").open) renderMoveSubmit();
+  }
+}
+
+function initMoveDialog() {
+  $("#move-form").addEventListener("submit", submitMove);
+  $("#move-cancel").addEventListener("click", () => $("#move-dialog").close());
+  $("#move-to").addEventListener("change", renderMoveSubmit);
+  // Back to the button that opened it, or the same button drawn again since.
+  $("#move-dialog").addEventListener("close", () => {
+    const opener = moveDialog.opener;
+    const key = opener?.getAttribute("data-move") ?? "";
+    const back = opener?.isConnected ? opener : document.querySelector(`[data-move="${CSS.escape(key)}"]`);
+    back?.focus();
+  });
+}
+
+function renderTasks() {
+  // The Merging card in Settings says which pull requests wait and which are held (#1198).
+  if (typeof renderMergeCard === "function") renderMergeCard();
+  const list = $("#task-list");
+  // Its checkbox keeps focus when the list is drawn again (it is, on every update).
+  const focusedPick = taskClearFocused(list);
+  list.replaceChildren();
+  $("#task-count").textContent = state.tasks.length;
+  if (typeof layoutCounts === "function") layoutCounts();
+  renderTaskClearHead(state.tasks);
+  if (!state.tasks.length) {
+    list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
+      " below to run a prompt on this agent or a peer."));
+  }
+  // Newest first; a plan's steps together, and the runs that resume it inside its card, where
+  // the family's newest step is (ui/plan-family.js).
+  const plans = planFamilies(state.tasks, state.runLinks ?? []);
+  const shown = new Set();
+  for (const t of [...state.tasks].reverse()) {
+    if (t.plan == null) list.append(taskNode(t));
+    else {
+      const root = plans.get(t.plan).root;
+      if (shown.has(root)) continue;
+      shown.add(root);
+      list.append(planNode(root, plans.get(root).steps, plans));
+    }
+  }
+  // Finished plans and tasks can be picked to clear (ui/task-clear.js).
+  taskClearPrune(taskClearPicked, state.tasks);
+  taskClearMark(list, state.tasks, focusedPick);
+  renderTaskClearBar();
+  for (const p of state.peers) {
+    document.getElementById(`peer-load-${p.id}`)?.replaceWith(loadBadge(p));
+  }
+  renderSquads();
+  // A lead session's plan chips show their plan's status (ui/develop.js).
+  if (typeof renderDevelopMade === "function") renderDevelopMade();
+  // A plan's graph, open, shows its steps as they run.
+  if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+}
+
+// ---------- a plan's graph (ui/plan-graph.js) ----------
+/// What the graph dialog shows: a plan of the Tasks list (`plan`), drawn again as it runs,
+/// or a fixed `graph` (a playbook's) titled `title`; focus goes back to `opener` when it closes.
+let graphShown = null;
+
+/// Opens the graph dialog on plan `planId`'s steps, live.
+function openPlanGraph(planId, opener) {
+  graphShown = { plan: planId, opener };
+  openGraphDialog();
+}
+
+/// Opens the graph dialog on `graph`, titled `title`.
+function openGraph(graph, title, opener) {
+  graphShown = { graph, title, opener };
+  openGraphDialog();
+}
+
+function openGraphDialog() {
+  drawGraphDialog();
+  const dialog = $("#graph-dialog");
+  if (!dialog.open) dialog.showModal();
+  planGraph.fit($("#graph-dialog-graph"));
+  if (!planGraph.focusFirst($("#graph-dialog-graph"))) $("#graph-close").focus();
+}
+
+/// Draws the graph dialog's graph, again as a plan's steps change: each step with its
+/// status, linked to its task, issue and pull request; a step that a later run did again
+/// says which plan resumed it.
+function drawGraphDialog() {
+  const shown = graphShown;
+  if (!shown) return;
+  const box = $("#graph-dialog-graph");
+  if (shown.graph) {
+    $("#graph-dialog-h").textContent = shown.title;
+    planGraph.show(box, shown.graph, { label: shown.title });
+    return;
+  }
+  const plans = planFamilies(state.tasks, state.runLinks ?? []);
+  const fam = plans.get(shown.plan);
+  if (!fam?.steps.length) {
+    $("#graph-dialog-h").textContent = `Plan ${shown.plan}`;
+    planGraph.show(box, { nodes: [], edges: [] }, { label: `Plan ${shown.plan}`, caption: "Its steps were cleared from Tasks." });
+    return;
+  }
+  const later = fam.children.at(-1) ?? null;
+  const resumedIn = (t) => (later != null && planFamilyStatus(t, fam, shownStatus) === "resumed" ? later : null);
+  const title = fam.parent != null ? planFamilyTitle(fam) : `Plan · started ${stamp(fam.steps[0].started_ms)}`;
+  const caption = [
+    fam.parent != null ? `It resumes plan ${fam.parent}.` : "",
+    later != null ? `Plan ${later} resumes it: the steps it runs again say so.` : "",
+  ].filter(Boolean).join(" ");
+  $("#graph-dialog-h").textContent = title;
+  planGraph.show(box, planGraph.fromTasks(fam.steps, { resumedIn }), {
+    label: title,
+    caption,
+    actionLabel: "Show its task",
+    onActivate: (n) => {
+      shown.opener = null;
+      $("#graph-dialog").close();
+      showStep(n.task);
+    },
+  });
+}
+
+/// Back to the button that opened the graph (a plan card's, drawn again since).
+function closedGraphDialog() {
+  const shown = graphShown;
+  graphShown = null;
+  if (!shown?.opener) return;
+  const back = shown.opener.isConnected ? shown.opener
+    : shown.plan != null ? document.getElementById(`plan-graph-btn-${shown.plan}`) : null;
+  back?.focus();
+}
+async function clearTasks() {
+  const ok = await confirmDialog({
+    title: "Clear finished tasks?",
+    body: "Done and cancelled plans and tasks leave this list, with their skipped steps (a plan with the runs that resume it once the newest of them has ended). Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected. Running tasks stay, and so do evidence runs.",
+    confirm: "Clear finished",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api("/api/tasks", { method: "DELETE" });
+    state.tasks = res.tasks;
+    renderTasks();
+    // The button is disabled once nothing is left to clear: focus stays in the panel.
+    if ($("#clear-tasks-btn").disabled) $("#tasks-h").focus();
+    toast(`${res.cleared} task${res.cleared === 1 ? "" : "s"} cleared`);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+

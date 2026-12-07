@@ -1,0 +1,1108 @@
+// ---------- plan settings ----------
+let autoResumeEnabled;
+let savingAutoResume = false;
+
+function renderAutoResume() {
+  const btn = $("#plan-auto-resume");
+  btn.disabled = savingAutoResume || autoResumeEnabled === undefined;
+  btn.textContent = savingAutoResume ? "Saving…" : autoResumeEnabled === undefined ? "Loading…"
+    : autoResumeEnabled ? "Turn off automatic resumes" : "Turn on automatic resumes";
+}
+
+async function loadAutoResume() {
+  const before = autoResumeEnabled;
+  try {
+    const { enabled } = await api("/api/plans/auto-resume");
+    if (!savingAutoResume) autoResumeEnabled = enabled;
+    $("#plan-auto-resume-error").textContent = "";
+  } catch (err) {
+    $("#plan-auto-resume-error").textContent = err.message;
+  }
+  renderAutoResume();
+  // A stopped plan's card says when automatic resumes are off.
+  if (autoResumeEnabled !== before) renderTasks();
+}
+
+async function changeAutoResume() {
+  savingAutoResume = true;
+  $("#plan-auto-resume-error").textContent = "";
+  renderAutoResume();
+  try {
+    const { enabled } = await api("/api/plans/auto-resume", {
+      method: "PUT", body: JSON.stringify({ enabled: !autoResumeEnabled }),
+    });
+    autoResumeEnabled = enabled;
+    renderTasks();
+  } catch (err) {
+    $("#plan-auto-resume-error").textContent = err.message;
+  } finally {
+    savingAutoResume = false;
+    renderAutoResume();
+  }
+}
+
+let delegateSetting;
+let savingDelegate = false;
+
+function renderDelegateSetting() {
+  const button = $("#plan-delegate");
+  button.disabled = savingDelegate || delegateSetting === undefined;
+  button.textContent = savingDelegate ? "Saving…" : delegateSetting === undefined ? "Loading…"
+    : `Turn ${delegateSetting ? "off" : "on"} delegated sign-offs`;
+}
+
+async function loadDelegateSetting() {
+  try {
+    const { enabled } = await api("/api/plans/delegate");
+    if (!savingDelegate) delegateSetting = enabled;
+    $("#plan-delegate-error").textContent = "";
+  } catch (err) {
+    $("#plan-delegate-error").textContent = err.message;
+  }
+  renderDelegateSetting();
+}
+
+async function changeDelegateSetting() {
+  savingDelegate = true;
+  $("#plan-delegate-error").textContent = "";
+  renderDelegateSetting();
+  try {
+    const { enabled } = await api("/api/plans/delegate", {
+      method: "PUT", body: JSON.stringify({ enabled: !delegateSetting }),
+    });
+    delegateSetting = enabled;
+  } catch (err) {
+    $("#plan-delegate-error").textContent = err.message;
+  } finally {
+    savingDelegate = false;
+    renderDelegateSetting();
+  }
+}
+
+// The Merging card (#1198): three switches that show their state, and the pull requests held
+// one by one with Release… on each.
+let mergeMode;
+let savingMerge = false;
+
+/** Shows switch `#id` on or off (aria-checked) and its state line `#id-state`: `text`, else On
+ * or Off; `busy` while it saves. It is disabled while it saves, loads or is `blocked`. */
+function renderMergeSwitch(id, { on, saving, busy = "Saving…", blocked = false, text }) {
+  const button = $(`#${id}`);
+  if (!button) return;
+  button.disabled = saving || on === undefined || blocked;
+  button.setAttribute("aria-checked", String(Boolean(on)));
+  const said = saving ? busy : on === undefined ? "Loading…" : text ?? (on ? "On" : "Off");
+  const line = $(`#${id}-state`);
+  if (line.textContent !== said) line.textContent = said;
+}
+
+function renderMergeSetting() {
+  renderMergeSwitch("plan-merge", {
+    on: mergeMode === undefined ? undefined : mergeMode === "auto", saving: savingMerge,
+  });
+  // The merge queue works only with automatic merges.
+  renderMergeQueueSetting();
+}
+
+async function loadMergeSetting() {
+  try {
+    const { mode } = await api("/api/plans/merge");
+    if (!savingMerge) mergeMode = mode;
+    $("#plan-merge-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-error").textContent = err.message;
+  }
+  renderMergeSetting();
+}
+
+async function changeMergeSetting() {
+  if (savingMerge || mergeMode === undefined) return;
+  savingMerge = true;
+  $("#plan-merge-error").textContent = "";
+  renderMergeSetting();
+  try {
+    const { mode } = await api("/api/plans/merge", {
+      method: "PUT", body: JSON.stringify({ mode: mergeMode === "auto" ? "owner" : "auto" }),
+    });
+    mergeMode = mode;
+  } catch (err) {
+    $("#plan-merge-error").textContent = err.message;
+  } finally {
+    savingMerge = false;
+    renderMergeSetting();
+  }
+}
+
+// With automatic merges: whether ready pull requests take turns per repository (#1093).
+let mergeQueueMode;
+let savingMergeQueue = false;
+
+function renderMergeQueueSetting() {
+  const manual = mergeMode !== undefined && mergeMode !== "auto";
+  renderMergeSwitch("plan-merge-queue", {
+    on: mergeQueueMode === undefined ? undefined : mergeQueueMode === "strict",
+    saving: savingMergeQueue, blocked: mergeMode === undefined || manual,
+  });
+  const why = $("#plan-merge-queue-why");
+  if (why) {
+    why.textContent = manual
+      ? "Not used while automatic merges are off: you merge pull requests on GitHub. Turn on Merge pull requests automatically to change it."
+      : "";
+  }
+}
+
+async function loadMergeQueueSetting() {
+  try {
+    const { mode } = await api("/api/plans/merge-queue");
+    if (!savingMergeQueue) mergeQueueMode = mode;
+    $("#plan-merge-queue-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-queue-error").textContent = err.message;
+  }
+  renderMergeQueueSetting();
+}
+
+async function changeMergeQueueSetting() {
+  if (savingMergeQueue || mergeQueueMode === undefined || mergeMode !== "auto") return;
+  savingMergeQueue = true;
+  $("#plan-merge-queue-error").textContent = "";
+  renderMergeQueueSetting();
+  try {
+    const { mode } = await api("/api/plans/merge-queue", {
+      method: "PUT", body: JSON.stringify({ mode: mergeQueueMode === "strict" ? "off" : "strict" }),
+    });
+    mergeQueueMode = mode;
+  } catch (err) {
+    $("#plan-merge-queue-error").textContent = err.message;
+  } finally {
+    savingMergeQueue = false;
+    renderMergeQueueSetting();
+  }
+}
+
+// Every merge held until released (proofkin plans merge freeze, #1125): state.mergeFreeze is
+// who held them and since when, null when they aren't, undefined while it loads.
+let savingMergeFreeze = false;
+
+/** How many of your plans' pull requests are ready to merge and wait, as /api/state says. */
+function mergeReadyCount() {
+  return (state.tasks ?? []).filter((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms
+    && t.status === "running" && t.progress?.ready_pull_request).length;
+}
+
+function renderMergeFreezeSetting() {
+  const freeze = state.mergeFreeze;
+  renderMergeSwitch("plan-merge-freeze", {
+    on: freeze === undefined ? undefined : Boolean(freeze), saving: savingMergeFreeze,
+    busy: freeze ? "Releasing…" : "Holding…",
+    text: freeze
+      ? `On: held by ${freeze.by} since ${stamp(freeze.at_ms)} · ${mergeReadyCount()} ready and waiting`
+      : "Off",
+  });
+}
+
+async function loadMergeFreezeSetting() {
+  try {
+    const { freeze } = await api("/api/plans/merge-freeze");
+    if (!savingMergeFreeze) state.mergeFreeze = freeze ?? null;
+    $("#plan-merge-freeze-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-freeze-error").textContent = err.message;
+  }
+  renderMergeFreezeSetting();
+  // The pull request steps' cards say every merge is held.
+  renderTasks();
+}
+
+/** Holds every merge, or releases them after asking: the boss then merges each ready one. */
+async function changeMergeFreezeSetting() {
+  if (savingMergeFreeze || state.mergeFreeze === undefined) return;
+  const frozen = !state.mergeFreeze;
+  if (!frozen) {
+    const ready = mergeReadyCount();
+    const now = ready === 1 ? " 1 is ready now." : ready ? ` ${ready} are ready now.` : "";
+    if (!(await confirmDialog({
+      title: "Release all merges?",
+      body: `The boss merges each pull request as soon as it's ready: CI passed and sign-offs approved.${now} Pull requests held one by one stay held.`,
+      confirm: "Release all merges",
+      focusFallback: () => $("#plan-merge-freeze"),
+    }))) return;
+    if (savingMergeFreeze || !state.mergeFreeze) return;
+  }
+  savingMergeFreeze = true;
+  $("#plan-merge-freeze-error").textContent = "";
+  renderMergeFreezeSetting();
+  try {
+    const { freeze } = await api("/api/plans/merge-freeze", {
+      method: "PUT", body: JSON.stringify({ frozen, from: "web_ui" }),
+    });
+    state.mergeFreeze = freeze ?? null;
+  } catch (err) {
+    $("#plan-merge-freeze-error").textContent = err.message;
+  } finally {
+    savingMergeFreeze = false;
+    renderMergeFreezeSetting();
+    renderTasks();
+  }
+}
+
+/** Releases of a step's merge hold under way, by `plan:step`: their buttons stay disabled and
+ * say so while the cards are drawn again. */
+const mergeReleases = new Set();
+let mergeHoldsError = "";
+
+/** Your plans' pull request steps whose merge is held one by one (#1125), as /api/state says. */
+function mergeHeldSteps() {
+  const seen = new Set();
+  return (state.tasks ?? []).filter((t) => {
+    if (!t.pull_request || !t.plan || t.for_peer || t.finished_ms || !t.paused?.merge) return false;
+    const key = `${t.plan}:${t.step}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** What a step's held pull request is called: `#7`, or the step's pull request before it has one. */
+function mergeHoldName(t) {
+  const pull = t.progress?.pull;
+  return pull ? `#${pull.number}` : `step ${t.step}'s pull request`;
+}
+
+/** A held pull request in the Merging card: the pull request (linked), its plan and step, who
+ * held it and when, and Release…. */
+function mergeHoldRow(t) {
+  const key = `${t.plan}:${t.step}`;
+  const pull = t.progress?.pull;
+  const hold = t.paused.merge;
+  const going = mergeReleases.has(key);
+  return el("li", { class: "merge-hold" },
+    el("p", {},
+      pull ? externalLink(pull.url, `#${pull.number}`, `Pull request #${pull.number}`) : `Step ${t.step}'s pull request`,
+      ` · plan ${t.plan}, step ${t.step}`),
+    el("p", { class: "muted small", text: `Held by ${hold.by} · ${stamp(hold.at_ms)}` }),
+    el("button", {
+      type: "button", class: "btn small", "data-release-hold": key,
+      "aria-label": `${going ? "Releasing" : "Release"} the hold on ${mergeHoldName(t)}`,
+      disabled: going || undefined,
+      onclick: () => releaseMergeHold(t, { inline: true }),
+    }, going ? "Releasing…" : "Release…"));
+}
+
+function renderMergeHolds() {
+  const list = $("#plan-merge-holds");
+  if (!list) return;
+  const held = mergeHeldSteps();
+  // The Release… button that has focus keeps it when the list is drawn again.
+  const focused = document.activeElement?.closest?.("[data-release-hold]");
+  const key = focused && list.contains(focused) ? focused.getAttribute("data-release-hold") : null;
+  list.replaceChildren(...(held.length ? held.map(mergeHoldRow)
+    : [el("li", { class: "muted small", text: "None held. To hold one, use Hold merge on its step's card in Tasks." })]));
+  if (key) list.querySelector(`[data-release-hold="${CSS.escape(key)}"]`)?.focus();
+  $("#plan-merge-holds-error").textContent = mergeHoldsError;
+}
+
+/** Draws again what the Merging card says of the tasks: how many wait, and which are held. */
+function renderMergeCard() {
+  renderMergeFreezeSetting();
+  renderMergeHolds();
+}
+
+/** Releases the hold on plan step `t`'s merge after asking (#1198), from the Merging card's
+ * list (`inline`: an error shows there) or the step's card (in a toast). */
+async function releaseMergeHold(t, { inline = false } = {}) {
+  const key = `${t.plan}:${t.step}`;
+  if (mergeReleases.has(key)) return;
+  const mark = inline ? "data-release-hold" : "data-release-step";
+  const button = () => document.querySelector(`[${mark}="${CSS.escape(key)}"]`);
+  const holdButton = () => document.querySelector(`[data-pause="${CSS.escape(`${key}:merge`)}"]`);
+  const all = state.mergeFreeze
+    ? " All merges are held now too: it waits until you release them." : "";
+  if (!(await confirmDialog({
+    title: `Release the hold on ${mergeHoldName(t)}?`,
+    body: `The boss merges it as soon as it's ready: CI passed and sign-offs approved.${all}`,
+    confirm: "Release hold",
+    focusFallback: () => button() ?? (inline ? $("#plan-merge-holds-h") : holdButton()),
+  }))) return;
+  if (mergeReleases.has(key)) return;
+  mergeReleases.add(key);
+  if (inline) mergeHoldsError = "";
+  renderTasks();
+  try {
+    const path = `/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/release`;
+    const result = await api(path, { method: "POST" });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    if (inline) mergeHoldsError = err.message;
+    else toast(err.message, "error");
+  } finally {
+    mergeReleases.delete(key);
+    renderTasks();
+    (button() ?? (inline ? $("#plan-merge-holds-h") : holdButton()))?.focus();
+  }
+}
+
+// Whether pull request steps cancel CI on a head that conflicts with its base (#1145).
+let cancelCiEnabled;
+let savingCancelCi = false;
+
+function renderCancelCiSetting() {
+  const button = $("#plan-cancel-ci");
+  button.disabled = savingCancelCi || cancelCiEnabled === undefined;
+  button.textContent = savingCancelCi ? "Saving…" : cancelCiEnabled === undefined ? "Loading…"
+    : cancelCiEnabled ? "Leave CI running on conflicts" : "Cancel CI on conflicts";
+}
+
+async function loadCancelCiSetting() {
+  try {
+    const { enabled } = await api("/api/plans/cancel-ci-on-conflict");
+    if (!savingCancelCi) cancelCiEnabled = enabled;
+    $("#plan-cancel-ci-error").textContent = "";
+  } catch (err) {
+    $("#plan-cancel-ci-error").textContent = err.message;
+  }
+  renderCancelCiSetting();
+}
+
+async function changeCancelCiSetting() {
+  savingCancelCi = true;
+  $("#plan-cancel-ci-error").textContent = "";
+  renderCancelCiSetting();
+  try {
+    const { enabled } = await api("/api/plans/cancel-ci-on-conflict", {
+      method: "PUT", body: JSON.stringify({ enabled: !cancelCiEnabled }),
+    });
+    cancelCiEnabled = enabled;
+  } catch (err) {
+    $("#plan-cancel-ci-error").textContent = err.message;
+  } finally {
+    savingCancelCi = false;
+    renderCancelCiSetting();
+  }
+}
+
+// Where the checks a folder's pull request CI also runs go (proofkin plan checks).
+const CHECKS_PLACES = [
+  { mode: "local", text: "On the worker", short: "on the worker",
+    hint: "Steps run every check before the pull request, as without this setting." },
+  { mode: "ci", text: "Left to the pull request's CI", short: "left to CI",
+    hint: "Steps skip the checks the folder's CI also runs; that CI is their gate." },
+  { mode: "auto", text: "Whichever is faster", short: "whichever is faster",
+    hint: "By the recorded times of the worker's check and the CI job; CI while either is unknown." },
+];
+let checksMode;
+let savingChecks = false;
+
+function renderChecksSetting() {
+  const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
+  const label = savingChecks ? "Saving…" : place ? `CI's checks: ${place.short}` : "Loading…";
+  $("#plan-checks-control").replaceChildren(menuButton({
+    id: "plan-checks", label,
+    ariaLabel: `${label}. Where steps run the checks a folder's pull request CI also runs`,
+    title: "Where steps run the checks a folder's pull request CI also runs",
+    disabled: savingChecks || !place,
+    items: CHECKS_PLACES.map((p) => ({
+      text: p.text, hint: p.hint, checked: p.mode === checksMode,
+      onclick: () => p.mode === checksMode ? undefined : changeChecksSetting(p.mode),
+    })),
+  }));
+}
+
+async function loadChecksSetting() {
+  try {
+    const { mode } = await api("/api/plans/checks");
+    if (!savingChecks) checksMode = mode;
+    $("#plan-checks-error").textContent = "";
+  } catch (err) {
+    $("#plan-checks-error").textContent = err.message;
+  }
+  renderChecksSetting();
+}
+
+async function changeChecksSetting(mode) {
+  savingChecks = true;
+  $("#plan-checks-error").textContent = "";
+  renderChecksSetting();
+  try {
+    ({ mode: checksMode } = await api("/api/plans/checks", {
+      method: "PUT", body: JSON.stringify({ mode }),
+    }));
+  } catch (err) {
+    $("#plan-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    $("#plan-checks")?.focus();
+  }
+}
+
+function upgradeToggle(name, label) {
+  const selector = `#plan-${name}`;
+  const path = `/api/plans/${name}`;
+  let enabled;
+  let saving = false;
+
+  function render() {
+    const button = $(selector);
+    button.disabled = saving || enabled === undefined;
+    button.textContent = saving ? "Saving…" : enabled === undefined ? "Loading…" : label(enabled);
+  }
+
+  return {
+    enabled: () => enabled,
+    async load() {
+      try {
+        const setting = await api(path);
+        if (!saving) enabled = setting.enabled;
+        $(`${selector}-error`).textContent = "";
+      } catch (err) {
+        $(`${selector}-error`).textContent = err.message;
+      }
+      render();
+    },
+    async change() {
+      saving = true;
+      $(`${selector}-error`).textContent = "";
+      render();
+      try {
+        const setting = await api(path, { method: "PUT", body: JSON.stringify({ enabled: !enabled }) });
+        enabled = setting.enabled;
+      } catch (err) {
+        $(`${selector}-error`).textContent = err.message;
+      } finally {
+        saving = false;
+        render();
+      }
+    },
+  };
+}
+
+const upgradePeersSetting = upgradeToggle("upgrade-peers", (enabled) =>
+  `Turn ${enabled ? "off" : "on"} automatic peer upgrades`);
+const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
+  enabled ? "Stop installing new releases when idle" : "Install new releases when idle");
+// Keep work off this machine (#1050): no squad, #any or fallback step goes to an agent here.
+const workOffSetting = upgradeToggle("work-off", (enabled) =>
+  enabled ? "Let work run on this machine" : "Keep work off this machine");
+// Automatic limits (#1114): the boss applies its capacity proposals within the owners' ranges.
+const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
+  enabled ? "Only propose limits" : "Apply limits within the owners' ranges");
+
+function loadUpgradeSettings() {
+  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load(),
+    autoLimitsSetting.load()]);
+}
+
+let keepAwake;
+let savingKeepAwake = false;
+
+function keepAwakeText({ status, plans, peer_tasks }) {
+  switch (status) {
+    case "off": return "Off";
+    case "battery": return "This machine may sleep: it runs on battery";
+    case "power-unknown": return "This machine may sleep: its power source is unknown";
+    case "unavailable": return "This machine can't be kept awake";
+    case "holding": {
+      const work = [];
+      if (plans) work.push(`${plans} ${plans === 1 ? "plan" : "plans"} running`);
+      if (peer_tasks) work.push(peer_tasks === 1 ? "1 task for a peer" : `${peer_tasks} tasks for peers`);
+      return work.length ? `Keeping this machine awake: ${work.join(", ")}`
+        : "Keeping this machine awake briefly after work ended";
+    }
+    default: return "This machine may sleep: no plans or tasks for peers are running";
+  }
+}
+
+function renderKeepAwakeButton(button) {
+  const onBattery = keepAwake?.mode === "always";
+  button.disabled = savingKeepAwake || onBattery;
+  button.textContent = savingKeepAwake ? "Saving…"
+    : onBattery ? "Keep awake on battery is on" : "Keep awake on battery";
+}
+
+function keepAwakeAction() {
+  const error = el("p", { class: "form-error", role: "alert" });
+  const button = el("button", {
+    type: "button", class: "btn small keep-awake-action",
+    onclick: async () => {
+      if (savingKeepAwake || keepAwake?.mode === "always") return;
+      error.textContent = "";
+      try {
+        await saveKeepAwake("always");
+      } catch (err) {
+        error.textContent = err.message;
+      }
+    },
+  });
+  renderKeepAwakeButton(button);
+  return [button, error];
+}
+
+function renderKeepAwakeControls() {
+  const select = $("#plan-keep-awake");
+  select.disabled = savingKeepAwake || !keepAwake;
+  const unchanged = select.disabled || select.value === keepAwake.mode;
+  $("#plan-keep-awake-cancel").disabled = unchanged;
+  const save = $("#plan-keep-awake-save");
+  save.disabled = unchanged;
+  save.textContent = savingKeepAwake ? "Saving…" : "Save";
+  for (const button of document.querySelectorAll("#feed .keep-awake-action")) {
+    renderKeepAwakeButton(button);
+  }
+}
+
+function showKeepAwake(snapshot, reset = false) {
+  const select = $("#plan-keep-awake");
+  if (reset || !keepAwake || select.value === keepAwake.mode) select.value = snapshot.mode;
+  if (!keepAwake) $("#plan-keep-awake-error").textContent = "";
+  keepAwake = snapshot;
+  $("#plan-keep-awake-status").textContent = keepAwakeText(snapshot);
+  renderKeepAwakeControls();
+}
+
+async function loadKeepAwake() {
+  const before = keepAwake;
+  try {
+    const snapshot = await api("/api/plans/keep-awake");
+    if (keepAwake === before) showKeepAwake(snapshot);
+  } catch (err) {
+    if (!keepAwake) $("#plan-keep-awake-error").textContent = err.message;
+  }
+}
+
+async function changeKeepAwake(event) {
+  event.preventDefault();
+  const mode = $("#plan-keep-awake").value;
+  if (!keepAwake || mode === keepAwake.mode || savingKeepAwake) return;
+  const error = $("#plan-keep-awake-error");
+  error.textContent = "";
+  try {
+    await saveKeepAwake(mode);
+  } catch (err) {
+    error.textContent = err.message;
+  }
+}
+
+async function saveKeepAwake(mode) {
+  const before = keepAwake;
+  savingKeepAwake = true;
+  renderKeepAwakeControls();
+  try {
+    const saved = await api("/api/plans/keep-awake", {
+      method: "PUT", body: JSON.stringify({ mode }),
+    });
+    showKeepAwake(keepAwake !== before && keepAwake.mode === saved.mode ? keepAwake : saved, true);
+  } finally {
+    savingKeepAwake = false;
+    renderKeepAwakeControls();
+  }
+}
+
+// This agent › Limits (#1107): the owner's own limits, the ranges a controlling boss may set
+// them within, and a boss's changes in effect, with Reset to my values.
+let agentLimits;
+let savingAgentLimits = false;
+
+/** Each field of the Limits form: its key in the owner's limits or ranges, and whether it is a
+ * size, a percentage or a whole number at least `min`. */
+const AGENT_LIMIT_FIELDS = [
+  { id: "tasks", key: "tasks", name: "Tasks at once", min: 1 },
+  { id: "queue", key: "queue", name: "Queue", min: 0 },
+  { id: "memory", key: "memory_floor", name: "Memory floor", size: true },
+  { id: "disk", key: "disk_floor", name: "Disk floor", size: true },
+  { id: "cpu", key: "cpu_ceiling", name: "Processor ceiling", min: 1, max: 100 },
+  { id: "machine-tasks", key: "machine_tasks", name: "Tasks on this machine", min: 1 },
+];
+const AGENT_LIMIT_RANGES = [
+  { id: "tasks-max", key: "tasks_max", name: "Most tasks at once", min: 1 },
+  { id: "queue-max", key: "queue_max", name: "Longest queue", min: 0 },
+  { id: "machine-tasks-max", key: "machine_tasks_max", name: "Most tasks on this machine", min: 1 },
+  { id: "cpu-ceiling-max", key: "cpu_ceiling_max", name: "Highest processor ceiling", min: 1, max: 100 },
+  { id: "memory-floor-min", key: "memory_floor_min", name: "Lowest memory floor", size: true },
+  { id: "disk-floor-min", key: "disk_floor_min", name: "Lowest disk floor", size: true },
+];
+
+/** The form's text for each field from `values` (the owner's limits or ranges). */
+function agentLimitsText(fields, values) {
+  return Object.fromEntries(fields.map((f) => [f.id,
+    f.size ? limitSize(values?.[f.key]) : typeof values?.[f.key] === "number" ? String(values[f.key]) : ""]));
+}
+
+/** The request body for what is typed in `fields`, or the field that is wrong and why: whole
+ * numbers are checked here, sizes by the agent (as `proofkin agent limits` reads them). */
+function agentLimitsValues(fields, typed) {
+  const out = {};
+  for (const f of fields) {
+    const text = String(typed[f.id] ?? "").trim();
+    if (!text) continue;
+    if (f.size) {
+      out[f.key] = text;
+      continue;
+    }
+    const max = f.max ?? 4294967295;
+    if (!/^\d+$/.test(text) || Number(text) < f.min || Number(text) > max) {
+      const range = f.max ? `from ${f.min} to ${f.max}` : `, at least ${f.min}`;
+      return { field: f.id, problem: `${f.name}: enter a whole number${f.max ? " " : ""}${range}.` };
+    }
+    out[f.key] = Number(text);
+  }
+  return { values: out };
+}
+
+/** The request for the Limits form as typed against what the agent said (`info`): only the
+ * part that changed goes, each as a whole (an empty field back to its default), so saving
+ * the ranges alone keeps a boss's changes; or the field that is wrong and why. */
+function agentLimitsBody(typed, info) {
+  const limits = agentLimitsValues(AGENT_LIMIT_FIELDS, typed);
+  if (!limits.values) return limits;
+  const ranges = agentLimitsValues(AGENT_LIMIT_RANGES, typed);
+  if (!ranges.values) return ranges;
+  const same = (fields, values) => {
+    const before = agentLimitsText(fields, values);
+    return fields.every((f) => String(typed[f.id] ?? "").trim() === before[f.id]);
+  };
+  const body = {};
+  if (!same(AGENT_LIMIT_FIELDS, info?.limits)) body.limits = { ...limits.values, reset: true };
+  if (!same(AGENT_LIMIT_RANGES, info?.ranges)) Object.assign(body, ranges.values, { reset_ranges: true });
+  return { body };
+}
+
+/** The lines the Limits card shows about a boss's changes: "Set by boss: tasks at once: 3
+ * (within your range 1 to 4)"; none when the owner's own are in effect. */
+function agentLimitsBossLines(info) {
+  const boss = info?.boss;
+  if (!boss) return [];
+  const described = boss.described?.length ? boss.described : ["its changes"];
+  return described.map((text) => `Set by ${boss.name}: ${text}`);
+}
+
+/** The Limits setting's value in words: "2 at once · queue of 10", with who set them. */
+function agentLimitsValue(info) {
+  if (!info) return null;
+  const tasks = info.effective?.tasks ?? 2;
+  const queue = info.effective?.queue ?? 10;
+  return `${tasks} at once · queue of ${queue}${info.boss ? ` · set by ${info.boss.name}` : ""}`;
+}
+
+function agentLimitsInput(id) {
+  return $(`#agent-limits-${id}`);
+}
+
+function renderAgentLimits(info, reset = false) {
+  const before = agentLimits;
+  agentLimits = info;
+  const typed = Object.fromEntries([...AGENT_LIMIT_FIELDS, ...AGENT_LIMIT_RANGES]
+    .map((f) => [f.id, agentLimitsInput(f.id).value]));
+  const was = { ...agentLimitsText(AGENT_LIMIT_FIELDS, before?.limits), ...agentLimitsText(AGENT_LIMIT_RANGES, before?.ranges) };
+  const now = { ...agentLimitsText(AGENT_LIMIT_FIELDS, info.limits), ...agentLimitsText(AGENT_LIMIT_RANGES, info.ranges) };
+  // Keep what the owner is typing; refresh the fields they haven't changed.
+  for (const [id, text] of Object.entries(now)) {
+    if (reset || !before || typed[id] === was[id]) agentLimitsInput(id).value = text;
+  }
+  $("#agent-limits-summary").textContent = `In effect: ${info.summary}.`;
+  $("#agent-limits-ranges-summary").textContent = `${info.ranges_summary.charAt(0).toUpperCase()}${info.ranges_summary.slice(1)}.`;
+  const lines = agentLimitsBossLines(info);
+  $("#agent-limits-boss").hidden = !lines.length;
+  $("#agent-limits-boss-list").replaceChildren(...lines.map((text) => el("li", { text })));
+  const proposals = info.proposals ?? [];
+  $("#agent-limits-proposals").hidden = !proposals.length;
+  $("#agent-limits-proposal-list").replaceChildren(...proposals.map(limitProposalItem));
+  renderAgentLimitsControls();
+}
+
+/** A boss's proposal for this agent's limits (#1114): what it saw and suggests, its evidence,
+ * and Dismiss and Apply (which makes the change the owner's own limits). */
+function limitProposalItem(proposal) {
+  const error = el("p", { class: "form-error", role: "alert" });
+  const dismiss = el("button", { type: "button", class: "btn small", text: "Dismiss" });
+  const apply = el("button", { type: "button", class: "btn small primary", text: "Apply" });
+  const send = (action, button, busy) => async () => {
+    if (button.disabled) return;
+    error.textContent = "";
+    dismiss.disabled = apply.disabled = true;
+    const label = button.textContent;
+    button.textContent = busy;
+    try {
+      renderAgentLimits(await api(`/api/limits/proposals/${action}`, {
+        method: "POST", body: JSON.stringify({ from: proposal.from }),
+      }));
+      if (action === "apply") toast(`Applied ${proposal.from}'s proposal: ${proposal.changed.join(", ")}`);
+      if (focusLost()) $("#agent-limits-save").focus();
+    } catch (err) {
+      error.textContent = err.message;
+      dismiss.disabled = apply.disabled = false;
+      button.textContent = label;
+    }
+  };
+  dismiss.addEventListener("click", send("dismiss", dismiss, "Dismissing…"));
+  apply.addEventListener("click", send("apply", apply, "Applying…"));
+  return el("li", { class: "limit-proposal" },
+    el("p", { class: "small", text: `${proposal.from} proposes: ${proposal.text}` }),
+    el("ul", { class: "small limit-evidence", "aria-label": "Evidence" },
+      (proposal.evidence ?? []).map((text) => el("li", { text }))),
+    el("p", { class: "muted small", text: `Apply sets ${proposal.changed.join(", ")} · proposed ${stamp(proposal.at_ms)}` }),
+    error,
+    el("div", { class: "form-actions" }, dismiss, apply));
+}
+
+function renderAgentLimitsControls() {
+  const save = $("#agent-limits-save");
+  save.disabled = savingAgentLimits || !agentLimits;
+  save.textContent = savingAgentLimits ? "Saving…" : "Save limits";
+  $("#agent-limits-cancel").disabled = savingAgentLimits || !agentLimits;
+}
+
+async function loadAgentLimits() {
+  try {
+    const info = await api("/api/limits");
+    if (!savingAgentLimits) renderAgentLimits(info);
+  } catch (err) {
+    if (!agentLimits) $("#agent-limits-error").textContent = err.message;
+  }
+}
+
+async function saveAgentLimits(event) {
+  event.preventDefault();
+  if (savingAgentLimits || !agentLimits) return;
+  const error = $("#agent-limits-error");
+  error.textContent = "";
+  const all = [...AGENT_LIMIT_FIELDS, ...AGENT_LIMIT_RANGES];
+  for (const f of all) agentLimitsInput(f.id).removeAttribute("aria-invalid");
+  const typed = Object.fromEntries(all.map((f) => [f.id, agentLimitsInput(f.id).value]));
+  const { body, field, problem } = agentLimitsBody(typed, agentLimits);
+  if (!body) {
+    error.textContent = problem;
+    agentLimitsInput(field).setAttribute("aria-invalid", "true");
+    agentLimitsInput(field).focus();
+    return;
+  }
+  if (!Object.keys(body).length) return;
+  savingAgentLimits = true;
+  renderAgentLimitsControls();
+  try {
+    const info = await api("/api/limits", { method: "POST", body: JSON.stringify(body) });
+    savingAgentLimits = false;
+    renderAgentLimits(info, true);
+    toast("Saved this agent's limits");
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingAgentLimits = false;
+    renderAgentLimitsControls();
+  }
+}
+
+function cancelAgentLimits() {
+  if (!agentLimits || savingAgentLimits) return;
+  $("#agent-limits-error").textContent = "";
+  for (const f of [...AGENT_LIMIT_FIELDS, ...AGENT_LIMIT_RANGES]) agentLimitsInput(f.id).removeAttribute("aria-invalid");
+  renderAgentLimits(agentLimits, true);
+}
+
+/** Undoes a controlling boss's changes: the owner's own limits are in effect again. */
+async function resetBossLimits() {
+  const button = $("#agent-limits-reset-boss");
+  if (button.disabled) return;
+  const error = $("#agent-limits-error");
+  error.textContent = "";
+  button.disabled = true;
+  button.textContent = "Resetting…";
+  try {
+    renderAgentLimits(await api("/api/limits/reset-boss", { method: "POST" }));
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Reset to my values";
+    // The button hides with the boss's changes: focus goes on to the form.
+    if (focusLost() || (document.activeElement === button && $("#agent-limits-boss").hidden)) {
+      $("#agent-limits-save").focus();
+    }
+  }
+}
+
+// This agent › Pull request reviews (#1127): the repositories whose pull requests this agent
+// reviews for which peers, how, and the form that opts it in. It posts with its own GitHub
+// account, never approving.
+let peerReviews;
+let savingPeerReviews = false;
+const PEER_REVIEW_HOW = {
+  "code-review": { engine: () => "skill:code-review", name: null },
+  skill: { engine: (name) => `skill:${name}`, name: "Skill" },
+  agent: { engine: (name) => `agent:${name}`, name: "Agent role" },
+  "copilot-review": { engine: () => "copilot-review", name: null },
+};
+
+/** The setting's value in words: "ada/app for boss, carol", or "Off". */
+function peerReviewsValue(info) {
+  if (!info) return null;
+  if (!info.offers.length) return "Off";
+  return info.offers.map((o) => `${o.repo} for ${o.requesters.join(", ")}`).join(" · ");
+}
+
+/** How it approves for each peer (#1128): "approves automatically for boss; asks you for carol";
+ * "comments automatically for boss, never approving" when its owner has it post automatic
+ * decisions as comments (comment-only, #1209). */
+function peerApproveText(o) {
+  const words = { auto: "approves automatically", ask: "asks you before approving" };
+  const parts = Object.entries(o.approve ?? {}).filter(([, p]) => words[p.mode])
+    .map(([name, p]) => (p.mode === "auto" && p.comment_only
+      ? `comments automatically for ${name}, never approving`
+      : `${words[p.mode]} for ${name}`));
+  return parts.join("; ");
+}
+
+/** Whether an offer has this agent post approvals for someone: asking its owner, or
+ * automatically and not comment-only. */
+function peerApprovesSomeone(o) {
+  return Object.values(o.approve ?? {}).some((p) => p.mode === "ask" || (p.mode === "auto" && !p.comment_only));
+}
+
+/** An offer in words: "ada/app for boss, carol · code-review (gpt-5) · runs the folder's checks". */
+function peerReviewOfferText(o) {
+  const how = o.model ? `${o.engine_label} (${o.model})` : o.engine_label;
+  const approve = peerApproveText(o);
+  return `${o.repo} for ${o.requesters.join(", ")} · ${how}${o.folder ? " · runs the folder's checks" : ""}${approve ? ` · ${approve}` : ""}`;
+}
+
+/** A whole number of at least 1 typed in `text`, null for none, or NaN when it isn't one. */
+function peerApproveLimit(text) {
+  const typed = String(text ?? "").trim();
+  if (!typed) return null;
+  return /^[0-9]+$/.test(typed) && Number(typed) >= 1 ? Number(typed) : NaN;
+}
+
+/** The form's request, or what is wrong with it: { body } or { problem }. */
+function peerReviewsBody(typed) {
+  const repo = typed.repo.trim();
+  if (!repo) return { problem: "Name a shared folder or an owner/repo." };
+  if (!typed.requesters.length) return { problem: "Choose at least one peer to review for." };
+  const how = PEER_REVIEW_HOW[typed.how];
+  const name = typed.name.trim();
+  if (how.name && !name) return { problem: `Name the ${how.name.toLowerCase()} that reviews.` };
+  const body = { repo, on: true, requesters: typed.requesters, engine: how.engine(name) };
+  const model = typed.model.trim();
+  if (model && typed.how !== "copilot-review") body.model = model;
+  // Approving is off unless chosen: then the limits typed, the agent's defaults otherwise.
+  if (typed.approve && typed.approve !== "off") {
+    const maxLines = peerApproveLimit(typed.maxLines);
+    const perHour = peerApproveLimit(typed.perHour);
+    if (Number.isNaN(maxLines)) return { problem: "Most changed lines is a whole number of at least 1." };
+    if (Number.isNaN(perHour)) return { problem: "Approvals per hour is a whole number of at least 1." };
+    body.approve = typed.approve;
+    const never = (typed.never ?? "").split(",").map((g) => g.trim()).filter(Boolean);
+    if (never.length) body.never_approve = never;
+    if (maxLines !== null) body.max_lines = maxLines;
+    if (perHour !== null) body.per_hour = perHour;
+    // Its automatic decisions as comments, never approvals (#1209).
+    if (typed.approve === "auto" && typed.commentOnly) body.comment_only = true;
+  }
+  return { body };
+}
+
+/** The peers `body` newly turns approving automatically on for that are another person's
+ * agents (#1209), with that person's GitHub login: [{ name, login }]. */
+function peerReviewsPeople(info, body) {
+  if (body.approve !== "auto") return [];
+  const offer = (info?.offers ?? []).find((o) => o.repo.toLowerCase() === body.repo.toLowerCase());
+  return body.requesters.filter((name) => info?.people?.[name] && offer?.approve?.[name]?.mode !== "auto")
+    .map((name) => ({ name, login: info.people[name] }));
+}
+
+/** The confirmation naming the people whose agents `people` are, before this agent decides
+ * on their changes automatically with its GitHub account (#1209). */
+function peerReviewsConfirmation(people, commentOnly) {
+  const one = people.length === 1;
+  const whose = people.map((p) => `${p.name} is @${p.login}'s agent`).join("; ");
+  const changes = one ? `@${people[0].login}'s changes` : "their changes";
+  const effect = commentOnly
+    ? `With comment-only, this agent posts its automatic decisions on ${changes} as comments with its GitHub account; they count toward no required review.`
+    : `Approving ${one ? "its" : "their"} pull requests automatically posts approvals of ${changes} with this agent's GitHub account, which can meet a two-person review rule though no person read the change.`;
+  return {
+    title: one ? `Approve automatically for @${people[0].login}'s agent?` : "Approve automatically for other people's agents?",
+    body: `${whose}. ${effect}`,
+    confirm: "Approve automatically",
+    focusFallback: () => $("#peer-reviews-save"),
+  };
+}
+
+function renderPeerReviewsHow() {
+  const how = PEER_REVIEW_HOW[$("#peer-reviews-engine").value];
+  $("#peer-reviews-name-field").hidden = !how.name;
+  $("#peer-reviews-name-label").textContent = how.name ?? "Skill";
+  $("#peer-reviews-model-field").hidden = $("#peer-reviews-engine").value === "copilot-review";
+  const names = how.name === "Agent role" ? peerReviews?.agents : peerReviews?.skills;
+  $("#peer-reviews-names").replaceChildren(...(names ?? []).map((value) => el("option", { value })));
+  const approve = $("#peer-reviews-approve").value;
+  $("#peer-reviews-approve-limits").hidden = approve === "off";
+  $("#peer-reviews-comment-only-field").hidden = approve !== "auto";
+  const never = peerReviews?.never_approve ?? [];
+  $("#peer-reviews-never-hint").textContent = `Comma-separated, like CODEOWNERS patterns, added to ${never.join(", ")}.`;
+  $("#peer-reviews-max-lines-hint").textContent = `Empty: ${peerReviews?.max_lines ?? 1000}. Larger changes are declined.`;
+  $("#peer-reviews-per-hour-hint").textContent = `Empty: ${peerReviews?.per_hour ?? 10}. Once reached, it declines until an hour has passed.`;
+}
+
+function renderPeerReviews() {
+  const info = peerReviews;
+  const approving = (info?.offers ?? []).some(peerApprovesSomeone);
+  $("#peer-reviews-account").textContent = !info ? "Loading…"
+    : !info.serving ? "This agent reviews only while it serves peers: start it with --serve."
+    : info.login && approving ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes, and approvals where a repository below says so.`
+    : info.login ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes; never approvals.`
+    : "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.";
+  // Forbidden by this profile, its owner's or the enterprise's setting (#1209): auto can't be chosen.
+  const forbidden = info?.auto_forbidden_by;
+  $("#peer-reviews-approve").querySelector('option[value="auto"]').disabled = Boolean(forbidden);
+  $("#peer-reviews-approve-forbidden").hidden = !forbidden;
+  $("#peer-reviews-approve-forbidden").textContent = forbidden
+    ? `Approving automatically is forbidden by ${forbidden}: choose Ask me or Don't approve. Where it was on, this agent asks you instead.`
+    : "";
+  $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
+    el("span", { class: "small", text: peerReviewOfferText(o) }),
+    peerApproveText(o) ? el("button", {
+      type: "button", class: "btn small", disabled: savingPeerReviews,
+      "aria-label": `Stop approving ${o.repo}'s pull requests`,
+      onclick: () => stopPeerApproving(o),
+    }, "Stop approving") : null,
+    el("button", {
+      type: "button", class: "btn small", disabled: savingPeerReviews,
+      "aria-label": `Stop reviewing ${o.repo}'s pull requests`,
+      onclick: () => stopPeerReviews(o),
+    }, "Stop"))));
+  $("#peer-reviews-folders").replaceChildren(...(info?.folders ?? []).map((value) => el("option", { value })));
+  const checked = new Set([...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value));
+  $("#peer-reviews-peers").replaceChildren(...(info?.peers?.length ? info.peers.map((name) => el("label", { class: "check" },
+    el("input", { type: "checkbox", value: name, checked: checked.has(name) }), el("span", { text: name })))
+    : [el("span", { class: "muted small", text: "No peers on the allowlist yet." })]));
+  renderPeerReviewsHow();
+  renderPeerReviewsControls();
+}
+
+function renderPeerReviewsControls() {
+  const save = $("#peer-reviews-save");
+  save.disabled = savingPeerReviews || !peerReviews;
+  save.textContent = savingPeerReviews ? "Saving…" : "Review pull requests";
+  $("#peer-reviews-cancel").disabled = savingPeerReviews;
+}
+
+async function loadPeerReviews() {
+  try {
+    peerReviews = await api("/api/reviews");
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    if (!peerReviews) $("#peer-reviews-error").textContent = err.message;
+  }
+  renderPeerReviews();
+}
+
+async function savePeerReviews(event) {
+  event.preventDefault();
+  if (savingPeerReviews || !peerReviews) return;
+  const error = $("#peer-reviews-error");
+  error.textContent = "";
+  const { body, problem } = peerReviewsBody({
+    repo: $("#peer-reviews-repo").value,
+    requesters: [...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value),
+    how: $("#peer-reviews-engine").value,
+    name: $("#peer-reviews-name").value,
+    model: $("#peer-reviews-model").value,
+    approve: $("#peer-reviews-approve").value,
+    never: $("#peer-reviews-never").value,
+    maxLines: $("#peer-reviews-max-lines").value,
+    perHour: $("#peer-reviews-per-hour").value,
+    commentOnly: $("#peer-reviews-comment-only").checked,
+  });
+  if (!body) {
+    error.textContent = problem;
+    return;
+  }
+  // Another person's agent: its owner confirms, naming that person, before this agent decides
+  // on their changes automatically with its GitHub account (#1209).
+  const people = peerReviewsPeople(peerReviews, body);
+  if (people.length) {
+    if (!await confirmDialog(peerReviewsConfirmation(people, body.comment_only))) return;
+    body.confirm_person = [...new Set(people.map((p) => p.login))];
+  }
+  savingPeerReviews = true;
+  renderPeerReviewsControls();
+  try {
+    peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
+    $("#peer-reviews-form").reset();
+    for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+    const approving = body.comment_only ? "; comments automatically, never approving"
+      : { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
+    toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}${approving}`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+  }
+}
+
+function cancelPeerReviews() {
+  $("#peer-reviews-form").reset();
+  for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+  $("#peer-reviews-error").textContent = "";
+  renderPeerReviewsHow();
+}
+
+async function stopPeerReviews(offer) {
+  const yes = await confirmDialog({
+    title: `Stop reviewing ${offer.repo}?`,
+    body: `${offer.requesters.join(", ")} can no longer ask this agent to review ${offer.repo}'s pull requests. Reviews it already posted stay on GitHub.`,
+    confirm: "Stop reviewing",
+    danger: true,
+    focusFallback: $("#peer-reviews-repo"),
+  });
+  if (!yes) return;
+  savingPeerReviews = true;
+  renderPeerReviews();
+  try {
+    peerReviews = await api("/api/reviews", {
+      method: "POST", body: JSON.stringify({ repo: offer.repo, on: false, requesters: offer.requesters }),
+    });
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    $("#peer-reviews-error").textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+    // Its Stop button left with it: focus goes on to the form.
+    if (focusLost()) $("#peer-reviews-repo").focus();
+  }
+}
+
+async function stopPeerApproving(offer) {
+  const approving = Object.entries(offer.approve ?? {}).filter(([, p]) => p.mode !== "off").map(([name]) => name);
+  const yes = await confirmDialog({
+    title: `Stop approving ${offer.repo}?`,
+    body: `This agent goes on reviewing ${offer.repo}'s pull requests for ${offer.requesters.join(", ")}, but no longer approves them for ${approving.join(", ")}. Approval requests waiting for you are declined now. Approvals it already posted stay on GitHub.`,
+    confirm: "Stop approving",
+    danger: true,
+    focusFallback: $("#peer-reviews-repo"),
+  });
+  if (!yes) return;
+  savingPeerReviews = true;
+  renderPeerReviews();
+  try {
+    peerReviews = await api("/api/reviews", {
+      method: "POST", body: JSON.stringify({ repo: offer.repo, on: true, requesters: approving, approve: "off" }),
+    });
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    $("#peer-reviews-error").textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+    if (focusLost()) $("#peer-reviews-repo").focus();
+  }
+}
+
+function initPeerReviews() {
+  $("#peer-reviews-form").addEventListener("submit", savePeerReviews);
+  $("#peer-reviews-approve").addEventListener("change", renderPeerReviewsHow);
+  $("#peer-reviews-cancel").addEventListener("click", cancelPeerReviews);
+  $("#peer-reviews-engine").addEventListener("change", renderPeerReviewsHow);
+}
+

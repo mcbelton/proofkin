@@ -1,0 +1,1627 @@
+// ---------- rendering ----------
+let savingPause = false;
+
+async function changeAgentPause() {
+  savingPause = true;
+  renderMe();
+  try {
+    const changed = await api("/api/pause", {
+      method: "PUT", body: JSON.stringify({ paused: !state.me.paused }),
+    });
+    state.me.paused = changed.paused;
+    state.me.standby = changed.standby;
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    savingPause = false;
+    renderMe();
+    if (focusLost()) $("#pause-agent")?.focus();
+  }
+}
+
+function renderMe() {
+  const me = state.me;
+  if (!me) return;
+  document.title = `${me.name} · Proofkin`;
+  $("#me-name").textContent = me.name;
+  renderMeAvatar();
+  const idChip = $("#me-id");
+  idChip.textContent = me.short;
+  idChip.title = `Endpoint id ${me.id} (click to copy)`;
+  $("#ticket").textContent = me.ticket;
+
+  const pill = $("#net-status");
+  // While live updates are held back, the pill says so (see showStreamDelayed).
+  if (pill.dataset.state !== "delayed") {
+    const online = me.network === "local" || !!me.relay;
+    pill.dataset.state = online ? "online" : "offline";
+    pill.querySelector(".label").textContent =
+      me.network === "local" ? "Local network" : me.relay ? "Online" : "Offline";
+    pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
+  }
+
+  // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
+  const list = (id) => {
+    const dl = $(id);
+    dl.replaceChildren();
+    return (k, v) => dl.append(el("dt", { text: k }), el("dd", {}, v));
+  };
+  const fact = list("#facts");
+  fact("Profile", me.profile);
+  fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
+  list("#facts-access")("Web UI", webUiAccess(me));
+  const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
+  fact("Start at sign-in", me.service
+    ? "The sign-in service runs this agent and restarts it after a failure."
+    : me.service_configured
+      ? el("span", {}, "Set up, but this copy was started by hand. Check it with ",
+        el("code", { text: `proofkin service status ${serviceProfile}` }), ".")
+      : el("span", {}, "Not set up. To start at sign-in and restart after a failure, run ",
+        el("code", { text: `proofkin service install ${serviceProfile} -- --ui` }),
+        " here, with your usual start options after --."));
+  fact("Work from peers", el("div", { class: "row-actions" },
+    el("span", { role: "status", text: me.standby ? "Offline (standby)" : me.paused ? "Paused" : "Not paused" }),
+    el("button", {
+      id: "pause-agent", type: "button", class: "btn small", disabled: savingPause,
+      "aria-label": me.standby ? "Bring this agent online" : me.paused ? "Resume this agent" : "Pause this agent",
+      title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
+      onclick: changeAgentPause,
+    }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
+  const model = list("#facts-models");
+  const shared = list("#facts-shares");
+  if (me.providers.length) {
+    model("Providers", me.providers.map(providerLabel).join(", "));
+    for (const a of me.accounts) model(providerLabel(a.provider), a.account);
+    // The model and reasoning effort each provider's tasks run at unless they ask for
+    // others, and what peers may ask for.
+    model("Models", el("div", { class: "facts-models" },
+      el("ul", { class: "share-list" }, ...me.providers.map((p) =>
+        el("li", { text: `${providerLabel(p)}: ${modelsSummary(me.models?.[p])}` }))),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": "Models of this agent",
+        title: me.serving ? "Choose the models and reasoning levels peers may ask this agent for, and its defaults"
+          : "Choose the models and reasoning levels your tasks here run with",
+        onclick: (e) => openModelsDialog(null, e.currentTarget),
+      }, "Models…")));
+    model("Your own tasks", el("span", {}, `${ACCESS_SHORT[me.access] ?? me.access} in `,
+      el("span", { class: "mono", text: me.workspace })));
+    shared("Serves peers", me.serving ? "Yes" : "No: start this agent with --serve to run peers' tasks in shared folders.");
+    if (me.serving) {
+      shared("Shared folders", el("ul", { class: "share-list" },
+        ...me.shares.map((s) => el("li", {},
+          el("strong", { text: s.name }), ` · at most ${ACCESS_SHORT[s.max_access] ?? s.max_access}`,
+          el("div", { class: "mono small", text: s.path }),
+          shareChecksLine(s),
+          (s.mcp ?? []).length ? el("div", { class: "small muted" }, "MCP servers: ",
+            ...s.mcp.flatMap((m, i) => [i ? ", " : "", el("span", {
+              class: "mono",
+              title: `${m.describe}\nTools: ${m.tools.length ? m.tools.join(", ") : "all"}\nFor tasks with at least ${ACCESS_SHORT[m.access] ?? m.access} access`,
+              text: m.name,
+            })])) : null,
+          s.preview ? el("button", {
+            type: "button", class: "btn small link",
+            title: s.preview === "review pack"
+              ? "Preview this folder's review decks, design documents and prototype in a sandboxed tab"
+              : "Preview prototype/index.html of this folder in a sandboxed tab",
+            onclick: (e) => openPreview({ share: s.name }, e.currentTarget),
+          }, s.preview === "review pack" ? "Preview review pack" : "Preview prototype") : null,
+          el("button", {
+            type: "button", class: "btn small link",
+            title: "Read this folder's Markdown documents and their diagrams, drawn in a sandbox",
+            "aria-label": `Documents of ${s.name}`,
+            onclick: (e) => docsView.open({ share: s.name }, e.currentTarget),
+          }, "Documents"),
+          s.name === "data" ? null : el("div", { class: "share-team" },
+            el("button", {
+              type: "button", class: "btn small", "aria-label": `Checks of ${s.name}`,
+              title: "See the checks this folder's files propose, keep, edit or drop them, and try them once",
+              onclick: (e) => openChecksDetect(s.name, e.currentTarget),
+            }, "Checks…"),
+            el("span", { class: "muted small", text: "Propose checks from its files and try them once" })),
+          s.name === "data" ? null : el("div", { class: "share-team" },
+            el("button", {
+              type: "button", class: "btn small", "aria-label": `Editing task limit for ${s.name}`,
+              onclick: () => openShareTasks(s),
+            }, "Task limit…"),
+            el("span", { class: "muted small", text: `Editing tasks at once: ${s.task_limit ?? "any"}` })),
+          s.name === "data" || !["workspace-write", "full"].includes(s.max_access) ? null : el("div", { class: "share-team" },
+            el("button", {
+              type: "button", class: "btn small", "aria-label": `Team plan for ${s.name}`,
+              title: "Set what this agent's team does when a peer hands this folder a team step",
+              onclick: (e) => openTeamDialog(s, e.currentTarget),
+            }, "Team plan…"),
+            teamLine(s) ? el("span", { class: "small muted", text: teamLine(s) }) : null),
+          s.no_ci ? el("div", { class: "share-team" }, addCiButton(s.name),
+            el("span", { class: "muted small", text: noCiLine(s) })) : null,
+          s.worktrees && ["workspace-write", "full"].includes(s.max_access) ? el("div", { class: "share-team" }, pullRequestsToggle(s)) : null))));
+    }
+  } else {
+    model("Providers", "None (delegates only)");
+    // Its settings are its digital workers' (they run on its accounts) unless they set their own.
+    const set = Object.entries(me.models ?? {}).map(([p, m]) => `${providerLabel(p)}: ${modelsSummary(m)}`);
+    model("Digital workers run", el("div", { class: "facts-models" },
+      set.length ? el("ul", { class: "share-list" }, ...set.map((t) => el("li", { text: t })))
+        : el("span", { class: "muted", text: "Each provider's defaults" }),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": "Models of this agent",
+        title: "Choose the models and reasoning levels your digital workers use, unless they have their own",
+        onclick: (e) => openModelsDialog(null, e.currentTarget),
+      }, "Models…")));
+    shared("Serves peers", "No: without a provider of its own, this agent runs no peers' tasks.");
+  }
+}
+
+/** A shared folder's checks (each named, its command in its tooltip) and, if it takes pull
+ * request steps, the ones every round on its open pull requests runs too (#1018), and whose
+ * review comments those rounds act on (#1213). */
+function shareChecksLine(s) {
+  const names = Object.keys(s.checks ?? {});
+  const named = (list) => list.flatMap((name, i) => [i ? ", " : "",
+    el("span", { class: "mono", title: s.checks?.[name] ?? "", text: name })]);
+  const reviewFrom = ["Copilot", "you", "the person who asked", "the step's reviewers",
+    ...(s.review_from ?? []).map((login) => `@${login}`)].join(", ");
+  return el("div", { class: "small muted share-checks" },
+    names.length ? el("div", {}, "Checks: ", ...named(names)) : el("div", { text: "Checks: only the built-in ones" }),
+    s.pull_requests ? el("div", {}, "Pull request rounds also run: ",
+      ...(s.pull_request_checks?.length ? named(s.pull_request_checks) : ["only their step's checks"])) : null,
+    s.pull_requests ? el("div", {
+      title: "Threads with anyone else's comments wait on the step's card for you. Name more accounts with: proofkin share pull-requests <folder> --review-from <logins>",
+      text: `Review rounds act on comments from: ${reviewFrom}`,
+    }) : null);
+}
+
+// The host whose Remove runs now, or null.
+let removingUiHost = null;
+
+/** How the web UI is protected, with the host names it also answers (e.g. a private Dev
+ * Tunnel's, added with `proofkin ui hosts add`), each with how a tab signs in there and
+ * Remove. */
+function webUiAccess(me) {
+  const hosts = me.ui_hosts ?? [];
+  if (!hosts.length) return "Only on this computer (127.0.0.1); each tab needs this agent's link to sign in.";
+  const linkOnly = me.ui_hosts_link_only ?? [];
+  const how = (host) => {
+    if (linkOnly.includes(host)) return "the agent's link alone, no GitHub sign-in";
+    if (me.ui_github_app === false) return "needs a GitHub sign-in, but no GitHub app is set, so nothing opens it yet (proofkin ui github-app)";
+    return "needs a GitHub sign-in";
+  };
+  return el("div", { class: "facts-models" },
+    el("span", { text: "On this computer (127.0.0.1) with this agent's link, and also at these host names, where a tab signs in with GitHub as an account this profile allows unless the host says otherwise." }),
+    el("ul", { class: "share-list ui-hosts" }, ...hosts.map((host) => el("li", {},
+      el("span", { class: "mono", text: host }),
+      el("span", { class: "muted small", text: how(host) }),
+      el("button", {
+        type: "button", class: "btn small danger", disabled: removingUiHost !== null,
+        "aria-label": `Remove host ${host}`,
+        title: "Stop the web UI answering at this host name",
+        onclick: () => removeUiHost(host),
+      }, removingUiHost === host ? "Removing…" : "Remove")))),
+    el("span", { class: "muted small", text: "Keep a tunnel to it private, and remove its host when you're done." }));
+}
+
+async function removeUiHost(host) {
+  const ok = await confirmDialog({
+    title: `Remove host ${host}?`,
+    body: "The web UI stops answering at this host name, so tabs opened through it stop working. It still answers on this computer, and its other hosts stay.",
+    confirm: "Remove host",
+    danger: true,
+  });
+  if (!ok) return;
+  removingUiHost = host;
+  renderMe();
+  try {
+    const res = await api(`/api/ui-hosts/${encodeURIComponent(host)}`, { method: "DELETE" });
+    state.me.ui_hosts = res.ui_hosts;
+    state.me.ui_hosts_link_only = res.ui_hosts_link_only ?? [];
+    toast(`The web UI no longer answers at ${host}`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    removingUiHost = null;
+    renderMe();
+    if (focusLost()) ($(".ui-hosts button") ?? $("#settings-access-h"))?.focus();
+  }
+}
+
+function availabilityNotice(availability) {
+  if (availability?.standby) return availability.pause === "at_your_request" ? "offline at your request" : "offline (standby)";
+  const n = availability?.waiting_for_idle;
+  return n == null ? null : `going offline when idle · ${n} ${n === 1 ? "step" : "steps"} left`;
+}
+
+function peerReportsPause(peer) {
+  const report = peer.availability?.pause;
+  return report == null ? !!peer.load?.paused : report !== "online";
+}
+
+/** How busy the peer says it is, with the latest progress of our own tasks there. */
+function peerState(peer, tasks) {
+  const control = availabilityNotice(peer.availability);
+  if (control) return { kind: "paused", text: control, squad: control, title: control };
+  const load = peer.load ?? {};
+  const { running = 0, queued = 0, slots = 0, yours = 0, waiting } = load;
+  // A peer that reports its queue's limit (#1107): "2 of 10 queued"; an older one, "2 queued".
+  const limit = typeof load.queue_limit === "number" ? load.queue_limit : null;
+  const full = limit != null && queued >= limit;
+  const own = tasks.filter((t) => t.status === "running" && !t.workiq && !t.availability
+    && t.target.split(":", 1)[0] === peer.name);
+  const waits = [
+    [waiting?.github, "on GitHub"],
+    [waiting?.owner, "for its owner"],
+    [waiting?.team, "on its team"],
+  ].filter(([n]) => n > 0);
+  const total = waits.reduce((sum, [n]) => sum + n, 0);
+  const inferred = !running && !queued && !waiting && own.length > 0;
+  const lines = peer.load ? [
+    `${running} running in ${slots} task slots; ${queued} queued for a slot${limit != null ? `; at most ${limit} may wait` : ""}${yours ? `; ${yours} of those are yours` : ""}`,
+  ] : [];
+  if (full) lines.push("Its queue is full: a task sent now is refused, and a plan's step waits here for room.");
+  // Another person's peer that shares only its slots and whether it has room (#1214).
+  if (load.machine_withheld) lines.push(load.room ? "It has room for a task now." : "It has no room for a task now.");
+  lines.push(...waits.map(([n, where]) => `${n} waiting ${where} (not using a slot)`));
+  if (inferred) lines.push("This peer hasn't reported what your tasks are waiting for.");
+  for (const t of own) {
+    const name = t.step ? `step ${t.step}` : `task #${t.id}`;
+    lines.push(t.progress?.text ? `${name}: ${t.progress.text}` : name);
+  }
+  const remotePause = peerReportsPause(peer);
+  if (peer.paused || remotePause) {
+    if (remotePause) lines.unshift(peer.availability?.pause === "at_your_request"
+      ? "Paused at your request" : "Paused by its owner");
+    if (peer.paused) lines.unshift("Paused by you");
+    const finishing = Math.max(running + queued + total, own.length);
+    const text = finishing ? `paused · finishing ${finishing}` : "paused";
+    return { kind: "paused", text, squad: text, title: lines.join(String.fromCharCode(10)) };
+  }
+  const title = lines.join(String.fromCharCode(10));
+  if (running || queued) {
+    const details = waits.map(([n, where]) => `${n} ${where}`);
+    if (queued) details.unshift(limit != null ? `${queued} of ${limit} queued` : `${queued} queued`);
+    return { kind: "busy", text: [`${running}/${slots} busy`, ...details].join(" · "),
+      squad: [`${running} running`, ...details].join(" · "), title };
+  }
+  const kind = total || inferred ? "waiting" : "idle";
+  const text = waits.length === 1 ? `${total === 1 ? "" : `${total} `}waiting ${waits[0][1]}`
+    : total ? `${total} waiting` : kind;
+  return { kind, text, squad: text, title };
+}
+
+function loadBadge(p) {
+  const { kind, text, title } = peerState(p, state.tasks);
+  const waiting = p.load?.waiting;
+  let wait = null;
+  if (kind === "waiting") {
+    if (waiting?.owner > 0) wait = "person";
+    else if (waiting?.github > 0 || waiting?.team > 0) wait = "external";
+  }
+  return el("span", { id: `peer-load-${p.id}`, class: `badge ${kind === "idle" ? "neutral" : kind}`,
+    "data-wait": wait, hidden: kind === "idle" && (!p.load || !p.capabilities.length), title, text });
+}
+
+/** The machine a peer runs on, short: who shares it, only the work running there now and
+ * what it has left; every count and number in its tooltip. */
+function machineLine(peer) {
+  const m = peer.machine;
+  if (!m) return null;
+  const others = state.peers.filter((p) => p.id !== peer.id && p.machine?.id === m.id);
+  const shared = others.length ? `shared with ${others.map((p) => p.name).join(", ")}` : null;
+  const count = (n, item) => `${n} ${item}${n === 1 ? "" : "s"}`;
+  const busy = [
+    m.tasks_running ? `${count(m.tasks_running, "task")} running` : null,
+    m.checks_running ? `${count(m.checks_running, "check")} running` : null,
+    m.checks_waiting ? `${count(m.checks_waiting, "check")} waiting for a slot` : null,
+  ];
+  const resources = machineResources(m.resources);
+  return el("span", {
+    class: "peer-machine",
+    title: [`Machine ${m.id}`, shared, `${count(m.tasks_running, "task")} running, ` +
+      `${count(m.checks_running, "check")} running, ${count(m.checks_waiting, "check")} waiting for a slot`,
+    resources.full].filter(Boolean).join(" · "),
+    text: [`Machine ${m.id.slice(0, 8)}`, shared, ...busy, resources.short].filter(Boolean).join(" · "),
+  });
+}
+
+/** Bytes in GiB to a tenth, rounded down, as the worker says it: "1.4 GiB", "2 GiB". */
+function machineGib(bytes) {
+  const tenths = Math.floor((bytes * 10) / 2 ** 30);
+  return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} GiB`;
+}
+
+/** A machine's processors, memory and disk space: short for its line, in full for its
+ * tooltip, or that its agent (an older one) reported none. */
+function machineResources(r) {
+  const short = [];
+  const full = [];
+  const n = (value) => typeof value === "number";
+  if (n(r?.processors) || n(r?.cpu_percent)) {
+    const processors = n(r.processors)
+      ? `${r.processors} processor${r.processors === 1 ? "" : "s"}` : "processors";
+    const cpu = n(r.cpu_percent) ? `${r.cpu_percent}% busy` : null;
+    short.push([processors, cpu].filter(Boolean).join(", "));
+    full.push([processors, cpu && `${cpu} over the last minute`].filter(Boolean).join(", "));
+  }
+  if (n(r?.memory_total) && n(r?.memory_available)) {
+    const memory = `${machineGib(r.memory_available)} of ${machineGib(r.memory_total)} memory available`;
+    short.push(memory);
+    full.push(memory);
+  }
+  const disks = [r?.home_disk, ...(r?.worktree_disks || [])].filter(Boolean);
+  if (disks.length) {
+    const fullest = disks.reduce((a, b) => (b.free < a.free ? b : a));
+    short.push(`${machineGib(fullest.free)} of ${machineGib(fullest.total)} disk free`);
+    full.push(`disk: ${disks.map((d) => `${machineGib(d.free)} of ${machineGib(d.total)} free`).join(", ")}`);
+  }
+  if (n(r?.worktrees_size)) full.push(`worktrees take ${machineGib(r.worktrees_size)}`);
+  if (!full.length) return { short: "resources not reported", full: "resources not reported" };
+  return { short: short.join(" · "), full: full.join("; ") };
+}
+
+const peerUpgradePending = new Set();
+const peerUpgradeErrors = new Map();
+
+async function requestPeerUpgrade(peer, now = false) {
+  if (now && !(await confirmDialog({
+    title: `Upgrade ${peer.name} now?`,
+    body: `It stops the tasks it runs for peers now, installs Proofkin v${peer.upgrade_to} and restarts, as proofkin --upgrade does on its machine. The plans that sent those tasks see them stopped. Its own work still ends first.`,
+    confirm: "Upgrade now",
+    danger: true,
+  }))) return;
+  peerUpgradePending.add(peer.id);
+  peerUpgradeErrors.delete(peer.id);
+  renderPeers();
+  try {
+    await api("/api/peers/upgrade", {
+      method: "POST", body: JSON.stringify(now ? { peer: peer.id, now: true } : { peer: peer.id }),
+    });
+  } catch (err) {
+    peerUpgradeErrors.set(peer.id, err.message);
+  } finally {
+    peerUpgradePending.delete(peer.id);
+    renderPeers();
+  }
+}
+
+// How long an upgrade request has waited: "45 min", "2 h 5 min".
+function upgradeWaited(sinceMs, nowMs = Date.now()) {
+  const minutes = Math.max(0, Math.floor((nowMs - sinceMs) / 60000));
+  if (minutes < 1) return "less than a minute";
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (!h) return `${m} min`;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+// What its accepted upgrade request is doing, how long it has waited, and, while it drains,
+// how many of this boss's steps it still has.
+function peerUpgradeWaitText(p, nowMs = Date.now()) {
+  const wait = p.upgrade_wait;
+  if (!wait) return null;
+  if (wait.installing) return `installing v${wait.version}`;
+  const waited = `waited ${upgradeWaited(wait.since_ms, nowMs)}`;
+  if (wait.now) return `stopping its tasks to upgrade to v${wait.version} now · ${waited}`;
+  if (wait.draining) {
+    const left = wait.steps_left === 1 ? "1 step left" : `${wait.steps_left} steps left`;
+    return `draining to upgrade to v${wait.version} · ${left} · ${waited}`;
+  }
+  return `upgrading to v${wait.version} when idle · ${waited}`;
+}
+
+const peerPausePending = new Set();
+
+function peerPauseButton(peer, connected) {
+  const action = peer.paused ? "Resume" : "Pause";
+  return el("button", {
+    id: `${connected ? "peer" : "trusted"}-pause-${peer.id}`,
+    type: "button", class: "btn small", disabled: peerPausePending.has(peer.id),
+    "aria-label": `${action} ${peer.name} for this agent`,
+    title: peer.paused ? "Send this peer new work again if its owner allows it"
+      : "Only stops this boss from sending it new work. The peer isn't told, and its own availability doesn't change.",
+    onclick: (event) => changePeerPause(peer, event.currentTarget.id),
+  }, peerPausePending.has(peer.id) ? "Saving…" : action);
+}
+
+async function changePeerPause(peer, buttonId) {
+  peerPausePending.add(peer.id);
+  renderPeers();
+  try {
+    const { paused } = await api(`/api/trust/${encodeURIComponent(peer.id)}/pause`, {
+      method: "PUT", body: JSON.stringify({ paused: !peer.paused }),
+    });
+    for (const p of [...state.peers, ...state.trusted]) if (p.id === peer.id) p.paused = paused;
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    peerPausePending.delete(peer.id);
+    renderPeers();
+    if (focusLost()) document.getElementById(buttonId)?.focus();
+  }
+}
+
+const availabilityPending = new Set();
+const availabilityErrors = new Map();
+
+/** A peer's or digital worker's availability, as a setting: each choice says what it does to
+ * the work running there. Its status (busy, paused, going offline) is the chip beside its name. */
+function availabilityMenu({ name, key, route, availability, paused, offline, disabled, render, refresh }) {
+  const pending = availabilityPending.has(key);
+  const draining = availability?.waiting_for_idle != null;
+  const current = offline ? "off" : draining ? "offline" : paused ? "paused" : "online";
+  const choose = (choice) => () => choice === current ? undefined
+    : setAvailability({ name, key, route, availability, render, refresh }, choice);
+  return el("div", { class: "availability-control" },
+    menuButton({
+      id: key, label: pending ? "Saving…" : "Availability", ariaLabel: `Availability for ${name}`,
+      title: "Keep it online, pause its new work, or take it offline", disabled: pending || disabled,
+      items: [
+        { text: "Online", hint: "Takes new work", checked: current === "online", onclick: choose("online") },
+        { text: "Paused", hint: "Finishes what it's running; takes no new work", checked: current === "paused",
+          disabled: offline, onclick: choose("paused") },
+        { text: "Offline when idle", hint: "Goes offline once its work is done", checked: current === "offline",
+          disabled: offline, onclick: choose("offline") },
+        offline
+          ? { text: "Offline", hint: "Choose Online to bring it back", checked: true, disabled: true, onclick: choose("off") }
+          : { text: "Offline now…", hint: "Stops what it's running now", checked: false, danger: true, onclick: choose("now") },
+      ],
+    }),
+    availabilityErrors.has(key) ? el("span", {
+      class: "form-error", role: "alert", text: availabilityErrors.get(key),
+    }) : null);
+}
+
+function offlineNowText(name, availability) {
+  const steps = availability?.steps ?? [];
+  const other = Math.max(0, (availability?.steps_left ?? 0) - steps.length);
+  const work = steps.length ? ` This stops ${steps.join(", ")}${other ? ` and ${other} more` : ""}.`
+    : " This stops any work still running there.";
+  return `${name} will go offline now.${work} Auto-resume picks up interrupted runs when a worker can take them.`;
+}
+
+async function setAvailability({ name, key, route, availability, render, refresh }, choice) {
+  const now = choice === "now";
+  if (now && !await confirmDialog({
+    title: `Take ${name} offline now?`, body: offlineNowText(name, availability),
+    confirm: "Take offline now", danger: true,
+  })) return;
+  availabilityErrors.delete(key);
+  availabilityPending.add(key);
+  render();
+  try {
+    await api(route, {
+      method: "POST", body: JSON.stringify({ state: now ? "offline" : choice, now }),
+    });
+    if (refresh) await refresh();
+  } catch (err) {
+    availabilityErrors.set(key, err.message);
+  } finally {
+    availabilityPending.delete(key);
+    render();
+    if (focusLost()) document.getElementById(key)?.focus();
+  }
+}
+
+function peerAvailabilityMenu(peer) {
+  // A grant for its limits only doesn't let this agent set its availability (#1107).
+  if (!peer.can_control || peer.control_scope?.availability === false) {
+    // Sharing chat context isn't the same as offering a chat responder.
+    const offersWork = peer.capabilities.length || peer.shares?.length || peer.chat_workiq;
+    return peer.paused || offersWork ? peerPauseButton(peer, true) : null;
+  }
+  return availabilityMenu({
+    name: peer.name, key: `peer-control-${peer.id}`, route: `/api/peers/${encodeURIComponent(peer.id)}/control`,
+    availability: peer.availability, paused: peerReportsPause(peer), offline: peer.availability?.standby,
+    render: renderPeers,
+  });
+}
+
+const peerDescriptionsOpen = new Set();
+
+/** A peer's description: two lines, and More to read the rest. */
+function peerDescription(p) {
+  const long = p.role.length > 90;
+  const open = peerDescriptionsOpen.has(p.id);
+  const id = `peer-desc-${p.id}`;
+  return el("span", { class: "peer-desc" },
+    el("span", { class: long && !open ? "peer-desc-text clamped" : "peer-desc-text", text: p.role }),
+    long ? el("button", {
+      type: "button", id, class: "btn link small", "aria-expanded": String(open),
+      "aria-label": open ? `Show less of ${p.name}'s description` : `Show all of ${p.name}'s description`,
+      onclick: () => {
+        if (open) peerDescriptionsOpen.delete(p.id);
+        else peerDescriptionsOpen.add(p.id);
+        renderPeers();
+        document.getElementById(id)?.focus();
+      },
+    }, open ? "Less" : "More") : null);
+}
+
+function renderPeers() {
+  // An open availability menu stays put: the list redraws once it closes.
+  if (deferWhileMenuOpen([$("#peer-list")], renderPeers)) return;
+  const list = $("#peer-list");
+  list.replaceChildren();
+  $("#peer-count").textContent = state.peers.length;
+  $("#peer-count").setAttribute("aria-label", `${state.peers.length} connected`);
+  if (!state.peers.length) {
+    list.append(el("li", { class: "empty" },
+      state.trusted.length
+        ? "Waiting for allowlisted peers to come online…"
+        : el("span", {}, "No peers yet. ", el("a", { href: "#settings/peers", text: "Add a peer" }), " to the allowlist and share your ticket.")));
+  }
+  // This boss's name, once the page's state has it.
+  const boss = state.me?.name;
+  // Peers go in the list, or in their machine's column once peers report machines.
+  let into = list;
+  for (const row of peerRows(state.peers, state.machineHistory, state.machineHistoryNow)) {
+    // A machine's column (#1240): its heading row, then the peers on it. In the pane's full
+    // view the columns stand side by side.
+    if (!row.peer) {
+      into = el("ul", { class: "list machine-peers", "aria-label": row.title }, machineGroupRow(row));
+      list.append(el("li", { class: "machine-column" }, into));
+      continue;
+    }
+    const p = row.peer;
+    const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
+    const about = [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null]
+      .filter(Boolean).join(" · ");
+    const actions = [
+      peerAvailabilityMenu(p),
+      p.can_control && p.paused ? peerPauseButton(p, true) : null,
+      p.can_control && p.control_scope?.limits !== false ? peerLimitsButton(p) : null,
+      p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
+      // Its plan steps move elsewhere at once, when its machine must go away (#1309).
+      typeof movePeerStepsButton === "function" ? movePeerStepsButton(p) : null,
+      p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
+        type: "button", class: "btn small",
+        disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
+        onclick: () => requestPeerUpgrade(p),
+      }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
+      // Upgrade now: what proofkin --upgrade does on it, for a peer that lets this boss
+      // control it.
+      p.older_than_boss && p.upgrade_requests && p.can_control && !p.availability?.standby
+        && !p.upgrade_wait?.installing && !p.upgrade_wait?.now ? el("button", {
+          type: "button", class: "btn small danger",
+          title: "Stop the tasks it runs for peers, install this boss's release and restart it",
+          disabled: peerUpgradePending.has(p.id),
+          onclick: () => requestPeerUpgrade(p, true),
+        }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
+    ].filter(Boolean);
+    const upgradeWait = peerUpgradeWaitText(p);
+    // Compact: its name and what it's doing, then its version and status. What it is, its
+    // machine, hints and actions open with Details.
+    const open = peerDetailsOpen.has(p.id);
+    const detailsId = `peer-details-${p.id}`;
+    into.append(el("li", { class: "peer" },
+      avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
+      el("div", { class: "who" },
+        el("span", { class: "peer-head" },
+          el("span", { class: "name", text: p.name, title: p.name }),
+          loadBadge(p),
+          peerReviewsBadge(p),
+          peerApprovesBadge(p),
+          peerDetailsToggle(p, detailsId, open)),
+        el("span", { class: "peer-meta" },
+          p.version ? `Proofkin v${p.version}` : "Version not reported",
+          p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
+          upgradeWait ? el("span", {
+            class: p.upgrade_wait.draining ? "warn-text" : null,
+            title: p.upgrade_wait.draining
+              ? "No new squad, #any or fallback steps go to it until it upgrades; steps named for it and the work it has go on"
+              : null,
+            text: ` · ${upgradeWait}`,
+          }) : null,
+          p.availability?.service ? el("span", {
+            title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
+            text: " · restarts on its own",
+          }) : null),
+        el("div", { class: "peer-details", id: detailsId, hidden: !open },
+          el("span", { class: "peer-id" }, "Endpoint id ",
+            el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
+          el("span", { class: "sub" },
+            p.capabilities.length
+              ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
+              : el("span", { class: "badge neutral", text: "no providers" })),
+          about ? el("span", { class: "peer-about", text: about }) : null,
+          p.role ? peerDescription(p) : null,
+          machineLine(p),
+          peerToolchainWarnings(p),
+          peerGithubWarnings(p),
+          p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
+            ? "Upgrading when idle" : "Installing upgrade" }) : null,
+          p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
+            p.upgrade_requests
+              ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
+                boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
+                  : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
+                el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
+                boss ? "." : ", with this boss's name for BOSS."]
+              : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
+            : null,
+          actions.length ? el("div", { class: "peer-actions" }, actions) : null,
+          peerControlHint(p, boss)),
+        peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
+          text: peerUpgradeErrors.get(p.id) }) : null)));
+  }
+
+  const trust = $("#trust-list");
+  trust.replaceChildren();
+  if (!state.trusted.length) {
+    trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));
+  }
+  for (const t of state.trusted) {
+    trust.append(el("li", { class: "peer" },
+      avatar({ id: t.id }, t.connected),
+      el("div", { class: "who" },
+        el("span", { class: "peer-head" },
+          el("span", { class: "name", text: t.name, title: t.name }),
+          t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
+          t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
+          t.paused || t.hold
+            ? el("span", {
+              class: "badge paused",
+              title: t.hold
+                ? "Paused until it proves its GitHub account again: it gets no tasks, folders or grants"
+                : "Paused by you: this agent sends it no new work",
+              text: "paused",
+            })
+            : null),
+        el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
+        // What it may ask of this agent, when it may run tasks here (the note above the list
+        // says the rest only chat).
+        t.can_delegate
+          ? el("span", { class: "trust-tasks" },
+            el("span", { class: "badge ok", title: "The access its tasks get here, and how many it may run an hour", text: `Runs tasks here: ${ACCESS_SHORT[t.access] ?? "Read only"} · ${t.tasks_per_hour}/h` }),
+            // The folders as text: in the pill they wrap into a blob in a narrow column.
+            el("span", { class: "trust-shares", text: ` in ${(t.shares ?? []).join(", ") || "no folder"}` }))
+          : null,
+        t.m365
+          ? el("span", {
+            class: "trust-m365",
+            title: `It may receive Microsoft 365 content with these sensitivity labels${t.m365.tools ? ", and its tasks may use this agent's Work IQ (read only)" : ""}`,
+            text: `M365: ${(t.m365.labels ?? []).join(", ")}${t.m365.tools ? " · Work IQ tools" : ""}`,
+          })
+          : null,
+        // The GitHub account it proved to this agent, which pull request steps ask; the login
+        // typed for it is only shown, and flagged when it isn't that one.
+        t.proven
+          ? el("span", {
+            class: "trust-github",
+            title: "The GitHub account it proved to this agent: pull request steps ask it to review",
+            text: `GitHub ${t.proven.host}/${t.proven.login} · proven ${stamp(t.proven.proven_ms)}${t.owners_own ? " · yours" : ""}`,
+          })
+          : null,
+        t.github && (t.github_flagged || !t.proven)
+          ? el("span", {
+            class: `trust-github${t.github_flagged ? " trust-flagged" : ""}`,
+            title: t.github_flagged
+              ? "The login typed for it isn't the account it proved, so it isn't used"
+              : "The login typed for it: pull request steps ask only an account it proves",
+            text: t.github_flagged
+              ? `Typed GitHub ${t.github} isn't the proven account: not used`
+              : `Typed GitHub ${t.github} · not proven`,
+          })
+          : null,
+        t.hold
+          ? el("span", {
+            class: "trust-hold",
+            text: `Paused since ${stamp(t.hold.since_ms)} until it proves its GitHub account again: ${t.hold.reason}`,
+          })
+          : null,
+        t.own
+          ? el("span", { class: "trust-own", title: "You marked this peer as your own, so its tasks may use account-backed offers without being named for each server", text: "Your peer" })
+          : null,
+        trustUsage(t),
+        el("div", { class: "peer-actions" },
+          el("button", {
+            type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
+            onclick: (e) => openGrantDialog(t, e.currentTarget),
+          }, "Change…"),
+          t.can_delegate ? peerCapsButton(t) : null,
+          t.connected ? null : peerPauseButton(t, false),
+          el("button", {
+            type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
+            onclick: () => removePeer(t),
+          }, icon(ICONS.trash))))));
+  }
+  // The first steps are done once a peer is on the allowlist, online or not.
+  if (state.trusted.length && $("#feed .get-started")) renderFeed();
+  hideResolvedRefusals();
+  renderTaskOptions();
+  syncEditorModels();
+  if (typeof layoutCounts === "function") layoutCounts();
+}
+
+/** Why a connected peer's card has no Availability or Machine limits… (#1216): the peer doesn't
+ * let this boss (named `boss`) set them, in its hello. Says which, and the command on the peer
+ * that allows it; null once it allows both. */
+function peerControlHint(peer, boss) {
+  const availability = !!peer.can_control && peer.control_scope?.availability !== false;
+  const limits = !!peer.can_control && peer.control_scope?.limits !== false;
+  if (availability && limits) return null;
+  const command = el("code", {
+    text: `proofkin peers control ${boss || "<this boss>"} on --profile <its profile>`,
+  });
+  const hint = { class: "peer-about peer-control-hint" };
+  if (!availability && !limits) {
+    return el("span", hint,
+      `${peer.name} doesn't let this boss set its availability or its limits. To allow it, run `,
+      command, " on it (add ", el("code", { text: "--limits" }), " or ",
+      el("code", { text: "--availability" }), " for only one).");
+  }
+  const [missing, allowed] = availability ? ["limits", "availability"] : ["availability", "limits"];
+  return el("span", hint,
+    `${peer.name} doesn't let this boss set its ${missing}, only its ${allowed}. To allow both, run `,
+    command, " on it.");
+}
+
+/** The connected peers whose cards show their details. */
+const peerDetailsOpen = new Set();
+
+/** Details on a compact peer card: shows or hides what it is, its machine, its hints and its
+ * actions; focus stays on it as the list redraws. */
+function peerDetailsToggle(p, detailsId, open) {
+  const id = `peer-details-toggle-${p.id}`;
+  return el("button", {
+    type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
+    "aria-controls": detailsId, "aria-label": `Details of ${p.name}`,
+    title: open ? "Hide its machine, checks, hints and actions" : "Show its machine, checks, hints and actions",
+    onclick: () => {
+      if (open) peerDetailsOpen.delete(p.id);
+      else peerDetailsOpen.add(p.id);
+      renderPeers();
+      document.getElementById(id)?.focus();
+    },
+  }, "Details");
+}
+
+/** The rows of the connected peers list: each peer as `{ peer }`, under a row for its machine
+ * (see peerMachineGroups) once any peer reports one or reports less than this release (an
+ * older agent). `history` is the last hour of each machine by id, as of `nowMs`. */
+function peerRows(peers, history = {}, nowMs = 0) {
+  if (!peers.some((p) => p.machine || p.telemetry_note)) return peers.map((peer) => ({ peer }));
+  return peerMachineGroups(peers, history, nowMs)
+    .flatMap((group) => [group, ...group.peers.map((peer) => ({ peer }))]);
+}
+
+/** The peers by the machine they run on, in the order they are listed; those whose agents
+ * (older ones) report no machine come last. Each machine says what it has left, its work out
+ * of its budget and slots, the floors or ceiling its agents' reports cross, its last hour as
+ * charts (from `history`, as of `nowMs`), what each check typically costs there, and which of
+ * its peers report less, with the release to upgrade to. */
+function peerMachineGroups(peers, history = {}, nowMs = 0) {
+  const groups = new Map();
+  for (const p of peers) {
+    const id = p.machine?.id ?? "";
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(p);
+  }
+  const known = [...groups].filter(([id]) => id)
+    .map(([id, members]) => machineGroup(id, members, history?.[id] ?? [], nowMs));
+  const unknown = groups.get("");
+  return unknown
+    ? [...known, {
+      id: null, title: "Machine not reported", stats: [], warnings: [], charts: [],
+      costs: machineCosts(unknown), notes: machineNotes(unknown), proposals: machineProposals(unknown), peers: unknown,
+    }]
+    : known;
+}
+
+/** One machine's heading: its short id, CPU, memory available out of total, the least disk
+ * free, tasks out of its budget and checks out of its slots, and its warnings; its `samples`
+ * of the last hour as charts, its checks' typical costs and its peers' upgrade notes. */
+function machineGroup(id, peers, samples = [], nowMs = 0) {
+  const reports = peers.map((p) => p.machine);
+  const m = reports.find((r) => r.resources) ?? reports[0];
+  const r = m.resources;
+  const n = (value) => typeof value === "number";
+  const stats = [];
+  if (n(r?.cpu_percent)) stats.push(`CPU ${r.cpu_percent}%`);
+  if (n(r?.memory_total) && n(r?.memory_available)) {
+    stats.push(`${machineGib(r.memory_available)} of ${machineGib(r.memory_total)} memory available`);
+  }
+  const disks = [r?.home_disk, ...(r?.worktree_disks || [])].filter(Boolean);
+  if (disks.length) {
+    const fullest = disks.reduce((a, b) => (b.free < a.free ? b : a));
+    stats.push(`${machineGib(fullest.free)} disk free`);
+  }
+  if (!stats.length) stats.push("resources not reported");
+  // The budget its agents report (the least, if they differ), or else the sum of their slots.
+  const budgets = reports.map((report) => report.task_budget).filter(n);
+  const budget = budgets.length ? Math.min(...budgets)
+    : peers.reduce((sum, p) => sum + (p.load?.slots ?? 2), 0);
+  stats.push(`${m.tasks_running} of ${budget} tasks`);
+  stats.push(n(m.check_slots)
+    ? `${m.checks_running} of ${m.check_slots} checks`
+    : `${m.checks_running} check${m.checks_running === 1 ? "" : "s"}`);
+  if (m.checks_waiting) stats.push(`${m.checks_waiting} waiting for a check slot`);
+  const warnings = [...new Set(reports.flatMap(machineWarnings))];
+  return {
+    id, title: `Machine ${id.slice(0, 8)}`, stats, warnings, charts: machineCharts(samples, nowMs),
+    costs: machineCosts(peers), notes: machineNotes(peers), proposals: machineProposals(peers), peers,
+  };
+}
+
+/** The boss's latest capacity proposal for each of `peers` (#1114), as its review left it:
+ * what it suggests, its evidence, the limits it changes and what became of it. */
+function machineProposals(peers) {
+  return peers.filter((p) => p.capacity_proposal).map((p) => {
+    const proposal = p.capacity_proposal;
+    const status = {
+      applied: `Applied within ${p.name}'s owner's ranges`,
+      offered: `Sent to ${p.name}'s owner to apply on its own page: ${proposal.why}`,
+      kept: `Not sent: ${proposal.why}`,
+    }[proposal.status] ?? proposal.why ?? "";
+    return {
+      peer: p.name, text: proposal.text, evidence: proposal.evidence ?? [], changed: proposal.changed ?? [],
+      at_ms: proposal.at_ms, status: proposal.status, said: status,
+    };
+  });
+}
+
+/** A capacity proposal on its machine's card: what the boss proposes for which peer, the
+ * evidence it saw, the limits it changes, when, and what became of it. */
+function machineProposal(proposal) {
+  return el("div", { class: "machine-proposal", role: "group", "aria-label": `Capacity proposal for ${proposal.peer}` },
+    el("span", { class: "small", text: `Capacity proposal for ${proposal.peer}: ${proposal.text}` }),
+    el("ul", { class: "small limit-evidence", "aria-label": "Evidence" }, proposal.evidence.map((text) => el("li", { text }))),
+    el("span", { class: "muted small", text: `Changes ${proposal.changed.join(", ")} · ${stamp(proposal.at_ms)}` }),
+    el("span", { class: proposal.status === "applied" ? "badge ok" : "badge warn", text: proposal.said }));
+}
+
+/** A machine's last hour before `nowMs` as small charts of processor use, memory in use and
+ * the fullest disk's space in use, 30 columns of two minutes each holding the most of that in
+ * percent (null where no sample fell), each with its range in words. None without samples. */
+function machineCharts(samples, nowMs) {
+  const HOUR = 3_600_000;
+  const COLUMNS = 30;
+  const since = nowMs - HOUR;
+  const n = (value) => typeof value === "number";
+  const recent = (samples ?? []).filter((s) => n(s.at_ms) && s.at_ms >= since);
+  if (!recent.length) return [];
+  const percent = (used, total) => (total > 0 ? Math.floor((used * 100) / total) : null);
+  const uses = (s) => [
+    n(s.cpu_percent) ? Math.min(s.cpu_percent, 100) : null,
+    n(s.memory_total) && n(s.memory_available)
+      ? percent(Math.max(s.memory_total - s.memory_available, 0), s.memory_total) : null,
+    (s.disks ?? []).reduce((most, d) => {
+      const used = percent(Math.max(d.total - d.free, 0), d.total);
+      return used === null || (most !== null && most >= used) ? most : used;
+    }, null),
+  ];
+  const columns = [0, 1, 2].map(() => new Array(COLUMNS).fill(null));
+  for (const s of recent) {
+    const column = Math.min(Math.floor(((s.at_ms - since) * COLUMNS) / HOUR), COLUMNS - 1);
+    uses(s).forEach((value, i) => {
+      if (value !== null) columns[i][column] = Math.max(columns[i][column] ?? 0, value);
+    });
+  }
+  const range = (values, unit) => {
+    if (!values.length) return null;
+    const [least, most, last] = [Math.min(...values), Math.max(...values), values[values.length - 1]];
+    return least === most ? unit(last) : `${unit(least)}–${unit(most)}, now ${unit(last)}`;
+  };
+  const cpu = range(recent.map((s) => s.cpu_percent).filter(n), (v) => `${v}%`);
+  const memory = range(recent.map((s) => s.memory_available).filter(n), machineSize);
+  const free = recent.map((s) => (s.disks ?? []).map((d) => d.free))
+    .filter((frees) => frees.length).map((frees) => Math.min(...frees));
+  const disk = range(free, machineSize);
+  return [
+    cpu && { label: "CPU", columns: columns[0], said: cpu },
+    memory && { label: "Memory", columns: columns[1], said: `${memory} available` },
+    disk && { label: "Disk", columns: columns[2], said: `${disk} free` },
+  ].filter(Boolean);
+}
+
+/** A size in bytes in words: GiB to a tenth from 1 GiB up, else whole MiB. */
+function machineSize(bytes) {
+  return bytes >= 2 ** 30 ? machineGib(bytes) : `${Math.floor(bytes / 2 ** 20)} MiB`;
+}
+
+/** What each check typically costs each of `peers`, by folder, as the boss learned it from
+ * its runs (the median of the last 5 passing): "w1 in app: claims 14 min, 12 GiB peak
+ * memory, 40 min of processor time". */
+function machineCosts(peers) {
+  const lines = [];
+  for (const p of peers) {
+    const folders = new Map();
+    for (const cost of p.check_costs ?? []) {
+      const parts = [`${cost.check} ${spanText(cost.millis)}`];
+      if (typeof cost.peak_memory === "number") parts.push(`${machineSize(cost.peak_memory)} peak memory`);
+      if (typeof cost.cpu_millis === "number") parts.push(`${spanText(cost.cpu_millis)} of processor time`);
+      if (!folders.has(cost.folder)) folders.set(cost.folder, []);
+      folders.get(cost.folder).push(parts.join(", "));
+    }
+    for (const [folder, said] of folders) lines.push(`${p.name} in ${folder}: ${said.join("; ")}`);
+  }
+  return lines;
+}
+
+/** Each of `peers` on a release that reports less, with the release to upgrade to:
+ * "w2 (v0.53.0): history and check costs not reported: v0.54.0; upgrade to report them", and
+ * each whose owner withholds its machine's readings from this agent (#1214). */
+function machineNotes(peers) {
+  return peers.filter((p) => p.telemetry_note)
+    .map((p) => p.load?.machine_withheld
+      ? `${p.name}: ${p.telemetry_note}`
+      : `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
+}
+
+/** The floors or ceiling one agent's machine report crosses, by its own limits or the
+ * defaults (as the agent holds work back): memory and disk under their floors, CPU over its
+ * ceiling. */
+function machineWarnings(m) {
+  const r = m.resources;
+  if (!r) return [];
+  const GIB = 2 ** 30;
+  const limits = m.limits ?? {};
+  const n = (value) => typeof value === "number";
+  const floor = (bytes) => {
+    const tenths = Math.ceil((bytes * 10) / GIB);
+    return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} GiB`;
+  };
+  const warnings = [];
+  if (n(r.memory_total) && n(r.memory_available) && r.memory_total > 0) {
+    const min = limits.memory_floor ?? Math.max(Math.floor(r.memory_total / 10), 2 * GIB);
+    if (r.memory_available < min) {
+      warnings.push(`Memory under its floor: ${machineGib(r.memory_available)} available, the floor is ${floor(min)}`);
+    }
+  }
+  for (const disk of [r.home_disk, ...(r.worktree_disks || [])].filter(Boolean)) {
+    const min = limits.disk_floor ?? Math.max(Math.floor(disk.total / 10), 10 * GIB);
+    if (disk.total > 0 && disk.free < min) {
+      warnings.push(`Disk under its floor: ${machineGib(disk.free)} free, the floor is ${floor(min)}`);
+    }
+  }
+  const ceiling = limits.cpu_ceiling ?? 90;
+  if (n(r.cpu_percent) && r.cpu_percent > ceiling) {
+    warnings.push(`CPU over its ceiling: ${r.cpu_percent}% busy, the ceiling is ${ceiling}%`);
+  }
+  return warnings;
+}
+
+function machineGroupRow(group) {
+  const costs = group.costs ?? [];
+  const notes = group.notes ?? [];
+  return el("li", { class: "machine-group" },
+    el("h3", { class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null }),
+    group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
+    group.warnings.length ? el("span", { class: "machine-warnings" },
+      group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null,
+    group.charts?.length ? el("div", { class: "machine-charts" }, group.charts.map(machineChart)) : null,
+    costs.length ? el("div", { class: "machine-costs" },
+      el("span", { class: "muted small", text: "Typical check costs (median of the last 5 passing runs):" }),
+      el("ul", { class: "machine-cost-list" }, costs.map((text) => el("li", { text })))) : null,
+    notes.length ? el("div", { class: "machine-notes" },
+      notes.map((text) => el("span", { class: "muted small", text }))) : null,
+    (group.proposals ?? []).map(machineProposal));
+}
+
+/** One of a machine's charts: its name, a bar for each two minutes of the last hour (a gap
+ * where no sample fell) and its range in words, which screen readers read instead. */
+function machineChart(chart) {
+  const said = `${chart.label} over the last hour: ${chart.said}`;
+  return el("span", { class: "machine-chart", role: "img", "aria-label": said, title: said },
+    el("span", { class: "chart-label", text: chart.label }),
+    el("span", { class: "chart-bars" }, chart.columns.map((value) => el("span", {
+      class: value === null ? "chart-bar empty" : `chart-bar h${Math.round((value * 8) / 100)}`,
+    }))),
+    el("span", { class: "chart-said", text: chart.said }));
+}
+
+/** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
+ * checks, as its agent measured it ("app: Rust 1.93.1, needs 1.94: its clippy and test checks
+ * will fail"), and for each tool those checks need that is missing or too old there, with its
+ * fix ("web: pnpm isn't installed: its test check will fail; fix: ..."), and where its owner
+ * finds the fix. Null when there is none. */
+function peerToolchainWarnings(p) {
+  const warnings = p.toolchain_warnings ?? [];
+  if (!warnings.length) return null;
+  return el("span", { class: "peer-toolchain" },
+    el("span", { class: "machine-warnings" },
+      warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
+    el("span", { class: "muted small",
+      text: "Steps that check work there go to another member when one can pass. On its machine, proofkin doctor --profile <its profile> names the fix." }));
+}
+
+/** A warning chip for each of a peer's folders whose GitHub repository refuses its account,
+ * as its agent last asked GitHub: SAML single sign-on, an IP allow list or conditional access,
+ * the enterprise boundary or no write access, each saying what to do. Null when there is none. */
+function peerGithubWarnings(p) {
+  const warnings = p.github_warnings ?? [];
+  if (!warnings.length) return null;
+  return el("span", { class: "peer-github" },
+    el("span", { class: "machine-warnings" },
+      warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
+    el("span", { class: "muted small",
+      text: "Its pushes and pull requests there fail until this is fixed. On its machine, proofkin doctor --profile <its profile> checks again." }));
+}
+
+/** The peer whose machine limits the dialog edits, and the button that opened it. */
+let peerLimitsPeer = null;
+
+function peerLimitsInputs() {
+  return {
+    slots: "#peer-limits-slots", queue: "#peer-limits-queue", memory: "#peer-limits-memory", disk: "#peer-limits-disk",
+    cpu: "#peer-limits-cpu", tasks: "#peer-limits-tasks",
+  };
+}
+
+/** A size in bytes as the limits form shows it, exactly: "4 GiB", "512 MiB" or bytes. */
+function limitSize(bytes) {
+  if (typeof bytes !== "number") return "";
+  for (const [unit, size] of [["GiB", 2 ** 30], ["MiB", 2 ** 20]]) {
+    if (bytes % size === 0) return `${bytes / size} ${unit}`;
+  }
+  return String(bytes);
+}
+
+/** A typed size in bytes, read as `proofkin agent limits` reads it ("4GiB", "500 MB"); null
+ * when it isn't one (the server then says why). */
+function limitBytes(text) {
+  const found = /^(\d+(?:\.\d+)?)\s*([a-z]*)$/i.exec(String(text ?? "").trim());
+  if (!found) return null;
+  const scale = {
+    "": 1, b: 1, k: 2 ** 10, kib: 2 ** 10, m: 2 ** 20, mib: 2 ** 20, g: 2 ** 30, gib: 2 ** 30, t: 2 ** 40, tib: 2 ** 40,
+    kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12,
+  }[found[2].toLowerCase()];
+  return scale === undefined ? null : Math.round(Number(found[1]) * scale);
+}
+
+/** A size in words, as the peer says it: "2 GiB", "1.5 GiB". */
+function limitGib(bytes) {
+  return `${Number((bytes / 2 ** 30).toFixed(1))} GiB`;
+}
+
+/** The limits form's fields for the limits a peer reports; empty ones keep its defaults. */
+function peerLimitsFields(limits) {
+  const whole = (value) => (typeof value === "number" ? String(value) : "");
+  return {
+    slots: whole(limits?.tasks),
+    queue: whole(limits?.queue),
+    memory: limitSize(limits?.memory_floor),
+    disk: limitSize(limits?.disk_floor),
+    cpu: whole(limits?.cpu_ceiling),
+    tasks: whole(limits?.machine_tasks),
+  };
+}
+
+/** Each field's owner's value and the range a boss may set it within, in words, from what
+ * a peer reports (#1107); none for a peer that doesn't report them. */
+function peerLimitsRanges(owner) {
+  const b = owner?.bounds;
+  if (!b) return {};
+  const own = owner.limits ?? {};
+  const value = (set, fallback) => `Its owner's value: ${set ?? fallback}.`;
+  return {
+    slots: `${value(own.tasks, 2)} You may set 1 to ${b.tasks_max}.`,
+    queue: `${value(own.queue, 10)} You may set 0 to ${b.queue_max}.`,
+    memory: `${value(own.memory_floor == null ? null : limitGib(own.memory_floor), "the default")} You may set ${limitGib(b.memory_floor_min)} or more.`,
+    disk: `${value(own.disk_floor == null ? null : limitGib(own.disk_floor), "the default")} You may set ${limitGib(b.disk_floor_min)} or more.`,
+    cpu: `${value(own.cpu_ceiling == null ? null : `${own.cpu_ceiling}%`, "90%")} You may set 1% to ${b.cpu_ceiling_max}%.`,
+    tasks: `${value(own.machine_tasks, "the agents' own slots")} You may set ${b.machine_tasks_max == null ? "1 or more" : `1 to ${b.machine_tasks_max}`}.`,
+  };
+}
+
+/** The request for the limits as typed, each empty field back to its default (sizes are
+ * read by the server, as `proofkin agent limits` reads them); or the field that is wrong
+ * and why. With the `owner`'s limits and bounds a peer reports (#1107), a field left at the
+ * owner's value isn't sent, and each one must be within the range the owner allows. */
+function peerLimitsBody(fields, owner) {
+  const body = { reset: true };
+  const text = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, String(value ?? "").trim()]));
+  const b = owner?.bounds;
+  if (b) {
+    const own = peerLimitsFields(owner.limits);
+    for (const key of Object.keys(text)) if (text[key] === own[key]) text[key] = "";
+  }
+  const whole = (value, min, max) => /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max;
+  const size = (key, name, min, field) => {
+    if (!text[key]) return null;
+    const bytes = limitBytes(text[key]);
+    if (b && bytes != null && bytes < min) {
+      return { field: key, problem: `${name}: enter at least ${limitGib(min)}, the least its owner allows.` };
+    }
+    body[field] = text[key];
+    return null;
+  };
+  if (text.slots) {
+    const max = b?.tasks_max ?? 4294967295;
+    if (!whole(text.slots, 1, max)) {
+      return { field: "slots", problem: b ? `Tasks at once: enter a whole number from 1 to ${max}.` : "Tasks at once: enter a whole number, at least 1." };
+    }
+    body.tasks = Number(text.slots);
+  }
+  if (text.queue) {
+    const max = b?.queue_max ?? 4294967295;
+    if (!whole(text.queue, 0, max)) {
+      return { field: "queue", problem: b ? `Queue: enter a whole number from 0 to ${max}.` : "Queue: enter a whole number." };
+    }
+    body.queue = Number(text.queue);
+  }
+  const wrong = size("memory", "Memory floor", b?.memory_floor_min, "memory_floor")
+    ?? size("disk", "Disk floor", b?.disk_floor_min, "disk_floor");
+  if (wrong) return wrong;
+  if (text.cpu) {
+    const max = b?.cpu_ceiling_max ?? 100;
+    if (!whole(text.cpu, 1, max)) {
+      return { field: "cpu", problem: `Processor ceiling: enter a whole percentage from 1 to ${max}.` };
+    }
+    body.cpu_ceiling = Number(text.cpu);
+  }
+  if (text.tasks) {
+    const max = b?.machine_tasks_max;
+    if (!whole(text.tasks, 1, max ?? 4294967295)) {
+      return { field: "tasks", problem: max == null ? "Tasks on its machine: enter a whole number, at least 1."
+        : `Tasks on its machine: enter a whole number from 1 to ${max}.` };
+    }
+    body.machine_tasks = Number(text.tasks);
+  }
+  return { body };
+}
+
+/** Opens the machine limits of a peer that lets this agent control it, as it reports them. */
+function openPeerLimits(peer, opener) {
+  const owner = peer.machine?.owner ?? null;
+  peerLimitsPeer = { id: peer.id, name: peer.name, opener, owner };
+  $("#peer-limits-h").textContent = `Machine limits for ${peer.name}`;
+  $("#peer-limits-error").textContent = "";
+  const fields = peerLimitsFields(peer.machine?.limits);
+  const ranges = peerLimitsRanges(owner);
+  for (const [key, id] of Object.entries(peerLimitsInputs())) {
+    $(id).value = fields[key];
+    $(id).removeAttribute("aria-invalid");
+    $(`${id}-range`).textContent = ranges[key] ?? "";
+  }
+  // A peer that doesn't report its owner's limits keeps today's form (#1107).
+  for (const key of ["slots", "queue"]) $(`#peer-limits-${key}-field`).hidden = !owner;
+  const note = $("#peer-limits-owner");
+  note.hidden = !owner;
+  note.textContent = !owner ? ""
+    : owner.set_by ? `Some of these limits were set by ${owner.set_by}. A field left at its owner's value goes back to it; its owner's change replaces yours.`
+      : `${peer.name}'s owner allows the ranges below. A field left at its owner's value keeps it; its owner's change replaces yours.`;
+  $("#peer-limits-dialog").showModal();
+  $(owner ? "#peer-limits-slots" : "#peer-limits-memory").focus();
+}
+
+/** Asks the peer to keep the limits as typed; it saves them in its own profile or refuses. */
+async function submitPeerLimits(e) {
+  e.preventDefault();
+  const button = $("#peer-limits-submit");
+  const peer = peerLimitsPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#peer-limits-dialog");
+  const error = $("#peer-limits-error");
+  const inputs = peerLimitsInputs();
+  error.textContent = "";
+  for (const id of Object.values(inputs)) $(id).removeAttribute("aria-invalid");
+  const typed = Object.fromEntries(Object.entries(inputs).map(([key, id]) => [key, $(id).value]));
+  const { body, field, problem } = peerLimitsBody(typed, peer.owner);
+  if (!body) {
+    error.textContent = problem;
+    $(inputs[field]).setAttribute("aria-invalid", "true");
+    $(inputs[field]).focus();
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    await api(`/api/peers/${encodeURIComponent(peer.id)}/limits`, { method: "POST", body: JSON.stringify(body) });
+    if (dialog.open) dialog.close();
+    toast(`${peer.name} saved its machine limits`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save limits";
+    if (dialog.open && focusLost()) button.focus();
+  }
+}
+
+function peerLimitsButton(peer) {
+  const id = `peer-limits-${peer.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Machine limits for ${peer.name}`,
+    title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
+    onclick: () => openPeerLimits(peer, id),
+  }, "Machine limits…");
+}
+
+/** What an allowlisted peer's tasks used of your model accounts today and this month, and
+ * the caps you set it (#1212); nothing for a peer that may not delegate and has neither. */
+function trustUsage(t) {
+  const u = t.usage;
+  if (!u || (!t.can_delegate && u.month === "no tasks" && u.caps_text === "none")) return null;
+  return el("span", {
+    class: "trust-usage",
+    title: "What its tasks used of your model accounts, as the providers reported it, and the time they took",
+  },
+  el("span", { text: `Used of your accounts today: ${u.today}` }),
+  el("span", { text: `This month: ${u.month}` }),
+  el("span", { text: `Caps: ${u.caps_text}` }));
+}
+
+/** The caps dialog's fields: the cap each sets, its input and its label. */
+const PEER_CAPS = [
+  ["tasks_per_day", "#peer-caps-tasks-day", "Tasks a day"],
+  ["tasks_per_month", "#peer-caps-tasks-month", "Tasks a month"],
+  ["tokens_per_day", "#peer-caps-tokens-day", "Tokens a day"],
+  ["tokens_per_month", "#peer-caps-tokens-month", "Tokens a month"],
+  ["requests_per_day", "#peer-caps-requests-day", "Premium requests a day"],
+  ["requests_per_month", "#peer-caps-requests-month", "Premium requests a month"],
+];
+
+/** The peer whose caps the dialog edits, and the button that opened it. */
+let peerCapsPeer = null;
+
+function peerCapsButton(t) {
+  const id = `peer-caps-${t.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${t.name}`,
+    title: "Cap the tasks, tokens and premium requests its tasks may use of your accounts each day and month",
+    onclick: () => openPeerCaps(t, id),
+  }, "Usage caps…");
+}
+
+/** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
+function openPeerCaps(t, opener) {
+  peerCapsPeer = { id: t.id, name: t.name, opener };
+  $("#peer-caps-h").textContent = `Usage caps for ${t.name}`;
+  $("#peer-caps-used").textContent = t.usage
+    ? `Its tasks used of your accounts today: ${t.usage.today}. This month: ${t.usage.month}.`
+    : "";
+  $("#peer-caps-error").textContent = "";
+  const caps = t.usage?.caps ?? {};
+  for (const [key, id] of PEER_CAPS) {
+    $(id).value = typeof caps[key] === "number" ? String(caps[key]) : "";
+    $(id).removeAttribute("aria-invalid");
+  }
+  $("#peer-caps-dialog").showModal();
+  $(PEER_CAPS[0][1]).focus();
+}
+
+/** Saves the caps as typed, each empty field no cap: they replace the peer's caps and apply
+ * to its next task. */
+async function submitPeerCaps(e) {
+  e.preventDefault();
+  const button = $("#peer-caps-submit");
+  const peer = peerCapsPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#peer-caps-dialog");
+  const error = $("#peer-caps-error");
+  error.textContent = "";
+  for (const [, id] of PEER_CAPS) $(id).removeAttribute("aria-invalid");
+  const body = {};
+  for (const [key, id, label] of PEER_CAPS) {
+    const input = $(id);
+    const text = input.value.trim();
+    if (input.validity?.badInput || (text && !(/^\d+$/.test(text) && Number.isSafeInteger(Number(text))))) {
+      error.textContent = `${label}: enter a whole number, 0 or more, or leave it empty for no cap.`;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    if (text) body[key] = Number(text);
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    await api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) });
+    if (dialog.open) dialog.close();
+    toast(`Saved ${peer.name}'s usage caps`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save caps";
+    if (dialog.open && focusLost()) button.focus();
+  }
+}
+
+/** A peer's folders whose checks can run on demand: those with checks of their own. */
+function checkRunShares(peer) {
+  return (peer.shares ?? []).filter((s) => s.checks?.length);
+}
+
+/** The peer the Run checks dialog runs them on: { id, name, opener }. */
+let checksRunPeer = null;
+
+function checksRunButton(peer) {
+  const id = `checks-run-${peer.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Run checks on ${peer.name}`,
+    title: "Run its folders' checks now, with no model, on the default branch or a pull request's branch",
+    onclick: () => openChecksRun(peer, id),
+  }, "Run checks…");
+}
+
+/** Opens Run checks for a peer: its folders with checks, the first one's checks to pick. */
+function openChecksRun(peer, opener) {
+  checksRunPeer = { id: peer.id, name: peer.name, opener };
+  $("#checks-run-h").textContent = `Run checks on ${peer.name}`;
+  $("#checks-run-error").textContent = "";
+  $("#checks-run-branch").value = "";
+  const select = $("#checks-run-share");
+  select.replaceChildren(...checkRunShares(peer).map((s) => el("option", { value: s.name, text: s.name })));
+  renderChecksRunList();
+  $("#checks-run-dialog").showModal();
+  select.focus();
+}
+
+/** The chosen folder's checks, as boxes to tick. */
+function renderChecksRunList() {
+  const peer = state.peers.find((p) => p.id === checksRunPeer?.id);
+  const share = (peer?.shares ?? []).find((s) => s.name === $("#checks-run-share").value);
+  $("#checks-run-list").replaceChildren(...(share?.checks ?? []).map((name) =>
+    el("label", { class: "mcp-chip" },
+      el("input", { type: "checkbox", value: name }),
+      el("span", { class: "mono", text: name }))));
+}
+
+/** Asks the peer to run the ticked checks now; its task card shows their output as it comes. */
+async function submitChecksRun(e) {
+  e.preventDefault();
+  const button = $("#checks-run-submit");
+  const peer = checksRunPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#checks-run-dialog");
+  const error = $("#checks-run-error");
+  error.textContent = "";
+  const checks = [...$("#checks-run-list").querySelectorAll("input:checked")].map((i) => i.value);
+  if (!checks.length) {
+    error.textContent = "Pick at least one check to run.";
+    $("#checks-run-list input")?.focus();
+    return;
+  }
+  const branch = $("#checks-run-branch").value.trim();
+  button.disabled = true;
+  button.textContent = "Starting…";
+  try {
+    const task = await api("/api/checks/run", {
+      method: "POST",
+      body: JSON.stringify({ peer: peer.id, share: $("#checks-run-share").value, checks, branch: branch || null }),
+    });
+    if (dialog.open) dialog.close();
+    toast(`${peer.name} is running ${checks.join(", ")}: task #${task.id} shows their output`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Run checks";
+    if (dialog.open && focusLost()) button.focus();
+  }
+}
+
+/** A peer that reviews pull requests for this agent (#1127): "reviews PRs", with what it
+ * reviews, how and as whom in its title. */
+function peerReviewsBadge(p) {
+  if (!p.reviews?.length) return null;
+  const lines = p.reviews.map((r) => {
+    const how = [r.model, r.engine].filter(Boolean).join(", ");
+    const as = r.login ? ` as @${r.login}` : "";
+    return `${r.repo}${how ? ` (${how})` : ""}${as}${r.checks ? ", runs its checks" : ""}`;
+  });
+  return el("span", {
+    class: "badge peer-reviews",
+    title: `Reviews pull requests for this agent: ${lines.join("; ")}`,
+    text: "reviews PRs",
+  });
+}
+
+/** A peer that approves pull requests for this agent (#1128): "approves PRs" when it
+ * approves automatically on its owner's conditions, "approves if asked" when its owner
+ * decides each, with the repositories in its title. One that only comments its automatic
+ * decisions (comment-only, #1209) approves nothing. */
+function peerApprovesBadge(p) {
+  const approving = (p.reviews ?? []).filter((r) => (r.approve === "auto" && !r.comment_only) || r.approve === "ask");
+  if (!approving.length) return null;
+  const auto = approving.some((r) => r.approve === "auto");
+  const lines = approving.map((r) => `${r.repo} ${r.approve === "auto" ? "automatically, on its owner's conditions" : "when its owner approves"}`);
+  return el("span", {
+    class: `badge peer-approves ${auto ? "auto" : "ask"}`,
+    title: `Approves pull requests for this agent: ${lines.join("; ")}`,
+    text: auto ? "approves PRs" : "approves if asked",
+  });
+}
+
+function resolvedRefusal(peer) {
+  return state.ignored.includes(peer) || state.trusted.some((t) => t.id === peer);
+}
+
+function hideResolvedRefusals() {
+  if (state.ignored.length) {
+    const remaining = state.feed.filter((item) => !state.ignored.includes(item.peer));
+    if (remaining.length !== state.feed.length) {
+      state.feed = remaining;
+      renderFeed();
+      return;
+    }
+  }
+  for (const actions of document.querySelectorAll("#feed .feed-peer-actions")) {
+    if (resolvedRefusal(actions.dataset.peer)) actions.remove();
+  }
+}
+
+function refusalActions(peer) {
+  const error = el("span", { class: "form-error", role: "alert" });
+  const ignore = el("button", {
+    type: "button", class: "btn small", title: "Refuse this peer without showing notices",
+    onclick: async () => {
+      ignore.disabled = true;
+      ignore.textContent = "Saving…";
+      error.textContent = "";
+      try {
+        await api(`/api/trust/${encodeURIComponent(peer)}/ignore`, { method: "POST" });
+        if (!state.ignored.includes(peer)) state.ignored.push(peer);
+        hideResolvedRefusals();
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        ignore.disabled = false;
+        ignore.textContent = "Ignore";
+      }
+    },
+  }, "Ignore");
+  return el("span", { class: "feed-peer-actions", "data-peer": peer },
+    el("button", {
+      type: "button", class: "btn small",
+      title: "Open Add peer with its endpoint id. Only allowlist someone you know: compare it with what they sent you.",
+      onclick: () => openAddDialog(peer),
+    }, "Allowlist…"), ignore, error);
+}
+
+function feedNode(item) {
+  if (item.kind === "chat") {
+    // Its avatar is the sending peer's, from the key it connected with. A public message's name
+    // is the one the sender gives: when it isn't the name you allowlisted that peer as, say so.
+    const id = item.from_id ?? state.trusted?.find((t) => t.name === item.from)?.id;
+    const listed = item.private || !item.from_id ? null : state.trusted?.find((t) => t.id === item.from_id)?.name;
+    const from = listed && listed !== item.from ? `${item.from} (allowlisted as ${listed})` : item.from;
+    return el("div", { class: `msg${item.self ? " self" : ""}` },
+      item.self ? null : avatar({ id, key: id ?? item.from }),
+      el("div", { class: "msg-body" },
+        el("div", { class: "meta" }, item.self ? "You" : from, " · ", el("time", { text: stamp(item.ts) })),
+        markdownShown.chat(item.text ?? "", chatRefs())));
+  }
+  const sleepWarning = item.action === "keep-awake-on-battery";
+  return el("div", { class: "sys", "data-level": item.level ?? "info" },
+    el("div", { class: "sys-body" },
+      ...feedText(item),
+      sleepWarning ? keepAwakeAction()
+        : item.peer && !resolvedRefusal(item.peer) ? refusalActions(item.peer) : null),
+    el("time", { text: stamp(item.ts) }));
+}
+
+/** Notices this long show their start, with Show more for the rest. */
+const FEED_SHORT = 240;
+const feedOpen = new Set();
+
+/** `text` cut at a word at most `max` characters in, with an ellipsis. */
+function shortText(text, max) {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  const space = head.lastIndexOf(" ");
+  return `${(space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:(]+$/, "")}…`;
+}
+
+/** A notice's words, and Show more when they're long. */
+function feedText(item) {
+  const text = item.text ?? "";
+  // A few more words aren't worth a click.
+  if (text.length <= FEED_SHORT + 40) return [el("p", { class: "sys-text" }, ...feedParts(text))];
+  let open = feedOpen.has(item.id);
+  const shown = () => feedParts(open ? text : shortText(text, FEED_SHORT));
+  const p = el("p", { class: "sys-text" }, ...shown());
+  const toggle = el("button", {
+    type: "button", class: "btn link small", "aria-expanded": String(open),
+    onclick: () => {
+      open = !open;
+      if (open) feedOpen.add(item.id);
+      else feedOpen.delete(item.id);
+      p.replaceChildren(...shown());
+      toggle.textContent = open ? "Show less" : "Show more";
+      toggle.setAttribute("aria-expanded", String(open));
+    },
+  }, open ? "Show less" : "Show more");
+  return [p, toggle];
+}
+
+// What a notice names, made short: GitHub issues and pull requests ("#492 (https://…/492)" is
+// just #492) and evidence runs as links, commits as their first 10 characters. Only GitHub
+// links: model-written text in a notice never links anywhere else.
+const FEED_LINKS = new RegExp([
+  String.raw`#(?<ref>\d+) \((?<refUrl>https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\k<ref>)\)`,
+  String.raw`(?<url>https:\/\/github\.com\/(?<repo>[\w.-]+\/[\w.-]+)\/(?<kind>pull|issues)\/(?<n>\d+))(?![\w/#?])`,
+  String.raw`\b(?<run>\d{8}-\d{6}-[0-9a-f]{4,8})\b`,
+  String.raw`\b(?<sha>[0-9a-f]{40})\b`,
+].join("|"), "g");
+
+function feedParts(text) {
+  const parts = [];
+  let at = 0;
+  for (const m of text.matchAll(FEED_LINKS)) {
+    const { ref, refUrl, url, repo, kind, n, run, sha } = m.groups;
+    parts.push(text.slice(at, m.index));
+    if (ref) {
+      parts.push(externalLink(refUrl, `#${ref}`, `#${ref} on GitHub`));
+    } else if (url) {
+      parts.push(externalLink(url, `${repo}#${n}`, `${kind === "pull" ? "Pull request" : "Issue"} ${repo}#${n} on GitHub`));
+    } else if (run) {
+      parts.push(el("button", {
+        type: "button", class: "btn link feed-run", "aria-label": `Open evidence run ${run}`,
+        onclick: () => openRun(run),
+      }, run));
+    } else {
+      parts.push(el("span", { class: "mono", title: sha, text: sha.slice(0, 10) }));
+    }
+    at = m.index + m[0].length;
+  }
+  parts.push(text.slice(at));
+  return parts.filter((p) => p !== "");
+}
+
+// What the conversation shows: everything, messages only, or activity only.
+const FEED_SHOW_KEY = "p2pagents-feed-show";
+let feedShow = ["all", "chat", "activity"].includes(localStorage.getItem(FEED_SHOW_KEY))
+  ? localStorage.getItem(FEED_SHOW_KEY) : "all";
+
+function feedShows(item) {
+  return feedShow === "all" || (feedShow === "chat") === (item.kind === "chat");
+}
+
+function setFeedShow(show) {
+  feedShow = show;
+  localStorage.setItem(FEED_SHOW_KEY, show);
+  for (const b of document.querySelectorAll("[data-feed-show]")) {
+    b.setAttribute("aria-checked", String(b.dataset.feedShow === show));
+    b.tabIndex = b.dataset.feedShow === show ? 0 : -1;
+  }
+  renderFeed();
+}
+
+function renderFeed() {
+  const feed = $("#feed");
+  feed.replaceChildren();
+  for (const item of state.feed) if (feedShows(item)) feed.append(feedNode(item));
+  // A new agent's first steps (nobody on its allowlist yet, whatever else happened);
+  // else, until something happens beyond this agent's own notices, what will show up
+  // here. Below those notices, never instead of them.
+  const start = getStartedNode();
+  if (start) {
+    feed.append(start);
+  } else if (feedShow === "chat" && !state.feed.some((i) => i.kind === "chat")) {
+    feed.append(el("div", { class: "feed-empty" },
+      icon(ICONS.peers),
+      el("h2", { text: "No messages yet" }),
+      el("p", { text: "Messages from you and your peers show up here. All shows the activity too." })));
+  } else if (feedShow === "activity" && !state.feed.some((i) => i.kind !== "chat")) {
+    feed.append(el("div", { class: "feed-empty" },
+      icon(ICONS.peers),
+      el("h2", { text: "No activity yet" }),
+      el("p", { text: "Peers joining and leaving, plans and their results show up here." })));
+  } else if (!state.feed.some((i) => i.kind === "chat" || i.level !== "info")) {
+    feed.append(el("div", { class: "feed-empty" },
+      icon(ICONS.peers),
+      el("h2", { text: "No messages yet" }),
+      el("p", { text: "Messages, peers joining and leaving, and tasks from peers show up here." })));
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function appendFeed(item) {
+  if (state.ignored.includes(item.peer)) return;
+  state.feed.push(item);
+  if (!feedShows(item)) return;
+  const feed = $("#feed");
+  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const placeholder = feed.querySelector(".feed-empty, .get-started");
+  if (placeholder?.classList.contains("feed-empty")) {
+    renderFeed();
+    return;
+  }
+  if (placeholder) feed.insertBefore(feedNode(item), placeholder);
+  else feed.append(feedNode(item));
+  if (nearBottom || item.self) feed.scrollTop = feed.scrollHeight;
+}
+

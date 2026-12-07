@@ -392,7 +392,7 @@ function fallbackCases() {
   assert.ok(!html.includes("pc-layer"));
   assert.ok(html.indexOf('<script src="/plan-text.js') < html.indexOf('<script src="/plan-colors.js'), "plan-colors.js loads after the tokenizer");
   // app.js reaches the colors only when the script loaded.
-  const app = read("app.js");
+  const { app } = require("./app-loader.cjs");
   const guard = 'return typeof planColors === "undefined" ? null : planColors;';
   assert.ok(app.includes(guard));
   assert.equal(app.match(/\bplanColors\b/g).length, 2, "app.js names planColors only in planLayer, which checks that it loaded");

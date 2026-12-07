@@ -1,0 +1,558 @@
+// Proofkin web UI. Plain JS, no build step. All peer-provided text is rendered
+// with textContent (never innerHTML), so chat and task output can't inject markup.
+"use strict";
+
+function $(sel) {
+  return document.querySelector(sel);
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function icon(paths) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of paths) {
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  return svg;
+}
+const ICONS = {
+  trash: ["M4 7h16", "M10 11v6M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"],
+  copy: ["M9 9h11v11H9z", "M5 15V5a2 2 0 0 1 2-2h10"],
+  stop: ["M6 6h12v12H6z"],
+  peers: ["M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M16 11a3 3 0 1 0 0-6", "M2 20a6 6 0 0 1 12 0", "M15 14a6 6 0 0 1 7 6"],
+  expand: ["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"],
+  download: ["M12 4v12", "M7 11l5 5 5-5", "M5 20h14"],
+};
+
+// ---------- theme ----------
+const THEME_KEY = "p2pagents-theme";
+const media = window.matchMedia("(prefers-color-scheme: dark)");
+function themeChoice() {
+  const saved = localStorage.getItem(THEME_KEY);
+  return ["light", "dark", "system"].includes(saved) ? saved : "system";
+}
+function applyTheme() {
+  const choice = themeChoice();
+  const effective = choice === "system" ? (media.matches ? "dark" : "light") : choice;
+  document.documentElement.dataset.theme = effective;
+  $("#theme-color")?.setAttribute("content", effective === "dark" ? "#0d1016" : "#f5f6f8");
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    const on = btn.dataset.themeChoice === choice;
+    btn.setAttribute("aria-checked", String(on));
+    btn.tabIndex = on ? 0 : -1;
+  }
+}
+media.addEventListener("change", applyTheme);
+
+// ---------- dialogs ----------
+/// Asks before something is lost, in the page (never window.confirm). Resolves
+/// true when confirmed. `body` says what is lost and what stays.
+function confirmDialog({ title, body, confirm = "Confirm", danger = false, focusFallback }) {
+  const dialog = $("#confirm-dialog");
+  const opener = document.activeElement;
+  $("#confirm-h").textContent = title;
+  $("#confirm-body").textContent = body;
+  const ok = $("#confirm-ok");
+  ok.textContent = confirm;
+  ok.classList.toggle("danger-fill", danger);
+  ok.classList.toggle("primary", !danger);
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      resolve(dialog.returnValue === "ok");
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      else focusFallback?.()?.focus();
+    }, { once: true });
+    dialog.showModal();
+    (danger ? $("#confirm-cancel") : ok).focus();
+  });
+}
+
+/// A dialog closes on a backdrop click only while nothing was typed in it, so a
+/// stray click never discards input. Escape and Cancel always close it (not every
+/// browser closes a modal dialog on Escape by itself).
+function guardDialog(dialog) {
+  let dirty = false;
+  dialog.addEventListener("input", () => { dirty = true; });
+  dialog.addEventListener("close", () => { dirty = false; });
+  dialog.addEventListener("click", (e) => {
+    if (e.target === dialog && !dirty) dialog.close();
+  });
+  dialog.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      e.preventDefault();
+      dialog.close();
+    }
+  });
+}
+
+// Radio groups: click and arrow keys (WAI-ARIA radiogroup pattern).
+function radioGroup(container, onSelect) {
+  const buttons = () => [...container.querySelectorAll('[role="radio"]')];
+  container.addEventListener("click", (e) => {
+    const btn = e.target.closest('[role="radio"]');
+    if (btn) onSelect(btn, false);
+  });
+  container.addEventListener("keydown", (e) => {
+    const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+    if (!(e.key in keys)) return;
+    e.preventDefault();
+    const list = buttons();
+    const i = list.indexOf(document.activeElement);
+    const next = list[(i + keys[e.key] + list.length) % list.length];
+    next.focus();
+    onSelect(next, true);
+  });
+}
+
+// Markdown rendering (renderMarkdown, inlineMd) lives in ui/markdown.js.
+
+// ---------- API ----------
+let token = sessionStorage.getItem(UI_SESSION_KEY) || "";
+function takeHashToken() {
+  const link = new URLSearchParams(location.hash.slice(1)).get("t");
+  if (link) history.replaceState(null, "", location.pathname);
+  return link;
+}
+// At an allowed host that isn't this computer, tabs sign in with GitHub (GET /api/sign-in):
+// the agent's link opens nothing there.
+let githubHere = false;
+// The GitHub sign-in waiting for its code to be entered at GitHub: { flow, timer }, or null.
+let githubFlow = null;
+async function signInMethod() {
+  if (location.hostname === "127.0.0.1" || location.hostname === "localhost") return { github: false };
+  try {
+    const res = await fetch("/api/sign-in", { redirect: "error" });
+    return res.ok ? await res.json() : { github: false };
+  } catch {
+    return { github: false };
+  }
+}
+// A link the page opened with (or an older page's, in its old storage key) is exchanged for a
+// session at once. Calls made meanwhile wait for it (see api) instead of failing, and an expired
+// link ends the session before they go on. At an allowed host where tabs sign in with GitHub a
+// link opens nothing: a tab without a session shows the GitHub sign-in instead.
+const signIn = (() => {
+  const link = takeHashToken() || sessionStorage.getItem("p2pagents-token");
+  sessionStorage.removeItem("p2pagents-token");
+  return signInMethod().then((method) => {
+    if (method.github) {
+      showGithubSignIn(method.error);
+      return null;
+    }
+    if (!link) return null;
+    return exchangeLink(link).then((session) => {
+      token = session;
+      return null;
+    }, (err) => {
+      if (!token && err.status === 401) showAuthError();
+      return err;
+    });
+  });
+})();
+
+// Opening a new link in this tab changes only the hash.
+window.addEventListener("hashchange", async () => {
+  const link = takeHashToken();
+  if (!link) return;
+  try {
+    await exchangeLink(link);
+    location.replace(location.pathname);
+  } catch (err) {
+    if (!token && err.status === 401) showAuthError();
+    if (authLost) $("#session-error").textContent = err.message;
+    else toast(err.message, "error");
+  }
+});
+
+const SESSION_ENDED = "This tab is signed out";
+// A request no answer came back to: the browser's own words ("Failed to fetch") don't say why.
+const UNREACHABLE = "Can't reach this agent: it may have stopped or be restarting. Try again once it's running.";
+let authLost = false;
+// The page's timers: the health panel's refresh, and the running tasks' elapsed times.
+let opsRefresh = null;
+let elapsedTicker = null;
+function showAuthError() {
+  if (authLost) return;
+  authLost = true;
+  if (sessionStorage.getItem(UI_SESSION_KEY) === token) sessionStorage.removeItem(UI_SESSION_KEY);
+  token = "";
+  events?.close();
+  clearTimeout(eventsRetry);
+  clearTimeout(streamWatch);
+  clearInterval(delayedRefresh);
+  clearInterval(opsRefresh);
+  clearInterval(elapsedTicker);
+  clearTimeout(ghFlowTimer);
+  endPrivateChat();
+  const pill = $("#net-status");
+  pill.dataset.state = "offline";
+  pill.querySelector(".label").textContent = "Signed out";
+  for (const c of document.querySelectorAll("#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn")) c.disabled = true;
+  $("#update-banner").hidden = true;
+  // Inert before the dialogs close, so their openers don't take the focus back.
+  for (const part of document.querySelectorAll("body > :not(#session-banner):not(#github-signin-banner):not(dialog):not(#toasts)")) part.inert = true;
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  document.body.classList.add("session-ended");
+  if (githubHere) {
+    showGithubSignInBanner();
+  } else {
+    $("#session-banner").hidden = false;
+  }
+}
+
+function showGithubSignInBanner() {
+  $("#github-signin-banner").hidden = false;
+  $("#github-signin-start").focus();
+}
+
+/** At an allowed host where tabs sign in with GitHub (not this computer), a tab without a
+ * session shows the sign-in, with why nothing opens the web UI here yet if the agent says. */
+function showGithubSignIn(error) {
+  githubHere = true;
+  $("#github-signin-error").textContent = error ?? "";
+  if (!token) showAuthError();
+}
+
+/** The GitHub sign-in's button: the agent asks GitHub for a code, shown here with where to
+ * enter it, and this tab asks the agent every 2 seconds whether it was entered. */
+async function startGithubSignIn() {
+  if (githubFlow) return;
+  const start = $("#github-signin-start");
+  start.disabled = true;
+  start.textContent = "Starting…";
+  $("#github-signin-error").textContent = "";
+  let res;
+  try {
+    res = await fetch("/api/sign-in/github", { method: "POST", redirect: "error" });
+  } catch {
+    endGithubSignIn(UNREACHABLE);
+    return;
+  }
+  const body = await res.json().catch(() => ({}));
+  const verify = typeof body.verification_uri === "string" && body.verification_uri.startsWith("https://");
+  if (!res.ok || !body.flow || !body.user_code || !verify) {
+    endGithubSignIn(body.error || `${res.status} ${res.statusText}`);
+    return;
+  }
+  $("#github-signin-user-code").textContent = body.user_code;
+  const link = $("#github-signin-verify");
+  const where = body.verification_uri.replace(/^https:\/\//, "");
+  link.href = body.verification_uri;
+  link.textContent = where;
+  link.setAttribute("aria-label", `${where} (opens GitHub in a new tab)`);
+  const minutes = Math.max(1, Math.round((body.expires_in || 900) / 60));
+  $("#github-signin-status").textContent = `Waiting for the code to be entered at GitHub (it works for ${minutes} minutes)…`;
+  $("#github-signin-next").hidden = true;
+  $("#github-signin-code").hidden = false;
+  $("#github-signin-cancel").hidden = false;
+  start.textContent = "Waiting for GitHub…";
+  pollGithubSignIn(body.flow);
+  // The start button is disabled now: the next step is the link to GitHub.
+  link.focus();
+}
+
+function pollGithubSignIn(flow) {
+  const timer = setTimeout(async () => {
+    if (githubFlow?.flow !== flow) return;
+    const path = `/api/sign-in/github/${encodeURIComponent(flow)}`;
+    let res;
+    try {
+      res = await fetch(path, { redirect: "error", cache: "no-store" });
+    } catch {
+      // The agent may be restarting: ask again.
+      if (githubFlow?.flow === flow) pollGithubSignIn(flow);
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (githubFlow?.flow !== flow) return;
+    if (res.ok && body.state === "waiting") {
+      pollGithubSignIn(flow);
+      return;
+    }
+    githubFlow = null;
+    if (res.ok && body.state === "signed-in" && /^[0-9a-f]{64}$/.test(body.session ?? "")) {
+      sessionStorage.setItem(UI_SESSION_KEY, body.session);
+      $("#github-signin-status").textContent = `Signed in as @${body.login}. Opening…`;
+      location.replace(location.pathname);
+      return;
+    }
+    endGithubSignIn(body.error || `${res.status} ${res.statusText}`);
+  }, 2000);
+  githubFlow = { flow, timer };
+}
+
+/** Cancel: the agent stops waiting for the code too. */
+function cancelGithubSignIn() {
+  const flow = githubFlow?.flow;
+  if (!flow) return;
+  clearTimeout(githubFlow.timer);
+  githubFlow = null;
+  fetch(`/api/sign-in/github/${encodeURIComponent(flow)}`, { method: "DELETE", redirect: "error" }).catch(() => {});
+  endGithubSignIn("");
+}
+
+/** The sign-in stopped: its code goes, `error` (the agent's words) shows, and focus goes back
+ * to the button that starts it again. */
+function endGithubSignIn(error) {
+  $("#github-signin-code").hidden = true;
+  $("#github-signin-cancel").hidden = true;
+  $("#github-signin-next").hidden = false;
+  $("#github-signin-status").textContent = "";
+  $("#github-signin-error").textContent = error;
+  const start = $("#github-signin-start");
+  start.disabled = false;
+  start.textContent = "Sign in with GitHub";
+  start.focus();
+}
+
+/** Private chat is for the owner alone: once the session has ended, the page forgets
+ * it (history, drafts, picks and lookups) and shows the public feed as it last was. */
+function endPrivateChat() {
+  chat.source?.close();
+  chat.history.clear();
+  chat.drafts.clear();
+  chat.unread.clear();
+  chat.selected.clear();
+  chat.active = "all";
+  $("#chat-options").hidden = true;
+  showChatContext();
+  clearChatLookup();
+  $("#chat-lookup-options").hidden = true;
+  $("#private-feed").replaceChildren();
+  $("#private-feed").hidden = true;
+  chat.m365 = { account: null, agents: [] };
+  resetWorkiqConversation();
+  $("#ask-feed").hidden = true;
+  $("#feed").hidden = false;
+  $("#chat-input").value = "";
+}
+
+/** The banner's New link: its token opens the page again, as opening the link in this tab
+ * does; a link for another agent, or text without a token, is refused under the field. */
+async function openNewLink(e) {
+  e.preventDefault();
+  const input = $("#session-link");
+  const link = linkToken(input.value, location.href);
+  $("#session-error").textContent = link.error ?? "";
+  if (link.error) {
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  const open = $("#session-open");
+  open.disabled = true;
+  open.textContent = "Opening…";
+  try {
+    await exchangeLink(link.token);
+    location.replace(location.pathname);
+  } catch (err) {
+    $("#session-error").textContent = err.message;
+    if (err.status === 401) input.setAttribute("aria-invalid", "true");
+  } finally {
+    open.disabled = false;
+    open.textContent = "Open";
+  }
+}
+
+async function api(path, options = {}) {
+  await signIn;
+  // Once the session has ended nothing more goes out: the agent refuses the token.
+  if (authLost) throw new Error(SESSION_ENDED);
+  if (!token) throw new Error("Open the agent's link to sign in.");
+  let res;
+  try {
+    res = await fetch(path, {
+      ...options,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
+    });
+  } catch (err) {
+    // A request the page cancelled stays cancelled.
+    if (err?.name === "AbortError") throw err;
+    throw new Error(UNREACHABLE);
+  }
+  if (res.status === 401) {
+    showAuthError();
+    throw new Error(SESSION_ENDED);
+  }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(body.error || `${res.status} ${res.statusText}`);
+    err.body = body;
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
+
+/// Sends a change with `send(confirm)`. If it would let another person's peer act with your
+/// accounts, the agent answers 409 with what each would get (`confirm`): the page asks, in
+/// those words, and sends it again confirmed. Resolves null when the owner says no.
+async function confirmAsYou(send) {
+  try {
+    return await send(false);
+  } catch (err) {
+    const sentences = err.status === 409 && Array.isArray(err.body?.confirm) ? err.body.confirm : null;
+    if (!sentences) throw err;
+    const ok = await confirmDialog({
+      title: "Let another person's peer act as you?",
+      body: `${sentences.join(". ")}. Its tasks act with your sign-ins, which that person's own account might not reach. Each use is audited with their account.`,
+      confirm: "Allow as me",
+    });
+    return ok ? send(true) : null;
+  }
+}
+
+// ---------- state ----------
+const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
+
+/** The SVG element `tag`, with `attrs` and `children` (SVG lives in its own namespace). */
+function svgNode(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+}
+/** Whether the agent with endpoint id `id` is a digital worker or not, as far as this page
+ * knows: this agent, a connected peer, or one of this agent's own digital workers. */
+function agentKind(id) {
+  if (!id) return "agent";
+  const workers = typeof workerState === "undefined" ? null : workerState;
+  if (id === state.me?.id) return workers?.owner ? "worker" : "agent";
+  const peer = state.peers?.find((p) => p.id === id);
+  if (peer) return peer.owner ? "worker" : "agent";
+  return workers?.list?.some((w) => w.id === id) ? "worker" : "agent";
+}
+/** The picture of an agent (`id`, its endpoint id), or of a squad or factory agent (`key`):
+ * drawn from its key (ui/avatars.js), with its presence when `online` is given. Its `kind`
+ * gives its shape: agents are circles, digital workers and factory agents hexagons, squads
+ * rounded squares. It's decorative: its name is always beside it. */
+function avatar({ id, key = id, kind = agentKind(id) }, online, size) {
+  const design = avatars.design(key ?? "");
+  const node = el("span", { class: size ? `avatar ${size}` : "avatar", "data-kind": kind, "aria-hidden": "true" },
+    el("span", { class: "avatar-face" },
+      svgNode("svg", { viewBox: "0 0 8 8" }, svgNode("path", { d: avatars.glyph(design.cells) }))),
+    online === undefined ? null : el("span", { class: `presence${online ? " on" : ""}` }));
+  // CSSOM, not a style attribute: the page's CSP forbids inline style attributes.
+  for (const [n, [hue, light]] of [["1", design.from], ["2", design.to]]) {
+    node.style.setProperty(`--h${n}`, String(hue));
+    node.style.setProperty(`--l${n}`, `${light}%`);
+  }
+  return node;
+}
+let shownFavicon = null;
+/** This agent's avatar beside its name, and as the tab's icon: tabs of different agents
+ * (a boss, its workers, a devbox) stand apart. */
+function renderMeAvatar() {
+  const me = state.me;
+  if (!me) return;
+  const kind = agentKind(me.id);
+  $("#me-avatar").replaceChildren(avatar({ id: me.id, kind }));
+  if (shownFavicon === `${kind} ${me.id}`) return;
+  shownFavicon = `${kind} ${me.id}`;
+  const design = avatars.design(me.id);
+  const color = ([hue, light]) => `hsl(${hue} 70% ${light}%)`;
+  const icon = svgNode("svg", { xmlns: "http://www.w3.org/2000/svg", viewBox: "0 0 8 8" },
+    svgNode("defs", {}, svgNode("linearGradient", { id: "g", x2: "1", y2: "1" },
+      svgNode("stop", { offset: "0", "stop-color": color(design.from) }),
+      svgNode("stop", { offset: "1", "stop-color": color(design.to) }))),
+    kind === "worker"
+      ? svgNode("polygon", { points: "4,0 7.46,2 7.46,6 4,8 0.54,6 0.54,2", fill: "url(#g)" })
+      : svgNode("circle", { cx: "4", cy: "4", r: "4", fill: "url(#g)" }),
+    svgNode("path", { d: avatars.glyph(design.cells), fill: "#fff" }));
+  $("#favicon").href = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(icon))}`;
+}
+function providerLabel(p) {
+  return { copilot: "Copilot", claude: "Claude", codex: "Codex" }[p] || p;
+}
+function clock(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+const dayWords = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+/** When something happened: its time, with its day unless it is today ("Yesterday, 9:25 PM",
+ * "Nov 18, 9:25 PM"). Times to come use when(). */
+function stamp(ms) {
+  const d = new Date(ms);
+  const now = new Date();
+  const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86_400_000);
+  if (days === 0) return clock(ms);
+  if (Math.abs(days) === 1) {
+    const word = dayWords.format(-days, "day");
+    return `${word.charAt(0).toLocaleUpperCase()}${word.slice(1)}, ${clock(ms)}`;
+  }
+  const date = d.toLocaleDateString([], {
+    month: "short", day: "numeric", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+  return `${date}, ${clock(ms)}`;
+}
+function duration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+// "2 done, 1 failed": the counts that aren't zero, named.
+function counts(pairs) {
+  return pairs.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(", ");
+}
+
+function toast(text, kind = "") {
+  const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status", text });
+  $("#toasts").append(node);
+  setTimeout(() => node.remove(), kind === "error" ? 6000 : 2600);
+}
+async function copy(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`${what} copied`);
+  } catch {
+    toast(`Could not copy ${what.toLowerCase()}`, "error");
+  }
+}
+
+// A UX prototype or a review pack opens in a new tab. The server sandboxes it
+// (opaque origin, no network), and the tab is cut off from this page before it loads.
+async function openPreview(body, button) {
+  const tab = window.open("", "_blank");
+  if (tab) tab.opener = null;
+  if (button) button.disabled = true;
+  try {
+    const { url } = await api("/api/previews", { method: "POST", body: JSON.stringify(body) });
+    if (tab) tab.location.replace(url);
+    else window.open(url, "_blank", "noopener");
+  } catch (err) {
+    tab?.close();
+    toast(err.message, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function previewLink(href, label = "Open prototype") {
+  return el("a", { class: "btn small", href, target: "_blank", rel: "noopener noreferrer" }, label);
+}
+
+/// Button text for a preview: "prototype" or "review pack".
+function previewText(label) {
+  return label === "review pack" ? "Open review pack" : "Open prototype";
+}
+

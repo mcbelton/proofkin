@@ -1,0 +1,836 @@
+// ---------- schedules ----------
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+const andList = new Intl.ListFormat(undefined, { type: "conjunction" });
+const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const LAST_STATUS = {
+  running: ["running", "Running"],
+  passed: ["done", "Passed"],
+  failed: ["failed", "Failed"],
+  "no-claims": ["skipped", "No claims"],
+  "not-run": ["cancelled", "Didn't start"],
+  missed: ["failed", "Missed"],
+  cancelled: ["cancelled", "Cancelled"],
+};
+
+/// An absolute time in the browser's locale: "today 09:00", "Tue, Mar 4 09:00".
+function when(unix) {
+  if (!unix) return "";
+  const d = new Date(unix * 1000);
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === new Date().toDateString()) return `today ${time}`;
+  return `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} ${time}`;
+}
+
+/// A time relative to now: "in 3 hours", "5 minutes ago".
+function fromNow(unix) {
+  const secs = unix - Date.now() / 1000;
+  const abs = Math.abs(secs);
+  const [value, unit] = abs < 45 ? [secs, "second"] : abs < 2700 ? [secs / 60, "minute"]
+    : abs < 64800 ? [secs / 3600, "hour"] : [secs / 86400, "day"];
+  return relative.format(Math.round(value), unit);
+}
+
+function timeEl(unix, text) {
+  return el("time", { datetime: new Date(unix * 1000).toISOString(), title: when(unix), text });
+}
+
+function dayName(key, style = "short") {
+  // 1 January 2024 was a Monday.
+  return new Date(2024, 0, 1 + DAY_KEYS.indexOf(key)).toLocaleDateString([], { weekday: style });
+}
+
+function timeText(hhmm) {
+  const [h, m] = hhmm.split(":").map(Number);
+  return new Date(2024, 0, 1, h, m).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+/// When a schedule runs, in plain words: "Every 2 hours", "Weekdays at 08:30".
+function describeWhen(parts, raw) {
+  if (!parts) return raw;
+  if (parts.every_minutes) {
+    const m = parts.every_minutes;
+    const [n, unit] = m % 1440 === 0 ? [m / 1440, "day"] : m % 60 === 0 ? [m / 60, "hour"] : [m, "minute"];
+    return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
+  }
+  const days = [...(parts.days ?? [])].sort((a, b) => DAY_KEYS.indexOf(a) - DAY_KEYS.indexOf(b));
+  const at = timeText(parts.time);
+  const key = days.join(",");
+  if (!days.length) return `Every day at ${at}`;
+  if (key === "mon,tue,wed,thu,fri") return `Weekdays at ${at}`;
+  if (key === "sat,sun") return `Weekends at ${at}`;
+  return `${andList.format(days.map((d) => dayName(d, "long")))} at ${at}`;
+}
+
+async function loadSchedules() {
+  renderSchedules((await api("/api/schedules")).schedules);
+}
+
+function renderSchedules(schedules) {
+  const list = $("#schedule-list");
+  $("#schedules-count").textContent = schedules.length;
+  list.replaceChildren();
+  if (!schedules.length) {
+    list.append(el("li", { class: "empty" }, "None yet. Write or pick a plan in ", el("strong", { text: "Plan" }),
+      " mode, then press ", el("strong", { text: "Schedule…" }), " to run it on its own, e.g. every weekday at 09:00."));
+  }
+  const act = async (button, path, init, done) => {
+    button.disabled = true;
+    try {
+      renderSchedules((await api(path, init)).schedules);
+      if (done) toast(done);
+    } catch (err) {
+      button.disabled = false;
+      toast(err.message, "error");
+    }
+  };
+  for (const s of schedules) {
+    const status = s.running ? ["running", "Running"] : s.enabled ? ["done", "Active"] : ["skipped", "Paused"];
+    const path = `/api/schedules/${encodeURIComponent(s.name)}`;
+    const meta = [describeWhen(s.when_parts, s.when), `${s.steps} step${s.steps === 1 ? "" : "s"}`, s.source || null]
+      .filter(Boolean).join(" · ");
+    const next = s.enabled && s.next_unix && !s.running
+      ? el("div", { class: "task-meta" }, "Next run ", timeEl(s.next_unix, fromNow(s.next_unix)), ` · ${when(s.next_unix)}`)
+      : null;
+    let last = null;
+    let why = null;
+    if (s.last_status && s.last_status !== "running") {
+      const [cls, label] = LAST_STATUS[s.last_status] ?? ["skipped", s.last_status];
+      last = el("div", { class: "last-run" },
+        el("span", { class: "muted small", text: "Last run" }),
+        el("span", { class: `status ${cls}`, text: label }),
+        s.last_run_unix ? el("span", { class: "muted small" }, timeEl(s.last_run_unix, fromNow(s.last_run_unix))) : null,
+        s.last_run_id ? el("button", { type: "button", class: "btn link small", onclick: () => openRun(s.last_run_id) }, "Open run") : null);
+      const detail = (s.last_result ?? "").replace(/^(not run yet \(trying again\)|missed|cancelled):\s*/, "");
+      why = s.retry_unix
+        ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix, fromNow(s.retry_unix)), `: ${detail}`)
+        : detail ? el("div", { class: "task-meta", text: detail }) : null;
+    }
+    list.append(el("li", { class: "task schedule" },
+      el("div", { class: "task-top" },
+        el("span", { class: "task-title", text: s.name }),
+        el("span", { class: `status ${status[0]}`, text: status[1] })),
+      el("div", { class: "task-meta", text: meta }),
+      next, last, why,
+      el("details", {}, el("summary", { text: "Plan" }), el("pre", { text: s.plan })),
+      el("div", { class: "task-actions" },
+        el("button", {
+          type: "button", class: "btn small", disabled: s.running, title: "Run it now, once",
+          onclick: (e) => act(e.currentTarget, `${path}/run`, { method: "POST" }, `Started '${s.name}'`),
+        }, "Run now"),
+        el("button", {
+          type: "button", class: "btn small",
+          title: s.enabled ? "Stop running it until you resume it" : "Run it again; its time counts from now",
+          onclick: (e) => act(e.currentTarget, path, { method: "PATCH", body: JSON.stringify({ enabled: !s.enabled }) },
+            s.enabled ? `Paused '${s.name}'` : `Resumed '${s.name}'`),
+        }, s.enabled ? "Pause" : "Resume"),
+        el("button", { type: "button", class: "btn small", onclick: () => openScheduleDialog(s) }, "Edit"),
+        el("button", {
+          type: "button", class: "btn small danger",
+          onclick: async (e) => {
+            const button = e.currentTarget;
+            const ok = await confirmDialog({
+              title: `Delete schedule ${s.name}?`,
+              body: "It stops running. Its past runs stay under Evidence runs.",
+              confirm: "Delete schedule",
+              danger: true,
+            });
+            if (ok) act(button, path, { method: "DELETE" }, `Deleted '${s.name}'`);
+          },
+        }, "Delete"))));
+  }
+}
+
+let scheduleEditing = null;
+
+function buildDayToggles() {
+  const box = $("#when-days");
+  if (box.childElementCount) return;
+  box.append(...DAY_KEYS.map((d) => el("label", { class: "day", title: dayName(d, "long") },
+    el("input", { type: "checkbox", value: d }), el("span", { text: dayName(d) }))));
+}
+
+function syncWhenPicker() {
+  const repeat = $("#when-repeat").value;
+  $("#when-time-field").hidden = repeat === "interval" || repeat === "custom";
+  $("#when-interval-field").hidden = repeat !== "interval";
+  $("#when-days").hidden = repeat !== "days";
+  $("#when-custom-field").hidden = repeat !== "custom";
+  previewWhen();
+}
+
+/// The schedule's `when` from the picker ("" while incomplete).
+function whenFromPicker() {
+  const repeat = $("#when-repeat").value;
+  const time = $("#when-time").value;
+  if (repeat === "interval") {
+    const n = Number($("#when-every").value);
+    return Number.isInteger(n) && n > 0 ? `every ${n}${$("#when-unit").value}` : "";
+  }
+  if (repeat === "custom") return $("#when-custom").value.trim();
+  if (repeat === "days") {
+    const days = [...$("#when-days").querySelectorAll("input:checked")].map((i) => i.value);
+    return days.length && time ? `${days.join(",")} ${time}` : "";
+  }
+  return time ? `${repeat} ${time}` : "";
+}
+
+/// Sets the picker from a schedule's `when` and its parts, as the agent read them.
+function setWhenPicker(text, parts) {
+  buildDayToggles();
+  for (const box of $("#when-days").querySelectorAll("input")) box.checked = false;
+  $("#when-custom").value = text ?? "";
+  if (!parts) {
+    $("#when-repeat").value = text ? "custom" : "daily";
+  } else if (parts.every_minutes) {
+    const m = parts.every_minutes;
+    const [n, unit] = m % 1440 === 0 ? [m / 1440, "d"] : m % 60 === 0 ? [m / 60, "h"] : [m, "m"];
+    $("#when-repeat").value = "interval";
+    $("#when-every").value = String(n);
+    $("#when-unit").value = unit;
+  } else {
+    const key = parts.days.join(",");
+    $("#when-time").value = parts.time;
+    $("#when-repeat").value = !parts.days.length ? "daily" : key === "mon,tue,wed,thu,fri" ? "weekdays"
+      : key === "sat,sun" ? "weekends" : "days";
+    for (const box of $("#when-days").querySelectorAll("input")) box.checked = parts.days.includes(box.value);
+  }
+  syncWhenPicker();
+}
+
+let whenTimer = null;
+/// Shows, as the picker changes, what the schedule means and its next runs.
+function previewWhen() {
+  clearTimeout(whenTimer);
+  const out = $("#when-preview");
+  const text = whenFromPicker();
+  if (!text) {
+    out.dataset.state = "bad";
+    out.textContent = $("#when-repeat").value === "days" ? "Pick at least one day." : "";
+    return;
+  }
+  whenTimer = setTimeout(async () => {
+    try {
+      const res = await api("/api/schedule-preview", { method: "POST", body: JSON.stringify({ when: text }) });
+      if (whenFromPicker() !== text) return;
+      out.dataset.state = res.ok ? "ok" : "bad";
+      out.textContent = res.ok
+        ? `${describeWhen(res.parts, text)}. Next runs: ${res.next.map(when).join(" · ")}`
+        : res.error;
+    } catch (err) {
+      out.dataset.state = "bad";
+      out.textContent = err.message;
+    }
+  }, 250);
+}
+
+/// Schedules the plan in the composer, or (`edit`) changes an existing schedule.
+function openScheduleDialog(edit = null) {
+  const text = $("#composer-input").value.trim();
+  if (!edit && !text) {
+    toast("Write or pick a plan first, then schedule it", "error");
+    $("#composer-input").focus();
+    return;
+  }
+  scheduleEditing = edit;
+  $("#schedule-error").textContent = "";
+  $("#schedule-h").textContent = edit ? `Edit schedule ${edit.name}` : "Schedule this plan";
+  $("#schedule-submit").textContent = edit ? "Save changes" : "Schedule";
+  const name = $("#schedule-name");
+  if (edit) {
+    name.value = edit.name;
+    name.dataset.edit = "1";
+  } else if (name.dataset.edit) {
+    name.value = "";
+    delete name.dataset.edit;
+  }
+  name.disabled = Boolean(edit);
+  if (!edit && !name.value && state.playbook) name.value = state.playbook;
+  $("#schedule-replan-field").hidden = !(edit && text && text !== edit.plan.trim());
+  $("#schedule-replan").checked = false;
+  if (edit) setWhenPicker(edit.when, edit.when_parts);
+  else {
+    buildDayToggles();
+    syncWhenPicker();
+  }
+  $("#schedule-dialog").showModal();
+  (edit || name.value ? $("#when-repeat") : name).focus();
+}
+
+async function submitSchedule(e) {
+  e.preventDefault();
+  const error = $("#schedule-error");
+  const name = $("#schedule-name").value.trim();
+  const at = whenFromPicker();
+  if (!scheduleEditing && !name) {
+    error.textContent = "Give the schedule a name.";
+    $("#schedule-name").focus();
+    return;
+  }
+  if (!at) {
+    error.textContent = $("#when-repeat").value === "days" ? "Pick at least one day." : "Say when it runs.";
+    $("#when-repeat").focus();
+    return;
+  }
+  const button = $("#schedule-submit");
+  button.disabled = true;
+  try {
+    const editing = scheduleEditing;
+    let res;
+    if (editing) {
+      const body = { when: at };
+      if ($("#schedule-replan").checked) body.plan = $("#composer-input").value;
+      res = await api(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
+    } else {
+      const book = state.playbook;
+      res = await api("/api/schedules", {
+        method: "POST",
+        body: JSON.stringify({ name, when: at, plan: $("#composer-input").value, source: book ? `playbook ${book}` : "" }),
+      });
+    }
+    renderSchedules(res.schedules);
+    const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
+    $("#schedule-dialog").close();
+    toast(`${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${saved?.next_unix ? `; next run ${when(saved.next_unix)}` : ""}`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function openRun(id) {
+  try {
+    const run = await api(`/api/runs/${encodeURIComponent(id)}`);
+    hideTopicDelete();
+    $("#run-h").textContent = `Evidence run ${id}`;
+    $("#run-download").hidden = false;
+    $("#run-download").onclick = (e) => downloadRun(id, e.currentTarget);
+    $("#run-verdict").textContent = run.verdict;
+    $("#run-verdict").dataset.pass = String(Boolean(run.summary.passed || run.summary.pull_request_checks_passed));
+    const tracked = run.tracked;
+    $("#run-tracked").hidden = !tracked?.issue;
+    $("#run-tracked").replaceChildren(...(tracked?.issue ? [
+      "Tracked on GitHub as ",
+      externalLink(tracked.issue.url, `issue #${tracked.issue.number}`),
+      ...Object.entries(tracked.steps).flatMap(([step, issue], i) => [i ? ", " : ", its steps as ",
+        externalLink(issue.url, `#${issue.number}`, `Step ${step}'s issue, #${issue.number}`), ` (${step})`]),
+      tracked.problems?.length ? ` · ${nOf(tracked.problems.length, "tracking problem")}: ${tracked.problems.join("; ")}` : "",
+    ] : []));
+    $("#run-signatures").replaceChildren(...run.signatures.map((s) => el("li", { class: s.ok ? "ok" : "bad" },
+      el("strong", { text: `${s.ok ? "✓" : "✗"} ${s.step}: ` }), s.text)));
+    renderRunResume(id, run);
+    $("#run-prototypes").replaceChildren(...(run.previews ?? []).map((p) =>
+      el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ run: id, step: p.step }, e.currentTarget) },
+        `${previewText(p.label)} of step ${p.step}`)),
+      run.documents ? el("button", {
+        type: "button", class: "btn small",
+        title: "Read the Markdown documents this run's steps wrote, with their diagrams, drawn in a sandbox",
+        onclick: (e) => docsView.open({ run: id }, e.currentTarget),
+      }, `Documents (${run.documents})`) : "");
+    renderRunPulls(id, run.pull_requests ?? []);
+    renderRunWorkiq(run.workiq ?? []);
+    renderRunGraph(run.graph ?? []);
+    await renderRunE2e(id, run.e2e ?? 0);
+    await renderRunPerf(id, run.perf ?? 0);
+    $("#run-report").replaceChildren(renderMarkdown(run.report));
+    // Already open when another run is opened from it (the run it resumes, or resumes it).
+    if (!$("#run-dialog").open) $("#run-dialog").showModal();
+    $("#run-close").focus();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+/// The run's steps as a graph, over its report: each with how it ended, and its issue.
+function renderRunGraph(steps) {
+  $("#run-graph").hidden = !steps.length;
+  if (steps.length) planGraph.show($("#run-graph-view"), planGraph.fromSteps(steps), { label: "The run's steps" });
+}
+
+/** A file's size, rounded: "820 KiB", "3.4 MiB". */
+function bytesText(bytes) {
+  if (bytes >= 2 ** 20) return `${(bytes / 2 ** 20).toFixed(1)} MiB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
+
+const E2E_STATUS = { failed: "✗ Failed", flaky: "! Flaky", passed: "✓ Passed", skipped: "– Skipped" };
+
+/** The end-to-end tests run `id`'s e2e checks kept (`count` reports): each check's tally, then
+ * its tests, failures first, with their error, screenshots inline and a failure's trace and
+ * video to download, then the accessibility violations axe found. */
+async function renderRunE2e(id, count) {
+  const section = $("#run-e2e");
+  const view = $("#run-e2e-view");
+  section.hidden = !count;
+  view.replaceChildren();
+  if (!count) return;
+  let reports;
+  try {
+    reports = (await api(`/api/runs/${encodeURIComponent(id)}/e2e`)).reports ?? [];
+  } catch (err) {
+    view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the end-to-end tests: ${err.message}` }));
+    return;
+  }
+  for (const report of reports) {
+    const failing = report.tests.filter((t) => t.status === "failed" || t.status === "flaky").length;
+    view.append(el("p", { class: `e2e-tally${failing ? " bad" : ""}` },
+      el("strong", { class: "mono", text: report.check }), `: ${report.tally}`));
+    for (const error of report.errors ?? []) view.append(el("pre", { class: "e2e-error", tabindex: "0", text: error }));
+    if (report.truncated || report.omitted) {
+      view.append(el("p", { class: "muted small", text: [
+        report.truncated ? "More tests or violations than a run keeps: the rest are left out." : "",
+        report.omitted ? `${nOf(report.omitted, "large file")} left out (screenshots or recordings).` : "",
+      ].filter(Boolean).join(" ") }));
+    }
+    view.append(el("ul", { class: "e2e-tests", "aria-label": `Tests of ${report.check}, failures first` },
+      ...report.tests.map((t) => e2eTestNode(id, t))));
+    if (report.violations?.length) {
+      view.append(el("h4", { text: "Accessibility violations" }),
+        el("ul", { class: "e2e-violations" }, ...report.violations.map((v) => el("li", {},
+          el("strong", { class: "mono", text: v.id }),
+          v.impact ? ` (${v.impact})` : "",
+          `: ${v.help} · ${nOf(v.nodes, "element")} · in ${v.test}`))));
+    }
+  }
+}
+
+/** One end-to-end test: how it ended, its title and theme or browser, its error, its
+ * screenshots and, for a failure, its trace and video to download. */
+function e2eTestNode(runId, t) {
+  const files = [t.trace && ["Trace", t.trace], t.video && ["Video", t.video]].filter(Boolean);
+  return el("li", { class: `e2e-test ${t.status}` },
+    el("p", { class: "e2e-head" },
+      el("span", { class: `e2e-status ${t.status}`, text: E2E_STATUS[t.status] ?? t.status }),
+      el("span", { class: "e2e-title", text: t.title }),
+      t.project ? el("span", { class: "badge neutral", text: t.project }) : null,
+      el("span", { class: "muted small", text: `${t.file} · ${duration(t.millis)}` })),
+    t.error ? el("pre", { class: "e2e-error", tabindex: "0", "aria-label": `Error of ${t.title}`, text: t.error }) : null,
+    t.screenshots?.length ? el("div", { class: "e2e-shots" }, ...t.screenshots.map((s) => s.src
+      ? el("figure", {},
+        el("img", { src: s.src, alt: `Screenshot ${s.name} of ${t.title}${t.project ? ` (${t.project})` : ""}`, loading: "lazy" }),
+        el("figcaption", { class: "muted small", text: s.name }))
+      : el("button", { type: "button", class: "btn small", onclick: (e) => downloadE2eFile(runId, s, e.currentTarget) },
+        `Download screenshot ${s.name}`))) : null,
+    files.length ? el("div", { class: "task-actions" }, ...files.map(([what, f]) => el("button", {
+      type: "button", class: "btn small", "aria-label": `Download the ${what.toLowerCase()} of ${t.title}`,
+      onclick: (e) => downloadE2eFile(runId, f, e.currentTarget),
+    }, `${what} (${bytesText(f.bytes)})`))) : null);
+}
+
+/** A latency in milliseconds, in the unit that reads best ("420.5 ms", "105 ns"). */
+function perfMs(ms) {
+  if (ms === null || ms === undefined) return "–";
+  if (ms < 0.001) return `${Math.round(ms * 1e6)} ns`;
+  if (ms < 1) return `${(ms * 1000).toFixed(1)} µs`;
+  if (ms < 10_000) return `${ms.toFixed(1)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+function perfRate(rate) {
+  return rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`;
+}
+function perfErrors(rate) {
+  return rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`;
+}
+function perfBytes(bytes) {
+  return `${(bytes / 1e6).toFixed(1)} MB`;
+}
+
+/** The rows a perf report's charts and table show: each endpoint, or the whole run if the
+ * tool measured no endpoints. */
+function perfRows(report) {
+  if (report.endpoints?.length) return report.endpoints;
+  if (!report.total) return [];
+  return [{ ...report.total, name: "Whole run", baseline: report.baseline?.total ?? null, slo: report.total_slo }];
+}
+
+/** A bar chart (SVG) of `rows`: a bar for each of `bars` ({key, cls, label}) per row, with
+ * the baseline's value of `mark` as a solid line and its SLO as a dashed one. Its text is set
+ * with textContent; the table beside it has the same numbers. */
+function perfChart({ title, rows, bars, mark, format }) {
+  const width = 640;
+  const left = 190;
+  const barH = 9;
+  const rowH = bars.length * (barH + 3) + 14;
+  const top = 6;
+  const height = top + rows.length * rowH + 24;
+  const values = rows.flatMap((r) => [...bars.map((b) => r[b.key]), r.baseline?.[mark], r.slo?.[mark]])
+    .filter((v) => typeof v === "number" && v > 0);
+  const scale = values.length ? Math.max(...values) : 1;
+  const x = (v) => left + (width - left - 16) * (Math.max(0, v ?? 0) / scale);
+  const svg = svgNode("svg", {
+    viewBox: `0 0 ${width} ${height}`, class: "perf-chart", role: "img", focusable: "false",
+    "aria-label": `${title}, by endpoint: bars for ${bars.map((b) => b.label).join(", ")}; a solid line marks the baseline, a dashed line the SLO. The table below has the numbers.`,
+  });
+  rows.forEach((r, i) => {
+    const y = top + i * rowH;
+    const name = svgNode("text", { x: String(left - 8), y: String(y + rowH / 2), "text-anchor": "end", "dominant-baseline": "middle", class: "perf-label" });
+    name.textContent = r.name.length > 28 ? `${r.name.slice(0, 27)}…` : r.name;
+    const row = svgNode("g", {}, name);
+    const tip = svgNode("title", {});
+    tip.textContent = `${r.name}: ${bars.map((b) => `${b.label} ${format(r[b.key])}`).join(", ")}`
+      + (typeof r.baseline?.[mark] === "number" ? `; baseline ${format(r.baseline[mark])}` : "")
+      + (typeof r.slo?.[mark] === "number" ? `; SLO ${format(r.slo[mark])}` : "");
+    row.append(tip);
+    bars.forEach((b, j) => row.append(svgNode("rect", {
+      x: String(left), y: String(y + 4 + j * (barH + 3)), height: String(barH),
+      width: String(Math.max(1, x(r[b.key]) - left)), class: `perf-bar ${b.cls}`,
+    })));
+    const line = (value, cls) => row.append(svgNode("line", {
+      x1: String(x(value)), x2: String(x(value)), y1: String(y + 1), y2: String(y + rowH - 9), class: `perf-mark ${cls}`,
+    }));
+    if (typeof r.baseline?.[mark] === "number") line(r.baseline[mark], "baseline");
+    if (typeof r.slo?.[mark] === "number") line(r.slo[mark], "slo");
+    svg.append(row);
+  });
+  const axisY = top + rows.length * rowH + 4;
+  svg.append(svgNode("line", { x1: String(left), x2: String(width - 16), y1: String(axisY), y2: String(axisY), class: "perf-axis" }));
+  for (const at of [0, 0.5, 1]) {
+    const tick = svgNode("text", { x: String(x(scale * at)), y: String(axisY + 14), "text-anchor": at === 0 ? "start" : at === 1 ? "end" : "middle", class: "perf-tick" });
+    tick.textContent = format(scale * at);
+    svg.append(tick);
+  }
+  return el("figure", { class: "perf-figure" }, svg,
+    el("figcaption", { class: "perf-legend muted small" },
+      ...bars.map((b) => el("span", {}, el("span", { class: `perf-swatch ${b.cls}`, "aria-hidden": "true" }), b.label)),
+      el("span", {}, el("span", { class: "perf-swatch baseline", "aria-hidden": "true" }), "Baseline"),
+      el("span", {}, el("span", { class: "perf-swatch slo", "aria-hidden": "true" }), "SLO")));
+}
+
+/** Every number of a perf report, beside its baseline and SLO, as a table. */
+function perfTable(report) {
+  const rows = report.endpoints?.length && report.total
+    ? [{ ...report.total, name: "Whole run", baseline: report.baseline?.total ?? null, slo: report.total_slo }, ...report.endpoints]
+    : perfRows(report);
+  const vs = (value, base, format) => (base ? `${format(value)} (was ${format(base)})` : format(value));
+  return el("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": `Metrics of ${report.check}` },
+    el("table", { class: "perf-table" },
+      el("caption", { class: "muted small", text: report.baseline ? "Each value with its baseline's in brackets." : "No baseline yet." }),
+      el("thead", {}, el("tr", {}, ...["Endpoint", "p50", "p95", "p99", "Max", "Throughput", "Errors", "Requests", "SLO"]
+        .map((h) => el("th", { scope: "col", text: h })))),
+      el("tbody", {}, ...rows.map((r) => el("tr", { class: r.name === report.slowest ? "slowest" : null },
+        el("th", { scope: "row", class: "mono", text: r.name === report.slowest ? `${r.name} (slowest)` : r.name }),
+        el("td", { text: vs(r.p50_ms, r.baseline?.p50_ms, perfMs) }),
+        el("td", { text: vs(r.p95_ms, r.baseline?.p95_ms, perfMs) }),
+        el("td", { text: vs(r.p99_ms, r.baseline?.p99_ms, perfMs) }),
+        el("td", { text: perfMs(r.max_ms) }),
+        el("td", { text: vs(r.throughput, r.baseline?.throughput, perfRate) }),
+        el("td", { text: vs(r.error_rate, r.baseline?.error_rate, perfErrors) }),
+        el("td", { text: String(r.requests) }),
+        el("td", { text: perfSloText(r.slo) }))))));
+}
+
+function perfSloText(slo) {
+  if (!slo) return "–";
+  const parts = [["p50", slo.p50_ms, perfMs], ["p95", slo.p95_ms, perfMs], ["p99", slo.p99_ms, perfMs],
+    ["max", slo.max_ms, perfMs], ["errors", slo.error_rate, perfErrors]]
+    .filter(([, v]) => v !== null && v !== undefined)
+    .map(([k, v, f]) => `${k} ≤ ${f(v)}`);
+  if (slo.throughput !== null && slo.throughput !== undefined) parts.push(`throughput ≥ ${perfRate(slo.throughput)}`);
+  return `${parts.join(", ")}${slo.source ? ` (${slo.source})` : ""}`;
+}
+
+/** A link to issue `issue` ({repo, number, url, title}) on GitHub, in a new tab. */
+function perfIssueLink(issue) {
+  const href = webAddressOf(issue.url);
+  const text = `Filed as #${issue.number}`;
+  return href
+    ? el("a", { href, target: "_blank", rel: "noopener", class: "small", "aria-label": `${text} in ${issue.repo} on GitHub (opens in a new tab)` }, text)
+    : el("span", { class: "small", text });
+}
+
+/** The model's analysis of a perf report: what is slow, then its fixes, each with a box to
+ * file it as an issue on this agent's tracker (once). */
+function perfAnalysisNode(runId, report) {
+  const a = report.analysis;
+  const issues = report.issues ?? {};
+  const boxes = [];
+  const items = new Map();
+  const list = el("ul", { class: "perf-fixes", "aria-label": "Suggested fixes" }, ...a.fixes.map((f) => {
+    const filed = issues[f.id];
+    const box = el("input", { type: "checkbox", id: `perf-fix-${report.index}-${f.id}`, value: f.id, disabled: Boolean(filed) });
+    if (!filed) boxes.push(box);
+    const item = el("li", { class: "perf-fix" },
+      el("p", { class: "perf-fix-head" },
+        el("label", { for: box.id }, box, el("strong", { text: `${f.id}: ${f.title}` })),
+        filed ? perfIssueLink(filed) : null),
+      el("dl", {},
+        el("dt", { text: "Cause" }), el("dd", { text: f.cause }),
+        f.place ? [el("dt", { text: "Where" }), el("dd", { class: "mono", text: f.place })] : null,
+        el("dt", { text: "Fix" }), el("dd", { text: f.fix })));
+    items.set(f.id, item);
+    return item;
+  }));
+  const error = el("p", { class: "form-error", role: "alert" });
+  const button = el("button", { type: "submit", class: "btn primary", disabled: !boxes.length }, "File issues");
+  const form = el("form", {
+    class: "perf-analysis-form",
+    "aria-label": `File fixes of ${report.check} as issues`,
+    onsubmit: async (e) => {
+      e.preventDefault();
+      error.textContent = "";
+      const fixes = boxes.filter((b) => b.checked && !b.disabled).map((b) => b.value);
+      if (!fixes.length) {
+        error.textContent = "Choose the fixes to file.";
+        return;
+      }
+      button.disabled = true;
+      button.textContent = "Filing…";
+      try {
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/perf/issues`, {
+          method: "POST", body: JSON.stringify({ report: report.index, fixes }),
+        });
+        for (const issue of res.issues ?? []) {
+          const box = boxes.find((b) => b.value === issue.fix);
+          if (box) { box.checked = false; box.disabled = true; }
+          items.get(issue.fix)?.querySelector(".perf-fix-head")?.append(perfIssueLink(issue));
+        }
+        if (res.errors?.length) error.textContent = res.errors.join(" ");
+        const made = (res.issues ?? []).filter((i) => !i.already).length;
+        if (made) toast(`Filed ${nOf(made, "issue")}`);
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        button.textContent = "File issues";
+        button.disabled = !boxes.some((b) => !b.disabled);
+      }
+    },
+  },
+  list,
+  el("p", { class: "muted small", text: "Each fix you choose becomes an enhancement issue, labeled performance, on this agent's tracker. A fix is filed once." }),
+  error,
+  el("div", { class: "form-actions" }, button));
+  return el("div", { class: "perf-analysis" },
+    el("h4", { text: "Analysis" }),
+    el("p", {}, el("strong", { text: "Slowest: " }), a.slowest),
+    a.summary ? el("p", { text: a.summary }) : null,
+    form);
+}
+
+/** What run `id`'s perf checks measured (`count` reports): each check's result, charts of
+ * its latency, throughput and error rate against the baseline and the SLOs, the table of
+ * them, what missed, and the model's analysis with fixes to file as issues. */
+async function renderRunPerf(id, count) {
+  const section = $("#run-perf");
+  const view = $("#run-perf-view");
+  section.hidden = !count;
+  view.replaceChildren();
+  if (!count) return;
+  let reports;
+  try {
+    reports = (await api(`/api/runs/${encodeURIComponent(id)}/perf`)).reports ?? [];
+  } catch (err) {
+    view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the performance tests: ${err.message}` }));
+    return;
+  }
+  for (const report of reports) {
+    const where = report.branch ? ` · branch ${report.branch} at ${String(report.commit ?? "").slice(0, 12)}` : "";
+    view.append(el("p", { class: `perf-tally${report.passed ? "" : " bad"}` },
+      el("strong", { class: "mono", text: report.check }),
+      `: ${report.passed ? "✓ Passed" : "✗ Failed"} · ${report.tool ?? "no results"}${where} · ${stamp(report.at * 1000)}`));
+    const base = report.baseline;
+    view.append(el("p", { class: "muted small", text: base
+      ? `Compared with commit ${base.commit.slice(0, 12)} (${base.source === "pinned" ? "the owner's pinned baseline" : `the ${base.branch} branch's last run`}, ${stamp(base.at * 1000)}); a regression beyond ${report.margin_percent}% fails.`
+      : `No baseline yet: the main branch's first run becomes it. A regression beyond ${report.margin_percent}% fails.` }));
+    const u = report.usage;
+    if (u) {
+      view.append(el("p", { class: "muted small", text: `${u.service ? "Service" : "Check"}: CPU ${u.cpu_avg_percent}% average, ${u.cpu_peak_percent}% peak (of one core); memory ${perfBytes(u.memory_avg_bytes)} average, ${perfBytes(u.memory_peak_bytes)} peak.` }));
+    }
+    if (report.findings?.length) {
+      view.append(el("ul", { class: "perf-findings", "aria-label": "What missed" },
+        ...report.findings.map((f) => el("li", {}, el("span", { class: "perf-kind", text: f.kind === "slo" ? "✗ SLO" : "✗ Regression" }), ` ${f.text}`))));
+    }
+    for (const error of report.errors ?? []) view.append(el("pre", { class: "e2e-error", tabindex: "0", text: error }));
+    for (const note of report.notes ?? []) view.append(el("p", { class: "muted small", text: note }));
+    const rows = perfRows(report);
+    if (rows.length) {
+      view.append(
+        perfChart({ title: "Latency", rows, mark: "p95_ms", format: perfMs, bars: [
+          { key: "p50_ms", cls: "p50", label: "p50" }, { key: "p95_ms", cls: "p95", label: "p95" }, { key: "p99_ms", cls: "p99", label: "p99" }] }),
+        perfChart({ title: "Throughput", rows, mark: "throughput", format: perfRate, bars: [{ key: "throughput", cls: "p95", label: "Throughput" }] }),
+        perfChart({ title: "Error rate", rows, mark: "error_rate", format: perfErrors, bars: [{ key: "error_rate", cls: "errors", label: "Error rate" }] }),
+        perfTable(report));
+    }
+    if (report.profile) {
+      view.append(el("details", { class: "worker-log" }, el("summary", { text: "Profile" }),
+        el("pre", { tabindex: "0", text: report.profile })));
+    }
+    if (report.analysis) view.append(perfAnalysisNode(id, report));
+  }
+}
+
+/** Saves a screenshot, trace or video an e2e check kept with run `runId`. */
+async function downloadE2eFile(runId, file, button) {
+  button.disabled = true;
+  try {
+    if (authLost) throw new Error(SESSION_ENDED);
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/e2e/${encodeURIComponent(file.sha256)}`,
+      { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) {
+      showAuthError();
+      throw new Error(SESSION_ENDED);
+    }
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `${res.status} ${res.statusText}`);
+    const url = URL.createObjectURL(await res.blob());
+    const link = el("a", { href: url, download: file.name, hidden: true });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(`Saved ${file.name}`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/** Saves run `id`'s run.json: anyone can re-check its signatures with
+ * `proofkin runs verify --file`, without trusting this agent. */
+async function downloadRun(id, button) {
+  button.disabled = true;
+  try {
+    if (authLost) throw new Error(SESSION_ENDED);
+    const res = await fetch(`/api/runs/${encodeURIComponent(id)}/file`, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) {
+      showAuthError();
+      throw new Error(SESSION_ENDED);
+    }
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `${res.status} ${res.statusText}`);
+    const url = URL.createObjectURL(await res.blob());
+    const link = el("a", { href: url, download: `${id}.json`, hidden: true });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(`Saved ${id}.json; anyone can check it with: proofkin runs verify --file ${id}.json`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/** The work of run `runId` a pull request can be opened from (`works`, see
+ * GET /api/runs/ID): a button for each, or why it can't be now, and one to go on from it. */
+function renderRunPulls(runId, works) {
+  const box = $("#run-pulls");
+  box.hidden = !works.length;
+  box.replaceChildren(...(works.length ? [el("h3", { text: "Its work" })] : []),
+    ...works.map((w) => el("div", { class: "run-pull" },
+      el("button", {
+        type: "button", class: "btn small", disabled: Boolean(w.why),
+        "aria-label": `Open a pull request of step ${w.step}'s work`,
+        onclick: (e) => openPullDialog(runId, w, e.currentTarget),
+      }, "Open pull request…"),
+      el("button", {
+        type: "button", class: "btn small",
+        "aria-label": `Plan new work that starts from step ${w.step}'s work`,
+        title: "A plan whose step starts from this work, merged or not (base=)",
+        onclick: () => planFromWork(runId, w),
+      }, "Build on it…"),
+      el("span", { class: "muted small" }, `Step ${w.step}: branch `, el("span", { class: "mono", text: w.branch }),
+        ` of ${w.peer}'s clone of `, el("span", { class: "mono", text: w.folder }),
+        w.why ? `; no pull request now: ${w.why}.` : w.approval ? `; ${w.peer} approves a pull request first.` : "."))));
+}
+
+/** `link` if it is a web address (http or https), else null: a source's link is what Work IQ
+ * said, so nothing else (a script, or a Microsoft Graph path) becomes a link. */
+function webAddressOf(link) {
+  if (!link) return null;
+  try {
+    const url = new URL(link);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Where the Microsoft 365 work context of a run's steps came from (`steps`, see
+ * GET /api/runs/ID): for each step that had some, how many results were kept, with their
+ * labels, and withheld, and its sources. Never what they said: the run doesn't answer it. */
+function renderRunWorkiq(steps) {
+  const box = $("#run-workiq");
+  box.hidden = !steps.length;
+  box.replaceChildren(...(steps.length ? [
+    el("h3", { text: "Microsoft 365 work context" }),
+    el("p", { class: "muted small", text: "Where each step's work context came from. What it said isn't shown here." }),
+  ] : []), ...steps.map((w) => el("div", { class: "run-workiq-step" },
+    el("p", { class: "small" }, el("strong", { text: `Step ${w.step}` }),
+      ` · Microsoft 365: ${workiqCounts(w.kept, w.labels, w.withheld)}`,
+      w.fallback_note ? `. ${w.fallback_note}` : ""),
+    w.sources?.length ? el("ul", { class: "run-workiq-sources", "aria-label": `Step ${w.step}'s sources` },
+      ...w.sources.map((s) => {
+        const title = s.title || "Untitled";
+        const href = webAddressOf(s.link);
+        const about = [s.kind, m365Label(s.label), href ? null : s.link].filter(Boolean).join(" · ");
+        return el("li", {},
+          href ? externalLink(href, title, `${title} in Microsoft 365`, { rel: "noopener noreferrer" }) : el("span", { text: title }),
+          about ? el("span", { class: "muted", text: ` · ${about}` }) : null);
+      })) : null)));
+}
+
+/** A plan whose step starts from the work of step `work.step` of run `runId` (base=),
+ * merged or not: you say what to do. */
+function planFromWork(runId, work) {
+  const todo = "What to do";
+  const line = `next @${work.peer}:${work.folder} base=${runId}:${work.step} ${todo}`;
+  $("#run-dialog").close();
+  document.querySelector('[data-mode="plan"]')?.click();
+  const input = $("#composer-input");
+  input.value = line;
+  state.playbook = null;
+  renderPlanExplain();
+  schedulePlanCheck();
+  input.focus();
+  input.setSelectionRange(line.length - todo.length, line.length);
+  toast(`A plan that starts from step ${work.step}'s work: say what to do next, then run it`);
+}
+
+// The run and its work the pull request dialog asks to open, and what opened it.
+let pullAsk = null;
+
+function openPullDialog(runId, work, opener) {
+  pullAsk = { runId, work };
+  $("#pull-form").reset();
+  $("#pull-h").textContent = `Open a pull request of step ${work.step}`;
+  $("#pull-intro").replaceChildren(`${work.peer}'s agent pushes branch `, el("span", { class: "mono", text: work.branch }),
+    " (commit ", el("span", { class: "mono", text: work.commit }), ") of its clone of ", el("span", { class: "mono", text: work.folder }),
+    ` and opens the pull request with ${work.peer}'s GitHub account, with the run's sign-offs on the work`
+    + `${work.approval ? `, once ${work.peer} approves it` : ""}. You follow it under Tasks until it is merged.`);
+  $("#pull-title").value = work.title;
+  $("#pull-error").textContent = "";
+  $("#pull-dialog").addEventListener("close", () => {
+    if (opener.isConnected) opener.focus();
+  }, { once: true });
+  $("#pull-dialog").showModal();
+  $("#pull-title").focus();
+}
+
+async function submitPull(e) {
+  e.preventDefault();
+  if (!pullAsk) return;
+  const { runId, work } = pullAsk;
+  const title = $("#pull-title").value.trim();
+  if (!title) {
+    $("#pull-error").textContent = "Give the pull request a title.";
+    $("#pull-title").focus();
+    return;
+  }
+  const button = $("#pull-submit");
+  button.disabled = true;
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(runId)}/pull-request`, {
+      method: "POST",
+      body: JSON.stringify({ step: work.step, title, reviewers: $("#pull-reviewers").value.trim() || null }),
+    });
+    $("#pull-dialog").close();
+    $("#run-dialog").close();
+    const asked = res.reviewers?.length ? `; it asks ${res.reviewers.join(", ")} to review it` : "";
+    toast(`Asked ${work.peer} to open the pull request${res.approval ? ` once ${work.peer} approves it` : ""}${asked}. Follow it under Tasks.`);
+  } catch (err) {
+    $("#pull-error").textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+

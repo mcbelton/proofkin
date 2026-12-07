@@ -1,14 +1,38 @@
-// The node UI tests' shared loader of ui/app.js (tests/app-loader.cjs, #1293), run by
-// tests/ui.rs:
+// The node UI tests' shared loader of the page's script, ui/app/*.js (tests/app-loader.cjs,
+// #1293), run by tests/ui.rs:
 // - a section of app.js (a peer's Pause button) whose functions call helpers app.js defines
 //   elsewhere, outside the section, runs, with no test naming them;
 // - a fake defined after the loader (an api that records requests) replaces the page's own,
-//   and one defined before it is refused, as the page's own would replace it.
+//   and one defined before it is refused, as the page's own would replace it;
+// - every part's functions run in strict mode, as the page's one script does, and a stack names
+//   the part's file and the function's line in it;
+// - src/ui.rs serves /app.js as exactly the files in ui/app/, in their names' order, the order
+//   the loader reads them in.
 "use strict";
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 const { Node, document, fire } = require("./fake-page.cjs");
-const { functions, loadApp, slice, statement } = require("./app-loader.cjs");
+const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
+
+const eol = String.fromCharCode(10);
+
+// The page's /app.js: src/ui.rs's concat! of every file in ui/app/, in their names' order.
+{
+  const ui = fs.readFileSync(path.join(__dirname, "..", "src", "ui.rs"), "utf8");
+  const concat = /^const APP_JS: &str = concat!\(([^;]*)\);$/m.exec(ui);
+  assert.ok(concat, "src/ui.rs builds APP_JS with concat!");
+  const include = /include_str!\("\.\.\/ui\/app\/([^"]+)"\),?/g;
+  assert.equal(concat[1].replace(include, "").trim(), "", "concat! has only ui/app/'s files");
+  const listed = [...concat[1].matchAll(include)].map((m) => m[1]);
+  const files = fs.readdirSync(path.join(__dirname, "..", "ui", "app"));
+  assert.deepEqual(listed, [...files].sort(), "concat! lists every file in ui/app/, in their names' order");
+  assert.deepEqual(parts.map((part) => part.name), listed, "the loader reads the parts in the same order");
+  assert.equal(app, parts.map((part) => part.source).join(""));
+  assert.ok(parts[0].source.includes('"use strict";'), "the first part makes the whole script strict");
+  console.log(`ok: src/ui.rs serves /app.js as the ${listed.length} files in ui/app/, in their names' order`);
+}
 
 (async () => {
   const section = slice("const peerPausePending = new Set();", "const availabilityPending = new Set();");
@@ -46,8 +70,35 @@ const { functions, loadApp, slice, statement } = require("./app-loader.cjs");
 
   assert.throws(() => loadApp({ document, api: async () => ({}) }), /define the fakes of app\.js's api after loadApp/);
 
+  // Every part's functions are strict, as under the first part's "use strict" on the page; a
+  // stack names the part's file and the function's line there.
+  const bare = loadApp({});
+  for (const part of parts) {
+    const own = [...functions.keys()].filter((name) => part.source.includes(functions.get(name)));
+    assert.ok(own.length > 0, `${part.name} declares functions`);
+    for (const name of own) {
+      assert.throws(() => vm.runInContext(name, bare).caller, /strict mode functions/, `${part.name}'s ${name} is strict`);
+    }
+    const frame = own.filter((name) => /^function\s/.test(functions.get(name))).map((name) => {
+      try {
+        vm.runInContext(name, bare)();
+      } catch (err) {
+        const at = String(err.stack).split(eol).find((line) => line.trim().startsWith(`at ${name} (`));
+        return at && { name, at: /\((.+):(\d+):\d+\)$/.exec(at) };
+      }
+      return null;
+    }).find(Boolean);
+    assert.ok(frame, `a function of ${part.name} throws when called with nothing`);
+    const source = functions.get(frame.name);
+    const first = part.source.slice(0, part.source.indexOf(source)).split(eol).length;
+    const line = Number(frame.at[2]);
+    assert.equal(frame.at[1], part.file, `${frame.name}'s stack names its part`);
+    assert.ok(line >= first && line < first + source.split(eol).length, `${frame.name}'s stack names its line in ${part.name}: ${line}`);
+  }
+
   console.log(`ok: a section of app.js runs with ${outside.length} helpers it calls from outside it, `
-    + "and fakes defined after the loader replace the page's own");
+    + "and fakes defined after the loader replace the page's own; "
+    + `the ${parts.length} parts' functions are strict and their stacks name their files' lines`);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
