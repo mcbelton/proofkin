@@ -1083,7 +1083,7 @@ What the unit tests prove:
   ([#1028](https://github.com/mcbelton/proofkin/issues/1028)), with a fake Work IQ. The
   claim STAND-ANSWER-THREAD names these tests:
   `a_channel_question_taken_while_away_is_answered_from_the_queue_in_its_thread` in
-  `src/standin/chats.rs`, and
+  `src/standin/chats/deciding.rs`, and
   `send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label` and
   `a_channel_question_logged_without_its_thread_is_refused_sending_but_can_be_saved` in
   `src/standin/answers.rs`;
@@ -1105,15 +1105,16 @@ What the unit tests prove:
   checkpoints when the stand-in is turned off, and that the dry run decides each question once,
   across polls and restarts, through the rules and the model, and posts nothing
   ([#837](https://github.com/mcbelton/proofkin/issues/837); the claims STAND-13 and STAND-14
-  in `evidence/claims.json` name these tests, in `src/standin/chats.rs`);
+  in `evidence/claims.json` name these tests, in `src/standin/chats/watcher.rs` and
+  `src/standin/chats/deciding.rs`);
 - that the watcher records each poll and whether the agent ran as the sign-in service, and
   each time it wasn't running when a poll was due, but not a stop on purpose, and that
   `show` gives the last poll and warns while the stand-in is on and the owner away unless the
   agent runs as a sign-in service ([#841](https://github.com/mcbelton/proofkin/issues/841); the
   claim STAND-HOSTING in `evidence/claims.json` names these tests:
   `a_poll_that_did_not_come_when_due_is_a_gap` in `src/standin/polls.rs`,
-  `it_records_each_poll_and_when_the_agent_was_not_running` in `src/standin/chats.rs` and
-  `show_gives_the_last_poll_and_warns_unless_the_agent_runs_as_a_service` in
+  `it_records_each_poll_and_when_the_agent_was_not_running` in `src/standin/chats/watcher.rs`
+  and `show_gives_the_last_poll_and_warns_unless_the_agent_runs_as_a_service` in
   `src/standin.rs`, and, for the web UI,
   `the_standin_api_changes_each_setting_as_the_commands_do` and
   `the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error` in
@@ -1121,8 +1122,8 @@ What the unit tests prove:
 - that the replier posts nothing until Teams replies are turned on, then posts only to the
   question's own chat or thread, once, logs a failed post without retrying it blindly, and
   turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838);
-  the claim STAND-15 names these tests, in `src/standin/chats.rs`, `src/standin.rs` and
-  `tests/standin.rs`), that `channel add` looks a channel up by its names or IDs on the
+  the claim STAND-15 names these tests, in `src/standin/chats/deciding.rs`, `src/standin.rs`
+  and `tests/standin.rs`), that `channel add` looks a channel up by its names or IDs on the
   stand-in's own budget, keeping only names and IDs, and refuses what it can't find or tell
   apart ([#839](https://github.com/mcbelton/proofkin/issues/839); the claim STAND-CHANNELS
   names these tests, in `src/standin/channels.rs` and `tests/standin.rs`), and that, in the
@@ -1130,7 +1131,7 @@ What the unit tests prove:
   answered in their thread once, while the dry run posts nothing, and that a channel Work IQ
   doesn't give keeps its checkpoint and doesn't stop the chats
   ([#839](https://github.com/mcbelton/proofkin/issues/839); the claim STAND-CHANNEL-MENTIONS
-  names these tests, in `src/standin/chats.rs`);
+  names these tests, in `src/standin/chats/deciding.rs`);
 - the digest built from the log without the model, with only the counts in a Teams chat
   ([#840](https://github.com/mcbelton/proofkin/issues/840); the claim STAND-DIGEST in
   `evidence/claims.json` names these tests:
