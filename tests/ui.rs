@@ -19118,6 +19118,28 @@ fn recorded_workiq_asks(state: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
+/// Task `id` as `/api/state` shows it, once `settled` holds for it.
+async fn task_when(port: u16, token: &str, id: &Value, settled: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let state = call_ui(port, Some(token), "GET", "/api/state", Value::Null)
+                .await
+                .json();
+            let tasks = state["tasks"].as_array().unwrap();
+            if let Some(task) = tasks.iter().find(|t| t["id"] == *id && settled(t)) {
+                return task.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("task {id} never got there"))
+}
+
+fn ended(task: &Value) -> bool {
+    task["status"] != "running"
+}
+
 #[tokio::test]
 async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
     use proofkin::profile::WorkIqBudget;
@@ -19159,7 +19181,10 @@ async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
     let answer = ask(question).await;
     assert_eq!(answer.status, 200, "{}", answer.body);
     assert!(answer.headers.contains("cache-control: no-store"));
-    let task = answer.json();
+    let started = answer.json();
+    assert_eq!(started["workiq"], true);
+    assert_eq!(started["status"], "running");
+    let task = task_when(port, &session, &started["id"], ended).await;
     assert_eq!(task["workiq"], true);
     assert_eq!(task["status"], "done");
     assert_eq!(task["prompt"], question);
@@ -19171,15 +19196,20 @@ async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
         text.contains("The launch moved to May.") && text.contains("[REDACTED:"),
         "{text}"
     );
-    assert!(!answer.body.contains("ghp_") && !answer.body.contains("Off-limits draft"));
+    let shown = task.to_string();
+    assert!(!shown.contains("ghp_") && !shown.contains("Off-limits draft"));
     assert!(task["run"].is_null() && task["evidence"].is_null());
 
     let over = ask("This question exceeds the budget").await;
-    assert_eq!(over.status, 400, "{}", over.body);
+    assert_eq!(over.status, 200, "{}", over.body);
+    let over = task_when(port, &session, &over.json()["id"], ended).await;
+    assert_eq!(over["status"], "failed");
     assert!(
-        over.body.contains("daily Work IQ budget of 1 call"),
-        "{}",
-        over.body
+        over["output"]
+            .as_str()
+            .unwrap()
+            .contains("daily Work IQ budget of 1 call"),
+        "{over}"
     );
     assert_eq!(
         recorded_workiq_asks(cli_state.path()),
@@ -19217,18 +19247,19 @@ async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
     let state = call_ui(port, Some(&session), "GET", "/api/state", Value::Null)
         .await
         .json();
-    assert_eq!(state["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(state["tasks"].as_array().unwrap().len(), 2);
     assert_eq!(state["tasks"][0]["output"], task["output"]);
     assert!(!state["feed"].to_string().contains(question));
     assert!(!state["feed"].to_string().contains("The launch moved"));
     let saved = worker.tasks_path();
     tokio::time::timeout(wait(), async {
         loop {
-            if let Ok(file) = std::fs::read_to_string(&saved) {
-                let file: Value = serde_json::from_str(&file).unwrap();
-                assert_eq!(file["tasks"][0]["workiq_ask"], task["workiq_ask"]);
-                assert_eq!(file["tasks"][0]["output"], task["output"]);
-                break;
+            let file = std::fs::read_to_string(&saved).ok();
+            if let Some(file) = file.and_then(|f| serde_json::from_str::<Value>(&f).ok()) {
+                let first = &file["tasks"][0];
+                if first["workiq_ask"] == task["workiq_ask"] && first["output"] == task["output"] {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -19342,27 +19373,30 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
     }
     assert!(!cli_state.path().join("asks.jsonl").exists());
 
-    let first = ask(first_body).await;
-    assert_eq!(first.status, 200, "{}", first.body);
-    let first = first.json();
+    let page = &owner;
+    let settled = |reply: Response| async move {
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let task = reply.json();
+        assert_eq!(task["status"], "running");
+        task_when(page.port, &page.token, &task["id"], ended).await
+    };
+    let first = settled(ask(first_body).await).await;
+    assert_eq!(first["status"], "done", "{first}");
     let wrong = ask(json!({ "target": "workiq", "prompt": first_text,
-        "conversation": first["conversation"] }))
+        "conversation": first["id"] }))
     .await;
     assert_eq!(wrong.status, 400, "{}", wrong.body);
     let follow = "Show the source files";
-    let next = ask(json!({ "target": responder, "prompt": follow,
-        "conversation": first["conversation"] }))
-    .await;
-    assert_eq!(next.status, 200, "{}", next.body);
-    assert!(!next.body.contains("Off-limits draft") && !next.body.contains("Missing permission"));
-    assert!(!next.body.contains("A blocked copy"));
-    let next = next.json();
+    let follow_up = json!({ "target": responder, "prompt": follow, "conversation": first["id"] });
+    let next = settled(ask(follow_up).await).await;
+    let shown = next.to_string();
+    assert!(!shown.contains("Off-limits draft") && !shown.contains("Missing permission"));
+    assert!(!shown.contains("A blocked copy"));
     assert_eq!(next["output"], "The source file confirms May.");
     assert_eq!(next["workiq_ask"]["withheld"], 2);
     let fresh = "When is the next meeting?";
-    let restart = ask(json!({ "target": responder, "prompt": fresh })).await;
-    assert_eq!(restart.status, 200, "{}", restart.body);
-    let restart = restart.json();
+    let restart = settled(ask(json!({ "target": responder, "prompt": fresh })).await).await;
+    assert_eq!(restart["status"], "done", "{restart}");
     let asked = recorded_workiq_asks(cli_state.path());
     assert_eq!(asked.len(), 3);
     assert_eq!(
@@ -19404,6 +19438,125 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
     owner.agent.shutdown().await;
     peer.agent.shutdown().await;
+}
+
+/// The next update of task `id` on the live stream `events` that `settled` holds for.
+async fn task_event(
+    events: &mut Lines<BufReader<TcpStream>>,
+    id: &Value,
+    settled: impl Fn(&Value) -> bool,
+) -> Value {
+    loop {
+        let event = next_chat_event(events, false).await;
+        if event["type"] == "task" && event["task"]["id"] == *id && settled(&event["task"]) {
+            return event["task"].clone();
+        }
+    }
+}
+
+/// The owner's chat page, signed in to a fake Work IQ CLI (mode `chat`) that keeps its state
+/// in `cli_state`.
+async fn workiq_chat_page(
+    home: &std::path::Path,
+    bin: &std::path::Path,
+    cli_state: &std::path::Path,
+) -> ChatPage {
+    let [owner] = chat_pages(home, ["owner"], None).await;
+    let mut profile = Profile::open_in(home, "owner").unwrap();
+    sign_in_to_fake_workiq(&mut profile, fake_workiq_cli_at(bin, cli_state, "chat"));
+    owner
+}
+
+#[tokio::test]
+async fn microsoft_365_ask_runs_as_a_task_that_shows_work_iq_progress_until_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let owner = workiq_chat_page(home.path(), bin.path(), cli_state.path()).await;
+    let mut live = owner.events("/api/events").await;
+    let question = "Slowly: what happened to the launch?";
+    let body = json!({ "target": "workiq", "prompt": question });
+    let reply = owner.call("POST", "/api/chat/ask", Some(body)).await;
+
+    // The fake answers only once the test lets it, so the request returned before the answer.
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let started = reply.json();
+    assert_eq!(started["status"], "running");
+    assert_eq!(started["workiq"], true);
+    assert_eq!(started["prompt"], question);
+    let id = &started["id"];
+    let searching = |t: &Value| t["progress"]["text"] == "Searching your mail";
+    let step = task_event(&mut live, id, searching).await;
+    assert_eq!(step["status"], "running");
+    // What a reload reads: the ask, running, with what Work IQ is doing.
+    let reloaded = task_when(owner.port, &owner.token, id, |_| true).await;
+    assert_eq!(reloaded["status"], "running");
+    assert_eq!(reloaded["progress"]["text"], "Searching your mail");
+
+    std::fs::write(cli_state.path().join("go-on"), "").unwrap();
+    let partial = task_event(&mut live, id, |t| t["output"] == "The launch moved").await;
+    assert_eq!(partial["status"], "running");
+    assert_eq!(partial["progress"]["text"], "Writing the answer");
+
+    std::fs::write(cli_state.path().join("answer"), "").unwrap();
+    let done = task_event(&mut live, id, ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let text = done["output"].as_str().unwrap();
+    assert!(text.contains("The launch moved to May."), "{text}");
+    assert!(!text.contains("ghp_"), "{text}");
+    assert_eq!(done["workiq_ask"]["sources"][0]["title"], "Launch plan");
+    assert!(done["progress"].is_null(), "{done}");
+    assert_eq!(recorded_workiq_asks(cli_state.path()).len(), 1);
+    owner.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopping_a_microsoft_365_ask_cancels_it_and_keeps_the_earlier_turns() {
+    let home = tempfile::tempdir().unwrap();
+    let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let owner = workiq_chat_page(home.path(), bin.path(), cli_state.path()).await;
+    let page = &owner;
+    let ask = |body: Value| async move {
+        let reply = page.call("POST", "/api/chat/ask", Some(body)).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.json()["id"].clone()
+    };
+    let first_text = "What happened to the launch?";
+    let first = ask(json!({ "target": "workiq", "prompt": first_text })).await;
+    let first = task_when(owner.port, &owner.token, &first, ended).await;
+    assert_eq!(first["status"], "done", "{first}");
+
+    let slow = "Slowly: who moved it?";
+    let id = ask(json!({ "target": "workiq", "prompt": slow, "conversation": first["id"] })).await;
+    let searching = |t: &Value| t["progress"]["text"] == "Searching your mail";
+    task_when(owner.port, &owner.token, &id, searching).await;
+    let stop = owner
+        .call("DELETE", &format!("/api/tasks/{id}"), None)
+        .await;
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    let stopped = task_when(owner.port, &owner.token, &id, ended).await;
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(
+        stopped["output"],
+        "Stopped by you before Microsoft 365 answered."
+    );
+
+    // The conversation goes on from its earlier turn; the stopped question isn't part of it.
+    let next_text = "And when is the review?";
+    let body = json!({ "target": "workiq", "prompt": next_text, "conversation": first["id"] });
+    let next = ask(body).await;
+    let next = task_when(owner.port, &owner.token, &next, ended).await;
+    assert_eq!(next["status"], "done", "{next}");
+    let asked = recorded_workiq_asks(cli_state.path());
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[1]["arguments"]["question"], slow);
+    assert_eq!(asked[2]["arguments"]["question"], next_text);
+    let context = asked[2]["arguments"]["context"].as_str().unwrap();
+    assert!(context.contains(first_text), "{context}");
+    assert!(context.contains("The launch moved to May."), "{context}");
+    assert!(!context.contains(slow), "{context}");
+    let after = task_when(owner.port, &owner.token, &id, |_| true).await;
+    assert_eq!(after["status"], "cancelled");
+    owner.agent.shutdown().await;
 }
 
 /// A `@workiq` step run from the web UI reads as answered by Microsoft 365 Copilot (or the

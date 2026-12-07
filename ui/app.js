@@ -2276,6 +2276,7 @@ async function loadChatWorkiqAgents() {
 function resetWorkiqConversation() {
   chat.thread = { id: null, turns: [] };
   renderWorkiqConversation();
+  syncWorkiqTurns();
 }
 
 function newWorkiqConversation() {
@@ -2302,16 +2303,180 @@ function workiqAnswerNode(task) {
 
 function renderWorkiqConversation() {
   const log = $("#ask-feed");
-  log.replaceChildren(...chat.thread.turns.map(({ task, name }) =>
-    el("article", { class: "ask-turn" },
-      el("p", { class: "meta", text: `You · ${stamp(task.started_ms)}` }),
-      el("p", { class: "ask-question", text: task.prompt }),
-      el("p", { class: "meta", text: name }),
-      workiqAnswerNode(task))));
+  log.replaceChildren(...chat.thread.turns.map((turn) => workiqTurnNode(turn)));
   if (!chat.thread.turns.length) {
     log.append(el("p", { class: "feed-empty", text: "Ask a question to start a conversation with Microsoft 365." }));
   }
   log.scrollTop = log.scrollHeight;
+}
+
+/** The conversation's question still waiting for Microsoft 365, if any. */
+function pendingWorkiqTurn() {
+  return chat.thread.turns.find((turn) => turn.task.status === "running") ?? null;
+}
+
+/** One turn: the question, then while Microsoft 365 answers what it is doing and Stop,
+ * then the answer, or why there is none with Try again. `announce` reads out an ending
+ * that just happened. */
+function workiqTurnNode(turn, announce = false) {
+  const { task, name } = turn;
+  const node = el("article", { class: "ask-turn" },
+    el("p", { class: "meta", text: `You · ${stamp(task.started_ms)}` }),
+    el("p", { class: "ask-question", text: task.prompt }),
+    el("p", { class: "meta", text: name }));
+  turn.view = { node };
+  if (task.status === "running") {
+    const who = name.replace(/ \(Work IQ\)$/, "");
+    const step = el("p", { class: "ask-step muted small", role: "status" });
+    const partial = el("div", { class: "result ask-partial", tabindex: "0" });
+    const stop = el("button", {
+      type: "button", class: "btn small", "aria-label": "Stop this question",
+      onclick: () => stopWorkiqAsk(turn),
+    }, icon(ICONS.stop), el("span", { text: "Stop" }));
+    node.append(
+      // The elapsed time stays out of the live region, so it isn't read out every second.
+      el("p", { class: "ask-status" }, el("span", { role: "status", text: `Asking ${who}…` }), " ",
+        el("span", {
+          class: "ask-elapsed", "data-start": task.started_ms,
+          text: duration(Date.now() - task.started_ms),
+        })),
+      step, partial, el("div", { class: "task-actions" }, stop));
+    Object.assign(turn.view, { step, partial, stop, shown: null });
+    showWorkiqProgress(turn);
+  } else if (task.status === "done") {
+    node.append(workiqAnswerNode(task));
+  } else {
+    const why = task.status === "cancelled"
+      ? task.output || "Stopped before Microsoft 365 answered."
+      : task.output || "Microsoft 365 couldn't answer this question.";
+    node.append(
+      el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }),
+      el("div", { class: "task-actions" }, el("button", {
+        type: "button", class: "btn small", "aria-label": "Ask this question again",
+        onclick: () => retryWorkiqAsk(turn),
+      }, "Try again")));
+  }
+  return node;
+}
+
+/** What Work IQ reported on a running turn: its step, and the answer so far. */
+function showWorkiqProgress(turn) {
+  const { task, view } = turn;
+  const step = task.progress?.text ?? "";
+  if (view.step.textContent !== step) view.step.textContent = step;
+  view.step.hidden = !step;
+  const partial = task.output ?? "";
+  if (view.shown !== partial) {
+    view.shown = partial;
+    view.partial.replaceChildren(...(partial ? [renderMarkdown(partial)] : []));
+  }
+  view.partial.hidden = !partial;
+  view.stop.disabled = task.id === null || Boolean(turn.stopping) || authLost;
+  const label = turn.stopping ? "Stopping…" : "Stop";
+  const span = view.stop.querySelector("span");
+  if (span.textContent !== label) span.textContent = label;
+}
+
+/** Shows a question at once, clears the box and asks Microsoft 365. The ask runs as a task;
+ * its updates come over the live stream (syncWorkiqTurn). */
+async function askWorkiq(chosen, text, input = null) {
+  const thread = chat.thread;
+  const turn = {
+    task: { id: null, prompt: text, status: "running", started_ms: Date.now() },
+    name: chosen.name, target: chosen.target,
+  };
+  thread.turns.push(turn);
+  if (thread.turns.length > 32) thread.turns.shift();
+  if (input) input.value = "";
+  $("#chat-error").textContent = "";
+  showChatContext();
+  renderWorkiqConversation();
+  renderChatAsk();
+  try {
+    const task = await api("/api/chat/ask", {
+      method: "POST",
+      body: JSON.stringify({ target: chosen.target, prompt: text, ...(thread.id === null ? {} : { conversation: thread.id }) }),
+    });
+    if (authLost) return;
+    // The live stream may already have brought a later state of the task.
+    const latest = state.tasks.find((existing) => existing.id === task.id);
+    if (!latest) upsertTask(task);
+    turn.task = latest ?? task;
+    if (thread === chat.thread) settleWorkiqTurn(turn, true);
+  } catch (err) {
+    const i = thread.turns.indexOf(turn);
+    if (i >= 0) thread.turns.splice(i, 1);
+    if (authLost || thread !== chat.thread) return;
+    if (input && !input.value) input.value = text;
+    $("#chat-error").textContent = err.message;
+    renderWorkiqConversation();
+    renderChatAsk();
+  }
+}
+
+/** Redraws a turn after its task changed; an answer becomes the conversation's latest turn. */
+function settleWorkiqTurn(turn, announce) {
+  const { task, view } = turn;
+  if (task.status === "done") {
+    chat.thread.id = task.id;
+    loadWorkiq().catch((err) => toast(err.message, "error"));
+  }
+  if (task.status === "running" && view?.stop) showWorkiqProgress(turn);
+  else if (view?.node?.isConnected) view.node.replaceWith(workiqTurnNode(turn, announce));
+  if (task.status !== "running" && state.mode === "chat" && chat.active === "ask") renderChatAsk();
+}
+
+/** A task update from the live stream, for a turn of the conversation. */
+function syncWorkiqTurn(task) {
+  if (!task.workiq || authLost) return;
+  const turn = chat.thread.turns.find((t) => t.task.id === task.id);
+  if (!turn) return;
+  const was = turn.task.status;
+  turn.task = task;
+  if (was === "running") settleWorkiqTurn(turn, task.status !== "running");
+}
+
+/** After a reload, a new conversation or a new state: the questions still running for this
+ * responder come back as running turns, and known turns catch up with their tasks. */
+function syncWorkiqTurns() {
+  if (authLost) return;
+  for (const turn of chat.thread.turns) {
+    const task = turn.task.id !== null && state.tasks.find((t) => t.id === turn.task.id);
+    if (task && task !== turn.task) syncWorkiqTurn(task);
+  }
+  if (chat.thread.turns.length) return;
+  const target = $("#chat-responder").value;
+  if (!isWorkiqResponder(target)) return;
+  const name = chatAskTargets().get(target)?.name ?? workiqWho(target);
+  const running = state.tasks.filter((t) => t.workiq && t.target === target && t.status === "running");
+  if (!running.length) return;
+  chat.thread.turns = running.map((task) => ({ task, name, target }));
+  renderWorkiqConversation();
+  if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
+}
+
+async function stopWorkiqAsk(turn) {
+  if (turn.task.id === null || turn.stopping) return;
+  turn.stopping = true;
+  showWorkiqProgress(turn);
+  try {
+    await api(`/api/tasks/${turn.task.id}`, { method: "DELETE" });
+  } catch (err) {
+    turn.stopping = false;
+    if (turn.task.status === "running" && turn.view?.stop) showWorkiqProgress(turn);
+    toast(err.message, "error");
+  }
+}
+
+function retryWorkiqAsk(turn) {
+  if (authLost) return;
+  if (pendingWorkiqTurn()) {
+    $("#chat-error").textContent = "Microsoft 365 is still answering a question. Wait for it, or stop it.";
+    return;
+  }
+  const i = chat.thread.turns.indexOf(turn);
+  if (i >= 0) chat.thread.turns.splice(i, 1);
+  askWorkiq({ target: turn.target, name: turn.name }, turn.task.prompt);
 }
 
 const chatOptionSignatures = new WeakMap();
@@ -2350,16 +2515,17 @@ function renderChatAsk() {
     syncChatOptions(effort, pick.efforts, pick.effort);
   }
   const busy = authLost || composerBusy;
+  const pending = m365 && Boolean(pendingWorkiqTurn());
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
   model.parentElement.hidden = effort.parentElement.hidden = m365;
   const newConversation = $("#chat-new-ask");
   newConversation.hidden = !m365;
-  newConversation.disabled = busy || chat.thread.id === null;
+  newConversation.disabled = busy || pending || chat.thread.id === null;
   $("#chat-lookup-options").hidden = m365 || authLost;
   $("#chat-lookup").disabled = busy;
-  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: m365 || pick.valid } : null;
+  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: m365 || pick.valid, pending } : null;
   if (m365) {
     cancelChatLookup();
     showChatLookup("");
@@ -2389,13 +2555,13 @@ function renderChatAsk() {
 }
 
 function updateChatQuestion(typing = false) {
-  const { responder, target, m365, canAsk } = chat.ask ?? {};
-  const { ready, pending } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
+  const { responder, target, m365, canAsk, pending } = chat.ask ?? {};
+  const { ready, pending: checking } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
   const send = $("#send-btn");
   const label = send.querySelector("span");
-  const text = composerBusy ? (m365 ? "Asking…" : "Sending…")
-    : m365 ? "Ask Microsoft 365" : pending ? "Checking…" : "Ask agent";
-  send.disabled = authLost || composerBusy || !canAsk || !ready;
+  const text = composerBusy || pending ? (m365 ? "Asking…" : "Sending…")
+    : m365 ? "Ask Microsoft 365" : checking ? "Checking…" : "Ask agent";
+  send.disabled = authLost || composerBusy || Boolean(pending) || !canAsk || !ready;
   if (label.textContent !== text) label.textContent = text;
 }
 
@@ -4560,6 +4726,7 @@ function upsertTask(task) {
   if (isNew) state.tasks.push(task);
   else state.tasks[i] = task;
   renderTasks();
+  syncWorkiqTurn(task);
   if (!isNew && !["running", "waiting"].includes(task.status)) {
     const verb = { done: "finished", failed: "failed", cancelled: "cancelled", skipped: "skipped" }[task.status];
     const label = task.step ? `Step ${task.step}` : `Task #${task.id}`;
@@ -10257,6 +10424,11 @@ async function submitComposer(e) {
   if (lookupContext && (!preview?.result || preview.target !== chosen.target || preview.prompt !== text)) return;
   const privateMessage = chatting && !asking && audience !== "all" ? privateChatAudience() : null;
   if (privateMessage && !privateMessage.canSend) return;
+  if (chosen?.workiq) {
+    // The question shows at once and the box clears; the ask runs as a task.
+    askWorkiq(chosen, text, input);
+    return;
+  }
   composerBusy = true;
   updateComposer();
   try {
@@ -10264,33 +10436,20 @@ async function submitComposer(e) {
       $("#chat-error").textContent = "";
       if (audience === "ask") {
         const { target, provider } = chosen;
-        const thread = chat.thread;
         showChatContext();
-        const body = chosen.workiq ? {
-          target, prompt: text, ...(thread.id === null ? {} : { conversation: thread.id }),
-        } : {
+        const body = {
           target, provider, prompt: text,
           model: $("#chat-model").value || null,
           effort: $("#chat-effort").value || null,
           lookup_context: lookupContext,
           ...(lookupContext ? { context_peers: preview.result.peers } : {}),
         };
-        const { context, conversation, ...task } = await api("/api/chat/ask", {
+        const { context, ...task } = await api("/api/chat/ask", {
           method: "POST", body: JSON.stringify(body),
         });
         if (!authLost && !state.tasks.some((existing) => existing.id === task.id)) upsertTask(task);
-        if (chosen.workiq) {
-          if (!authLost && thread === chat.thread) {
-            thread.id = conversation;
-            thread.turns.push({ task, name: chosen.name });
-            if (thread.turns.length > 32) thread.turns.shift();
-            renderWorkiqConversation();
-          }
-          if (!authLost) loadWorkiq().catch((err) => toast(err.message, "error"));
-        } else {
-          if (!authLost && state.mode === "chat" && chat.active === "ask") showChatContext(context);
-          toast(`Question sent to ${task.target}. See Tasks for the reply.`);
-        }
+        if (!authLost && state.mode === "chat" && chat.active === "ask") showChatContext(context);
+        toast(`Question sent to ${task.target}. See Tasks for the reply.`);
       } else if (audience === "all") {
         const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text }) });
         if (res.sent === 0) $("#chat-error").textContent = "No peers were connected, so nobody received the message.";
@@ -10836,6 +10995,7 @@ async function loadState() {
   if (typeof renderProjects === "function") renderProjects();
   renderFeed();
   renderTasks();
+  syncWorkiqTurns();
   renderApprovals();
   releaseHeldEvents(s.seq);
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
@@ -10990,6 +11150,7 @@ function applyEvent(msg) {
   else if (msg.type === "tasks") {
     state.tasks = msg.tasks;
     renderTasks();
+    syncWorkiqTurns();
   }
   else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
   else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
@@ -11473,6 +11634,9 @@ function init() {
     for (const span of document.querySelectorAll(".elapsed[data-start]")) {
       const so = duration(Date.now() - Number(span.dataset.start));
       span.textContent = span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`;
+    }
+    for (const span of document.querySelectorAll(".ask-elapsed[data-start]")) {
+      span.textContent = duration(Date.now() - Number(span.dataset.start));
     }
     for (const span of document.querySelectorAll(".progress-time[data-since]")) {
       span.replaceWith(progressTimeNode(progressTimeOf(span)));

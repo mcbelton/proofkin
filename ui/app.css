@@ -474,6 +474,9 @@ textarea { resize: vertical; }
 .ask-turn { padding: 12px 0; overflow-wrap: anywhere; }
 .ask-turn + .ask-turn { border-top: 1px solid var(--border); }
 .ask-question { white-space: pre-wrap; margin: 4px 0 12px; }
+.ask-status { margin: 4px 0; }
+.ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ask-step { margin: 4px 0; }
 .workiq-citations ul { margin-block: 4px; padding-inline-start: 1.5rem; }
 .chat-options > label { font-size: 13px; font-weight: 600; }
 .chat-options > select { max-width: 100%; text-overflow: ellipsis; }

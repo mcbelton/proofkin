@@ -60,6 +60,8 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     },
     renderMe: () => seen.renders++,
     renderPlanDraftModels: noop, renderPeers: noop, renderFeed: noop, renderTasks: noop,
+    // The Work IQ conversation (tests/chat_workiq.test.cjs) isn't on this page.
+    syncWorkiqTurns: noop,
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,

@@ -6746,8 +6746,15 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   To ask Microsoft 365, sign in to [Work IQ](#microsoft-365-work-context-work-iq), then pick
   **Microsoft 365 Copilot (Work IQ)** or one of your organization's named agents in
-  **Responder**. The answer and its citations appear beside your question and are kept in
-  **Tasks**. Follow-ups include recent questions and answers for that responder (up to six
+  **Responder**. Your question appears in the conversation at once and the box clears.
+  Under it, **Asking Microsoft 365 Copilot…** shows how long it has waited, then each step
+  Work IQ reports (such as "Searching your mail") and any partial answer as it arrives.
+  The ask is a running task in **Tasks** from the moment you send it, and a page reload
+  brings the running turn back. **Stop** on the pending turn cancels it: the turn says it
+  was stopped and the conversation keeps its earlier turns. An answer may take up to three
+  minutes and the question is never sent twice; past that the turn says Microsoft 365 took
+  too long and offers **Try again**. The answer and its citations then replace the status
+  and are kept in **Tasks**. Follow-ups include recent questions and answers for that responder (up to six
   turns, within a size limit). Choose **New conversation** to ask without earlier turns;
   the earlier answers stay under **Tasks**. Changing responders also starts fresh.
   Microsoft 365 questions use your own sign-in and go only to Work IQ, not to a Proofkin
@@ -7559,6 +7566,10 @@ ask @workiq What changed in the launch plan this week?
 In **Chat**, choose **Ask an agent** and select **Microsoft 365 Copilot (Work IQ)** or a
 named agent. No plan, digital worker or model provider is needed. If those responders are
 missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cli --profile me`.
+The question shows at once with the time it has waited, Work IQ's progress (Proofkin asks
+for it with `_meta.progressToken` and reads the reply as it streams), and **Stop**. It runs
+as a task under **Tasks** and comes back after a reload. An ask waits up to three minutes,
+is not sent again after a timeout, and past the limit offers **Try again**.
 
 In the terminal agent:
 

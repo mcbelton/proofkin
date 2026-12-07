@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use anyhow::{Result, bail};
 
 use super::audit::{CallContext, Purpose};
+use super::client::ProgressSink;
 use super::content::{Section, answer_for_owner};
 use super::context::client_for_profile;
 use crate::boundary;
@@ -46,7 +47,21 @@ impl Conversation {
     }
 
     pub async fn ask(&mut self, holder: &Profile, question: &str) -> Result<Section> {
-        let client = client_for_profile(holder)?;
+        self.ask_with_progress(holder, question, None).await
+    }
+
+    /// [`Conversation::ask`], passing what Work IQ reports while it answers to `progress`.
+    /// The turn is remembered only once the answer is in.
+    pub async fn ask_with_progress(
+        &mut self,
+        holder: &Profile,
+        question: &str,
+        progress: Option<ProgressSink>,
+    ) -> Result<Section> {
+        let mut client = client_for_profile(holder)?;
+        if let Some(sink) = progress {
+            client = client.with_progress(sink);
+        }
         let call = CallContext::local(Purpose::ChatAsk);
         let id = self.agent.as_deref();
         let result = if let Some(context) = self.context() {

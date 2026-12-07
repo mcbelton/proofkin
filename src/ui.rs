@@ -688,7 +688,8 @@ struct Shared {
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
     private_chat: Mutex<chat::History>,
-    workiq_chat: tokio::sync::Mutex<chat::WorkIqConversations>,
+    /// Owned by a running Microsoft 365 ask until it ends, so asks don't race the history.
+    workiq_chat: Arc<tokio::sync::Mutex<chat::WorkIqConversations>>,
     tasks: Mutex<Vec<TaskView>>,
     /// How to cancel each running task, for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, TaskControl>>,
@@ -1914,7 +1915,7 @@ async fn start_inner(
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
         private_chat: Mutex::default(),
-        workiq_chat: tokio::sync::Mutex::default(),
+        workiq_chat: Arc::default(),
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -4074,7 +4075,11 @@ async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result<bool, Stri
     shared.update_task(id, |t| {
         t.finished_ms = Some(now_ms());
         t.status = "cancelled";
-        t.output = Some(cancelled_by(shared, by));
+        t.output = Some(if t.workiq {
+            chat::workiq_stopped(shared, by)
+        } else {
+            cancelled_by(shared, by)
+        });
         t.progress = None;
         t.clear_review();
     });
