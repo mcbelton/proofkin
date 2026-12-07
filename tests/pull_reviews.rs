@@ -1325,7 +1325,9 @@ fn a_conflict_round_passes_whatever_git_hooks_and_settings_the_machine_has() {
     init.arg("init").arg("-q").arg(&repo);
     on_this_machine(&mut init);
     assert!(init.status().unwrap().success());
-    fs::write(repo.join("README.md"), "base\n").unwrap();
+    // CRLF: with this machine's autocrlf and safecrlf, git refuses to add a file with LF
+    // line ends ("LF would be replaced by CRLF"), so only the hooks fail the commit.
+    fs::write(repo.join("README.md"), "base\r\n").unwrap();
     let mut add = Command::new("git");
     add.arg("-C").arg(&repo).args(["add", "README.md"]);
     on_this_machine(&mut add);
