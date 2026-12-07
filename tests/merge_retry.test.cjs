@@ -4,13 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
-const lf = String.fromCharCode(10);
-const helper = (name, prefix = "function") => {
-  const start = `${prefix} ${name}(`;
-  return start + app.split(start)[1].split(lf + "}")[0] + lf + "}";
-};
+const { loadApp } = require("./app-loader.cjs");
 
 const pull = { url: ["https:", "", "github.com", "acme", "app", "pull", "1115"].join("/"), number: 1115 };
 const live = { id: 9, plan: 1, step: "ship", status: "running", pull_request: true, pull };
@@ -20,7 +14,7 @@ let send;
 let fail;
 const requests = [];
 const toasts = [];
-const scope = {
+const scope = Object.assign(loadApp({}), {
   state: { runs: [], tasks: [] },
   stepRetryRequests: new Set(),
   stepRetryErrors: new Map(),
@@ -32,12 +26,8 @@ const scope = {
     requests.push([url, opts.method, JSON.parse(opts.body)]);
     return new Promise((resolve, reject) => { send = resolve; fail = reject; });
   },
-};
-const { stepRetryChoice, stepRetryNode, retryStep, stepRetryErrors } = vm.runInNewContext([
-  ...["stepRetryChoice", "stepRetryKey", "stepRetryNode"].map((name) => helper(name)),
-  helper("retryStep", "async function"),
-  "({ stepRetryChoice, stepRetryNode, retryStep, stepRetryErrors })",
-].join(lf), scope);
+});
+const { stepRetryChoice, stepRetryNode, retryStep, stepRetryErrors } = scope;
 const choice = (...args) => JSON.parse(JSON.stringify(stepRetryChoice(...args)));
 
 async function cases() {

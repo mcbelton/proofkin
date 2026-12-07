@@ -591,26 +591,24 @@ class Node {
   addEventListener(name, listener) { this.listeners.set(name, listener); }
 }
 const assert = require("node:assert/strict");
+const { loadApp, slice } = require("./app-loader.cjs");
 const card = new Node();
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
-const codeBetween = (start, end) => app.slice(app.indexOf(start), app.indexOf(end));
 const document = {
   querySelector: (id) => id === "#tracker" ? card : new Node(),
   createElement: () => new Node(),
   createTextNode: (text) => new Node(text),
 };
 const externalLink = (url, text) => new Node(text);
-const elements = codeBetween("const $ =", "function icon(");
-const render = vm.runInNewContext(
-  elements + codeBetween("let tracker = null;", "async function addAllToBoard(") + "loadTracker()",
-  {
+const render = vm.runInContext(
+  slice("let tracker = null;", "async function addAllToBoard(") + "loadTracker()",
+  Object.assign(loadApp({}), {
     Node, document,
     api: async () => ({ linked: true, signed_in: true, tracker: { repo: "acme/app" }, tasks: {
       repo: "acme/tasks", visibility: "private", board: { title: "Tasks board", url: "board", statuses: [] },
     }, other: [{ repo: "acme/docs", waiting: [{ number: 30, title: "Publish docs", url: "issue", sub_issues: [] }] }] }),
     planTrack: { sync() {} }, editorTrack: { sync() {} }, syncPlanKind() {}, syncEditorKind() {}, renderGithubScopes() {}, redrawChats() {},
     externalLink, openTrackerItems() {}, trackRepoLookups: new Map(), nOf: (count, label) => `${count} ${label}s`,
-  },
+  }),
 );
 
 // Run the actual tracking controls without a linked tracker. Use the same change
@@ -623,11 +621,11 @@ async function trackingControls() {
   const looked = [];
   const pending = new Map();
   let timeout = 0;
-  const controls = vm.runInNewContext(
-    "const tracker = { signed_in: true, linked: false };" + elements
-      + codeBetween("const trackLookups", "let planTrack")
+  const controls = vm.runInContext(
+    "const tracker = { signed_in: true, linked: false };"
+      + slice("const trackLookups", "let planTrack")
       + "const choice = trackChoice(box, input, () => choice.sync(), () => true); choice",
-    {
+    Object.assign(loadApp({}), {
       Node, document, box, input, planText, externalLink, clearTimeout: (id) => pending.delete(id),
       setTimeout: (callback) => { pending.set(++timeout, callback); return timeout; },
       api: async (url) => {
@@ -635,7 +633,7 @@ async function trackingControls() {
         if (url.startsWith("/api/tracker/repo")) return { repo: "acme/docs", visibility: "public", board: { title: "Work", url: "board" } };
         return { issue: { title: "Document the API", open: true, url: "issue" } };
       },
-    },
+    }),
   );
   controls.sync();
   assert.equal(box.hidden, false);
@@ -664,15 +662,15 @@ function peerFolderChoices() {
     { name: "intranet", access: "read-only", repo: "code.example.com/acme/intranet" },
     { name: "notes", access: "full" },
   ];
-  vm.runInNewContext(
-    elements + codeBetween("function folderChoiceLabel", "function renderCheckOptions(")
+  vm.runInContext(
+    slice("function folderChoiceLabel", "function renderCheckOptions(")
       + "renderShareOptions();",
-    {
+    Object.assign(loadApp({}), {
       Node, document: { ...document, querySelector: (id) => fields[id] },
       state: { peers: [{ id: "worker", shares }] },
       ACCESS_SHORT: { full: "Full", "read-only": "Read only" },
       targetSquad: () => null, renderMcpOptions() {}, renderCheckOptions() {},
-    },
+    }),
   );
   assert.deepEqual(fields["#share"].children.map((option) => [option.value, option.textContent]), [
     ["docs", "docs (full, acme/docs)"],
@@ -685,12 +683,12 @@ function planItNamesTheIssueOrItsOpenSubIssues() {
   const planTree = vm.runInNewContext(`${fs.readFileSync(path.join(__dirname, "..", "ui", "plan-tree.js"), "utf8")}\n;planTree`, {});
   const plan = (item, all = [], peers = []) => {
     const composer = { value: "", dispatchEvent() {}, focus() {} };
-    vm.runInNewContext(codeBetween("function kindOfLabels(", "/** The issue Draft with a model… was opened on")
-      + "planFromItem(item, all, 'acme/app');", {
+    vm.runInContext(slice("function kindOfLabels(", "/** The issue Draft with a model… was opened on")
+      + "planFromItem(item, all, 'acme/app');", Object.assign(loadApp({}), {
       planText, planTree, item, all, state: { peers, playbook: "release" },
       $: (id) => id === "#composer-input" ? composer : { close() {} },
       document: { querySelector: () => null }, Event: class {}, toast() {},
-    });
+    }));
     return composer.value;
   };
   const item = { number: 7, title: "Crash on start", labels: ["P1", "Bug"] };

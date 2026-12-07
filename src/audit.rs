@@ -18,6 +18,10 @@ use crate::llm::{Access, LlmTask, Provider, Usage};
 
 const MAX_ERROR_CHARS: usize = 300;
 
+/// Woken whenever a record is appended to an audit log, so an audit sink
+/// ([`crate::audit_export`]) sends it as it's written rather than at its next poll.
+pub(crate) static WRITTEN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -771,11 +775,12 @@ impl AuditLog {
             line.push(b'\n');
             file.write_all(&line)
         })();
-        if let Err(e) = result {
-            eprintln!(
+        match result {
+            Ok(()) => WRITTEN.notify_waiters(),
+            Err(e) => eprintln!(
                 "warning: could not write audit log {}: {e}",
                 self.path.display()
-            );
+            ),
         }
     }
 

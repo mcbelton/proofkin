@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "ADD-CI-1153",
+      "area": "github",
+      "claim": "A linked repository without a GitHub Actions workflow is offered Add CI (proofkin repo add-ci <folder>, or Add CI… in the web UI, whose state marks its folder no_ci; a pull request step stalled without checks there says so too): a pull request from proofkin/add-ci that adds .github/workflows/proofkin-checks.yml. The workflow runs the folder's checks, a job each (built-in checks left out; a folder without checks gets those its files propose, and one with none is refused), on pull requests and on pushes to the default branch and the merge queue's batches, with read-only permissions, on ubuntu-latest (windows-latest in cmd when a check runs something only Windows has), setting up the toolchains of the folder's stack: Node.js from its .nvmrc with corepack for pnpm, or lts/*; Rust stable with clippy and rustfmt. The web UI and the command say what it runs before anything is pushed, and a repository with a workflow is offered nothing (issue #1153).",
+      "tests": [
+        "lib::add_ci::a_node_folder_without_workflows_gets_a_workflow_running_its_checks",
+        "lib::add_ci::a_rust_folder_without_workflows_gets_a_workflow_running_its_checks",
+        "lib::add_ci::a_folder_with_a_workflow_gets_no_add_ci_offer",
+        "ui::a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_agents_checks",
+        "pull_reviews::a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_workflow"
+      ]
+    },
+    {
+      "id": "MERGE-WITHOUT-CI-1153",
+      "area": "pull-requests",
+      "claim": "Merging without CI is opt-in per folder and off by default (proofkin share pull-requests <folder> --merge-without-ci, or merge_without_ci in PUT /api/shares/<folder>/pull-requests, kept when left out): it needs pull request steps, stays when the folder is shared again, and ends with its pull request steps. With it, when no GitHub check started on a pull request step's head and GitHub lists no workflow in the repository, the step's agent runs the folder's pull request checks on the head merged with its current base, signs their record and attaches it to the pull request; the boss verifies the record (signed by the step's agent, for this boss and the step's folder, on the ready head merged with a base, every check passed) and that still no check started and no workflow exists, then merges it. The step's output, the boss's merge comment and the audit log say the repository has no CI and which checks, on which commits, decided. Without the opt-in, or in a repository with a workflow that runs no check on the pull request, the step waits for its owner as before and is never reported ready; without a workflow and the opt-in, its note offers both Add CI and the opt-in (issue #1153).",
+      "tests": [
+        "lib::shares::merging_without_ci_is_opt_in_and_needs_pull_request_steps",
+        "pull_reviews::with_the_opt_in_a_step_in_a_repository_without_ci_merges_on_the_workers_passing_checks",
+        "pull_reviews::a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_workflow",
+        "ui::a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_agents_checks"
+      ]
+    }
+  ]
+}

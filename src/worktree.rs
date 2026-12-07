@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+use crate::authorship::{CommitIdentity, OwnerAccount, git_settings, git_settings_blocking};
 use crate::evidence::{GitCommit, sha256_hex};
 use crate::llm::policy::Workspace;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -69,6 +70,9 @@ pub struct Worktree {
     /// What to commit what is left with if the worktree goes before its work was committed
     /// (see [`Worktree::keep_unfinished`]).
     unfinished: Option<String>,
+    /// Who its commits are by (see [`Worktree::commit_as_owner`]); None: the owner's git
+    /// identity, read when it commits.
+    identity: Option<CommitIdentity>,
 }
 
 /// How [`Worktree::apply`] applied a patch: as it was, or, when the repository had moved on
@@ -100,14 +104,6 @@ pub struct Markers {
     pub path: String,
     pub lines: Vec<u32>,
 }
-
-/// How a task's commits are made: by `proofkin`, never by the owner's git identity.
-const COMMITTER: [&str; 4] = [
-    "-c",
-    "user.name=proofkin",
-    "-c",
-    "user.email=proofkin@localhost",
-];
 
 /// `git -C dir <args>`, with no hooks, prompts or inherited credentials.
 fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> std::process::Command {
@@ -609,6 +605,7 @@ impl Worktree {
             slot,
             keep_caches: true,
             unfinished: None,
+            identity: None,
         };
         wt.restore_caches().await?;
         Ok(wt)
@@ -728,7 +725,35 @@ impl Worktree {
             slot,
             keep_caches,
             unfinished: None,
+            identity: None,
         })
+    }
+
+    /// Has its commits authored and committed as the folder's owner (see
+    /// [`crate::authorship`]): with their GitHub account's email when `account` has one, else
+    /// their git identity; signed when their git signs.
+    pub async fn commit_as_owner(&mut self, account: Option<&dyn OwnerAccount>) {
+        let settings = git_settings(&self.path).await;
+        let github = match account {
+            Some(account) => account.github().await,
+            None => None,
+        };
+        self.identity = Some(settings.identity(github.as_ref()));
+    }
+
+    async fn identity(&self) -> CommitIdentity {
+        match &self.identity {
+            Some(identity) => identity.clone(),
+            None => git_settings(&self.path).await.identity(None),
+        }
+    }
+
+    /// [`Worktree::identity`], where nothing can be awaited.
+    fn identity_blocking(&self) -> CommitIdentity {
+        match &self.identity {
+            Some(identity) => identity.clone(),
+            None => git_settings_blocking(&self.path).identity(None),
+        }
     }
 
     async fn restore_caches(&self) -> Result<()> {
@@ -800,7 +825,8 @@ impl Worktree {
     /// Merges the fetched base commit without committing, even on a fast-forward.
     /// `None`: that base is already an ancestor of the PR head.
     pub(crate) async fn merge_base(&self, base: &str) -> Result<Option<PendingMerge>> {
-        let mut args = COMMITTER.to_vec();
+        let config = self.identity().await.config_args();
+        let mut args: Vec<&str> = config.iter().map(String::as_str).collect();
         args.extend([
             "-c",
             "rerere.enabled=false",
@@ -863,6 +889,27 @@ impl Worktree {
         git(&self.path, &self.hooks, &["reset", "-q", commit]).await?;
         self.base = commit.to_owned();
         Ok(())
+    }
+
+    /// Whether `commit` declares a Rust function `name` (`fn name`) in one of its `.rs` files.
+    pub(crate) async fn declares_rust_fn(&self, commit: &str, name: &str) -> bool {
+        let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !plain {
+            return false;
+        }
+        let pattern = format!("fn[[:space:]]+{name}");
+        let args = [
+            "grep",
+            "-q",
+            "-w",
+            "-E",
+            "-e",
+            pattern.as_str(),
+            commit,
+            "--",
+            "*.rs",
+        ];
+        git(&self.path, &self.hooks, &args).await.is_ok()
     }
 
     /// Settles a conflict in [`claims::CLAIMS_FILE`] where both sides only added claims,
@@ -1208,12 +1255,15 @@ impl Worktree {
         base: Option<&str>,
         message: &str,
     ) -> Result<String> {
-        let mut args = COMMITTER.to_vec();
+        let identity = self.identity().await;
+        let config = identity.config_args();
+        let sign = identity.sign_arg();
+        let mut args: Vec<&str> = config.iter().map(String::as_str).collect();
         args.extend(["commit-tree", tree, "-p", &self.base]);
         if let Some(base) = base {
             args.extend(["-p", base]);
         }
-        args.extend(["--no-gpg-sign", "-m", message]);
+        args.extend([sign.as_str(), "-m", message]);
         Ok(git(&self.path, &self.hooks, &args).await?.trim().to_owned())
     }
 
@@ -1489,6 +1539,12 @@ impl Worktree {
         Ok(!files.trim().is_empty())
     }
 
+    /// Whether the worktree's work starts from a commit that contains `commit`.
+    pub(crate) async fn contains(&self, commit: &str) -> Result<bool> {
+        let common = git(&self.path, &self.hooks, &["merge-base", &self.base, commit]).await?;
+        Ok(common.trim() == commit)
+    }
+
     /// Whether the task's patch changed manifest dependencies but left Cargo.lock as it was.
     pub(crate) async fn missing_cargo_lock_update(&self, commit: &GitCommit) -> Result<bool> {
         use crate::cargo_deps::{LOCK, dependencies_changed};
@@ -1563,8 +1619,11 @@ impl Worktree {
         {
             return Ok((record, None));
         }
-        let mut args = COMMITTER.to_vec();
-        args.extend(["commit", "--no-verify", "-q", "-m", message]);
+        let identity = self.identity().await;
+        let config = identity.config_args();
+        let sign = identity.sign_arg();
+        let mut args: Vec<&str> = config.iter().map(String::as_str).collect();
+        args.extend(["commit", "--no-verify", "-q", &sign, "-m", message]);
         git(&self.path, &self.hooks, &args).await?;
         let commit = git(&self.path, &self.hooks, &["rev-parse", "HEAD"])
             .await?
@@ -1595,8 +1654,11 @@ impl Worktree {
         if staged.trim().is_empty() {
             return Ok(None);
         }
-        let mut args = COMMITTER.to_vec();
-        args.extend(["commit", "--no-verify", "-q", "-m", message]);
+        let identity = self.identity_blocking();
+        let config = identity.config_args();
+        let sign = identity.sign_arg();
+        let mut args: Vec<&str> = config.iter().map(String::as_str).collect();
+        args.extend(["commit", "--no-verify", "-q", &sign, "-m", message]);
         git_blocking(&self.path, &self.hooks, &args)?;
         let commit = git_blocking(&self.path, &self.hooks, &["rev-parse", "HEAD"])?;
         Ok(Some(commit.trim().to_owned()))
@@ -1613,24 +1675,10 @@ impl Worktree {
         std::fs::write(&file, text)?;
         let file_arg = file.to_string_lossy().into_owned();
         let notes_ref = format!("--ref={reference}");
-        let result = git(
-            &self.path,
-            &self.hooks,
-            &[
-                "-c",
-                "user.name=proofkin",
-                "-c",
-                "user.email=proofkin@localhost",
-                "notes",
-                &notes_ref,
-                "add",
-                "-f",
-                "-F",
-                &file_arg,
-                commit,
-            ],
-        )
-        .await;
+        let config = self.identity().await.config_args();
+        let mut args: Vec<&str> = config.iter().map(String::as_str).collect();
+        args.extend(["notes", &notes_ref, "add", "-f", "-F", &file_arg, commit]);
+        let result = git(&self.path, &self.hooks, &args).await;
         let _ = std::fs::remove_file(&file);
         result.map(drop)
     }
@@ -2688,5 +2736,146 @@ mod tests {
         let err = proof("p2p/boss/8-1").await.unwrap_err();
         assert!(format!("{err:#}").contains("doesn't verify"), "{err:#}");
         assert!(proof("main").await.is_err(), "only task branches");
+    }
+
+    /// The folder owner's GitHub account: `octo` (number 42), who verified `octo@example.com`.
+    struct Octo;
+
+    #[async_trait::async_trait]
+    impl OwnerAccount for Octo {
+        async fn github(&self) -> Option<crate::authorship::GithubUser> {
+            Some(crate::authorship::GithubUser {
+                host: "github.com".into(),
+                login: "octo".into(),
+                id: Some(42),
+                name: Some("Octo Owner".into()),
+                public_email: None,
+                verified: vec!["octo@example.com".into()],
+            })
+        }
+    }
+
+    /// A program git signs with as with `ssh-keygen -Y sign`: it writes a made-up SSH
+    /// signature next to the file git names last.
+    fn fake_ssh_signer(dir: &Path) -> PathBuf {
+        let signature = [
+            "-----BEGIN SSH SIGNATURE-----",
+            "ZmFrZQ==",
+            "-----END SSH SIGNATURE-----",
+        ];
+        if cfg!(windows) {
+            let path = dir.join("sign.cmd");
+            let echo: Vec<String> = signature
+                .iter()
+                .map(|line| format!("echo {line}"))
+                .collect();
+            let script = [
+                "@echo off".to_owned(),
+                ":again".to_owned(),
+                "if not \"%~2\"==\"\" (shift & goto again)".to_owned(),
+                format!("({}) > \"%~1.sig\"", echo.join("& ")),
+            ];
+            std::fs::write(&path, script.join("\r\n") + "\r\n").unwrap();
+            return path;
+        }
+        let path = dir.join("sign");
+        let lines: Vec<String> = signature.iter().map(|line| format!("'{line}'")).collect();
+        let script = format!(
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' {} > \"$last.sig\"\n",
+            lines.join(" ")
+        );
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// #1208: a task's commit and its pull request rounds' commits are authored and
+    /// committed as the folder's owner on GitHub (the email their git uses when GitHub
+    /// verified it, else their noreply address), never as proofkin@localhost; and they are
+    /// signed when the owner's git is set to sign (SSH signing with a key), unless
+    /// `commit.gpgsign` is false.
+    #[tokio::test]
+    async fn task_and_round_commits_are_by_the_owner_and_signed_when_their_git_signs() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        let config = |key: &'static str, value: String| {
+            let (repo, hooks) = (repo.path().to_owned(), hooks.clone());
+            async move {
+                git(&repo, &hooks, &["config", key, &value]).await.unwrap();
+            }
+        };
+        let made = |commit: String| {
+            let (repo, hooks) = (repo.path().to_owned(), hooks.clone());
+            async move {
+                git(&repo, &hooks, &["cat-file", "commit", &commit])
+                    .await
+                    .unwrap()
+            }
+        };
+        let key = root.path().join("key.pub");
+        std::fs::write(&key, "ssh-ed25519 AAAA fake\n").unwrap();
+        let signer = fake_ssh_signer(root.path());
+        config("gpg.format", "ssh".into()).await;
+        config("user.signingkey", key.display().to_string()).await;
+        config("gpg.ssh.program", signer.display().to_string()).await;
+
+        let branch = "p2p/boss/1-1";
+        let mut wt = Worktree::create(repo.path(), root.path(), branch)
+            .await
+            .unwrap();
+        wt.commit_as_owner(Some(&Octo)).await;
+        std::fs::write(wt.path.join("a.txt"), "task\n").unwrap();
+        let (record, _) = wt.commit("Task work").await.unwrap();
+        drop(wt);
+        let head = record.commit.unwrap();
+        let task = made(head.clone()).await;
+        let owner = "Octo Owner <42+octo@users.noreply.github.com>";
+        assert!(task.contains(&format!("\nauthor {owner} ")), "{task}");
+        assert!(task.contains(&format!("\ncommitter {owner} ")), "{task}");
+        assert!(
+            task.contains("\ngpgsig -----BEGIN SSH SIGNATURE-----"),
+            "{task}"
+        );
+        assert!(!task.contains("proofkin@localhost"), "{task}");
+
+        // A round's commit, with the email the owner's git uses, which GitHub verified.
+        config("user.email", "octo@example.com".into()).await;
+        let mut round = Worktree::for_pull_request(repo.path(), root.path(), branch, &head)
+            .await
+            .unwrap();
+        round.commit_as_owner(Some(&Octo)).await;
+        std::fs::write(round.path.join("a.txt"), "round\n").unwrap();
+        git(&round.path, &hooks, &["add", "-A"]).await.unwrap();
+        let tree = round.resolution_tree().await.unwrap();
+        let fixed = round.commit_pull_changes(&tree, "Fix CI: test").await;
+        let fixed = made(fixed.unwrap()).await;
+        let owner = "Octo Owner <octo@example.com>";
+        assert!(fixed.contains(&format!("\nauthor {owner} ")), "{fixed}");
+        assert!(fixed.contains(&format!("\ncommitter {owner} ")), "{fixed}");
+        assert!(
+            fixed.contains("\ngpgsig -----BEGIN SSH SIGNATURE-----"),
+            "{fixed}"
+        );
+
+        // Set not to sign: neither is signed.
+        config("commit.gpgsign", "false".into()).await;
+        round.commit_as_owner(Some(&Octo)).await;
+        let unsigned = round.commit_pull_changes(&tree, "Fix CI: test").await;
+        assert!(!made(unsigned.unwrap()).await.contains("gpgsig"));
+        drop(round);
+        let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2-1")
+            .await
+            .unwrap();
+        wt.commit_as_owner(Some(&Octo)).await;
+        std::fs::write(wt.path.join("b.txt"), "task\n").unwrap();
+        let (record, _) = wt.commit("Task work").await.unwrap();
+        let task = made(record.commit.unwrap()).await;
+        assert!(!task.contains("gpgsig"), "{task}");
+        assert!(task.contains(&format!("\nauthor {owner} ")), "{task}");
     }
 }

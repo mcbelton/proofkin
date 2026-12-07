@@ -2,26 +2,14 @@
 // peer, the evidence it saw, the limits it changes, when, and what became of it (applied within
 // the owner's ranges, sent to the owner, or not sent). Text only, never markup or styles.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
-const code = section("function machineGib(", "function machineResources(")
-  + section("function spanText(", "function progressTime(")
-  + section("function peerRows(", "function resolvedRefusal(");
-const vmApi = vm.runInNewContext(
-  `${code};({ peerMachineGroups, machineGroupRow })`,
-  {
-    el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
-    stamp: (ms) => `at ${ms}`,
-  },
-);
+const vmApi = loadApp({}, slice("function machineGib(", "function machineResources("),
+  slice("function spanText(", "function progressTime("), slice("function peerRows(", "function resolvedRefusal("));
+Object.assign(vmApi, {
+  el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
+  stamp: (ms) => `at ${ms}`,
+});
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
 const now = 1_700_000_000_000;

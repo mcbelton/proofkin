@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-TESTS-LOADER-1",
+      "area": "evidence",
+      "claim": "The web UI's node tests (tests/*.test.cjs) load ui/app.js through one loader, tests/app-loader.cjs: a test's sandbox has every top-level function and async function declaration of app.js, declared without running the page's own code, together with the section or statements the test runs, so a function a test runs can call any helper app.js declares outside its section without the test naming it; a fake a test defines after the loader (an api that records requests) replaces the page's own function, and one defined before it is refused. The loader's header comment and the README say how to load app.js in a node test (issue #1293).",
+      "tests": [
+        "ui::a_sliced_app_js_function_calls_helpers_from_outside_its_slice"
+      ]
+    }
+  ]
+}

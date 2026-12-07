@@ -126,6 +126,17 @@ const SETTINGS = [
     value: ({ checks }) => checks && (CHECKS_PLACES.find((p) => p.mode === checks)?.text ?? checks),
   },
   {
+    id: "without-ci", section: "folders", name: "Merging without CI",
+    what: "For a folder whose repository has no CI workflow: Add CI opens a pull request with a workflow that runs the folder's checks, or the boss merges its pull requests on the checks this agent ran and signed. Off by default: they wait for you.",
+    words: "ci workflow actions add ci merge without ci no ci signed checks pull request pr 1153",
+    value: ({ me }) => {
+      if (!me) return null;
+      const folders = (me.shares ?? []).filter((s) => s.no_ci);
+      if (!folders.length) return "No shared repository without CI";
+      return folders.map((s) => `${s.name}: ${s.pull_requests && s.merge_without_ci ? "merges on this agent's checks" : "waits for you"}`).join(" · ");
+    },
+  },
+  {
     id: "models", section: "models", name: "Models",
     what: "The providers this agent runs tasks with, their accounts, and the models and reasoning levels your tasks use and peers may ask for.",
     words: "provider copilot claude codex model reasoning effort account",

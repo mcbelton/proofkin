@@ -443,6 +443,11 @@ pub struct TrustStore {
     /// for them get least privilege by default (see [`DefaultGrant`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub others: BTreeSet<EndpointId>,
+    /// Other people's peers the owner shares this machine's readings with (#1214): its
+    /// processor readings and machine history. The owner's own peers always get them; another
+    /// person's peer gets only its free slots and whether there's room, unless listed here.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub machine_readings: BTreeSet<EndpointId>,
     /// Each peer's recovery key, by its endpoint ID, as its first hello told it: a
     /// revocation that recovery key signs drops the peer (see [`Self::apply_revocation`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -588,6 +593,33 @@ impl TrustStore {
         }
     }
 
+    /// Whether `id` gets this machine's readings (#1214): the owner's own peers do, and
+    /// another person's peer only once the owner opts it in. A key a successor statement
+    /// replaced goes as its successor.
+    pub fn shares_machine_readings(&self, id: &EndpointId) -> bool {
+        !self.readings_withheld().contains(id)
+    }
+
+    /// Opts another person's peer `id` in to this machine's readings, or back out.
+    pub fn set_machine_readings(&mut self, id: EndpointId, share: bool) {
+        if share {
+            self.machine_readings.insert(id);
+        } else {
+            self.machine_readings.remove(&id);
+        }
+    }
+
+    /// The peers this machine's readings are withheld from: other people's peers the owner
+    /// didn't opt in, with the old keys that still work as them.
+    pub fn readings_withheld(&self) -> BTreeSet<EndpointId> {
+        let mut withheld = BTreeSet::new();
+        for id in self.others.difference(&self.machine_readings) {
+            withheld.insert(*id);
+            withheld.extend(self.retiring_for(id));
+        }
+        withheld
+    }
+
     /// Records `recovery` as the allowlisted peer `id`'s recovery key, the first time its
     /// hello tells one; one already recorded is never replaced. Says whether it recorded it.
     pub fn remember_recovery(&mut self, id: &EndpointId, recovery: EndpointId) -> bool {
@@ -644,6 +676,7 @@ impl TrustStore {
             let other_person = self.others.remove(&old);
             let proven = self.github_proven.remove(&old_key);
             let own = self.own.remove(&old);
+            let readings = self.machine_readings.remove(&old);
             if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
                 // The new key's own entry stays as its owner set it.
                 moved.push(entry.name.clone());
@@ -669,6 +702,7 @@ impl TrustStore {
                 } else {
                     self.own.remove(&new);
                 }
+                self.set_machine_readings(new, readings);
             }
             for retiring in self.retiring.values_mut() {
                 if retiring.successor == old {
@@ -783,6 +817,13 @@ impl TrustStore {
             .is_some_and(|p| self.others.contains(&p.id))
     }
 
+    /// Whether the entry `allow` would replace (same id or name) gets this machine's
+    /// readings as another person's peer, so re-allowing it without saying keeps the choice.
+    pub fn machine_readings_of(&self, id: &EndpointId, name: &str) -> bool {
+        self.replaced(id, name)
+            .is_some_and(|p| self.machine_readings.contains(&p.id))
+    }
+
     /// The entry `allow` would replace: the one with id `id`, else the one named `name`.
     fn replaced(&self, id: &EndpointId, name: &str) -> Option<&TrustedPeer> {
         self.peers
@@ -847,6 +888,7 @@ impl TrustStore {
         self.others.remove(id);
         self.github_proven.remove(&key);
         self.own.remove(id);
+        self.machine_readings.remove(id);
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.
@@ -1438,6 +1480,61 @@ mod tests {
         assert!(!loaded.other_person_of(&SecretKey::generate().public(), "dave"));
         loaded.remove("carol");
         assert!(!loaded.is_other_person(&carol.id));
+    }
+
+    #[test]
+    fn machine_readings_go_to_own_peers_and_to_another_persons_only_once_opted_in() {
+        let mut store = TrustStore::default();
+        let (own, carol) = (peer("own"), peer("carol"));
+        store.allow(own.clone());
+        store.allow(carol.clone());
+        store.set_other_person(carol.id, true);
+        // The owner's own peer gets them; another person's doesn't, by default.
+        assert!(store.shares_machine_readings(&own.id));
+        assert!(!store.shares_machine_readings(&carol.id));
+        assert_eq!(store.readings_withheld(), BTreeSet::from([carol.id]));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        store.save(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("machine_readings")
+        );
+        // Opted in, it gets them, and the choice is kept, also when it's allowed again.
+        store.set_machine_readings(carol.id, true);
+        store.save(&path).unwrap();
+        let mut loaded = TrustStore::load(&path).unwrap();
+        assert!(loaded.shares_machine_readings(&carol.id));
+        assert!(loaded.readings_withheld().is_empty());
+        assert!(loaded.machine_readings_of(&SecretKey::generate().public(), "carol"));
+        assert!(!loaded.machine_readings_of(&own.id, "own"));
+        // Removing the peer forgets the choice.
+        loaded.remove("carol");
+        assert!(loaded.machine_readings.is_empty());
+    }
+
+    #[test]
+    fn a_rotated_key_keeps_the_machine_readings_choice() {
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let now = crate::runs::unix_now();
+        let (mut store, _, statement) = trusting(&old, &new, now);
+        assert!(!store.shares_machine_readings(&old.public()));
+        store.set_machine_readings(old.public(), true);
+        store
+            .apply_successors(std::slice::from_ref(&statement), now)
+            .unwrap();
+        // The choice moved to the new key, and the old key goes as it.
+        assert!(store.shares_machine_readings(&new.public()));
+        assert!(store.shares_machine_readings(&old.public()));
+        assert_eq!(store.machine_readings, BTreeSet::from([new.public()]));
+        // Opted out again, both its keys are withheld from.
+        store.set_machine_readings(new.public(), false);
+        assert!(!store.shares_machine_readings(&old.public()));
+        assert_eq!(
+            store.readings_withheld(),
+            BTreeSet::from([old.public(), new.public()])
+        );
     }
 
     /// An allowlist that trusts the boss `old` with grants, a control scope and a recovery

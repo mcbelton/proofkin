@@ -5,18 +5,17 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const menu = fs.readFileSync(path.join(path.dirname(process.argv[2]), "menu.js"), "utf8");
-const section = (start, end) => {
-  const from = app.indexOf(start);
-  const to = app.indexOf(end, from);
-  assert(from >= 0 && to > from, `read ${start} from the web UI`);
-  return app.slice(from, to);
+const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
+const peerCards = slice("const peerUpgradePending =", "function resolvedRefusal(");
+const taskUpdates = slice("function upsertTask(", "async function cancelTask(");
+const liveUpdates = slice("// ---------- live updates ----------", "// ---------- wiring ----------");
+/// app.js's functions, then the test's page and fakes, then `code` (redeclaring its own).
+const pageWith = (context, code) => {
+  const page = Object.assign(loadApp({}), context);
+  return vm.runInContext(code, page);
 };
-const peerCards = section("const peerUpgradePending =", "function resolvedRefusal(");
-const taskUpdates = section("function upsertTask(", "async function cancelTask(");
-const liveUpdates = section("// ---------- live updates ----------", "// ---------- wiring ----------");
 const version = "0.51.0";
 
 const list = () => ({
@@ -79,10 +78,10 @@ function earlyPage() {
     loadConnect: noop, loadFactory: noop, loadInvites: noop,
   };
   // Count each draw of the peer cards, with the boss's name the page had then.
-  vm.runInNewContext(`${menu};${peerCards};${taskUpdates};${liveUpdates};
+  pageWith(context, `${menu};${peerCards};${taskUpdates};${liveUpdates};
     const drawPeers = renderPeers;
     renderPeers = () => { seenRender(); drawPeers(); };
-    connectEvents();`, context);
+    connectEvents();`);
 
   // The tunnel opens the stream with its first events: GET /api/state is still on its way.
   source.onopen();
@@ -140,7 +139,7 @@ async function earlyTasks() {
 function cardsWithoutMe() {
   const nodes = { "#peer-list": list(), "#peer-count": list(), "#trust-list": list() };
   const state = { peers: [olderPeer], trusted: [] };
-  const renderPeers = vm.runInNewContext(`${menu};${peerCards};renderPeers`, {
+  const renderPeers = pageWith({
     state,
     $: (sel) => nodes[sel],
     el: (tag, attrs, ...children) => ({
@@ -149,7 +148,7 @@ function cardsWithoutMe() {
     avatar: () => null, loadBadge: () => null, machineLine: () => null,
     peerReportsPause: () => false, hideResolvedRefusals() {}, renderTaskOptions() {},
     syncEditorModels() {},
-  });
+  }, `${menu};${peerCards};renderPeers`);
   for (const me of [undefined, null]) {
     state.me = me;
     assert.doesNotThrow(renderPeers);

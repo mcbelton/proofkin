@@ -240,8 +240,10 @@ fn room(peer: &PeerInfo, paused: bool, typical: Option<u64>) -> Room {
             .task_budget
             .is_some_and(|budget| machine.tasks_running >= budget)
     });
+    // A peer that withholds its machine's readings says itself whether it has room (#1214).
+    let no_room = budget_full || load.room == Some(false);
     let free = load.slots.saturating_sub(load.running);
-    if free > load.queued && !budget_full {
+    if free > load.queued && !no_room {
         return Room {
             now: true,
             expected_in_ms: Some(0),
@@ -861,6 +863,27 @@ mod tests {
         assert!(team.room.now);
         let busy = squad("busy", &["w1".into()], &all);
         assert_eq!(busy.room.expected_in_ms, Some(600_000));
+    }
+
+    /// Issue #1214: a peer that withholds its machine's readings from this boss has no machine
+    /// or last hour here, and says itself whether it has room.
+    #[test]
+    fn a_peer_withholding_its_machine_has_room_by_what_it_says() {
+        let mut withheld = peer("w1", 2, 0, 0);
+        withheld.machine = None;
+        let base = withheld.load.unwrap();
+        let load = |room| PeerLoad {
+            room: Some(room),
+            machine_withheld: true,
+            ..base
+        };
+        withheld.load = Some(load(false));
+        let history = BTreeMap::new();
+        let capacity = of(&withheld, &[], &history, vec![cost()], NOW);
+        assert_eq!((capacity.machine, capacity.last_hour), (None, None));
+        assert!(!capacity.room.now, "a slot free, but no room");
+        withheld.load = Some(load(true));
+        assert!(of(&withheld, &[], &history, Vec::new(), NOW).room.now);
     }
 
     fn pressured() -> BTreeMap<String, Vec<MachineSample>> {

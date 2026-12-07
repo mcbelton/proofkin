@@ -397,6 +397,10 @@ impl PullRequests for FastPulls {
         self.0.cancel_ci(share, number, head).await
     }
 
+    async fn has_workflows(&self, share: &str) -> Result<bool> {
+        self.0.has_workflows(share).await
+    }
+
     async fn copilot_review(
         &self,
         share: &str,
@@ -1172,11 +1176,13 @@ fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
 fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
     const DIR: &str = "PROOFKIN_TEST_PULL_GH_DIR";
     if let Some(gh) = std::env::var_os(DIR) {
+        // Boxed: `block_on` keeps its future on this test thread's stack (2 MiB), and the
+        // agents' futures it awaits inline are large in debug builds; spawned ones are boxed.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run(Path::new(&gh)));
+            .block_on(Box::pin(run(Path::new(&gh))));
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -2223,6 +2229,168 @@ fn a_clean_pull_request_without_ci_checks_is_not_ready_and_needs_a_person_after_
                     .unwrap();
                 assert_eq!(ready.head, f.signed);
                 f.waits_for_owner(run, "ready for you to merge").await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Lets the boss merge folder `app`'s pull requests in a repository without CI on the checks
+/// its agent runs (#1153).
+fn merge_without_ci(f: &Fixture) {
+    let mut shares = f.worker.shares();
+    shares.set_merge_without_ci("app", true).unwrap();
+    f.worker.set_shares(shares);
+}
+
+#[test]
+fn with_the_opt_in_a_step_in_a_repository_without_ci_merges_on_the_workers_passing_checks() {
+    with_fake_gh(
+        "with_the_opt_in_a_step_in_a_repository_without_ci_merges_on_the_workers_passing_checks",
+        async |gh| {
+            // No workflow, so no check ever starts; main moved on since the work. Without the
+            // strict merge queue, the boss merges the head as it is.
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["ci"] = Value::Null;
+            let base = f.advance_main("base.txt", "Added to the base\n");
+            merge_without_ci(&f);
+            f.queue_profile(PlanMergeQueue::Off);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            let short = f.signed[..7].to_owned();
+            run.says(&format!(
+                "this repository has no CI: running the folder's checks on `{short}` merged with \
+                 its base"
+            ))
+            .await;
+            run.says("this repository has no CI, so boss merges it on the checks this agent ran")
+                .await;
+            // The step's agent ran the folder's checks on the head merged with the current main.
+            let ready = run
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|p| p.ready_pull_request.clone())
+                .unwrap();
+            assert_eq!(ready.head, f.signed);
+            let record = ready.without_ci.as_deref().unwrap().clone();
+            record.verify_record().unwrap();
+            assert_eq!(record.signer_id, f.worker.id().to_string());
+            assert_eq!(record.requester_id, f.boss.id().to_string());
+            assert_eq!(record.share.as_deref(), Some("app"));
+            let git = record.git.as_ref().unwrap();
+            assert_eq!(git.commit.as_deref(), Some(f.signed.as_str()));
+            assert_eq!(git.base, base);
+            let names: Vec<&str> = record.checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, [CHECK]);
+            assert!(record.checks_passed());
+
+            let StepState::Done { output, .. } = run.finish().await else {
+                panic!("the step didn't finish");
+            };
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            let decided = format!(
+                "This repository has no CI: it merged on the checks worker ran on `{short}` \
+                 merged with its base `{}`: ✅ `{CHECK}`: exit 0 in ",
+                &base[..7]
+            );
+            assert!(
+                output.contains("was merged") && output.contains(&decided),
+                "{output}"
+            );
+            // Its signed record is attached to the pull request ...
+            let attached: Vec<String> = f
+                .calls("PullRequestUpdateComment")
+                .into_iter()
+                .filter_map(|call| call["body"].as_str().map(str::to_owned))
+                .filter(|body| body.contains("<!-- proofkin-checks-without-ci: "))
+                .collect();
+            assert_eq!(attached.len(), 1, "{attached:?}");
+            assert!(
+                attached[0].contains("its folder lets boss, the Proofkin boss, merge it on")
+                    && attached[0].contains(&record.signature)
+                    && attached[0].ends_with(&format!(
+                        "<!-- proofkin-checks-without-ci: {} -->",
+                        f.signed
+                    )),
+                "{}",
+                attached[0]
+            );
+            // ... and the boss's comment and audit say CI was absent and which checks decided.
+            let comments = f.calls("BossPullRequestUpdateComment");
+            assert_eq!(comments.len(), 1);
+            let said = comments[0]["body"].as_str().unwrap();
+            assert!(
+                said.starts_with("The Proofkin boss merged this pull request for its owner.")
+                    && said.contains(&decided),
+                "{said}"
+            );
+            let audits = AuditLog::read(&profile.audit_path(), 10).unwrap();
+            assert!(
+                audits.iter().any(|audit| audit.automatic_merge
+                    && audit
+                        .origin
+                        .as_deref()
+                        .is_some_and(|text| text.contains(&decided))),
+                "{audits:?}"
+            );
+            // Both made sure the repository has no CI workflow.
+            assert!(!f.calls("WorkerReadWorkflows").is_empty());
+            assert!(!f.calls("ReadWorkflows").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_workflow() {
+    with_fake_gh(
+        "a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_workflow",
+        async |gh| {
+            for opted in [false, true] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                f.state["ci"] = Value::Null;
+                if opted {
+                    // A workflow that doesn't run on this pull request is still CI.
+                    merge_without_ci(&f);
+                    f.state["workflows"] = json!({"ci.yml": "on: push\n"});
+                }
+                let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+                let short = f.signed[..7].to_owned();
+                run.says(&format!("waiting for GitHub checks to start on `{short}`"))
+                    .await;
+                f.wait_polls(2).await;
+                f.checks_start_wait.store(1, Ordering::SeqCst);
+                let stalled = format!(
+                    "no GitHub checks started on `{short}` in 1 second: merge it yourself if this \
+                     repository has no CI"
+                );
+                let offer = "It has no CI workflow: add one with `proofkin repo add-ci app`, or \
+                             let the boss merge on this agent's checks with `proofkin share \
+                             pull-requests app --merge-without-ci`";
+                if opted {
+                    run.says(&stalled).await;
+                } else {
+                    // Without workflows, the step offers both ways out.
+                    run.says(&format!("{stalled}. {offer}")).await;
+                }
+                f.wait_polls(2).await;
+                {
+                    let updates = run.updates.lock().unwrap();
+                    assert!(
+                        updates.iter().all(|p| p.ready_pull_request.is_none()
+                            && !p.text.contains("running the folder's checks")
+                            && (!opted || !p.text.contains(offer))),
+                        "{updates:?}"
+                    );
+                }
+                assert!(f.calls("PullRequestUpdateComment").iter().all(|call| {
+                    !call["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("proofkin-checks-without-ci")
+                }));
+                f.waits_for_owner(run, &stalled).await;
                 f.shutdown().await;
             }
         },
@@ -4542,6 +4710,159 @@ if (!text.startsWith('valid')) process.exitCode = 1;
             f.finish(run, true).await;
             f.shutdown().await;
         },
+    );
+}
+
+/// What `cargo test` ends with when `test` failed in its target, as a check keeps it.
+fn cargo_test_failed(test: &str) -> String {
+    format!(
+        "test tests::steady ... ok
+test {test} ... FAILED
+
+failures:
+
+---- {test} stdout ----
+assertion failed
+
+failures:
+    {test}
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `--lib`"
+    )
+}
+
+impl Fixture {
+    /// Fails CI's `test` job on the head ([`Mode::RoundChecks`]): its log names the Node test
+    /// file `round.test.cjs` and the Rust test `ci::ci_failing_test` as failing, and shows CI
+    /// ran all its tests. The folder's `test` check fails on this worker, its output saying
+    /// as `cargo test` does that `local` failed.
+    fn fail_ci_tests(&mut self, local: &str) {
+        let script = self.dir.path().join("round-check.cjs");
+        let output = serde_json::to_string(&cargo_test_failed(local)).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(script).unwrap();
+        write!(
+            file,
+            "\nif (process.argv[2] === 'test') {{ console.log({output}); process.exitCode = 1; }}\n"
+        )
+        .unwrap();
+        *self.reviewer.checks.lock().unwrap() =
+            vec!["failing tests".into(), "fmt".into(), "test".into()];
+        self.fail_ci_named("test");
+        let mut lines: Vec<String> = self.state["jobLog"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines[100] = "not ok 1 - round.test.cjs".to_owned();
+        lines[101] = "  TEST FAILED            ci::ci_failing_test".to_owned();
+        lines[102] = "FAIL: 40/41 claims proven, 998/1000 tests passed.".to_owned();
+        self.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
+        self.save();
+    }
+}
+
+/// Starts a CI-fix round for issue #1301 on a head that has the Node test file
+/// `round.test.cjs` CI's log names (it passes on a README that starts with `valid`) and the
+/// Rust tests `ci_failing_test` and `other_flaky_test`, CI's `test` job failed as
+/// [`Fixture::fail_ci_tests`] says. Returns the fixture, its run and the adopted head.
+async fn start_ci_fix_failing_locally_on(gh: &Path, local: &str) -> (Fixture, Run, String) {
+    let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+    f.advance_main(
+        "round.test.cjs",
+        "const text = require('node:fs').readFileSync('README.md', 'utf8');
+if (!text.startsWith('valid')) process.exitCode = 1;
+",
+    );
+    f.advance_main(
+        "tests.rs",
+        "#[test]\nfn ci_failing_test() {}\n\n#[test]\nfn other_flaky_test() {}\n",
+    );
+    let run = f.start();
+    f.wait_polls(2).await;
+    let adopted = f.merge_main_as_contributor();
+    f.fail_ci_tests(local);
+    (f, run, adopted)
+}
+
+/// Issue #1301: once CI's failing tests pass on the worker, a local failure in a test that
+/// CI's own run passed (one the head CI ran has, while CI's log shows it ran every test)
+/// doesn't stop the round: it pushes the fix, and its report names the test as a warning.
+#[test]
+fn a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_worker",
+        async |gh| {
+            let (mut f, run, adopted) =
+                start_ci_fix_failing_locally_on(gh, "tests::other_flaky_test").await;
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            let origin = &f.reviewer.origin;
+            assert_eq!(
+                bare_git(origin, &["rev-parse", &format!("{head}^1")]),
+                adopted
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{head}:README.md")]),
+                "valid CI fix 1"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                f.round_checks_on("valid CI fix 1"),
+                [("fmt".to_owned(), true), ("test".to_owned(), true)]
+            );
+            let comments = f.ci_comments();
+            for expected in [
+                "Fixed CI: `test`",
+                "Checks run: `failing tests`, `fmt`, `test`; passed: `failing tests`, `fmt`.",
+                "Warning: `test` fails on this worker, passed in CI: \
+                 `tests::other_flaky_test`. CI verifies the fix on the new head.",
+            ] {
+                assert!(comments[0].contains(expected), "{comments:?}");
+            }
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1301: a local failure that CI's run didn't pass still stops a CI fix: `local` fails
+/// in the folder's `test` check after the fix, while the Node test CI's log names passes.
+async fn a_ci_fix_stops_on(gh: &Path, local: &str) {
+    let (mut f, run, adopted) = start_ci_fix_failing_locally_on(gh, local).await;
+    wait_for("the failed CI round", || f.ci_comments().len() == 1).await;
+    let comments = f.ci_comments();
+    assert!(
+        comments[0].starts_with("CI needs a person: `test`"),
+        "{comments:?}"
+    );
+    assert!(
+        comments[0].contains(&format!("checks failed: `test` (`{local}`)")),
+        "{comments:?}"
+    );
+    assert!(!comments[0].contains("passed in CI"), "{comments:?}");
+    assert_eq!(f.head(), adopted);
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+    f.finish(run, false).await;
+    f.shutdown().await;
+}
+
+#[test]
+fn a_ci_fix_needs_a_person_when_one_of_ci_s_failing_tests_fails_on_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_when_one_of_ci_s_failing_tests_fails_on_the_worker",
+        async |gh| a_ci_fix_stops_on(gh, "tests::ci_failing_test").await,
+    );
+}
+
+/// The head CI ran has no test `added_by_the_fix`, so CI's run didn't run it.
+#[test]
+fn a_ci_fix_needs_a_person_when_a_test_ci_did_not_run_fails_on_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_when_a_test_ci_did_not_run_fails_on_the_worker",
+        async |gh| a_ci_fix_stops_on(gh, "tests::added_by_the_fix").await,
     );
 }
 

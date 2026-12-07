@@ -41,6 +41,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { app, loadApp, slice } = require("./app-loader.cjs");
 
 const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held"];
 const [part] = process.argv.slice(2);
@@ -48,7 +49,6 @@ assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`)
 
 const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
-const app = read("app.js");
 const index = read("index.html");
 const eol = String.fromCharCode(10);
 
@@ -87,14 +87,6 @@ const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "wo
   "standin-answer-dialog", "confirm-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
-/// The source of app.js from `start` up to (not with) `end`.
-function slice(start, end) {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first + start.length);
-  assert.ok(first >= 0 && last > first, `app.js has ${start} … ${end}`);
-  return app.slice(first, last);
-}
-
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
 /// statement `$("#id…")…;`, whole, however many lines it takes.
 function wiring(prefixes) {
@@ -117,13 +109,6 @@ function wiring(prefixes) {
   }
   return out;
 }
-
-const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m].map((re) => {
-  const found = re.exec(app);
-  assert.ok(found, `app.js has ${re}`);
-  return found[0];
-});
-for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog|externalLink|focusLost)[\s\S]*?^}/gm)) helpers.push(source);
 
 // ---------- the API ----------
 const requests = [];
@@ -265,27 +250,31 @@ function go(hash) {
 }
 const sandbox = {
   document, Node, HTMLElement: Element, CSS: { escape: (s) => String(s) }, console, setTimeout, clearTimeout,
-  api, authLost: false,
-  toast: (text, kind) => toasts.push({ text, kind }),
-  stamp: (ms) => new Date(ms).toISOString(),
-  copy: async () => {},
-  nOf: (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`,
-  providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
+  authLost: false,
   modelsSummary: () => "the defaults",
   openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
   state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], projects: [], peers: [], tasks: [] },
-  renderMeAvatar() {}, renderTasks() {}, renderPeers() {}, renderSquads() {}, loadState: async () => {},
-  syncChatWorkiq() {}, openPreview() {}, teamStepCount: () => 1, deferWhileMenuOpen: () => false,
-  availabilityNotice: () => null, avatar: () => document.createElement("span"), icon: () => document.createElement("svg"), ICONS: {},
+  deferWhileMenuOpen: () => false, ICONS: {},
   // The parts of the page whose scripts these cases don't load: their values as they would know them.
   github: { account: { user: "ada", host: "github.com" }, repos: [{ repo: "ada/app" }] },
   tracker: { linked: false },
   factoryState: { loaded: true, agents: [] },
   tools: { loaded: true, plugins: [], mcp: { shares: [] }, skills: [] },
 };
-vm.createContext(sandbox);
+loadApp(sandbox);
+// The page's functions these cases replace: the API, and what draws outside the settings.
+Object.assign(sandbox, {
+  api,
+  toast: (text, kind) => toasts.push({ text, kind }),
+  stamp: (ms) => new Date(ms).toISOString(),
+  copy: async () => {},
+  nOf: (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`,
+  providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
+  renderMeAvatar() {}, renderTasks() {}, renderPeers() {}, renderSquads() {}, loadState: async () => {},
+  syncChatWorkiq() {}, openPreview() {}, teamStepCount: () => 1,
+  availabilityNotice: () => null, avatar: () => document.createElement("span"), icon: () => document.createElement("svg"),
+});
 const run = (source, filename) => vm.runInContext(source, sandbox, { filename });
-run(`"use strict";${eol}${helpers.join(eol)}`, "app.js");
 // The menu buttons (the CI's checks setting); lists the cases don't draw never defer.
 run(read("menu.js"), "menu.js");
 sandbox.deferWhileMenuOpen = () => false;
@@ -376,7 +365,8 @@ async function sectionsCases() {
     "install-releases": "Off",
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
-    "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker", models: "Copilot",
+    "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
+    "without-ci": "No shared repository without CI", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",

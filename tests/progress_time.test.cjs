@@ -3,24 +3,9 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const vm = require("node:vm");
+const { loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
-const eol = String.fromCharCode(10);
-const declarations = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "progressTimeOf",
-  "taskActivityNode", "shownStatus", "waitKind", "taskWait", "waitingTitle", "statusNode", "taskStatusText",
-  "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
-  const start = `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-});
-const constant = (name) => {
-  const start = `const ${name} = `;
-  assert.ok(app.includes(start), `app.js defines ${name}`);
-  return start + app.split(start)[1].split(eol + "};")[0] + eol + "};";
-};
 
 class Node {
   constructor(tag, text = "") {
@@ -40,9 +25,9 @@ class Node {
   setAttribute(name, value) { this.attrs[name] = value; }
   addEventListener() {}
 }
-const page = vm.runInNewContext(
-  [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();", ...declarations,
-    "({ taskNode, progressTime, progressTimeNode, progressTimeOf })"].join(eol), {
+const page = Object.assign(
+  loadApp({}, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="),
+    "const openRounds = new Set();"), {
     Node,
     state: { tasks: [], runs: [] }, openPlans: new Map(),
     document: {

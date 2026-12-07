@@ -2,14 +2,11 @@
 // reports, exactly, sends them back with each empty field at its default, and says which
 // field is wrong before sending anything.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const start = app.indexOf("function limitSize(");
-const end = app.indexOf("/** Opens the machine limits", start);
-assert(start >= 0 && end > start, "the limits form's helpers");
-const vmApi = vm.runInNewContext(`${app.slice(start, end)};({ peerLimitsFields, peerLimitsBody })`, {});
+const vmApi = vm.runInContext(
+  `${slice("function limitSize(", "/** Opens the machine limits")};({ peerLimitsFields, peerLimitsBody })`, loadApp({}));
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const fields = (limits) => plain(vmApi.peerLimitsFields(limits));
 const body = (typed) => plain(vmApi.peerLimitsBody(typed));
