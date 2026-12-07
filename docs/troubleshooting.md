@@ -367,8 +367,9 @@ each job does to stay short (issue #1120):
   `cargo test` gives, so the claims don't change. Where nextest isn't installed, as on
   workers, it runs `cargo test` as before; `--cargo-test` does so anyway. Nextest doesn't run
   doctests, and Proofkin has none.
-- **The slowest tests show.** The evidence report (the run's summary, `report.md` and
-  `report.json`'s `slowest_tests`) lists the 10 slowest tests under **Slowest tests**, so a
+- **The slowest tests show.** The evidence report (the run's summary from `summary.md`,
+  `report.md` and `report.json`'s `slowest_tests`) lists the 10 slowest tests under
+  **Slowest tests**, so a
   new slow test shows in its own pull request. A test that waits should wait on paused time
   (`tokio::time::pause`) or a shorter wait the test injects, checking as much. The pull
   request tests make a refused push wait 10 ms per second it reports
