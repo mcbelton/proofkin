@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,8 @@ use common::wait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase};
 use proofkin::plan::{
-    Plan, RunCancellation, RunContext, SquadStore, StepState, run_plan, run_plan_with,
+    MoveAsk, Plan, RunCancellation, RunContext, SquadStore, StepState, Target, run_plan,
+    run_plan_with,
 };
 use proofkin::profile::{GithubAuth, PlanMerge};
 use proofkin::protocol::{Origin, Phase, WaitCounts, Waiting};
@@ -113,6 +114,26 @@ enum Case {
     /// The folder has `fmt` and `clippy` checks besides the suite (`both-intents`, which
     /// fails if it runs): the conflict round runs only those two and leaves the suite to CI.
     LintsOnly,
+    /// The step is paused while its conflict round's model runs: the round stops and drops
+    /// its work, and a new round runs once the step is resumed (#1309).
+    PausedRound,
+    /// The plan's owner moves the step to another peer while its conflict round's model runs
+    /// on the worker: that round stops, and the other peer takes the pull request over and
+    /// goes on with a new round (#1309).
+    MovedRound,
+}
+
+/// Whether the round a test stops (#1309) started, and was dropped.
+static ROUND_STARTED: AtomicBool = AtomicBool::new(false);
+static ROUND_DROPPED: AtomicBool = AtomicBool::new(false);
+
+/// Notes, when dropped, that the round holding it was.
+struct DroppedRound;
+
+impl Drop for DroppedRound {
+    fn drop(&mut self) {
+        ROUND_DROPPED.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Case {
@@ -142,6 +163,7 @@ impl Case {
                     | Self::WrongReportedRepo
                     | Self::WrongSavedRepo
                     | Self::LegacyReceipt
+                    | Self::MovedRound
             )
     }
 
@@ -259,6 +281,12 @@ impl Executor for Resolver {
             let text = fs::read_to_string(&readme)?;
             assert!(text.contains("<<<<<<<"), "not in the conflicting worktree");
         }
+        // The round a test stops runs until it is dropped (#1309).
+        if self.case == Case::MovedRound || (self.case == Case::PausedRound && n == 0) {
+            let _dropped = DroppedRound;
+            ROUND_STARTED.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         if self.case == Case::Resolved {
             let calls = status_calls(&self.gh);
             let (commit, status) = calls.last().expect("no pending status while resolving");
@@ -276,7 +304,8 @@ impl Executor for Resolver {
             | Case::Retargeted
             | Case::FixCommit
             | Case::FixFails
-            | Case::LintsOnly => {
+            | Case::LintsOnly
+            | Case::PausedRound => {
                 fs::write(readme, readme_with("both intents", "last"))?;
                 if self.case == Case::Retargeted {
                     let path = self.gh.join("answer.json");
@@ -977,6 +1006,29 @@ fn a_paused_pull_request_step_makes_no_round_and_does_not_merge_until_resumed() 
     );
 }
 
+/// Issue #1309: pausing a pull request step while its conflict round's model runs stops that
+/// round, which pushes and posts nothing, and its progress says which round it dropped;
+/// resumed, it goes on with a new round, which resolves the conflict and pushes.
+#[test]
+fn pausing_a_pull_request_step_stops_its_round_and_resume_runs_a_new_one() {
+    with_fake_gh(
+        "pausing_a_pull_request_step_stops_its_round_and_resume_runs_a_new_one",
+        &[Case::PausedRound],
+    );
+}
+
+/// Issue #1309: moving a pull request step to another peer during its conflict round stops
+/// the round on its peer; the peer it moved to takes the pull request over and goes on with a
+/// new round, and the step's card, its result and the run record say who moved it, from where
+/// and why.
+#[test]
+fn a_pull_request_step_moved_during_a_round_is_taken_over_where_it_goes() {
+    with_fake_gh(
+        "a_pull_request_step_moved_during_a_round_is_taken_over_where_it_goes",
+        &[Case::MovedRound],
+    );
+}
+
 #[test]
 fn the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over() {
     with_fake_gh(
@@ -1070,12 +1122,10 @@ struct StoppedPull<'a> {
 }
 
 impl StoppedPull<'_> {
-    async fn save_after_opening(
-        &self,
-        worker: &Agent,
-        record: Evidence,
-        patch: Option<String>,
-    ) -> RunRecord {
+    /// The plan whose `ship` step opens pull request #7 on the worker from `make`'s signed
+    /// work (`record`, `patch`), with `make` and its sign-off done, and fake GitHub ready to
+    /// open it: the plan's text, the plan, and the run's context.
+    fn opening_plan(&self, record: Evidence, patch: Option<String>) -> (String, Plan, RunContext) {
         let mut opened = pull_reply("OPEN", "UNKNOWN", self.initial, self.signed);
         if self.case == Case::WrongReportedRepo {
             change_pull_url_to_other_repo(
@@ -1140,6 +1190,16 @@ impl StoppedPull<'_> {
                 note: None,
             },
         );
+        (text, plan, ctx)
+    }
+
+    async fn save_after_opening(
+        &self,
+        worker: &Agent,
+        record: Evidence,
+        patch: Option<String>,
+    ) -> RunRecord {
+        let (text, plan, ctx) = self.opening_plan(record, patch);
         let started = unix_now();
         let (opened, observed) = tokio::sync::oneshot::channel();
         let mut opened = Some(opened);
@@ -1237,11 +1297,14 @@ impl StoppedPull<'_> {
         answer
     }
 
+    /// A peer, `replacement`, whose folder `folder` is a clone of the repository linked to
+    /// `slug`, that can take over the worker's pull request.
     async fn replacement(
         &self,
         key: SecretKey,
         worker: &Agent,
         slug: &str,
+        folder: &str,
     ) -> (Agent, Arc<FastPulls>) {
         let mut profile =
             Profile::open_in(self.profile.dir.parent().unwrap(), "replacement").unwrap();
@@ -1257,7 +1320,7 @@ impl StoppedPull<'_> {
         let share = config
             .shares
             .add_with(
-                "checkout",
+                folder,
                 self.other_clone,
                 Access::Full,
                 [(CHECK.to_owned(), self.check.to_owned())].into(),
@@ -1283,7 +1346,7 @@ impl StoppedPull<'_> {
         });
         config.pulls = Some(pulls.clone());
         config.executor = Some(Arc::new(Resolver {
-            case: if self.case == Case::Takeover {
+            case: if matches!(self.case, Case::Takeover | Case::MovedRound) {
                 Case::Resolved
             } else {
                 self.case
@@ -1293,12 +1356,9 @@ impl StoppedPull<'_> {
             finish_ci: Notify::new(),
         }));
         // A takeover doesn't need this folder owner's permission to open a PR.
-        config
-            .shares
-            .set_pull_requests("checkout", true, true)
-            .unwrap();
+        config.shares.set_pull_requests(folder, true, true).unwrap();
         let mut allowed = worker.trusted().get(&self.boss.id()).unwrap().clone();
-        allowed.shares = vec!["checkout".into()];
+        allowed.shares = vec![folder.into()];
         config.trust.allow(allowed);
         let (peer, _events) = Agent::bind(config).await.unwrap();
         self.boss.connect(peer.addr()).await.unwrap();
@@ -1374,7 +1434,7 @@ impl StoppedPull<'_> {
                 "waiting for a person",
             )
         };
-        let (replacement, _) = self.replacement(key, worker, slug).await;
+        let (replacement, _) = self.replacement(key, worker, slug, "checkout").await;
         fs::write(
             self.gh.join("answer.json"),
             self.green(self.initial, self.signed).to_string(),
@@ -1443,6 +1503,137 @@ impl StoppedPull<'_> {
         replacement.shutdown().await;
     }
 
+    /// Issue #1309: the plan's owner moves the pull request step to `replacement` while its
+    /// conflict round's model runs on the worker. The worker's round stops; the replacement
+    /// takes the pull request over and goes on with a new round, which resolves the conflict
+    /// and pushes. The step's card while it runs there, its result and the run record say
+    /// who moved it, from where and why.
+    async fn move_during_round(
+        &self,
+        worker: Agent,
+        record: Evidence,
+        patch: Option<String>,
+        key: SecretKey,
+    ) {
+        let (text, plan, ctx) = self.opening_plan(record, patch);
+        let (replacement, _) = self.replacement(key, &worker, "acme/app", "app").await;
+        let moves = ctx.moves.clone();
+        let started = unix_now();
+        let (said, mut cards) = mpsc::unbounded_channel();
+        let (boss, running_plan) = (self.boss.clone(), plan.clone());
+        let run = tokio::spawn(async move {
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &running_plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            peer,
+                            progress: Some(progress),
+                        } = state
+                    {
+                        let pull = progress.pull.as_ref().map(|pull| pull.number);
+                        let _ = said.send((peer.clone(), progress.text.clone(), pull));
+                    }
+                },
+            )
+            .await
+        });
+        // The worker opens the pull request, then GitHub reports a conflict with main.
+        timeout(wait(), async {
+            loop {
+                let (peer, _, pull) = cards.recv().await.expect("the step ended");
+                if peer == "worker" && pull == Some(7) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the worker didn't report the open pull request");
+        commit(
+            self.other_clone,
+            "README.md",
+            &readme_with("theirs", "last"),
+            "New base",
+        );
+        git(self.other_clone, &["push", "-q", "origin", "main"]);
+        let base = git(self.other_clone, &["rev-parse", "HEAD"]);
+        reply(self.gh, "OPEN", "CONFLICTING", &base, self.signed);
+        wait_for(self.case, "the worker's conflict round to start", || {
+            ROUND_STARTED.load(Ordering::SeqCst)
+        })
+        .await;
+
+        let why = "worker is overloaded";
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: Some(why.into()),
+        };
+        assert!(moves.move_step_for("ship", Target::Peer("replacement".into()), ask));
+        wait_for(self.case, "the worker's round to stop", || {
+            ROUND_DROPPED.load(Ordering::SeqCst)
+        })
+        .await;
+        let moved = format!("moved by you from worker: {why}");
+        timeout(wait(), async {
+            loop {
+                let (peer, text, _) = cards.recv().await.expect("the step ended");
+                if peer == "replacement" && text.contains(&moved) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the step's card didn't say who moved it to the replacement");
+        wait_for(self.case, "the replacement to push the merge", || {
+            bare_git(self.origin, &["rev-parse", BRANCH]) != self.signed
+        })
+        .await;
+        let head = bare_git(self.origin, &["rev-parse", BRANCH]);
+        assert_eq!(
+            bare_git(self.origin, &["show", "-s", "--format=%P", &head]),
+            format!("{} {base}", self.signed)
+        );
+        assert_eq!(self.open_count(), 1, "the pull request was opened once");
+
+        reply(self.gh, "MERGED", "MERGEABLE", &base, &head);
+        let states = timeout(wait(), run).await.unwrap().unwrap();
+        let StepState::Done {
+            peer, output, note, ..
+        } = &states["ship"]
+        else {
+            panic!("ship didn't finish: {:?}", states["ship"]);
+        };
+        assert_eq!(peer, "replacement");
+        assert!(
+            output.contains("took over the pull request from worker: moved by you: worker is"),
+            "{output}"
+        );
+        assert!(
+            note.as_deref().unwrap_or_default().contains(&moved),
+            "{note:?}"
+        );
+        // The run record names the move.
+        let record = RunRecord::new(
+            "boss",
+            &self.boss.id().to_string(),
+            &text,
+            &plan,
+            &states,
+            started,
+        );
+        let ship = record.steps.iter().find(|r| r.step.id == "ship").unwrap();
+        assert!(
+            ship.state.note().unwrap_or_default().contains(&moved),
+            "{:?}",
+            ship.state
+        );
+        replacement.shutdown().await;
+        worker.shutdown().await;
+    }
+
     async fn run(
         self,
         worker: Agent,
@@ -1450,6 +1641,11 @@ impl StoppedPull<'_> {
         patch: Option<String>,
         key: Option<SecretKey>,
     ) {
+        if self.case == Case::MovedRound {
+            self.move_during_round(worker, record, patch, key.unwrap())
+                .await;
+            return;
+        }
         let stopped = self.save_after_opening(&worker, record, patch).await;
         if self.case == Case::WrongReportedRepo {
             let error = proofkin::pulls::retry::request(self.profile, "7")
@@ -1467,7 +1663,7 @@ impl StoppedPull<'_> {
             return;
         }
         let replacement = match key {
-            Some(key) => Some(self.replacement(key, &worker, "acme/app").await),
+            Some(key) => Some(self.replacement(key, &worker, "acme/app", "checkout").await),
             None => None,
         };
         let mut ask = Ask::default();
@@ -2578,7 +2774,10 @@ async fn run_case(gh: &Path, case: Case) {
     });
 
     let replacement_key = (case.takeover()
-        || matches!(case, Case::WrongSavedRepo | Case::LegacyReceipt))
+        || matches!(
+            case,
+            Case::WrongSavedRepo | Case::LegacyReceipt | Case::MovedRound
+        ))
     .then(SecretKey::generate);
     if let Some(key) = &replacement_key {
         let mut allowed = boss.trust.get(&worker.secret_key.public()).unwrap().clone();
@@ -2660,7 +2859,7 @@ async fn run_case(gh: &Path, case: Case) {
         )
         .unwrap();
     let (pause, paused) = tokio::sync::watch::channel(false);
-    let pending = if case == Case::Paused {
+    let pending = if matches!(case, Case::Paused | Case::PausedRound) {
         pending.pause_with(paused)
     } else {
         pending
@@ -2916,6 +3115,41 @@ async fn run_case(gh: &Path, case: Case) {
         assert!(!task.is_finished());
         pause.send_replace(false);
     }
+    if case == Case::PausedRound {
+        // Paused while its conflict round's model runs: the round stops, pushes and posts
+        // nothing, and the step's progress says which round it dropped (#1309).
+        reply(gh, "OPEN", "CONFLICTING", reported_base, &signed);
+        wait_for(case, "the conflict round's model to start", || {
+            ROUND_STARTED.load(Ordering::SeqCst)
+        })
+        .await;
+        pause.send_replace(true);
+        wait_for(case, "the round to stop", || {
+            ROUND_DROPPED.load(Ordering::SeqCst)
+        })
+        .await;
+        wait_for(case, "the step to say which round it stopped", || {
+            seen.lock().unwrap().iter().any(|text| {
+                text.contains(
+                    "paused by the plan's owner: stopped its conflict update with main in \
+                     progress and dropped what it changed and hadn't committed",
+                )
+            })
+        })
+        .await;
+        let after = polled();
+        wait_for(case, "three polls while paused", || polled() >= after + 3).await;
+        assert_eq!(commented(), 0, "a stopped round commented");
+        assert_eq!(
+            resolver.calls.load(Ordering::SeqCst),
+            1,
+            "another round ran"
+        );
+        assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
+        assert!(!task.is_finished());
+        // Resumed, it goes on with a new round, which resolves the conflict below.
+        pause.send_replace(false);
+    }
     reply(gh, "OPEN", "CONFLICTING", reported_base, &signed);
     let should_comment = !matches!(case, Case::Off | Case::Retargeted);
     if should_comment {
@@ -2946,6 +3180,7 @@ async fn run_case(gh: &Path, case: Case) {
         Case::Clean
             | Case::Resolved
             | Case::Paused
+            | Case::PausedRound
             | Case::StaleBase
             | Case::StatusRefused
             | Case::CheckTimeout
@@ -2988,6 +3223,7 @@ async fn run_case(gh: &Path, case: Case) {
             Case::LintsOnly => assert_eq!(description, "Merged main; fmt, clippy passed"),
             Case::Resolved
             | Case::Paused
+            | Case::PausedRound
             | Case::StaleBase
             | Case::StatusRefused
             | Case::CheckTimeout => {
@@ -3213,7 +3449,8 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::RetryOnNewBase
             | Case::RetryOnNewHead
             | Case::ModelFails
-            | Case::FixCommit => 2,
+            | Case::FixCommit
+            | Case::PausedRound => 2,
             Case::CheckFailure
             | Case::ManualRetry
             | Case::RetryProgress
@@ -3518,7 +3755,8 @@ async fn run_case(gh: &Path, case: Case) {
                 Case::CheckTimeout
                 | Case::ManualRetry
                 | Case::RetryProgress
-                | Case::RetryOnNewHead => 2,
+                | Case::RetryOnNewHead
+                | Case::PausedRound => 2,
                 Case::Off => 0,
                 _ => 1,
             },
@@ -3601,6 +3839,7 @@ async fn run_case(gh: &Path, case: Case) {
         match case {
             Case::Resolved
             | Case::Paused
+            | Case::PausedRound
             | Case::StaleBase
             | Case::StatusRefused
             | Case::Retargeted

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-MOVE-MANY-1309-3",
+      "area": "plans",
+      "claim": "A plan's or a peer's steps move at once (issue #1309): Move to… on a plan's card, or POST /api/plans/ID/move, moves all its steps that haven't ended, and Move its steps to… on a peer's card, or POST /api/peers/ID/steps/move, moves every step of the plans running here that is on that peer, each to the peer or squad chosen with an optional reason. Each step moves as it would alone: a running one stops on its peer first (its model and checks), a waiting one moves before it starts, and one that can't move stays. The answer lists what moved (and the peer each running one stops on) and what stayed and why; when none moves it is a 400 if none could run there and else a 409, naming each step (and its plan, for a peer's steps). Moving a peer's steps to that peer itself is refused. Each moved step's card and the run record say who moved it, from where and why.",
+      "tests": [
+        "ui::a_plans_move_to_moves_its_running_and_waiting_steps",
+        "ui::a_peers_move_its_steps_to_moves_every_plan_step_on_it",
+        "ui::a_plans_and_a_peers_cards_move_their_steps",
+        "lib::ui::moving_a_plans_or_a_peers_steps_says_why_each_step_stays"
+      ]
+    }
+  ]
+}

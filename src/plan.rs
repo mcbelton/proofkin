@@ -6457,6 +6457,24 @@ pub type Moves = BTreeMap<String, Target>;
 
 type KeepMoves = Arc<dyn Fn(&Moves) + Send + Sync>;
 
+/// Who moved a step, and why if they said (#1309): the step's card and its run record say
+/// so, with the peer it was moved from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveAsk {
+    pub by: String,
+    pub why: Option<String>,
+}
+
+impl MoveAsk {
+    /// "by you from w1: w1 is overloaded": who moved the step from `peer`, and why.
+    fn said_for(&self, peer: &str) -> String {
+        match &self.why {
+            Some(why) => format!("by {} from {peer}: {why}", self.by),
+            None => format!("by {} from {peer}", self.by),
+        }
+    }
+}
+
 /// A plan run's moves (see [`Moves`]): its owner or its runner changes them, its runner
 /// follows them. Each change is handed to the function [`RunMoves::set_keep`] gave.
 #[derive(Clone)]
@@ -6464,6 +6482,8 @@ pub struct RunMoves {
     tx: Arc<tokio::sync::watch::Sender<Moves>>,
     changing: Arc<Mutex<()>>,
     keep: Arc<Mutex<Option<KeepMoves>>>,
+    /// Who asked for the moves not applied yet, by step (#1309).
+    asks: Arc<Mutex<HashMap<String, MoveAsk>>>,
 }
 
 impl std::fmt::Debug for RunMoves {
@@ -6484,7 +6504,29 @@ impl RunMoves {
             tx: Arc::new(tokio::sync::watch::Sender::new(moves)),
             changing: Arc::default(),
             keep: Arc::default(),
+            asks: Arc::default(),
         }
+    }
+
+    /// Moves step `id` to `to` for `ask` (#1309): a running step stops on its peer and runs
+    /// there, and its card and run record say who moved it, from where and why. False if it
+    /// already goes there.
+    pub fn move_step_for(&self, id: &str, to: Target, ask: MoveAsk) -> bool {
+        let before = self.asks.lock().unwrap().insert(id.to_owned(), ask);
+        let moved = self.move_step(id, to);
+        if !moved {
+            let mut asks = self.asks.lock().unwrap();
+            match before {
+                Some(before) => asks.insert(id.to_owned(), before),
+                None => asks.remove(id),
+            };
+        }
+        moved
+    }
+
+    /// Who asked for step `id`'s latest move, once: the runner takes it as it applies it.
+    fn take_ask(&self, id: &str) -> Option<MoveAsk> {
+        self.asks.lock().unwrap().remove(id)
     }
 
     /// Where each moved step goes now.
@@ -6525,20 +6567,25 @@ impl RunMoves {
 }
 
 /// Why step `step` of `plan` can't move to `to` (Move to…, #1050), with `peers` connected:
-/// it must be a step a model runs on a peer (not a sign-off, pull request, team,
-/// availability or `@workiq` step), and `to` must be able to run it (provider, folder,
-/// checks and access), and the pull request steps that open its branch with it.
+/// it must be a step a model runs on a peer (not a sign-off, team, availability or
+/// `@workiq` step), and `to` must be able to run it (provider, folder, checks and access),
+/// and the pull request steps that open its branch with it. A pull request step moves once
+/// its pull request (`pull`) is open, to a place that can take it over (#1309).
 pub fn move_refusal(
     plan: &Plan,
     step: &Step,
     to: &Target,
     peers: &[PeerInfo],
     squads: &SquadStore,
+    pull: Option<&crate::pulls::retry::PullRef>,
 ) -> Option<String> {
     let kind = if step.approve {
         Some("a sign-off waits for its person")
-    } else if step.pr {
-        Some("a pull request step stays with the peer that holds its branch")
+    } else if step.pr && pull.is_none() {
+        Some(
+            "a pull request step moves once its pull request is open, to take it over; until \
+             then it stays with the peer that holds its branch",
+        )
     } else if step.team.is_some() {
         Some("a team step needs its lead")
     } else if step.availability.is_some() {
@@ -6550,6 +6597,10 @@ pub fn move_refusal(
     };
     if let Some(why) = kind {
         return Some(format!("step {} can't move: {why}", step.id));
+    }
+    if let (true, Some(pull)) = (step.pr, pull) {
+        let refusal = |peer: &PeerInfo| takeover_refusal(step, pull, peer);
+        return place_refusal(to, peers, squads, &refusal);
     }
     // The pull request steps that open its branch go with it to the peer that makes it.
     let follow: Vec<&Step> = plan
@@ -6564,6 +6615,16 @@ pub fn move_refusal(
             })
         })
     };
+    place_refusal(to, peers, squads, &refusal)
+}
+
+/// Why `to` can't take a moved step, where `refusal` says why a peer can't.
+fn place_refusal(
+    to: &Target,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    refusal: &dyn Fn(&PeerInfo) -> Option<String>,
+) -> Option<String> {
     match to {
         Target::Workiq => Some("a step moves to a peer or a squad, not @workiq".to_owned()),
         Target::Peer(name) if name == "me" => {
@@ -6587,6 +6648,45 @@ pub fn move_refusal(
             }
         },
     }
+}
+
+/// Why `peer` can't take over pull request `pull` of moved pull request step `step`
+/// (#1309): the step's folder there must take over pull requests (pull requests, worktrees
+/// and edit access) and be linked to the pull request's repository, as a resumed run's
+/// takeover needs.
+fn takeover_refusal(
+    step: &Step,
+    pull: &crate::pulls::retry::PullRef,
+    peer: &PeerInfo,
+) -> Option<String> {
+    use crate::llm::Access;
+    let folder = step.share.as_deref().unwrap_or_default();
+    let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
+        return Some(format!(
+            "{} shares no folder '{folder}' with you, so it can't take over pull request #{}",
+            peer.name, pull.number
+        ));
+    };
+    let takes = share.pull_request_takeover
+        && share.pull_requests
+        && share.worktrees
+        && share.access >= Access::WorkspaceWrite;
+    if !takes {
+        return Some(format!(
+            "folder '{folder}' on {} doesn't take over pull requests (it needs pull requests, \
+             worktrees and edit access)",
+            peer.name
+        ));
+    }
+    let linked = share
+        .repo_parts()
+        .is_some_and(|(host, slug)| pull.in_repo(host, slug));
+    (!linked).then(|| {
+        format!(
+            "folder '{folder}' on {} isn't linked to the repository of pull request #{}",
+            peer.name, pull.number
+        )
+    })
 }
 
 /// Where Move to… sends a step: `@peer` or `#squad`, without a folder (it keeps its own).
@@ -6621,6 +6721,82 @@ impl std::fmt::Display for StepStopped {
 }
 
 impl std::error::Error for StepStopped {}
+
+/// A running step its owner moved (#1309): its peer was told to stop it (its model and
+/// checks; a pull request round's uncommitted work is dropped), and it runs where it moved,
+/// with who moved it, from where and why.
+#[derive(Debug)]
+pub struct StepMoved(pub String);
+
+impl std::fmt::Display for StepMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "moved {}", self.0)
+    }
+}
+
+impl std::error::Error for StepMoved {}
+
+/// Whether a running step stops on its peer to move (#1309): a step a model runs, but not
+/// one making Microsoft 365 changes (none is made again), and a pull request step, which
+/// takes its pull request over where it moves.
+fn stops_to_move(step: &Step) -> bool {
+    (step.runs_model() && step.applies_changes().is_none()) || step.pr
+}
+
+/// `work`, unless its owner moves the step first (#1309): then [`StepMoved`], and dropping
+/// `work` tells its peer to stop.
+async fn unless_stopped(
+    work: Work,
+    stop: tokio::sync::oneshot::Receiver<String>,
+) -> Result<Delivered> {
+    tokio::select! {
+        result = work => result,
+        Ok(why) = stop => Err(StepMoved(why).into()),
+    }
+}
+
+/// The open pull request `pull` that pull request step `step` followed on `from` before its
+/// owner moved it (#1309), to take over where it goes, as a resumed run's takeover does:
+/// with the signed work it opened it from, and the repository `from` links the step's
+/// folder to. `before`: the pull request it had taken over already, if it had.
+#[allow(clippy::too_many_arguments)]
+fn moved_takeover(
+    agent: &Agent,
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+    from: &str,
+    pull: &crate::pulls::retry::PullRef,
+    before: Option<&crate::resume::ContinuedPull>,
+    why: &str,
+) -> Option<crate::resume::ContinuedPull> {
+    let repo = agent
+        .peers()
+        .into_iter()
+        .find(|peer| peer.name == from)
+        .and_then(|peer| {
+            peer.shares
+                .into_iter()
+                .find(|share| Some(&share.name) == step.share.as_ref())
+        })
+        .and_then(|share| {
+            share
+                .repo_parts()
+                .map(|(host, slug)| (host.to_owned(), slug.to_owned()))
+        });
+    // "took over the pull request from w1: moved by you: …", naming w1 once.
+    let why = why.replacen(&format!(" from {from}"), "", 1);
+    crate::resume::ContinuedPull::moved(
+        plan,
+        step,
+        states,
+        from,
+        pull.clone(),
+        repo,
+        before,
+        format!("moved {why}"),
+    )
+}
 
 /// What a plan run is part of: its id and, for a lead's team run, the agents the work
 /// came down from (see [`run_plan_with`]).
@@ -6915,6 +7091,37 @@ pub fn movable(result: &Result<Delivered>) -> Option<String> {
     }
 }
 
+/// Why step `step`'s peer `peer` is gone on purpose (#1309), when the step goes to its squad
+/// at once and, if no member can take it, waits at the boss for one rather than for that
+/// peer: a step a model runs (a pull request step is resumed and taken over as before) on a
+/// squad, or pinned with a fallback squad. One pinned without waits at the boss too once its
+/// peer was removed from the allowlist; when its peer stopped it fails as before, and the boss
+/// resumes it once the peer is back.
+fn gone_peer(agent: &Agent, step: &Step, peer: &str) -> Option<String> {
+    if !step.runs_model() {
+        return None;
+    }
+    let departure = agent.departure(peer)?;
+    let squad = matches!(step.target, Target::Squad(_)) || step.fallback.is_some();
+    (squad || departure.removed).then_some(departure.why)
+}
+
+/// What a step whose peer is gone on purpose (`why`) says while it waits at the boss
+/// (#1309): for a member of its squad, with why none can take it now (`error`), or, pinned,
+/// for its peer to be allowed again or its owner to move it.
+fn gone_wait(why: &str, step: &Step, error: Option<&anyhow::Error>) -> String {
+    match (&step.target, error) {
+        (Target::Peer(name), _) => format!(
+            "{why}: it waits here until {name} is allowed again and connects, or you move it \
+             (Move to…)"
+        ),
+        (target, Some(error)) => {
+            format!("waiting for a member of {target} to take it: {why}; {error:#}")
+        }
+        (target, None) => format!("waiting for a member of {target} to take it: {why}"),
+    }
+}
+
 /// The wait of a step `peer` refused for its full queue: "waiting: bob's queue is full, 10 of
 /// 10". It goes when the queue has room.
 fn queue_full_wait(peer: &str, output: &str) -> Option<String> {
@@ -7070,6 +7277,12 @@ struct StepRoute {
     moved: Option<String>,
     handoff: Option<Handoff>,
     kept: Option<KeptWork>,
+    /// A running step its owner moved (#1309): who moved it, from where and why. Its card and
+    /// its result say so.
+    moved_by: Option<String>,
+    /// The open pull request of a moved pull request step, which it takes over where it
+    /// moved (#1309).
+    pull: Option<crate::resume::ContinuedPull>,
 }
 
 /// A step's work: its result, to come.
@@ -7245,7 +7458,8 @@ impl MachineWait {
 }
 
 /// Where steps that haven't started go (#1050): `@peer` or `#squad` (see [`Moves`]), and
-/// for a pull request step, the peer that made a moved step's branch.
+/// for a pull request step, where it was moved to take over its pull request (#1309), else
+/// the peer that made a moved step's branch.
 fn routed<'a>(
     plan: &Plan,
     step: &'a Step,
@@ -7253,13 +7467,15 @@ fn routed<'a>(
     states: &BTreeMap<String, StepState>,
 ) -> std::borrow::Cow<'a, Step> {
     let to = if step.pr {
-        pr_branch_sources(plan, step)
-            .iter()
-            .filter(|source| moved.contains_key(&source.id))
-            .find_map(|source| match states.get(&source.id) {
-                Some(StepState::Done { peer, .. }) => Some(Target::Peer(peer.clone())),
-                _ => None,
-            })
+        moved.get(&step.id).cloned().or_else(|| {
+            pr_branch_sources(plan, step)
+                .iter()
+                .filter(|source| moved.contains_key(&source.id))
+                .find_map(|source| match states.get(&source.id) {
+                    Some(StepState::Done { peer, .. }) => Some(Target::Peer(peer.clone())),
+                    _ => None,
+                })
+        })
     } else {
         moved.get(&step.id).cloned()
     };
@@ -7945,7 +8161,12 @@ fn pick_peer(
     gate_folders: bool,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
-    let all = agent.peers();
+    // Not to a peer gone on purpose that is still closing its connection (#1309).
+    let all: Vec<PeerInfo> = agent
+        .peers()
+        .into_iter()
+        .filter(|peer| agent.departure(&peer.name).is_none())
+        .collect();
     if let Target::Peer(name) = &step.target
         && !all.iter().any(|peer| &peer.name == name)
         && let Some(pause) = agent.local_peer_pause(name)
@@ -8328,6 +8549,11 @@ pub(crate) async fn run_plan_reporting(
                 machine_of,
             )
         };
+        // A moved pull request step takes its open pull request over (#1309), as a resumed
+        // run's does.
+        let pull = route
+            .and_then(|route| route.pull.as_ref())
+            .or_else(|| ctx.resume.pulls.get(&step.id));
         pick_peer(
             agent,
             step,
@@ -8337,10 +8563,10 @@ pub(crate) async fn run_plan_reporting(
             checked_work_maker(plan, step, states),
             history,
             &heavy,
-            branch_holder(&pr_routes, ctx.resume.pulls.get(&step.id), step, states),
+            branch_holder(&pr_routes, pull, step, states),
             true,
             |peer| {
-                if let Some(pull) = ctx.resume.pulls.get(&step.id) {
+                if let Some(pull) = pull {
                     (!pull.accepts_peer(step, peer)).then(|| {
                         format!(
                             "{} no longer shares a folder that can take over this pull request",
@@ -8394,6 +8620,10 @@ pub(crate) async fn run_plan_reporting(
     let mut routes: HashMap<String, StepRoute> = HashMap::new();
     // Squad steps sent to a member, while they may wait there for its machine.
     let mut machine_waits: HashMap<String, MachineWait> = HashMap::new();
+    // How to stop each running step to move it (#1309), and the open pull request each pull
+    // request step follows, as its peer last said.
+    let mut stops: HashMap<String, tokio::sync::oneshot::Sender<String>> = HashMap::new();
+    let mut open_pulls: HashMap<String, crate::pulls::retry::PullRef> = HashMap::new();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: HashMap<String, UpgradeWait> = HashMap::new();
     // What a running step's card and result say about where it runs (see [`Choice`]).
@@ -8436,9 +8666,12 @@ pub(crate) async fn run_plan_reporting(
     // Its owner pausing or resuming it, or one of its steps, wakes it (#1035).
     let mut pause_changes = ctx.pauses.subscribe();
     // Where steps that hadn't started were moved, as this run applied it (#1050), and the
-    // running steps taken back from their peer to move: where to, and why.
+    // running steps taken back from their peer to move: where to, why, and whether their
+    // owner moved them (#1309).
     let mut targets = ctx.moves.now();
-    let mut moving: HashMap<String, (Target, String)> = HashMap::new();
+    let mut moving: HashMap<String, (Target, String, bool)> = HashMap::new();
+    // Steps waiting at the boss because their peer is gone on purpose, with why (#1309).
+    let mut peer_gone: HashMap<String, String> = HashMap::new();
     let mut pin_waits = PinWaits::default();
     let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
     let mut move_changes = ctx.moves.subscribe();
@@ -8456,30 +8689,54 @@ pub(crate) async fn run_plan_reporting(
             on_update(&id, &state, None);
             states.insert(id, state);
         }
-        // Its owner moved steps that hadn't started (#1050): one waiting goes there now, one
-        // queued on its peer is taken back first.
+        // Its owner moved steps (#1050): one waiting goes there now, one queued on its peer is
+        // taken back first, and one running there is stopped first (#1309).
         for (id, to) in ctx.moves.now() {
             if targets.get(&id) == Some(&to) {
                 continue;
             }
-            if let Some((going, _)) = moving.get_mut(&id) {
+            if let Some((going, _, _)) = moving.get_mut(&id) {
                 *going = to;
                 continue;
             }
+            // Its owner says where it goes now, not its gone peer (#1309).
+            peer_gone.remove(&id);
+            let ask = ctx.moves.take_ask(&id).unwrap_or_else(|| MoveAsk {
+                by: "you".to_owned(),
+                why: None,
+            });
             match states.get(&id) {
                 Some(StepState::Running { peer, .. }) => {
-                    let why = format!("by you from {peer}");
+                    let why = ask.said_for(peer);
                     let taken = machine_waits
                         .get_mut(&id)
                         .is_some_and(|wait| wait.take_back(why.clone()));
-                    if taken {
-                        moving.insert(id, (to, why));
+                    let stopped = !taken
+                        && stops
+                            .remove(&id)
+                            .is_some_and(|stop| stop.send(why.clone()).is_ok());
+                    if taken || stopped {
+                        moving.insert(id, (to, why, true));
                     } else {
                         targets.insert(id, to);
                     }
                 }
                 Some(StepState::Waiting | StepState::WaitingForPeer { .. }) => {
-                    routes.entry(id.clone()).or_default().moved = Some("by you".to_owned());
+                    // Its card and its result say who moved it from where it was to go, and
+                    // why (#1309).
+                    let from = targets.get(&id).or_else(|| {
+                        plan.steps
+                            .iter()
+                            .find(|step| step.id == id)
+                            .map(|step| &step.target)
+                    });
+                    let from = match from {
+                        Some(Target::Peer(name)) => name.clone(),
+                        Some(target) => target.to_string(),
+                        None => String::new(),
+                    };
+                    routes.entry(id.clone()).or_default().moved_by =
+                        Some(format!("moved {}", ask.said_for(&from)));
                     upgrade_waits.remove(&id);
                     targets.insert(id.clone(), to);
                     if !matches!(states[&id], StepState::Waiting) {
@@ -8540,7 +8797,10 @@ pub(crate) async fn run_plan_reporting(
                     }
                     continue;
                 }
-                let pull = ctx.resume.pulls.get(&step.id);
+                let moved_pull = routes.get(&step.id).and_then(|route| route.pull.clone());
+                let pull = moved_pull
+                    .as_ref()
+                    .or_else(|| ctx.resume.pulls.get(&step.id));
                 if let Some(pull) = pull
                     && let Err(error) = pull.repository()
                 {
@@ -8573,14 +8833,23 @@ pub(crate) async fn run_plan_reporting(
                         reviewed_declines: BTreeMap::new(),
                         work: SentWork::PullWatch,
                     });
+                    let watching = match &step.target {
+                        // A step on a squad goes only to its members (#1309).
+                        Target::Squad(squad) => format!(
+                            "the boss is watching for merging only because {} was gone and no \
+                             other member of #{squad} can take it over",
+                            pull.request.from
+                        ),
+                        _ => format!(
+                            "the boss is watching for merging only because {} was gone",
+                            pull.request.from
+                        ),
+                    };
                     let state = StepState::Running {
                         peer: peer.clone(),
                         progress: Some(merges::watch_progress(
                             pull,
-                            &format!(
-                                "the boss is watching for merging only because {} was gone",
-                                pull.request.from
-                            ),
+                            &watching,
                             crate::protocol::Waiting::Github,
                         )),
                     };
@@ -8678,6 +8947,13 @@ pub(crate) async fn run_plan_reporting(
                     let (id, timeout) = (step.id.clone(), step.timeout);
                     ctx.retro.started(&id, &peer_name);
                     ctx.retro.resumed(&id);
+                    let work: Work = if stops_to_move(step) {
+                        let (stop, stopped) = tokio::sync::oneshot::channel();
+                        stops.insert(id.clone(), stop);
+                        Box::pin(unless_stopped(work, stopped))
+                    } else {
+                        work
+                    };
                     let work =
                         within_pauses(timeout, ctx.pauses.clone(), id.clone(), !step.pr, work);
                     running.spawn(async move { (id, peer_name, work.await) });
@@ -8948,8 +9224,24 @@ pub(crate) async fn run_plan_reporting(
                     }
                     let route = routes.get(&step.id);
                     let picked = pick_for_step(step, &states, route, &history);
+                    // Its peer is gone on purpose (#1309): why, if it waits here for its
+                    // squad or its owner rather than for that peer.
+                    let gone_why = picked.as_ref().err().and_then(|error| {
+                        peer_gone
+                            .get(&step.id)
+                            .cloned()
+                            .or_else(|| match &step.target {
+                                Target::Peer(name)
+                                    if error.is::<PeerGone>() && step.fallback.is_none() =>
+                                {
+                                    gone_peer(agent, step, name)
+                                }
+                                _ => None,
+                            })
+                    });
                     let peer = match picked {
                         Ok(choice) => {
+                            peer_gone.remove(&step.id);
                             note = choice.note;
                             reason = choice.why;
                             choice.peer
@@ -8974,11 +9266,29 @@ pub(crate) async fn run_plan_reporting(
                         {
                             let squad = step.fallback.as_ref().expect("a fallback").squad.clone();
                             let to = Target::Squad(squad);
-                            routes.entry(step.id.clone()).or_default().moved =
-                                Some(format!("{error:#}"));
+                            // A peer gone on purpose: if no member can take it, it waits here
+                            // for one (#1309).
+                            let left = match &step.target {
+                                Target::Peer(name) => gone_peer(agent, step, name),
+                                _ => None,
+                            };
+                            let said = left.clone().unwrap_or_else(|| format!("{error:#}"));
+                            if let Some(why) = left {
+                                peer_gone.insert(step.id.clone(), why);
+                            }
+                            routes.entry(step.id.clone()).or_default().moved = Some(said);
                             targets.insert(step.id.clone(), to.clone());
                             ctx.moves.move_step(&step.id, to);
                             changed = true;
+                            continue;
+                        }
+                        // Its peer is gone on purpose (#1309): it waits here for a member of
+                        // its squad, or for its owner to move it, saying why.
+                        Err(error) if gone_why.is_some() => {
+                            let why = gone_why.unwrap_or_default();
+                            let text = gone_wait(&why, step, Some(&error));
+                            peer_gone.insert(step.id.clone(), why);
+                            wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;
                         }
                         Err(error)
@@ -9337,27 +9647,36 @@ pub(crate) async fn run_plan_reporting(
                     // Any step but a pull request or team step can be taken back while it
                     // waits on its peer: to move (a squad step held back, #977; a step
                     // moved by its owner or to its fallback, #1050).
-                    if !step.pr && step.team.is_none() {
+                    let work: Work = if !step.pr && step.team.is_none() {
                         let (mover, moved) = tokio::sync::oneshot::channel();
                         let mut wait = MachineWait::new(mover);
                         wait.squad = matches!(step.target, Target::Squad(_));
                         machine_waits.insert(step.id.clone(), wait);
-                        let work: Work = Box::pin(unless_moved(work, moved));
-                        (peer.name, work)
+                        Box::pin(unless_moved(work, moved))
                     } else {
-                        (peer.name, work)
-                    }
+                        work
+                    };
+                    // Once it started there, its owner moving it stops it first (#1309).
+                    let work: Work = if stops_to_move(step) {
+                        let (stop, stopped) = tokio::sync::oneshot::channel();
+                        stops.insert(step.id.clone(), stop);
+                        Box::pin(unless_stopped(work, stopped))
+                    } else {
+                        work
+                    };
+                    (peer.name, work)
                 };
-                // Its card says why it moved, was handed on or is done again, and why
-                // it went to this member when that needs saying.
+                // Its card says who moved it (#1309), why it moved, was handed on or is done
+                // again, and why it went to this member when that needs saying.
                 let route = routes.get_mut(&step.id);
+                let moved_by = route.as_ref().and_then(|route| route.moved_by.clone());
                 let handed = route.as_ref().and_then(|route| route.handoff.as_ref());
                 let handed = handed.map(Handoff::note);
                 let said = route
                     .and_then(|route| route.moved.take())
                     .map(|why| format!("moved here: {why}"))
                     .or(again);
-                let parts: Vec<String> = [handed, said, reason, note.clone()]
+                let parts: Vec<String> = [moved_by, handed, said, reason, note.clone()]
                     .into_iter()
                     .flatten()
                     .collect();
@@ -9501,7 +9820,7 @@ pub(crate) async fn run_plan_reporting(
                     .get_mut(&id)
                     .is_some_and(|wait| wait.take_back(why.clone()));
                 if taken {
-                    moving.insert(id.clone(), (to.clone(), why));
+                    moving.insert(id.clone(), (to.clone(), why, false));
                     ctx.moves.move_step(&id, to);
                 }
                 continue;
@@ -9547,13 +9866,42 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 };
                 machine_waits.remove(&id);
-                // Taken back from its peer to move (#1050): it goes there next.
-                if let Some((to, why)) = moving.remove(&id) {
+                stops.remove(&id);
+                // Taken back from its peer to move (#1050), or stopped there (#1309): it goes
+                // there next.
+                if let Some((to, why, by_owner)) = moving.remove(&id) {
                     targets.insert(id.clone(), to);
-                    if result.as_ref().is_err_and(|e| e.is::<PeerGone>()) {
+                    let stopped = result.as_ref().is_err_and(|e| e.is::<StepMoved>());
+                    if stopped || result.as_ref().is_err_and(|e| e.is::<PeerGone>()) {
                         ctx.retro.moved(&id);
                         notes.remove(&id);
-                        routes.entry(id.clone()).or_default().moved = Some(why);
+                        if stopped {
+                            merges.stop(agent, ctx, &id);
+                            peer_reviewing.stop(&id);
+                            peer_approving.stop(&id);
+                            let original =
+                                plan.steps.iter().find(|s| s.id == id).expect("known step");
+                            let open = if original.pr { open_pulls.get(&id) } else { None };
+                            let taken = open.and_then(|pull| {
+                                let before = routes
+                                    .get(&id)
+                                    .and_then(|route| route.pull.as_ref())
+                                    .or_else(|| ctx.resume.pulls.get(&id));
+                                moved_takeover(agent, plan, original, &states, &peer, pull, before, &why)
+                            });
+                            let route = routes.entry(id.clone()).or_default();
+                            route.moved_by = Some(format!("moved {why}"));
+                            if taken.is_some() {
+                                route.pull = taken;
+                            }
+                        } else if by_owner {
+                            // Taken back from the queue of the peer its owner moved it from:
+                            // its card and result say who, from where and why (#1309).
+                            routes.entry(id.clone()).or_default().moved_by =
+                                Some(format!("moved {why}"));
+                        } else {
+                            routes.entry(id.clone()).or_default().moved = Some(why);
+                        }
                         on_update(&id, &StepState::Waiting, None);
                         states.insert(id, StepState::Waiting);
                         continue;
@@ -9626,6 +9974,11 @@ pub(crate) async fn run_plan_reporting(
                     ctx.retro.moved(&id);
                     notes.remove(&id);
                     routes.entry(id.clone()).or_default().moved = Some(format!("{peer}: {why}"));
+                    // Its peer is gone on purpose: if no member can take it, it waits here for
+                    // one (#1309).
+                    if let Some(why) = gone_peer(agent, step, &peer) {
+                        peer_gone.insert(id.clone(), why);
+                    }
                     targets.insert(id.clone(), to.clone());
                     ctx.moves.move_step(&id, to);
                     on_update(&id, &StepState::Waiting, None);
@@ -9678,8 +10031,31 @@ pub(crate) async fn run_plan_reporting(
                         wait_for_peer(&id, &mut states, text, &mut on_update);
                         continue;
                     }
+                    // Its peer is gone on purpose and no other member can take it now: it
+                    // waits here for one, saying why, rather than failing (#1309).
+                    if let Some(why) = gone_peer(agent, step, &peer) {
+                        route.tried.remove(&peer);
+                        route.moved = Some(format!("{peer}: {why}"));
+                        let text = gone_wait(&why, step, next.as_ref().err());
+                        peer_gone.insert(id.clone(), why);
+                        ctx.retro.moved(&id);
+                        wait_for_peer(&id, &mut states, text, &mut on_update);
+                        continue;
+                    }
                 }
                 if let Some(text) = upgrade_wait {
+                    wait_for_peer(&id, &mut states, text, &mut on_update);
+                    continue;
+                }
+                // A pinned step whose peer was removed from the allowlist waits here for its
+                // owner to move it, saying why, rather than failing (#1309).
+                if matches!(step.target, Target::Peer(_))
+                    && movable(&result).is_some()
+                    && let Some(why) = gone_peer(agent, step, &peer)
+                {
+                    let text = gone_wait(&why, step, None);
+                    peer_gone.insert(id.clone(), why);
+                    ctx.retro.moved(&id);
                     wait_for_peer(&id, &mut states, text, &mut on_update);
                     continue;
                 }
@@ -9774,6 +10150,12 @@ pub(crate) async fn run_plan_reporting(
                     (Some(handoff), None) => Some(handoff.note()),
                     (None, note) => note,
                 };
+                // Its result says who moved it, from where and why (#1309).
+                let moved_by = routes.get(&id).and_then(|route| route.moved_by.clone());
+                let note = match (moved_by, note) {
+                    (Some(moved), Some(note)) => Some(format!("{moved}; {note}")),
+                    (moved, note) => moved.or(note),
+                };
                 let state = state.noted(note);
                 on_update(&id, &state, None);
                 states.insert(id, state);
@@ -9825,10 +10207,21 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
                         progress.text = format!("{}; {}", handoff.note(), progress.text);
                     }
+                    // Who moved it, from where and why, stays on its card (#1309).
+                    if let Some(moved) = routes.get(&id).and_then(|route| route.moved_by.as_ref())
+                        && !progress.text.starts_with(moved.as_str())
+                    {
+                        progress.text = format!("{moved}; {}", progress.text);
+                    }
+                    // The pull request it follows, to take over if it is moved (#1309).
+                    if let Some(pull) = &progress.pull {
+                        open_pulls.insert(id.clone(), pull.clone());
+                    }
                     if let Some(note) = notes.get_mut(&id)
                         && plan.steps.iter().any(|step| step.id == id && step.pr)
                     {
-                        if let Some(pull) = ctx.resume.pulls.get(&id) {
+                        let taken = routes.get(&id).and_then(|route| route.pull.as_ref());
+                        if let Some(pull) = taken.or_else(|| ctx.resume.pulls.get(&id)) {
                             let adopted = pull.request.note(peer);
                             if progress.text.contains(&adopted) {
                                 *note = adopted;
@@ -14492,6 +14885,7 @@ p after a pr @bob:app {option}"
                 &parse_move_target(to).unwrap(),
                 &peers,
                 &squads,
+                None,
             )
         };
         assert_eq!(refusal("build", "@w2"), None);
@@ -14499,7 +14893,8 @@ p after a pr @bob:app {option}"
         assert_eq!(
             refusal("ship", "@w2").as_deref(),
             Some(
-                "step ship can't move: a pull request step stays with the peer that holds its branch"
+                "step ship can't move: a pull request step moves once its pull request is open, \
+                 to take it over; until then it stays with the peer that holds its branch"
             )
         );
         assert!(refusal("ok", "@w2").unwrap().contains("a sign-off"));
@@ -14512,9 +14907,78 @@ p after a pr @bob:app {option}"
         // A pull request step that needs more than the step does: the peer must take it too.
         peers[1].shares[0].pull_requests = false;
         let build = &plan.steps[0];
-        let follow = move_refusal(&plan, build, &Target::Peer("w2".into()), &peers, &squads)
-            .unwrap_or_default();
+        let follow = move_refusal(
+            &plan,
+            build,
+            &Target::Peer("w2".into()),
+            &peers,
+            &squads,
+            None,
+        )
+        .unwrap_or_default();
         assert!(follow.contains("for pull request step ship"), "{follow}");
+    }
+
+    /// Issue #1309: a pull request step moves once its pull request is open, to take it over:
+    /// to a peer, or a squad with a member, whose folder of the step takes over pull requests
+    /// (pull requests, worktrees and edit access) and is linked to the pull request's
+    /// repository.
+    #[test]
+    fn a_pull_request_step_moves_once_open_to_a_folder_that_can_take_it_over() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+            share.worktrees = true;
+            share.pull_request_takeover = true;
+            share.repo = Some("acme/app".into());
+        }
+        peers[2].shares[0].repo = Some("acme/other".into());
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w2".into(), "w3".into()])
+            .unwrap();
+        squads.set("others", vec!["w3".into()]).unwrap();
+        let plan = Plan::parse("build @w1:app Build it\nship after build pr @w1:app").unwrap();
+        let ship = &plan.steps[1];
+        let pull = crate::pulls::retry::PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let refusal = |peers: &[PeerInfo], to: &str, pull| {
+            move_refusal(
+                &plan,
+                ship,
+                &parse_move_target(to).unwrap(),
+                peers,
+                &squads,
+                pull,
+            )
+        };
+        let unopened = refusal(&peers, "@w2", None).unwrap();
+        assert!(
+            unopened.contains("moves once its pull request is open"),
+            "{unopened}"
+        );
+        assert_eq!(refusal(&peers, "@w2", Some(&pull)), None);
+        assert_eq!(refusal(&peers, "#devboxes", Some(&pull)), None);
+        assert_eq!(
+            refusal(&peers, "@w3", Some(&pull)).as_deref(),
+            Some("folder 'app' on w3 isn't linked to the repository of pull request #7")
+        );
+        let others = refusal(&peers, "#others", Some(&pull)).unwrap();
+        assert!(
+            others.starts_with("no online member of #others can run it"),
+            "{others}"
+        );
+        peers[1].shares[0].pull_request_takeover = false;
+        let refused = refusal(&peers, "@w2", Some(&pull)).unwrap();
+        assert!(
+            refused.contains("folder 'app' on w2 doesn't take over pull requests"),
+            "{refused}"
+        );
+        peers[1].shares.retain(|s| s.name != "app");
+        let refused = refusal(&peers, "@w2", Some(&pull)).unwrap();
+        assert!(refused.contains("w2 shares no folder 'app'"), "{refused}");
     }
 
     /// A squad step waiting on its member's machine (memory, disk, processors or the task

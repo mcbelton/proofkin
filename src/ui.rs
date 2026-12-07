@@ -1841,8 +1841,9 @@ pub async fn freeze_merges_in_running_ui(
     ask_running_ui(profile, reqwest::Method::PUT, path, &body).await
 }
 
-/// Moves step `step` of plan `plan`, which hasn't started, to `to` (`@peer` or `#squad`) in
-/// the profile's running web UI (#1050): what it says, or `None` if no web UI is running.
+/// Moves step `step` of plan `plan` to `to` (`@peer` or `#squad`) in the profile's running
+/// web UI (#1050; a running step stops on its peer first, #1309): what it says, or `None` if
+/// no web UI is running.
 pub async fn move_step_in_running_ui(
     profile: &Profile,
     plan: u64,
@@ -2308,6 +2309,7 @@ async fn start_inner(
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
         .route("/api/peers/{id}/limits", post(request_peer_limits))
+        .route("/api/peers/{id}/steps/move", post(move_peer_steps_route))
         .route("/api/limits", get(get_own_limits).post(change_own_limits))
         .route("/api/limits/reset-boss", post(reset_boss_limits))
         .route("/api/limits/proposals/apply", post(apply_limit_proposal))
@@ -2391,6 +2393,7 @@ async fn start_inner(
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
+        .route("/api/plans/{id}/move", post(move_plan_steps_route))
         .route(
             "/api/plans/{id}/waits",
             post(add_wait_route).delete(stop_waiting_route),
@@ -5504,23 +5507,52 @@ fn pause_plan(
             Err(conflict(format!("step {step} isn't paused")))
         };
     }
-    let ended = shared
+    let (ended, round, pull_step) = shared
         .tasks
         .lock()
         .unwrap()
         .iter()
         .find(|t| t.id == task)
-        .is_some_and(|t| t.finished_ms.is_some());
+        .map_or((false, None, false), |t| {
+            (
+                t.finished_ms.is_some(),
+                pull_round_running(t),
+                t.pull_request,
+            )
+        });
     if ended {
         return Err(conflict(format!("step {step} has already ended")));
     }
-    if pauses.pause_step(step, by) {
-        Ok(format!(
-            "Paused step {step} of plan {plan} until you resume it."
-        ))
-    } else {
-        Err(conflict(format!("step {step} is already paused")))
+    if !pauses.pause_step(step, by) {
+        return Err(conflict(format!("step {step} is already paused")));
     }
+    // Its peer stops a round in progress, and drops what it hasn't committed (#1309).
+    Ok(match (round, pull_step) {
+        (Some(round), _) => format!(
+            "Paused step {step} of plan {plan}: its peer stops the round in progress \
+             ({round}) and drops what it changed and hasn't committed; no review, conflict \
+             or CI round and no merge until you resume it."
+        ),
+        (None, true) => format!(
+            "Paused step {step} of plan {plan}: no review, conflict or CI round and no merge \
+             until you resume it."
+        ),
+        (None, false) => format!("Paused step {step} of plan {plan} until you resume it."),
+    })
+}
+
+/// What a pull request step's card says its round in progress does, if one runs (#1309):
+/// its peer follows an open pull request and works on it (a conflict, review or CI round,
+/// or the checks of a head without CI), rather than waiting for something.
+fn pull_round_running(t: &TaskView) -> Option<String> {
+    use crate::protocol::Phase;
+    let progress = t.progress.as_ref()?;
+    let working = matches!(
+        progress.phase,
+        Phase::PullRequest | Phase::Running | Phase::Checking | Phase::Committing
+    ) && progress.waiting.is_none();
+    (t.pull_request && t.status == "running" && t.pull.is_some() && working)
+        .then(|| crate::runs::one_line(&progress.text))
 }
 
 async fn pause_plan_route(
@@ -5934,20 +5966,72 @@ fn step_started(t: &TaskView) -> bool {
         })
 }
 
-/// Moves step `step` of running plan `plan`, which hasn't started, to `to` (`@peer` or
-/// `#squad`, #1050): what to tell its owner, or a 404 for a plan that isn't running here or
-/// an unknown step, a 409 for a step that started or ended, or that can't move, and a 400
-/// for a place that can't run it.
-fn move_plan_step(shared: &Shared, plan: u64, step: &str, to: &str) -> Result<String, ApiError> {
-    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
-    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
-    let control = shared
+/// The longest reason the owner may give for moving a step (#1309), in characters.
+const MAX_MOVE_WHY: usize = 300;
+
+/// Moves step `step` of running plan `plan` to `to` (`@peer` or `#squad`, #1050), for `why`
+/// if its owner said: what to tell its owner, or a 404 for a plan that isn't running here or
+/// an unknown step, a 409 for a step that ended, can't move or already goes there, and a 400
+/// for a place that can't run it or a reason too long. A step that started stops on its
+/// peer first (#1309): its model and checks, and a pull request round's uncommitted work;
+/// a pull request step then takes its pull request over where it goes.
+fn move_plan_step(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    to: &str,
+    why: Option<&str>,
+) -> Result<String, ApiError> {
+    let control = running_plan(shared, plan)?;
+    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let why = move_why(why)?;
+    move_step_of(shared, plan, &control, step, &to, why).map(|done| done.message)
+}
+
+/// Running plan `plan`'s control, or a 404 for a plan that isn't running here.
+fn running_plan(shared: &Shared, plan: u64) -> Result<PlanControl, ApiError> {
+    shared
         .plans
         .lock()
         .unwrap()
         .get(&plan)
         .cloned()
-        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("plan {plan} isn't running here") })),
+            )
+        })
+}
+
+/// The reason its owner gave for a move, on one line (#1309), or a 400 for one too long.
+fn move_why(why: Option<&str>) -> Result<Option<String>, ApiError> {
+    let why = why
+        .map(crate::runs::one_line)
+        .filter(|why| !why.trim().is_empty());
+    if why
+        .as_ref()
+        .is_some_and(|why| why.chars().count() > MAX_MOVE_WHY)
+    {
+        return Err(bad_request(format!(
+            "say why in at most {MAX_MOVE_WHY} characters"
+        )));
+    }
+    Ok(why)
+}
+
+/// Moves step `step` of running plan `plan` (its `control`) to `to` for `why` (see
+/// [`move_plan_step`]): what to tell its owner, or why it doesn't move.
+fn move_step_of(
+    shared: &Shared,
+    plan: u64,
+    control: &PlanControl,
+    step: &str,
+    to: &crate::plan::Target,
+    why: Option<String>,
+) -> Result<StepMoveDone, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
     let task = *control
         .steps
         .get(step)
@@ -5958,45 +6042,267 @@ fn move_plan_step(shared: &Shared, plan: u64, step: &str, to: &str) -> Result<St
         .iter()
         .find(|s| s.id == step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
-    let (ended, started) = shared
+    let (ended, started, pull) = shared
         .tasks
         .lock()
         .unwrap()
         .iter()
         .find(|t| t.id == task)
-        .map_or((false, false), |t| {
-            (t.finished_ms.is_some(), step_started(t))
+        .map_or((false, None, None), |t| {
+            let peer = t.target.split(':').next().unwrap_or_default().to_owned();
+            (
+                t.finished_ms.is_some(),
+                step_started(t).then_some(peer),
+                t.pull.clone(),
+            )
         });
     if ended {
         return Err(conflict(format!("step {step} has already ended")));
     }
-    if started {
+    if started.is_some() && defined.applies_changes().is_some() {
         return Err(conflict(format!(
-            "step {step} has started: only a step that hasn't started moves"
+            "step {step} makes Microsoft 365 changes: once it started, it isn't stopped to \
+             move (none is made again)"
         )));
+    }
+    if let (Some(peer), crate::plan::Target::Peer(name)) = (&started, to)
+        && peer == name
+    {
+        return Err(conflict(format!("step {step} already runs on {peer}")));
     }
     let squads = shared.squads.lock().unwrap().clone();
     let peers = shared.agent.peers();
-    if let Some(why) = crate::plan::move_refusal(&control.plan, defined, &to, &peers, &squads) {
-        return Err(if defined.runs_model() {
-            bad_request(why)
+    let refusal =
+        crate::plan::move_refusal(&control.plan, defined, to, &peers, &squads, pull.as_ref());
+    if let Some(refused) = refusal {
+        let place = defined.runs_model() || (defined.pr && pull.is_some());
+        return Err(if place {
+            bad_request(refused)
         } else {
-            conflict(why)
+            conflict(refused)
         });
     }
     let goes = control.moves.now().get(step).cloned();
-    let same = goes.as_ref().unwrap_or(&defined.target) == &to;
-    if same || !control.moves.move_step(step, to.clone()) {
+    let same = goes.as_ref().unwrap_or(&defined.target) == to;
+    let ask = crate::plan::MoveAsk {
+        by: "you".to_owned(),
+        why,
+    };
+    if same || !control.moves.move_step_for(step, to.clone(), ask) {
         return Err(conflict(format!("step {step} already goes to {to}")));
     }
-    Ok(format!("Moved step {step} of plan {plan} to {to}."))
+    let message = match (&started, pull.filter(|_| defined.pr)) {
+        (Some(peer), Some(pull)) => format!(
+            "Moving step {step} of plan {plan} from {peer} to {to}: {peer} stops it now, \
+             dropping what a round in progress hasn't committed, and pull request #{} is taken \
+             over there, where its next round runs.",
+            pull.number
+        ),
+        (Some(peer), None) => format!(
+            "Moving step {step} of plan {plan} from {peer} to {to}: {peer} stops it now (its \
+             model and checks), and it runs there."
+        ),
+        (None, _) => format!("Moved step {step} of plan {plan} to {to}."),
+    };
+    Ok(StepMoveDone {
+        message,
+        stops_on: started,
+    })
+}
+
+/// A step [`move_step_of`] moved: what to tell its owner, and the peer that stops it first
+/// if it had started there.
+struct StepMoveDone {
+    message: String,
+    stops_on: Option<String>,
+}
+
+/// The peer plan step card target `target` names (`worker:app`, `@worker:app`), or none
+/// for a squad (`#devboxes:app`).
+fn target_peer(target: &str) -> Option<&str> {
+    let who = target.split(':').next().unwrap_or_default();
+    (!who.starts_with('#') && !who.is_empty()).then(|| who.strip_prefix('@').unwrap_or(who))
+}
+
+/// Moves `steps` (plan, its control, step) to `to` for `why`, each as [`move_step_of`] moves
+/// one (#1309): a running step stops on its peer first, a waiting one moves, and one that
+/// can't move stays. `whose` names them in the answer ("plan 12's", "w1's"), `named` says
+/// whether to name each step's plan, and `none` is the 409 when there is no step to move.
+/// Answers what moved and what stayed and why, or, when none moved, a 400 if no step could
+/// run at `to` and else a 409.
+fn move_steps(
+    shared: &Shared,
+    steps: Vec<(u64, PlanControl, String)>,
+    to: &crate::plan::Target,
+    why: Option<String>,
+    whose: &str,
+    named: bool,
+    none: String,
+) -> Result<Value, ApiError> {
+    if steps.is_empty() {
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": none }))));
+    }
+    let label = |plan: u64, step: &str| {
+        if named {
+            format!("{step} of plan {plan}")
+        } else {
+            step.to_owned()
+        }
+    };
+    let (mut moved, mut kept) = (Vec::new(), Vec::new());
+    let (mut said, mut refused, mut all_places) = (Vec::new(), Vec::new(), true);
+    for (plan, control, step) in &steps {
+        match move_step_of(shared, *plan, control, step, to, why.clone()) {
+            Ok(done) => {
+                said.push(match &done.stops_on {
+                    Some(peer) => format!("{} (stops on {peer} first)", label(*plan, step)),
+                    None => label(*plan, step),
+                });
+                moved.push(json!({
+                    "plan": plan,
+                    "step": step,
+                    "from": done.stops_on,
+                    "message": done.message,
+                }));
+            }
+            Err((status, Json(error))) => {
+                let error = error["error"].as_str().unwrap_or_default().to_owned();
+                all_places &= status == StatusCode::BAD_REQUEST;
+                let named_step = if named {
+                    format!("step {step} of plan {plan}")
+                } else {
+                    format!("step {step}")
+                };
+                refused.push(match error.strip_prefix(&format!("step {step} ")) {
+                    Some(rest) => format!("{named_step} {rest}"),
+                    None => format!("{named_step}: {error}"),
+                });
+                kept.push(json!({ "plan": plan, "step": step, "error": error }));
+            }
+        }
+    }
+    if moved.is_empty() {
+        let status = if all_places {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::CONFLICT
+        };
+        let error = format!("none of {whose} steps moved: {}", refused.join("; "));
+        return Err((status, Json(json!({ "error": error }))));
+    }
+    let mut message = format!(
+        "Moving {} of {whose} steps to {to}: {}.",
+        moved.len(),
+        said.join(", ")
+    );
+    if !refused.is_empty() {
+        message.push_str(&format!(" Not moved: {}.", refused.join("; ")));
+    }
+    Ok(json!({ "message": message, "moved": moved, "kept": kept }))
+}
+
+/// Moves every step of running plan `plan` that hasn't ended to `to` for `why` (#1309):
+/// see [`move_steps`]; a 404 for a plan that isn't running here.
+fn move_all_plan_steps(
+    shared: &Shared,
+    plan: u64,
+    to: &str,
+    why: Option<&str>,
+) -> Result<Value, ApiError> {
+    let control = running_plan(shared, plan)?;
+    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let why = move_why(why)?;
+    let steps: Vec<(u64, PlanControl, String)> = {
+        let tasks = shared.tasks.lock().unwrap();
+        control
+            .plan
+            .steps
+            .iter()
+            .filter(|step| {
+                control
+                    .steps
+                    .get(&step.id)
+                    .is_some_and(|id| tasks.iter().any(|t| t.id == *id && t.finished_ms.is_none()))
+            })
+            .map(|step| (plan, control.clone(), step.id.clone()))
+            .collect()
+    };
+    move_steps(
+        shared,
+        steps,
+        &to,
+        why,
+        &format!("plan {plan}'s"),
+        false,
+        format!("plan {plan} has no step that hasn't ended"),
+    )
+}
+
+/// Moves every step of the plans running here that is on peer `peer` (it runs there, or
+/// waits to go there) to `to` for `why` (#1309), for when its machine must go away or is
+/// overloaded: see [`move_steps`]; a 400 for moving them to `peer` itself.
+fn move_peer_steps(
+    shared: &Shared,
+    peer: &str,
+    to: &str,
+    why: Option<&str>,
+) -> Result<Value, ApiError> {
+    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    if to == crate::plan::Target::Peer(peer.to_owned()) {
+        return Err(bad_request(format!(
+            "pick a peer or squad other than {peer} for its steps"
+        )));
+    }
+    let why = move_why(why)?;
+    let mut plans: Vec<(u64, PlanControl)> = shared
+        .plans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, control)| (*id, control.clone()))
+        .collect();
+    plans.sort_by_key(|(id, _)| *id);
+    let steps: Vec<(u64, PlanControl, String)> = {
+        let tasks = shared.tasks.lock().unwrap();
+        let on_peer = |id: u64| {
+            tasks.iter().any(|t| {
+                t.id == id
+                    && t.finished_ms.is_none()
+                    && t.availability.is_none()
+                    && !t.workiq
+                    && target_peer(&t.target) == Some(peer)
+            })
+        };
+        plans
+            .iter()
+            .flat_map(|(plan, control)| {
+                control
+                    .plan
+                    .steps
+                    .iter()
+                    .filter(|step| control.steps.get(&step.id).is_some_and(|id| on_peer(*id)))
+                    .map(|step| (*plan, control.clone(), step.id.clone()))
+            })
+            .collect()
+    };
+    move_steps(
+        shared,
+        steps,
+        &to,
+        why,
+        &format!("{peer}'s"),
+        true,
+        format!("no step of a plan running here is on {peer}"),
+    )
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MoveStep {
     to: String,
+    /// Why its owner moves it (#1309): its card and its run record say so.
+    #[serde(default)]
+    why: Option<String>,
 }
 
 async fn move_step_route(
@@ -6005,8 +6311,36 @@ async fn move_step_route(
     body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
-    let message = move_plan_step(&s, id, &step, &ask.to)?;
+    let message = move_plan_step(&s, id, &step, &ask.to, ask.why.as_deref())?;
     Ok(Json(json!({ "message": message })))
+}
+
+/// Move to… on a plan's card (#1309): every step of it that hasn't ended.
+async fn move_plan_steps_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+    body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    move_all_plan_steps(&s, id, &ask.to, ask.why.as_deref()).map(Json)
+}
+
+/// Move its steps to… on a peer's card (#1309): every step of a plan running here that is
+/// on the peer with endpoint id `id`.
+async fn move_peer_steps_route(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    let name = s
+        .agent
+        .trusted()
+        .get(&peer)
+        .map(|trusted| trusted.name.clone())
+        .ok_or_else(|| bad_request("that peer is not on the allowlist"))?;
+    move_peer_steps(&s, &name, &ask.to, ask.why.as_deref()).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -11059,6 +11393,264 @@ mod tests {
         assert_eq!(runs["run_links"], links);
         assert_eq!(runs["auto_resumes"], json!([]));
         assert_eq!(reads(), before + 3);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #1309: through the API, Move to… refuses a pull request step until its pull
+    /// request is open, then moves it only to a place that can take it over; it refuses a
+    /// running step's own peer and a reason that is too long. Pause step on a pull request
+    /// step whose round runs says its peer stops that round and drops what it hasn't
+    /// committed.
+    #[tokio::test]
+    async fn moving_and_pausing_a_running_pull_request_step_through_the_api() {
+        use crate::agent::AgentConfig;
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan =
+            Plan::parse("build @worker:app Build it\nship after build pr @worker:app").unwrap();
+        let pauses = crate::plan::RunPauses::new(Default::default());
+        let moves = crate::plan::RunMoves::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: pauses.clone(),
+                moves: moves.clone(),
+                plan: Arc::new(plan.clone()),
+                steps: HashMap::from([("build".to_owned(), 76), ("ship".to_owned(), 77)]),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Build it".to_owned(),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(plan),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let mut build = task(76, "running", Some(5));
+        build.step = Some("build".to_owned());
+        build.target = "worker:app".to_owned();
+        build.progress = Some(Progress::new(Phase::Running, "the model is working"));
+        let mut ship = task(77, "running", Some(5));
+        ship.step = Some("ship".to_owned());
+        ship.target = "worker:app".to_owned();
+        ship.pull_request = true;
+        ship.progress = Some(Progress::new(
+            Phase::PullRequest,
+            "opening the pull request",
+        ));
+        s.tasks.lock().unwrap().extend([build, ship]);
+        let move_to = |step: &str, to: &str, why: Option<&str>| {
+            let (s, step) = (s.clone(), step.to_owned());
+            let ask = MoveStep {
+                to: to.to_owned(),
+                why: why.map(str::to_owned),
+            };
+            async move {
+                match move_step_route(State(s), Path((5, step)), Ok(Json(ask))).await {
+                    Ok(Json(answer)) => (200, answer["message"].clone()),
+                    Err((status, Json(error))) => (status.as_u16(), error["error"].clone()),
+                }
+            }
+        };
+
+        let (status, error) = move_to("ship", "@other", None).await;
+        assert_eq!(status, 409, "{error}");
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .contains("moves once its pull request is open"),
+            "{error}"
+        );
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            t.pull = Some(crate::pulls::retry::PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".to_owned(),
+            });
+        }
+        assert_eq!(
+            move_to("ship", "@other", None).await,
+            (400, json!("other is not connected"))
+        );
+        assert_eq!(
+            move_to("build", "@worker", None).await,
+            (409, json!("step build already runs on worker"))
+        );
+        let long = "x".repeat(MAX_MOVE_WHY + 1);
+        assert_eq!(
+            move_to("build", "@other", Some(&long)).await.0,
+            400,
+            "a reason too long"
+        );
+        assert!(moves.now().is_empty(), "nothing moved");
+
+        // Its peer works on a round: pausing it says that round stops.
+        let round = "conflict update with main at `abc1234` · attempt 1 of 2: the model is \
+                     resolving conflicts";
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            t.progress = Some(Progress::new(Phase::Running, round));
+        }
+        let Json(paused) = pause_step_route(State(s.clone()), Path((5, "ship".to_owned())))
+            .await
+            .unwrap();
+        assert_eq!(
+            paused["message"],
+            format!(
+                "Paused step ship of plan 5: its peer stops the round in progress ({round}) and \
+                 drops what it changed and hasn't committed; no review, conflict or CI round and \
+                 no merge until you resume it."
+            )
+        );
+        assert!(pauses.step_paused("ship"));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #1309: moving a plan's or a peer's steps tries each step that hasn't ended (of
+    /// the peer's, those on it) and, when none moves, says why for each, naming the step (and
+    /// its plan, for a peer's steps): a 400 when no step could run where they go, else a 409.
+    /// It refuses moving a peer's steps to that peer itself and a reason too long, and a peer
+    /// with no step on it.
+    #[tokio::test]
+    async fn moving_a_plans_or_a_peers_steps_says_why_each_step_stays() {
+        use crate::agent::AgentConfig;
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse(
+            "build @worker:app Build it\nok after build approve @me Fine?\n\
+             later after ok @worker:app Later\nlint @worker:app Lint",
+        )
+        .unwrap();
+        let moves = crate::plan::RunMoves::new(Default::default());
+        let ids = [("build", 81), ("ok", 82), ("later", 83), ("lint", 84)];
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: crate::plan::RunPauses::new(Default::default()),
+                moves: moves.clone(),
+                plan: Arc::new(plan.clone()),
+                steps: ids.iter().map(|(s, id)| ((*s).to_owned(), *id)).collect(),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Build it".to_owned(),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(plan),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let tasks = ids.map(|(step, id)| {
+            let mut t = task(id, "waiting", Some(5));
+            t.step = Some(step.to_owned());
+            t.target = "@worker:app".to_owned();
+            t
+        });
+        let [mut build, mut ok, later, mut lint] = tasks;
+        build.status = "running";
+        build.target = "worker:app".to_owned();
+        build.progress = Some(Progress::new(Phase::Running, "the model is working"));
+        ok.approval = true;
+        ok.target = "@me".to_owned();
+        lint.status = "done";
+        lint.finished_ms = Some(1);
+        s.tasks.lock().unwrap().extend([build, ok, later, lint]);
+        let error = |answer: Result<Value, ApiError>| match answer {
+            Ok(answer) => panic!("moved: {answer}"),
+            Err((status, Json(error))) => (status.as_u16(), error["error"].clone()),
+        };
+
+        assert_eq!(
+            error(move_all_plan_steps(&s, 5, "@other", None)),
+            (
+                409,
+                json!(
+                    "none of plan 5's steps moved: step build: other is not connected; step ok \
+                     can't move: a sign-off waits for its person; step later: other is not \
+                     connected"
+                )
+            )
+        );
+        assert_eq!(
+            error(move_peer_steps(&s, "worker", "@other", None)),
+            (
+                400,
+                json!(
+                    "none of worker's steps moved: step build of plan 5: other is not \
+                     connected; step later of plan 5: other is not connected"
+                )
+            )
+        );
+        assert_eq!(
+            error(move_peer_steps(&s, "worker", "@worker", None)),
+            (
+                400,
+                json!("pick a peer or squad other than worker for its steps")
+            )
+        );
+        let long = "x".repeat(MAX_MOVE_WHY + 1);
+        assert_eq!(
+            error(move_peer_steps(&s, "worker", "@other", Some(&long))).0,
+            400
+        );
+        assert_eq!(
+            error(move_peer_steps(&s, "worker3", "@other", None)),
+            (409, json!("no step of a plan running here is on worker3"))
+        );
+        assert_eq!(error(move_all_plan_steps(&s, 6, "@other", None)).0, 404);
+        assert!(moves.now().is_empty(), "nothing moved");
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

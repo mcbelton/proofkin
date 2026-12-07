@@ -1481,6 +1481,27 @@ impl std::fmt::Display for PeerGone {
 
 impl std::error::Error for PeerGone {}
 
+/// A peer gone on purpose (#1309): its owner removed it from the allowlist, or it said it was
+/// stopping (its tasks ended with "… stopped before it finished the task"). A plan's steps on
+/// it move at once rather than wait for it to come back. It lasts until the peer connects
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    /// Why, for a step's card: "w1 was removed from the allowlist" or "w1 stopped on purpose".
+    pub why: String,
+    /// Removed from the allowlist: it isn't back unless it is allowed again.
+    pub removed: bool,
+}
+
+/// Whether a task's stop reason says its peer stopped on purpose before it finished it (Ctrl+C,
+/// a service stop, **Stop** on a digital worker), not that it went offline or stopped to
+/// install an upgrade (#1309).
+fn stopped_on_purpose(stopped: &str) -> bool {
+    stopped
+        .strip_suffix(" stopped before it finished the task")
+        .is_some_and(crate::profile::name_ok)
+}
+
 /// How busy a peer says it is with other agents' tasks (see [`Message::Load`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PeerLoad {
@@ -2155,6 +2176,37 @@ impl Delegation {
     }
 }
 
+/// A pull request step's round (`round`), unless its requester pauses the step first
+/// (#1309): then `Err(true)` once it began, and dropping `round` stops its model and checks
+/// and drops what it changed and hasn't committed, or `Err(false)` if the step was paused
+/// before it began.
+async fn unless_paused<T>(
+    paused: &mut watch::Receiver<bool>,
+    round: impl std::future::Future<Output = T>,
+) -> Result<T, bool> {
+    if *paused.borrow() {
+        return Err(false);
+    }
+    tokio::select! {
+        biased;
+        true = async { paused.wait_for(|paused| *paused).await.is_ok() } => Err(true),
+        done = round => Ok(done),
+    }
+}
+
+/// What a paused pull request step's card says (#1035), with the round in progress it
+/// stopped (`dropped`), if it stopped one (#1309).
+fn paused_note(dropped: Option<&str>) -> String {
+    const NO_ROUND: &str = "no review, conflict or CI round until it is resumed";
+    match dropped {
+        Some(round) => format!(
+            "paused by the plan's owner: stopped its {round} in progress and dropped what it \
+             changed and hadn't committed; {NO_ROUND}"
+        ),
+        None => format!("paused by the plan's owner: {NO_ROUND}"),
+    }
+}
+
 /// A pending task's reply as the caller sees it: failures from the channel mean the
 /// peer is gone ([`PeerGone`]).
 fn reply_result(
@@ -2613,6 +2665,8 @@ struct Inner {
     /// first. Grace timers hold this lock through their effects so a reconnect cannot
     /// slip in between checking the lost connection and acting on it.
     left: Mutex<HashMap<EndpointId, Outage>>,
+    /// Peers gone on purpose, with their name, until they connect again (see [`Departure`]).
+    departed: Mutex<HashMap<EndpointId, (String, Departure)>>,
     memory: Option<Arc<crate::factory::memory::WorkerMemory>>,
     owner_id: Option<EndpointId>,
     deployed: Option<Arc<crate::factory::deploy::Deployed>>,
@@ -2824,6 +2878,7 @@ impl Agent {
             step_replay_grace: config.step_replay_grace,
             step_task_grace: config.step_task_grace,
             left: Mutex::new(HashMap::new()),
+            departed: Mutex::new(HashMap::new()),
             memory: config.memory,
             owner_id: config.owner_id,
             deployed: config.deployed,
@@ -3063,6 +3118,18 @@ impl Agent {
     /// while it installs an upgrade (#1264).
     pub fn step_task_grace(&self) -> Duration {
         self.inner.step_task_grace
+    }
+
+    /// Why peer `name` is gone on purpose, if it is (#1309): removed from the allowlist, or it
+    /// said it was stopping. None once it connects again.
+    pub fn departure(&self, name: &str) -> Option<Departure> {
+        self.inner
+            .departed
+            .lock()
+            .unwrap()
+            .values()
+            .find(|(peer, _)| peer == name)
+            .map(|(_, departure)| departure.clone())
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
@@ -3499,19 +3566,15 @@ impl Agent {
     /// Ignores a peer live, with the old keys that still worked as it. Persisting the ignore
     /// is up to the caller.
     pub fn ignore_peer(&self, id: EndpointId) {
-        let ids = {
+        let (ids, name) = {
             let mut trust = self.inner.trust.lock().unwrap();
+            let name = trust.get(&id).map(|peer| peer.name.clone());
             let mut ids = trust.retiring_for(&id);
             ids.push(id);
             trust.ignore(id);
-            ids
+            (ids, name)
         };
-        let peers = self.inner.peers.lock().unwrap();
-        for id in ids {
-            if let Some(peer) = peers.get(&id) {
-                peer.close.notify_one();
-            }
-        }
+        self.inner.drop_peers(&ids, name.as_deref());
     }
 
     /// Drops the allowlisted peer `id` at once (`proofkin peers revoke`): ignores it live,
@@ -3575,32 +3638,30 @@ impl Agent {
             .unwrap_or_default()
     }
 
-    /// Removes a peer (by name or id) from the allowlist and disconnects it.
+    /// Removes a peer (by name or id) from the allowlist and disconnects it. The tasks this
+    /// agent gave it are told to stop and fail at once, so a plan's steps there move (#1309).
     /// Returns whether it was on the allowlist.
     pub fn remove_trusted(&self, name_or_id: &str) -> bool {
-        let (ids, removed) = {
+        let (ids, name) = {
             let mut trust = self.inner.trust.lock().unwrap();
-            let ids: Vec<EndpointId> = trust
+            let matching: Vec<(EndpointId, String)> = trust
                 .peers
                 .iter()
                 .filter(|p| p.name == name_or_id || p.id.to_string() == name_or_id)
-                .map(|p| p.id)
+                .map(|p| (p.id, p.name.clone()))
                 .collect();
-            let removed = !ids.is_empty();
+            let name = matching.first().map(|(_, name)| name.clone());
             // The old keys that still worked as them go with them.
-            let mut all: Vec<EndpointId> =
-                ids.iter().flat_map(|id| trust.retiring_for(id)).collect();
-            all.extend(ids);
+            let mut all: Vec<EndpointId> = matching
+                .iter()
+                .flat_map(|(id, _)| trust.retiring_for(id))
+                .collect();
+            all.extend(matching.iter().map(|(id, _)| *id));
             trust.remove(name_or_id);
-            (all, removed)
+            (all, name)
         };
-        let peers = self.inner.peers.lock().unwrap();
-        for id in &ids {
-            if let Some(peer) = peers.get(id) {
-                peer.close.notify_one();
-            }
-        }
-        removed
+        self.inner.drop_peers(&ids, name.as_deref());
+        name.is_some()
     }
 
     /// Queues a chat message for every connected, allowlisted peer.
@@ -5948,6 +6009,8 @@ impl Inner {
             }
         };
         self.left.lock().unwrap().remove(&id);
+        // A peer gone on purpose that connects again is back (#1309).
+        self.departed.lock().unwrap().remove(&id);
         // A peer back within the disconnect grace was never reported gone, so it
         // isn't reported as joining again either.
         if self.announced.lock().unwrap().insert(id) {
@@ -5978,6 +6041,16 @@ impl Inner {
         // Online may have tried to dial before our Goodbye closed the previous link.
         let redial = handle.standby_goodbye && !self.controls.is_standby();
         drop(peers);
+        // A peer gone on purpose isn't waited for (#1309): what it didn't answer fails now.
+        let departed = self
+            .departed
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|(_, departure)| departure.why.clone());
+        if let Some(why) = departed {
+            self.fail_departed(&id, &why);
+        }
         if redial {
             let inner = self.clone();
             tokio::spawn(async move {
@@ -6108,6 +6181,54 @@ impl Inner {
             let _ = task
                 .reply
                 .send(Err("peer disconnected before returning a result".into()));
+        }
+    }
+
+    /// Fails at once every task this agent gave `peer`, gone on purpose (#1309), with `why`
+    /// rather than after its grace: the ids of those it failed.
+    fn fail_departed(&self, peer: &EndpointId, why: &str) -> Vec<u64> {
+        let mut pending = self.pending.lock().unwrap();
+        let mut failed = Vec::new();
+        for (id, task) in pending.extract_if(|_, task| &task.peer == peer) {
+            self.kept.lock().unwrap().remove(&id);
+            let _ = task.reply.send(Err(why.to_owned()));
+            failed.push(id);
+        }
+        failed
+    }
+
+    /// Drops peers `ids`, which its owner removed from the allowlist or ignored: their
+    /// connections close. If they were on the allowlist, as `name`, they are gone on purpose
+    /// (#1309): the tasks this agent gave them are told to stop and fail at once, so a plan's
+    /// steps there move, and their connections close once that is sent.
+    fn drop_peers(&self, ids: &[EndpointId], name: Option<&str>) {
+        let peers = self.peers.lock().unwrap();
+        for id in ids {
+            let failed = match name {
+                Some(name) => {
+                    let departure = Departure {
+                        why: format!("{name} was removed from the allowlist"),
+                        removed: true,
+                    };
+                    let why = departure.why.clone();
+                    self.departed
+                        .lock()
+                        .unwrap()
+                        .insert(*id, (name.to_owned(), departure));
+                    self.fail_departed(id, &why)
+                }
+                None => Vec::new(),
+            };
+            let Some(peer) = peers.get(id) else {
+                continue;
+            };
+            for task_id in &failed {
+                let _ = peer.tx.send(Message::TaskCancel { task_id: *task_id });
+            }
+            // Goodbye closes the connection once the cancellations ahead of it are sent.
+            if failed.is_empty() || peer.tx.send(Message::Goodbye).is_err() {
+                peer.close.notify_one();
+            }
         }
     }
 
@@ -7772,7 +7893,8 @@ impl Inner {
         // on them.
         let mut has_ci: Option<(String, bool)> = None;
         let mut no_ci: Option<(String, std::result::Result<Evidence, String>)> = None;
-        // Its requester pauses it (#1035): no round and no merge until it resumes.
+        // Its requester pauses it (#1035): no round and no merge until it resumes. A round in
+        // progress stops, and its card says which (#1309).
         let mut paused = self
             .served
             .lock()
@@ -7781,6 +7903,7 @@ impl Inner {
             .entry((*id, task_id))
             .or_insert_with(|| watch::Sender::new(false))
             .subscribe();
+        let mut dropped: Option<String> = None;
         loop {
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
@@ -7811,12 +7934,12 @@ impl Inner {
             if *paused.borrow_and_update() {
                 report(
                     &mut last_wait,
-                    "paused by the plan's owner: no review, conflict or CI round until it is \
-                     resumed",
+                    &paused_note(dropped.as_deref()),
                     Waiting::Person,
                 );
                 continue;
             }
+            dropped = None;
             let Some(tip) = now.head.as_ref().filter(|tip| tip.branch == ask.branch) else {
                 report(
                     &mut last_wait,
@@ -8036,24 +8159,45 @@ impl Inner {
                         if !retry.done {
                             last_wait.clear();
                             let what = format!("Merge {} into {}", conflict.base, conflict.branch);
-                            pushed = self
-                                .update_pull_branch(
-                                    pulls,
-                                    id,
-                                    task_id,
-                                    share,
-                                    opened,
-                                    conflict,
-                                    requested.is_some(),
-                                    base,
-                                    &ask.commit,
-                                    signed,
-                                    retry,
-                                    boss,
-                                    merger,
-                                    &mut statuses,
-                                )
-                                .await;
+                            let round = self.update_pull_branch(
+                                pulls,
+                                id,
+                                task_id,
+                                share,
+                                opened,
+                                conflict,
+                                requested.is_some(),
+                                base,
+                                &ask.commit,
+                                signed,
+                                retry,
+                                boss,
+                                merger,
+                                &mut statuses,
+                            );
+                            let round = match unless_paused(&mut paused, round).await {
+                                Ok(round) => round,
+                                Err(began) => {
+                                    if began {
+                                        // Resumed, it merges the base in again in a new round.
+                                        *retry = RetryRound::default();
+                                        let kind = if requested.is_some() {
+                                            "update"
+                                        } else {
+                                            "conflict update"
+                                        };
+                                        let stopped = format!("{kind} with {}", conflict.base);
+                                        report(
+                                            &mut last_wait,
+                                            &paused_note(Some(&stopped)),
+                                            Waiting::Person,
+                                        );
+                                        dropped = Some(stopped);
+                                    }
+                                    continue;
+                                }
+                            };
+                            pushed = round;
                             if let Some(commit) = &pushed {
                                 pushed_round = Some((commit.clone(), what));
                             }
@@ -8082,27 +8226,42 @@ impl Inner {
                 && let Some(snapshot) = &snapshot
             {
                 let before = review_note.clone();
-                match self
-                    .poll_pull_reviews(
-                        pulls,
-                        id,
-                        task_id,
-                        share,
-                        opened,
-                        tip,
-                        &ask.commit,
-                        signed,
-                        &mut rounds,
-                        &mut review_note,
-                        snapshot,
-                        &mut statuses,
-                        &mut waiting,
-                        &mut retry_requested,
-                        &mut retrying_reviews,
-                        merger,
-                    )
-                    .await
-                {
+                let polled = self.poll_pull_reviews(
+                    pulls,
+                    id,
+                    task_id,
+                    share,
+                    opened,
+                    tip,
+                    &ask.commit,
+                    signed,
+                    &mut rounds,
+                    &mut review_note,
+                    snapshot,
+                    &mut statuses,
+                    &mut waiting,
+                    &mut retry_requested,
+                    &mut retrying_reviews,
+                    merger,
+                );
+                let polled = match unless_paused(&mut paused, polled).await {
+                    Ok(polled) => polled,
+                    Err(began) => {
+                        if began {
+                            // Resumed, it addresses the comments in a new round, which says so.
+                            review_note.clear();
+                            let stopped = "review round".to_owned();
+                            report(
+                                &mut last_wait,
+                                &paused_note(Some(&stopped)),
+                                Waiting::Person,
+                            );
+                            dropped = Some(stopped);
+                        }
+                        continue;
+                    }
+                };
+                match polled {
                     Ok(ReviewPoll::NoChange) => {}
                     Ok(ReviewPoll::NeedsPerson) => can_retry = true,
                     Ok(ReviewPoll::Pushed(commit)) => {
@@ -8152,26 +8311,40 @@ impl Inner {
                             report_retry(wait, &mut last_wait, &mut poll_after);
                             continue;
                         }
-                        pushed = match self
-                            .fix_pull_ci(
-                                pulls,
-                                id,
-                                task_id,
-                                share,
-                                opened,
-                                tip,
-                                now.base.as_deref(),
-                                &ask.commit,
-                                signed,
-                                &check,
-                                rerun.as_ref(),
-                                &round,
-                                merger,
-                                retry,
-                                &mut statuses,
-                            )
-                            .await
-                        {
+                        let fixed = self.fix_pull_ci(
+                            pulls,
+                            id,
+                            task_id,
+                            share,
+                            opened,
+                            tip,
+                            now.base.as_deref(),
+                            &ask.commit,
+                            signed,
+                            &check,
+                            rerun.as_ref(),
+                            &round,
+                            merger,
+                            retry,
+                            &mut statuses,
+                        );
+                        let fixed = match unless_paused(&mut paused, fixed).await {
+                            Ok(fixed) => fixed,
+                            Err(began) => {
+                                if began {
+                                    // Resumed, it fixes the check in a new round.
+                                    let stopped = format!("CI fix of `{}`", check.name);
+                                    report(
+                                        &mut last_wait,
+                                        &paused_note(Some(&stopped)),
+                                        Waiting::Person,
+                                    );
+                                    dropped = Some(stopped);
+                                }
+                                continue;
+                            }
+                        };
+                        pushed = match fixed {
                             CiRound::Fixed(pushed) => pushed,
                             CiRound::Reran(rerun) => {
                                 pushed_round = Some((head.clone(), rerun.note(&check.name)));
@@ -8334,26 +8507,40 @@ impl Inner {
                         "this repository has no CI: running the folder's checks on `{short}` \
                          merged with its base"
                     ));
-                    let found = self
-                        .check_without_ci(
-                            pulls,
-                            id,
-                            task_id,
-                            share,
-                            tip,
-                            now.base.as_deref(),
-                            signed,
-                            boss,
-                            leftovers,
-                        )
-                        .await
-                        .map_err(|error| {
-                            crate::redact::redact(&format!(
-                                "a person: this repository has no CI, and the folder's checks \
-                                 didn't pass on `{short}` merged with its base: {error:#}"
-                            ))
-                            .0
-                        });
+                    let found = self.check_without_ci(
+                        pulls,
+                        id,
+                        task_id,
+                        share,
+                        tip,
+                        now.base.as_deref(),
+                        signed,
+                        boss,
+                        leftovers,
+                    );
+                    let found = match unless_paused(&mut paused, found).await {
+                        Ok(found) => found,
+                        Err(began) => {
+                            if began {
+                                // Resumed, it runs them again.
+                                let stopped = format!("checks on `{short}` merged with its base");
+                                report(
+                                    &mut last_wait,
+                                    &paused_note(Some(&stopped)),
+                                    Waiting::Person,
+                                );
+                                dropped = Some(stopped);
+                            }
+                            continue;
+                        }
+                    };
+                    let found = found.map_err(|error| {
+                        crate::redact::redact(&format!(
+                            "a person: this repository has no CI, and the folder's checks \
+                             didn't pass on `{short}` merged with its base: {error:#}"
+                        ))
+                        .0
+                    });
                     no_ci = Some((tip.commit.clone(), found));
                     last_wait.clear();
                     continue;
@@ -13118,6 +13305,19 @@ async fn run_connection(
                                 crate::runs::verify_team(run, &peer_id.to_string()).is_ok()
                             })
                     });
+                    // A peer stopping on purpose says so in its tasks' results first: its
+                    // plan steps move at once (#1309).
+                    if refused && stopped.as_deref().is_some_and(stopped_on_purpose) {
+                        inner
+                            .departed
+                            .lock()
+                            .unwrap()
+                            .entry(peer_id)
+                            .or_insert_with(|| {
+                                let why = format!("{name} stopped on purpose");
+                                (name.clone(), Departure { why, removed: false })
+                            });
+                    }
                     inner.complete_pending(
                         &peer_id,
                         task_id,

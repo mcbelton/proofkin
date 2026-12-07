@@ -2772,9 +2772,10 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Move a step of a running plan that hasn't started (waiting, or queued on its peer for
-    /// a free slot) to another peer or squad that can run it, in the profile's running web
-    /// UI. It keeps its folder; the pull request steps that open its branch go with it.
+    /// Move a step of a running plan to another peer or squad that can run it, in the
+    /// profile's running web UI. A running step stops on its peer first; a pull request step
+    /// moves once its pull request is open, and is taken over there. It keeps its folder; the
+    /// pull request steps that open its branch go with it.
     #[command(after_help = "\
 examples:
   proofkin plan move 12 build @belton-devbox-office2 --profile boss

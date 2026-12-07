@@ -334,6 +334,18 @@ pub struct Resumed {
     requested_pulls: BTreeSet<String>,
 }
 
+/// Where a resumed pull request step goes on with its pull request (see
+/// [`ContinuedPull::place_for`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PullPlace {
+    /// `@peer:folder`.
+    Peer(String),
+    /// The original signer, an older agent, goes on with its own clone.
+    Legacy,
+    /// No one can take it over: the boss watches it for merging.
+    Boss,
+}
+
 /// A stopped step continuing an existing pull request instead of opening one again.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContinuedPull {
@@ -382,30 +394,58 @@ impl ContinuedPull {
             let ask = plan::pr_ask(plan, step, states, from).ok()?;
             (from.clone(), ask.branch, ask.commit, None)
         };
-        let signed = plan::ancestors(plan, &step.id).into_iter().find_map(|id| {
-            let StepState::Done {
-                evidence: Some(e),
-                verified: true,
-                peer: _,
-                output: _,
-                patch: _,
-                model: _,
-                note: _,
-            } = states.get(&id)?
-            else {
-                return None;
-            };
-            (e.kind == EvidenceKind::Task
-                && e.git
-                    .as_ref()
-                    .is_some_and(|g| g.branch == branch && g.commit.as_ref() == Some(&commit)))
-            .then(|| e.clone())
-        })?;
+        let signed = signed_work(plan, step, states, &branch, &commit)?;
         Some(Self {
             request: PullTakeover {
                 pull: receipt.pull,
                 signed,
                 from,
+                why,
+            },
+            repo,
+            on_boss: false,
+        })
+    }
+
+    /// The open pull request `pull` of pull request step `step`, which `from` followed until
+    /// its owner moved the step (#1309), to take over where it goes as a resumed run's
+    /// takeover does: from the signed work `from` opened it with (or that of `before`, the
+    /// pull request it had taken over already), in `repo` (host and slug), the repository
+    /// `from` links the step's folder to. None if the pull request or that work isn't known.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moved(
+        plan: &Plan,
+        step: &Step,
+        states: &BTreeMap<String, StepState>,
+        from: &str,
+        pull: retry::PullRef,
+        repo: Option<(String, String)>,
+        before: Option<&Self>,
+        why: String,
+    ) -> Option<Self> {
+        if !step.pr {
+            return None;
+        }
+        pull.repository()?;
+        let repo = repo.map(|(host, slug)| PullRepo { host, slug });
+        let (signed, repo) = match before {
+            Some(before) => (
+                before.request.signed.clone(),
+                repo.or_else(|| before.repo.clone()),
+            ),
+            None => {
+                let ask = plan::pr_ask(plan, step, states, from).ok()?;
+                (
+                    signed_work(plan, step, states, &ask.branch, &ask.commit)?,
+                    repo,
+                )
+            }
+        };
+        Some(Self {
+            request: PullTakeover {
+                pull,
+                signed,
+                from: from.to_owned(),
                 why,
             },
             repo,
@@ -542,6 +582,29 @@ impl ContinuedPull {
         })
     }
 
+    /// Where pull request step `step` goes on with this pull request when its owner didn't
+    /// say, of `peers`: the peer that followed it, else the first other place that can take it
+    /// over. A step on a squad goes only to a member of that squad, as `squads` has it now
+    /// (#1309): when none can take it over, the boss watches it.
+    fn place_for(&self, step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> PullPlace {
+        let members: Vec<PeerInfo> = match &step.target {
+            Target::Squad(squad) => squads
+                .online(squad, peers)
+                .map_or_else(Vec::new, |online| online.into_iter().cloned().collect()),
+            _ => peers.to_vec(),
+        };
+        if let Some(original) = self.original_place(step, &members) {
+            PullPlace::Peer(original)
+        } else if self.legacy_here(step, peers) {
+            PullPlace::Legacy
+        } else {
+            self.places(&members)
+                .into_iter()
+                .next()
+                .map_or(PullPlace::Boss, PullPlace::Peer)
+        }
+    }
+
     /// An unbound receipt can only be used by the signer in the original folder.
     fn signer_share<'a>(&self, step: &Step, peer: &'a PeerInfo) -> Option<&'a ShareInfo> {
         if !matches!(&step.target, Target::Peer(target) if target == &peer.name)
@@ -565,6 +628,36 @@ impl ContinuedPull {
 
 fn available(peer: &PeerInfo) -> bool {
     !peer.availability.standby && peer.pause().is_none()
+}
+
+/// The signed record of the step before pull request step `step` that made `branch` at
+/// `commit`: the work its pull request carries.
+fn signed_work(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+    branch: &str,
+    commit: &str,
+) -> Option<crate::evidence::Evidence> {
+    plan::ancestors(plan, &step.id).into_iter().find_map(|id| {
+        let StepState::Done {
+            evidence: Some(e),
+            verified: true,
+            peer: _,
+            output: _,
+            patch: _,
+            model: _,
+            note: _,
+        } = states.get(&id)?
+        else {
+            return None;
+        };
+        (e.kind == EvidenceKind::Task
+            && e.git
+                .as_ref()
+                .is_some_and(|g| g.branch == branch && g.commit.as_deref() == Some(commit)))
+        .then(|| e.clone())
+    })
 }
 
 /// Run `id` of `runs_dir` made ready to resume as `ask` asks, for the agent whose endpoint id
@@ -969,6 +1062,7 @@ impl Resumed {
     fn route_pulls(
         &mut self,
         peers: &[PeerInfo],
+        squads: &SquadStore,
         mut automatic: Option<&mut Automatic>,
     ) -> Result<()> {
         for step in &mut self.plan.steps {
@@ -995,13 +1089,15 @@ impl Resumed {
                     );
                 }
                 Some(here.clone())
-            } else if let Some(original) = pull.original_place(step, peers) {
-                Some(original)
-            } else if pull.legacy_here(step, peers) {
-                self.pulls.remove(&step.id);
-                continue;
             } else {
-                places.into_iter().next()
+                match pull.place_for(step, peers, squads) {
+                    PullPlace::Peer(place) => Some(place),
+                    PullPlace::Legacy => {
+                        self.pulls.remove(&step.id);
+                        continue;
+                    }
+                    PullPlace::Boss => None,
+                }
             };
             if let Some(to) = to {
                 let (target, folder) = parse_on(&to)?;
@@ -1027,6 +1123,15 @@ impl Resumed {
                 }
             } else {
                 pull.on_boss = true;
+                // A step on a squad goes only to its members (#1309): none can take it over.
+                if let (Some(auto), Target::Squad(squad)) = (automatic.as_deref_mut(), &step.target)
+                {
+                    auto.message.push_str(&format!(
+                        "; no member of #{squad} can take over the pull request for #{}: the \
+                         boss watches it for merging",
+                        pull.request.pull.number
+                    ));
+                }
             }
         }
         Ok(())
@@ -1373,7 +1478,7 @@ pub(crate) fn ready_with(
     let skills = profile.skills();
     let recipients = Recipients::of(agent, profile);
     let peers = agent.peers();
-    resumed.route_pulls(&peers, automatic.as_mut())?;
+    resumed.route_pulls(&peers, &squads, automatic.as_mut())?;
     let problems = plan::preflight(&resumed.plan, &peers, &squads, &kb, &skills, &recipients);
     let id = &resumed.earlier.id;
     let errors = resumed.errors(&problems);
@@ -1573,6 +1678,101 @@ mod tests {
         ] {
             assert!(parse_on(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A connected peer for the takeover test: its folder `app` is linked to acme/app and
+    /// takes over pull requests if `takes`.
+    fn takeover_peer(name: &str, takes: bool) -> PeerInfo {
+        PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![crate::llm::Provider::Copilot],
+            shares: vec![ShareInfo {
+                name: "app".into(),
+                access: Access::WorkspaceWrite,
+                repo: Some("github.com/acme/app".into()),
+                worktrees: true,
+                pull_requests: true,
+                pull_request_takeover: takes,
+                ..Default::default()
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        }
+    }
+
+    /// Issue #1309: a resumed pull request step that was on a squad goes on only with a
+    /// member of that squad, as the squad is now: the peer that followed it if it still is
+    /// one, else another member that can take it over, never another peer on the allowlist.
+    /// When no member can, the boss watches it. A step pinned to a peer that is gone still
+    /// goes to any peer that can take it over.
+    #[test]
+    fn a_resumed_squad_pull_request_step_goes_only_to_a_member_of_its_squad() {
+        let key = iroh::SecretKey::generate().public();
+        let pull = ContinuedPull {
+            request: PullTakeover {
+                pull: retry::PullRef {
+                    number: 7,
+                    url: "https://github.com/acme/app/pull/7".into(),
+                },
+                signed: crate::evidence::Evidence::new(EvidenceKind::Task, "worker", key, key, 1),
+                from: "worker".into(),
+                why: "worker stopped".into(),
+            },
+            repo: Some(PullRepo {
+                host: "github.com".into(),
+                slug: "acme/app".into(),
+            }),
+            on_boss: false,
+        };
+        let ship = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            plan.steps.into_iter().find(|s| s.id == "ship").unwrap()
+        };
+        let on_squad = ship("make #devs:app do it\nship after make pr #devs:app");
+        let pinned = ship("make @worker:app do it\nship after make pr @worker:app");
+        let mut squads = SquadStore::default();
+        squads.set("devs", vec!["member".into()]).unwrap();
+        let outsider = takeover_peer("outsider", true);
+
+        // Its only member can't take it over: the boss watches it, not the outsider.
+        let peers = [outsider.clone(), takeover_peer("member", false)];
+        assert_eq!(pull.place_for(&on_squad, &peers, &squads), PullPlace::Boss);
+        // A step pinned to a peer that is gone goes to the outsider.
+        assert_eq!(
+            pull.place_for(&pinned, &peers, &squads),
+            PullPlace::Peer("@outsider:app".into())
+        );
+
+        // A member that can take it over does, even with the peer that followed it back,
+        // once that peer has left the squad.
+        let peers = [
+            takeover_peer("worker", true),
+            outsider,
+            takeover_peer("member", true),
+        ];
+        assert_eq!(
+            pull.place_for(&on_squad, &peers, &squads),
+            PullPlace::Peer("@member:app".into())
+        );
+        // The peer that followed it goes on with it while it is a member.
+        squads
+            .set("devs", vec!["member".into(), "worker".into()])
+            .unwrap();
+        assert_eq!(
+            pull.place_for(&on_squad, &peers, &squads),
+            PullPlace::Peer("@worker:app".into())
+        );
     }
 
     #[test]
