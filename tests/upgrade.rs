@@ -18,6 +18,7 @@ use chrono::{DateTime, Local};
 use data_encoding::{BASE64, HEXLOWER};
 use iroh::SecretKey;
 use iroh::endpoint::presets;
+use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
 use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
 use proofkin::upgrade::attestation::{TrustRoot, WORKFLOW};
 use proofkin::upgrade::{
@@ -27,7 +28,7 @@ use proofkin::{Access, Agent, AgentConfig, Network, Profile, TrustedPeer};
 use reqwest::Url;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::sync::{Notify, Semaphore};
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
@@ -1754,6 +1755,238 @@ async fn upgrade_now_needs_control_permission_and_installs_at_once() {
     peer_report(&worker, "boss asked this agent to upgrade to v0.40.0 now").await;
     peer_report(&boss, "worker upgraded to v0.40.0").await;
     worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+/// A worker on the peer protocol that answers plan steps as its test says.
+struct StepPeer {
+    endpoint: iroh::Endpoint,
+    _connection: iroh::endpoint::Connection,
+    writer: iroh::endpoint::SendStream,
+    reader: Lines<BufReader<iroh::endpoint::RecvStream>>,
+}
+
+impl StepPeer {
+    async fn connect(boss: &Agent, key: &SecretKey, version: &str) -> Self {
+        let endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .secret_key(key.clone())
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = endpoint.addr();
+        let (connection, writer, reader) = tokio::time::timeout(PEER_WAIT, async {
+            let (dial, connection) = tokio::join!(boss.connect(addr.clone()), async {
+                endpoint.accept().await.unwrap().await.unwrap()
+            });
+            dial.unwrap();
+            let (mut writer, recv) = connection.accept_bi().await.unwrap();
+            let mut reader = BufReader::new(recv).lines();
+            let hello = reader.next_line().await.unwrap().expect("the boss's hello");
+            assert!(hello.contains(r#""type":"hello""#), "{hello}");
+            let hello = json!({
+                "type": "hello", "name": "worker", "addr": addr, "version": version,
+                "capabilities": ["copilot"],
+                // The plan's step runs in the worker's data folder, as a real worker shares it.
+                "shares": [{"name": "data", "access": "read-only"}],
+            });
+            let hello: Message = serde_json::from_value(hello).unwrap();
+            write_message(&mut writer, &hello).await.unwrap();
+            (connection, writer, reader)
+        })
+        .await
+        .expect("the boss connected to the worker");
+        worker_listed(boss, Some(version)).await;
+        Self {
+            endpoint,
+            _connection: connection,
+            writer,
+            reader,
+        }
+    }
+
+    /// The id of the next task the boss sends.
+    async fn task(&mut self) -> u64 {
+        tokio::time::timeout(PEER_WAIT, async {
+            loop {
+                let line = self.reader.next_line().await.unwrap().expect("boss left");
+                if let Ok(Message::TaskRequest { task_id, .. }) = serde_json::from_str(&line) {
+                    return task_id;
+                }
+            }
+        })
+        .await
+        .expect("the boss sent the step")
+    }
+
+    async fn answer(&mut self, task_id: u64, ok: bool, output: &str, stopped: Option<&str>) {
+        let result = Message::TaskResult {
+            task_id,
+            ok,
+            output: output.into(),
+            evidence: None,
+            patch: None,
+            refused: !ok,
+            stopped: stopped.map(Into::into),
+            model: None,
+            usage: None,
+        };
+        write_message(&mut self.writer, &result).await.unwrap();
+    }
+
+    /// Goes away, as a worker does when it restarts on its new binary.
+    async fn leave(self, boss: &Agent) {
+        self.endpoint.close().await;
+        worker_listed(boss, None).await;
+    }
+}
+
+/// Waits until the boss lists the worker on `version`, or (None) doesn't list it.
+async fn worker_listed(boss: &Agent, version: Option<&str>) {
+    tokio::time::timeout(PEER_WAIT, async {
+        loop {
+            let peers = boss.peers();
+            let worker = peers.iter().find(|peer| peer.name == "worker");
+            match (worker, version) {
+                (None, None) => return,
+                (Some(worker), Some(version)) if worker.version.as_deref() == Some(version) => {
+                    return;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the boss's peers: {:?}", boss.peers()));
+}
+
+const UPGRADING: &str = "This agent is installing a Proofkin upgrade; try again shortly";
+
+/// Runs a plan whose step only the worker may take, and sends each card that waits for a
+/// peer to the receiver.
+fn run_worker_step(
+    boss: &Agent,
+) -> (
+    tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (cards, waiting) = tokio::sync::mpsc::unbounded_channel();
+    let boss = boss.clone();
+    let run = tokio::spawn(async move {
+        let plan = Plan::parse(UPGRADE_PLAN).unwrap();
+        run_plan(&boss, &SquadStore::default(), &plan, move |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                let _ = cards.send(progress.text.clone());
+            }
+        })
+        .await
+    });
+    (run, waiting)
+}
+
+const UPGRADE_PLAN: &str = "ship @worker Open the pull request";
+
+#[tokio::test]
+async fn a_plan_step_refused_by_a_peer_installing_an_upgrade_waits_and_goes_once_it_is_back() {
+    let key = SecretKey::generate();
+    let mut config = peer_config("boss", PEER_UPGRADE);
+    config.trust.allow(allow("worker", key.public(), false));
+    let (boss, _events) = Agent::bind(config).await.unwrap();
+    let mut worker = StepPeer::connect(&boss, &key, PEER_CURRENT).await;
+    let (run, mut waiting) = run_worker_step(&boss);
+    let task = worker.task().await;
+    worker.answer(task, false, UPGRADING, Some(UPGRADING)).await;
+    let card = tokio::time::timeout(PEER_WAIT, waiting.recv())
+        .await
+        .expect("the step waits")
+        .unwrap();
+    assert_eq!(
+        card,
+        format!(
+            "waiting for worker to finish installing a Proofkin upgrade; waiting up to {} s \
+             for it to come back",
+            boss.step_task_grace().as_secs()
+        )
+    );
+    // The worker restarts on its new release; the step waits meanwhile, then goes again.
+    worker.leave(&boss).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !run.is_finished(),
+        "the step waits while the worker is away"
+    );
+    let mut worker = StepPeer::connect(&boss, &key, PEER_UPGRADE).await;
+    let again = worker.task().await;
+    worker
+        .answer(again, true, "pull request #7 opened", None)
+        .await;
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the plan finished")
+        .unwrap();
+    assert!(
+        matches!(&states["ship"], StepState::Done { peer, output, .. }
+            if peer == "worker" && output == "pull request #7 opened"),
+        "{states:?}"
+    );
+    boss.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let key = SecretKey::generate();
+    let mut config = peer_config("boss", PEER_UPGRADE);
+    config.trust.allow(allow("worker", key.public(), false));
+    config.step_task_grace = Duration::from_secs(2);
+    let (boss, _events) = Agent::bind(config).await.unwrap();
+    let mut worker = StepPeer::connect(&boss, &key, PEER_CURRENT).await;
+    let (run, mut waiting) = run_worker_step(&boss);
+    let task = worker.task().await;
+    worker.answer(task, false, UPGRADING, Some(UPGRADING)).await;
+    tokio::time::timeout(PEER_WAIT, waiting.recv())
+        .await
+        .expect("the step waits")
+        .unwrap();
+    worker.leave(&boss).await;
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the step gave up waiting")
+        .unwrap();
+    let why = "worker was installing a Proofkin upgrade and didn't come back within 2 s";
+    let StepState::Failed {
+        peer, machine_stop, ..
+    } = &states["ship"]
+    else {
+        panic!("{states:?}")
+    };
+    assert_eq!(peer.as_deref(), Some("worker"));
+    assert_eq!(machine_stop.as_deref(), Some(why));
+    // The boss resumes the run by itself.
+    let plan = Plan::parse(UPGRADE_PLAN).unwrap();
+    let run = proofkin::runs::RunRecord::new(
+        "boss",
+        &boss.id().to_string(),
+        UPGRADE_PLAN,
+        &plan,
+        &states,
+        0,
+    );
+    run.save(&profile.runs_dir()).unwrap();
+    proofkin::resume::automatic::Retrier::new(
+        boss.clone(),
+        profile.clone(),
+        |_, _| Ok(()),
+        |why| panic!("{why}"),
+    )
+    .saved(&run);
+    let pending = proofkin::resume::automatic::waiting(&profile, &[]);
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].run, run.id);
+    assert_eq!(pending[0].reason, format!("ship stopped on worker: {why}"));
     boss.shutdown().await;
 }
 

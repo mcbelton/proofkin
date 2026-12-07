@@ -2846,13 +2846,16 @@ impl StepState {
                 .as_ref()
                 .is_some_and(|e| e.kind == crate::evidence::EvidenceKind::Approval)
         {
-            // Older peers sent a refusal with this fixed message when they shut down.
+            // Older peers sent a refusal with this fixed message when they shut down, and
+            // one with no stop when they installed an upgrade (#1264).
             d.stopped.or_else(|| {
                 (d.refused
                     && d.evidence.is_none()
-                    && d.output
+                    && (d
+                        .output
                         .strip_suffix(" stopped before it finished the task")
-                        .is_some_and(crate::profile::name_ok))
+                        .is_some_and(crate::profile::name_ok)
+                        || crate::agent::installing_upgrade(&d.output)))
                 .then(|| d.output.clone())
             })
         } else {
@@ -6885,6 +6888,89 @@ fn queue_full_wait(peer: &str, output: &str) -> Option<String> {
     ))
 }
 
+/// How often a step its peer refused while installing an upgrade is sent again while the
+/// peer stays connected on the same release (its install may have failed).
+const UPGRADE_RETRY: Duration = Duration::from_secs(5);
+
+/// A step its peer refused while it installs a Proofkin upgrade (#1264): it waits for the
+/// peer to come back, up to the grace a lost connection gets, and is then sent again.
+struct UpgradeWait {
+    peer: String,
+    grace: Duration,
+    /// The release the peer said it runs when it refused, and when.
+    release: Option<String>,
+    refused: std::time::Instant,
+    /// Ends once `grace` of awake time has passed (see [`crate::awake`]).
+    timer: tokio::task::JoinHandle<()>,
+}
+
+impl UpgradeWait {
+    fn new(peer: &str, grace: Duration) -> Self {
+        Self {
+            peer: peer.to_owned(),
+            grace,
+            release: None,
+            refused: std::time::Instant::now(),
+            timer: tokio::spawn(crate::awake::sleep(grace)),
+        }
+    }
+
+    /// The peer refused it again, running `release`.
+    fn refused(&mut self, release: Option<String>) {
+        self.release = release;
+        self.refused = std::time::Instant::now();
+    }
+
+    fn over(&self) -> bool {
+        self.timer.is_finished()
+    }
+
+    /// What its card says meanwhile.
+    fn waiting(&self) -> String {
+        format!(
+            "waiting for {} to finish installing a Proofkin upgrade; waiting up to {} s for it to come back",
+            self.peer,
+            self.grace.as_secs()
+        )
+    }
+
+    /// Whether to send it again: the peer came back on another release, isn't connected
+    /// (its step may go elsewhere, or waits on), or refused it a while ago.
+    fn ready(&self, peers: &[PeerInfo]) -> bool {
+        peers
+            .iter()
+            .find(|peer| peer.name == self.peer)
+            .is_none_or(|peer| {
+                peer.version != self.release || self.refused.elapsed() >= UPGRADE_RETRY
+            })
+    }
+
+    /// The step's end when the peer didn't come back in time: a machine stop, which the boss
+    /// resumes by itself.
+    fn gave_up(&self) -> StepState {
+        let why = format!(
+            "{} was installing a Proofkin upgrade and didn't come back within {} s",
+            self.peer,
+            self.grace.as_secs()
+        );
+        StepState::Failed {
+            peer: Some(self.peer.clone()),
+            error: why.clone(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some(why),
+        }
+    }
+}
+
+impl Drop for UpgradeWait {
+    fn drop(&mut self) {
+        self.timer.abort();
+    }
+}
+
 enum StepMove<'a> {
     Unstarted(String),
     Stopped { result: &'a Delivered, why: &'a str },
@@ -8272,6 +8358,8 @@ pub(crate) async fn run_plan_reporting(
     let mut routes: HashMap<String, StepRoute> = HashMap::new();
     // Squad steps sent to a member, while they may wait there for its machine.
     let mut machine_waits: HashMap<String, MachineWait> = HashMap::new();
+    // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
+    let mut upgrade_waits: HashMap<String, UpgradeWait> = HashMap::new();
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: HashMap<String, String> = HashMap::new();
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
@@ -8319,6 +8407,19 @@ pub(crate) async fn run_plan_reporting(
     let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
     let mut move_changes = ctx.moves.subscribe();
     'run: loop {
+        // A step whose peer didn't come back from its upgrade in time fails as a machine stop.
+        let gone: Vec<String> = upgrade_waits
+            .iter()
+            .filter(|(id, wait)| {
+                wait.over() && matches!(states.get(*id), Some(StepState::WaitingForPeer { .. }))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            let state = upgrade_waits.remove(&id).expect("waiting").gave_up();
+            on_update(&id, &state, None);
+            states.insert(id, state);
+        }
         // Its owner moved steps that hadn't started (#1050): one waiting goes there now, one
         // queued on its peer is taken back first.
         for (id, to) in ctx.moves.now() {
@@ -8343,6 +8444,7 @@ pub(crate) async fn run_plan_reporting(
                 }
                 Some(StepState::Waiting | StepState::WaitingForPeer { .. }) => {
                     routes.entry(id.clone()).or_default().moved = Some("by you".to_owned());
+                    upgrade_waits.remove(&id);
                     targets.insert(id.clone(), to);
                     if !matches!(states[&id], StepState::Waiting) {
                         on_update(&id, &StepState::Waiting, None);
@@ -8799,6 +8901,15 @@ pub(crate) async fn run_plan_reporting(
                         Box::pin(ask_workiq(ctx, step, crate::boundary::guard(&question))),
                     )
                 } else {
+                    // Refused by a peer installing an upgrade: it goes again once the peer
+                    // is back (#1264).
+                    if matches!(states[&step.id], StepState::WaitingForPeer { .. })
+                        && upgrade_waits
+                            .get(&step.id)
+                            .is_some_and(|wait| !wait.ready(&agent.peers()))
+                    {
+                        continue;
+                    }
                     let route = routes.get(&step.id);
                     let picked = pick_for_step(step, &states, route, &history);
                     let peer = match picked {
@@ -9344,6 +9455,7 @@ pub(crate) async fn run_plan_reporting(
                 continue;
             }
             routes.entry(id.clone()).or_default().moved = Some(why);
+            upgrade_waits.remove(&id);
             targets.insert(id.clone(), to.clone());
             ctx.moves.move_step(&id, to);
             on_update(&id, &StepState::Waiting, None);
@@ -9424,6 +9536,36 @@ pub(crate) async fn run_plan_reporting(
                     wait_for_peer(&id, &mut states, text.clone(), &mut on_update);
                     continue;
                 }
+                // Refused by a peer installing an upgrade: it waits for the peer to come back,
+                // up to the grace of a lost connection, and is sent again (#1264).
+                let upgrading = result.as_ref().is_ok_and(|delivered| {
+                    delivered.refused && crate::agent::installing_upgrade(&delivered.output)
+                });
+                let upgrade_wait = if upgrading {
+                    let grace = agent.step_task_grace();
+                    let wait = upgrade_waits
+                        .entry(id.clone())
+                        .and_modify(|wait| {
+                            if wait.peer != peer {
+                                *wait = UpgradeWait::new(&peer, grace);
+                            }
+                        })
+                        .or_insert_with(|| UpgradeWait::new(&peer, grace));
+                    let release = agent
+                        .peers()
+                        .into_iter()
+                        .find(|p| p.name == peer)
+                        .and_then(|p| p.version);
+                    wait.refused(release);
+                    (!wait.over()).then(|| wait.waiting())
+                } else {
+                    upgrade_waits.remove(&id);
+                    None
+                };
+                if matches!(step.target, Target::Peer(_)) && let Some(text) = &upgrade_wait {
+                    wait_for_peer(&id, &mut states, text.clone(), &mut on_update);
+                    continue;
+                }
                 // A pinned step its peer refused, or whose peer left, goes to its fallback.
                 if let (Some(fallback), Target::Peer(_)) = (&step.fallback, &step.target)
                     && let Some(why) = movable(&result)
@@ -9461,6 +9603,7 @@ pub(crate) async fn run_plan_reporting(
                             }
                         }
                         ctx.retro.moved(&id);
+                        upgrade_waits.remove(&id);
                         states.insert(id, StepState::Waiting);
                         continue;
                     }
@@ -9477,7 +9620,22 @@ pub(crate) async fn run_plan_reporting(
                         wait_for_peer(&id, &mut states, text, &mut on_update);
                         continue;
                     }
+                    if let Some(text) = upgrade_wait {
+                        // And when it is back from its upgrade.
+                        route.tried.remove(&peer);
+                        wait_for_peer(&id, &mut states, text, &mut on_update);
+                        continue;
+                    }
                 }
+                if let Some(text) = upgrade_wait {
+                    wait_for_peer(&id, &mut states, text, &mut on_update);
+                    continue;
+                }
+                // Its peer didn't come back from its upgrade in time: a machine stop.
+                let gave_up = upgrade_waits
+                    .remove(&id)
+                    .filter(|_| upgrading)
+                    .map(|wait| wait.gave_up());
                 reworks.remove(&id);
                 let state = match result {
                     Ok(delivered) if step.approve && changes_asked(&delivered).is_some() => {
@@ -9556,6 +9714,7 @@ pub(crate) async fn run_plan_reporting(
                     },
                     Err(e) => StepState::from_error(Some(peer), &e),
                 };
+                let state = gave_up.unwrap_or(state);
                 let note = notes.remove(&id);
                 let handoff = routes.get(&id).and_then(|route| route.handoff.as_ref());
                 let note = match (handoff, note) {
@@ -16146,6 +16305,30 @@ p after a pr @bob:app {option}"
         let found = errors("a #mixed context=hr do");
         assert_eq!(found.len(), 1, "any member the squad may pick: {found:?}");
         assert!(found[0].contains("wide may not receive"), "{}", found[0]);
+    }
+
+    #[test]
+    fn an_older_peers_upgrade_refusal_is_a_machine_stop() {
+        let step = Plan::parse("ship @w Ship it").unwrap().steps.remove(0);
+        let refusal = |output: &str| Delivered {
+            output: output.into(),
+            refused: true,
+            ..Delivered::default()
+        };
+        let upgrading = "This agent is installing a Proofkin upgrade; try again shortly";
+        let StepState::Failed { machine_stop, .. } =
+            StepState::from_delivered("w".into(), &step, refusal(upgrading))
+        else {
+            panic!("failed")
+        };
+        assert_eq!(machine_stop.as_deref(), Some(upgrading));
+        // Another refusal is no machine stop.
+        let StepState::Failed { machine_stop, .. } =
+            StepState::from_delivered("w".into(), &step, refusal("w is paused by its owner"))
+        else {
+            panic!("failed")
+        };
+        assert_eq!(machine_stop, None);
     }
 
     #[test]

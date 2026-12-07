@@ -1150,6 +1150,21 @@ of its own still ends first). A peer that doesn't let the boss control it refuse
 What to check after an upgrade or a restart is in
 [After a deploy or upgrade](docs/troubleshooting.md#after-a-deploy-or-upgrade).
 
+While a peer installs an upgrade (10 to 15 seconds), it refuses new tasks with **This agent
+is installing a Proofkin upgrade; try again shortly**, a machine stop. A plan step it
+refuses so doesn't fail: it waits for the peer to come back, up to the plan step's grace
+for a lost connection (15 minutes, below), and is then sent again. Its card says
+**waiting for worker to finish installing a Proofkin upgrade; waiting up to 900 s for it
+to come back**. A squad step that isn't tied to that peer may go to another member
+instead. If the peer doesn't come back in time, the step fails with a machine stop
+(**worker was installing a Proofkin upgrade and didn't come back within 900 s**), so the
+boss [resumes the plan by itself](#what-the-boss-does-by-itself). The boss knows this
+refusal from peers on older versions too, by its words. Tests
+`a_plan_step_refused_by_a_peer_installing_an_upgrade_waits_and_goes_once_it_is_back`
+and `a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_stop` in
+`tests/upgrade.rs`, and `an_older_peers_upgrade_refusal_is_a_machine_stop` in
+`src/plan.rs` (claim UPG-1264).
+
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
 sleep doesn't use up a peer's grace. If the peer stays away, the ordinary tasks you gave
