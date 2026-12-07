@@ -1513,7 +1513,9 @@ function machineChart(chart) {
 
 /** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
  * checks, as its agent measured it ("app: Rust 1.93.1, needs 1.94: its clippy and test checks
- * will fail"), and where its owner finds the fix. Null when there is none. */
+ * will fail"), and for each tool those checks need that is missing or too old there, with its
+ * fix ("web: pnpm isn't installed: its test check will fail; fix: ..."), and where its owner
+ * finds the fix. Null when there is none. */
 function peerToolchainWarnings(p) {
   const warnings = p.toolchain_warnings ?? [];
   if (!warnings.length) return null;

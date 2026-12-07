@@ -239,6 +239,14 @@ check @worker:app verify=fmt,clippy Change no files. Reply DONE.
 It passes once the toolchain builds. The first run after the change is a full build, so
 give it time.
 
+**Other stacks.** For a folder whose checks run Node, Python, Go, .NET, Java or make, the
+chip, the plan check's warning and the skipped member's reason name the tool instead, with
+its fix (`web: pnpm isn't installed: its test check will fail; fix: corepack enable pnpm …`).
+Doctor's `node web`, `pnpm web` or `python svc` lines give each tool's version against what
+the repository asks for (`engines`, `.nvmrc`, `requires-python`, `.python-version`,
+`go.mod`, `global.json`) and the fix. The agent looks tools up on the `PATH` it started
+with: after installing one or changing `PATH`, restart the agent.
+
 ## Faster builds on a Windows worker
 
 **Symptoms.** On a Windows worker, a Rust folder's checks take much longer than the same

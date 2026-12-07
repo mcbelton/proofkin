@@ -232,7 +232,7 @@ repository are built in the tests with test keys.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
@@ -1419,6 +1419,11 @@ If the checks use Rust, install rustup and prepare the toolchain before joining:
 rustup toolchain install stable --profile minimal -c clippy -c rustfmt --no-self-update
 ```
 
+For other stacks, install what the checks run: Node.js and the package manager, Python, Go,
+the .NET SDK or a JDK. After joining, `proofkin doctor --profile <name>` names each one that is
+missing or older than the repository asks for, and how to get it
+([Other stacks' tools](#other-stacks-tools)).
+
 On the worker, install Git and sign a fresh profile in to a provider. For repositories,
 install the GitHub CLI and sign in. For example, to use Copilot:
 
@@ -2105,7 +2110,7 @@ report after api,tests @helper Write a one-paragraph status report
   (*Typical check times in app: …*).
 - **Steps go where they should finish soonest.** When every member a squad step (`#any`
   included) could go to, after the rules above that leave members out (a timed-out check,
-  a machine under a floor, a Rust toolchain that will fail, a full queue, the boss's own
+  a machine under a floor, a Rust toolchain or another tool that will fail, a full queue, the boss's own
   machine), reports its machine's resources and has a recent passing run of the step's
   checks in its folder, the boss forecasts each one from what it already knows, with no
   model call: a 5-minute allowance for the model for each round of tasks ahead of the step
@@ -4974,6 +4979,42 @@ older boss ignores it. The boss uses it three ways:
   fail one of the step's checks, and the step's progress says why
   (`w1 skipped in 'app': Rust 1.93.1, needs 1.94: …`). If every member is held back, the
   usual order decides.
+
+<a id="other-stacks-tools"></a>
+
+**Other stacks' tools.** Doctor checks the same way the tools besides Rust's that each
+folder's checks need, as this shell's `PATH` finds them. It finds them from each check's
+command: the first word of each part (`npm ci && npm test`), past `NAME=value` assignments
+and wrappers such as `env`, `bash -c` or `sudo`. `npm` and `npx` need Node.js and npm;
+`pnpm` and `yarn` need Node.js and that package manager; `python`, `pip`, `pytest` and `uv`
+need Python (and pytest or uv); `go` needs Go, `dotnet` the .NET SDK, `mvn` and `gradle`
+Java with Maven or Gradle, `./mvnw` and `./gradlew` a JDK, and `make` what its targets run.
+It compares each version with what the repository asks for: `engines` in `package.json`
+(`engines.node`, and the package manager's), `.nvmrc`, `requires-python` in
+`pyproject.toml`, `.python-version`, `go.mod`'s `go` line and `global.json`'s SDK (with its
+`rollForward`). Python and pytest are those of the folder's `.venv` or `venv` when it has
+one. Each tool gets a line; a `MISS` ends with its fix:
+
+```text
+  OK   npm web                npm 9.6.7
+  MISS node web               Node 18.17.0 is older than engines.node >=20; fix: install Node 20 or later (nvm install 20, or https://nodejs.org)
+  MISS pnpm web               pnpm isn't installed (not on PATH) and the test check needs it; fix: corepack enable pnpm (it comes with Node.js), or npm install -g pnpm
+  MISS python svc             Python 3.11.9 in .venv is older than requires-python >=3.12; fix: install Python 3.12 or later (https://www.python.org/downloads/, pyenv install 3.12 or uv python install 3.12)
+  MISS dotnet api             the .NET SDK 8.0.100 that global.json asks for isn't installed (it has 6.0.400); fix: install the .NET SDK 8.0.100 (https://dotnet.microsoft.com/download)
+```
+
+Doctor only asks each tool its version (with downloads turned off, such as
+`COREPACK_ENABLE_NETWORK=0` and `GOTOOLCHAIN=local`) and changes nothing. The agent measures
+the same with the `PATH` it started with, on the Rust check's schedule, and its share info
+carries each folder's `tools`: each tool's name and `version`, what of the repository's it
+`needs` and doesn't meet, the `fix` and the checks that will be `failing`; never paths.
+Older agents send none. The boss uses them as it does the Rust toolchain: **Peers** shows a
+chip for each tool that will fail a folder's checks, after the folder's Rust warning
+(`web: pnpm isn't installed: its test check will fail; fix: corepack enable pnpm …`); the
+plan check warns on a step whose `verify=` names a check that needs a tool missing or too
+old on every peer that can run it; and `#any` and squads skip a member that can't pass the
+step's checks while another can (`w1 skipped in 'web': pnpm isn't installed: its test check
+will fail`). A tool holds a member back only from steps whose checks need it.
 
 ```powershell
 gh auth login                                           # once, if you haven't (or github login --new, below)
@@ -9440,6 +9481,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
 - [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
+- [src/check_tools.rs](src/check_tools.rs): [other stacks' tools](#other-stacks-tools): the tools besides Rust's that a folder's checks need (from each command's first words, wrappers and make targets), the versions its repository asks for, what doctor reports of each with its fix, and what peers learn
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
