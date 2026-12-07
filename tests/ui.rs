@@ -10102,12 +10102,18 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
     };
 
     let state = page.call("GET", "/api/state", None).await.json();
+    let idle = json!({"running": 0, "queued": 0, "yours": 0});
     assert_eq!(
         state["peers"][0]["shares"],
         json!([
-            {"name": "docs", "access": "full", "repo": "acme/docs"},
-            {"name": "intranet", "access": "full", "repo": "code.example.com/acme/intranet"},
-            {"name": "notes", "access": "full"},
+            {"name": "docs", "access": "full", "repo": "acme/docs", "tasks": idle},
+            {
+                "name": "intranet",
+                "access": "full",
+                "repo": "code.example.com/acme/intranet",
+                "tasks": idle,
+            },
+            {"name": "notes", "access": "full", "tasks": idle},
         ]),
         "only linked folders shared with the boss include repository names"
     );

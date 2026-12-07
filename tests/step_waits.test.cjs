@@ -111,6 +111,10 @@ waitingStep(step({ phase: "pull_request", waiting: "retry" }), "external", "Wait
 waitingStep(step({ waiting: "peer" }), "external", "Waiting for its peer", "Waiting for the peer to finish its work");
 waitingStep(step({ phase: "queued", text: "waiting for a free slot on belton-devbox (next in line)" }),
   "external", "Queued for a slot", "Waiting for a free task slot on its peer");
+// A squad step whose member's folder is busy (#1286): waiting for a folder, not running.
+waitingStep(step({ phase: "queued", waiting: "folder",
+  text: "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)" }),
+  "external", "Waiting for a folder", "Waiting for a free folder: it runs as many tasks as it may");
 
 // Person and sign-off waits are amber; approvals still name the person asked.
 waitingStep(step({ phase: "pull_request", waiting: "person", text: "waiting for a person to fix CI" }),

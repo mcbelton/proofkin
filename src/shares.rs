@@ -175,9 +175,36 @@ pub struct ShareInfo {
     /// as its agent last checked (older agents send none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_check: Option<crate::github_policy::RepoCheck>,
+    /// Editing tasks its agent runs at once in this folder (see [`Share::task_limit`]); none:
+    /// no folder limit, or, without `tasks`, an older agent (one at a time, see
+    /// [`ShareInfo::folder_limit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_limit: Option<u32>,
+    /// The editing tasks in it now, as its agent last reported (#1286); older agents send
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<crate::protocol::FolderTasks>,
 }
 
 impl ShareInfo {
+    /// How many editing tasks the folder runs at once: its limit, none for a folder without
+    /// one, and one for an older agent that reports neither (#1286).
+    pub fn folder_limit(&self) -> Option<u32> {
+        match (self.task_limit, self.tasks) {
+            (Some(limit), _) => Some(limit),
+            (None, Some(_)) => None,
+            (None, None) => Some(1),
+        }
+    }
+
+    /// The editing tasks in it, running or waiting for it, besides the receiver's own: none
+    /// known from an older agent.
+    pub fn others_tasks(&self) -> u32 {
+        self.tasks.map_or(0, |tasks| {
+            (tasks.running + tasks.queued).saturating_sub(tasks.yours)
+        })
+    }
+
     pub(crate) fn repo_parts(&self) -> Option<(&str, &str)> {
         let repo = self.repo.as_deref()?;
         let (first, rest) = repo.split_once('/')?;
@@ -205,6 +232,21 @@ impl ShareInfo {
         let tools = self.tools.iter().filter_map(|t| t.report());
         rust.into_iter().chain(tools).collect()
     }
+}
+
+/// `shares` with the editing tasks in each, as their agent's load last told them (#1286):
+/// `folders` is none from an older agent, whose folders' tasks stay unknown.
+pub(crate) fn with_tasks(
+    shares: &[ShareInfo],
+    folders: Option<&BTreeMap<String, crate::protocol::FolderTasks>>,
+) -> Vec<ShareInfo> {
+    shares
+        .iter()
+        .map(|share| ShareInfo {
+            tasks: folders.map(|told| told.get(&share.name).copied().unwrap_or_default()),
+            ..share.clone()
+        })
+        .collect()
 }
 
 /// How an owner offers an MCP server in a shared folder (see [`ShareStore::offer_mcp`]).
@@ -814,6 +856,9 @@ impl ShareStore {
                     },
                     // The agent adds what GitHub answered (see `watch_github_policy`).
                     github_check: None,
+                    task_limit: s.task_limit.map(NonZeroU32::get),
+                    // The agent adds its tasks there (see `Inner::shares_for`).
+                    tasks: None,
                 }
             })
             .collect()
@@ -883,6 +928,48 @@ mod tests {
         assert_eq!(share.repo, None);
         assert!(!share.cargo_lock);
         assert_eq!(serde_json::to_value(&share).unwrap(), old);
+    }
+
+    /// Issue #1286: a peer reports each folder's task limit, and its load report the tasks
+    /// in each; a folder without a limit runs any number. An older peer reports neither:
+    /// each of its folders counts as one task at a time, none known but the boss's own.
+    #[test]
+    fn peers_report_each_folders_task_limit_and_tasks_and_older_ones_count_as_one() {
+        use crate::protocol::FolderTasks;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store.add("app", &repo, Access::WorkspaceWrite).unwrap();
+        let granted = ["app".to_owned()];
+        assert_eq!(store.visible(&granted, Access::Full)[0].task_limit, None);
+        store.set_task_limit("app", NonZeroU32::new(1)).unwrap();
+        let seen = store.visible(&granted, Access::Full);
+        assert_eq!(seen[0].task_limit, Some(1));
+
+        let told = BTreeMap::from([(
+            "app".to_owned(),
+            FolderTasks {
+                running: 1,
+                queued: 1,
+                yours: 1,
+            },
+        )]);
+        let busy = &with_tasks(&seen, Some(&told))[0];
+        assert_eq!((busy.folder_limit(), busy.others_tasks()), (Some(1), 1));
+        let unlimited = ShareInfo {
+            task_limit: None,
+            ..busy.clone()
+        };
+        assert_eq!(unlimited.folder_limit(), None, "no limit: any number");
+        let quiet = &with_tasks(&seen, Some(&BTreeMap::new()))[0];
+        assert_eq!(quiet.tasks, Some(FolderTasks::default()));
+
+        let old = serde_json::json!({"name": "app", "access": "full"});
+        let older: ShareInfo = serde_json::from_value(old.clone()).unwrap();
+        let older = &with_tasks(&[older], None)[0];
+        assert_eq!((older.folder_limit(), older.others_tasks()), (Some(1), 0));
+        assert_eq!(serde_json::to_value(older).unwrap(), old);
     }
 
     #[test]
