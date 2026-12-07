@@ -369,6 +369,7 @@ impl Default for TrustStore {
             control_scopes: BTreeMap::new(),
             peer_owners_migrated: Some(true),
             others: BTreeSet::new(),
+            machine_readings: BTreeSet::new(),
             recovery: BTreeMap::new(),
             retiring: BTreeMap::new(),
             github_proven: BTreeMap::new(),
