@@ -497,8 +497,13 @@ profile is a private identity:
 Profiles in the default profiles folder, including those under `PROOFKIN_HOME` or from
 before the rename, store tokens, API keys and identity keys in the OS credential store
 (Windows Credential Manager, macOS Keychain, Linux Secret Service) when available. They
-use service `proofkin` (suffixed with `:<PROOFKIN_HOME>` when set) and entries such as
-`<profile>/<provider>` and `<profile>/identity`.
+use service `proofkin` (suffixed with `:<PROOFKIN_HOME>` when that names another folder
+than the default home) and entries such as `<profile>/<provider>` and `<profile>/identity`.
+`PROOFKIN_HOME` naming the default home (`~/.proofkin`), as the sign-in service does, uses
+service `proofkin` too; keys a run that named it kept under `proofkin:<home>` are still
+found and copied there. A profile in use (with peers, tasks or an invite) whose identity
+key isn't found doesn't start under a new identity: the agent refuses to start and names
+the entries it looked for. Only a new profile gets a new key.
 
 For profiles opened in other folders, when no OS credential store is available, or when
 `PROOFKIN_SECRET_STORE=file` is set, secrets
@@ -1200,7 +1205,10 @@ proofkin service uninstall --profile worker
 ```
 
 Add options like `--providers copilot --serve` if the agent normally takes tasks from
-peers. Run install again to replace the saved options. If the profile already has an agent
+peers. Run install again to replace the saved options. Install first checks that the
+service, which runs the agent with `PROOFKIN_HOME` set to the profile's home, finds the
+endpoint id `proofkin peers id --profile worker` gives; otherwise it refuses and shows both
+ids. If the profile already has an agent
 running, stop that copy to let the service take over. The service doesn't open a browser;
 run `proofkin open --profile worker` to open its web UI. The service restarts the agent
 after a failure (waiting from 5 seconds up to 5 minutes between repeated failures) or an

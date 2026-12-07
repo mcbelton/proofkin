@@ -11351,6 +11351,8 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         .context("the old agent did not finish shutting down after the upgrade")?;
     }
     let _instance = profile.lock_instance()?;
+    // Before anything starts: a profile in use refuses to start under a new identity.
+    let key = profile.identity()?;
     // The owner-pause listing belongs to this agent's connections, not an earlier run.
     if let Err(error) = std::fs::remove_file(profile.peer_pause_reports_path())
         && error.kind() != std::io::ErrorKind::NotFound
@@ -11379,7 +11381,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         if args.network == Network::Local && args.listen.is_none() {
             bail!("--network local needs --listen <IP:PORT> (a concrete IP peers can reach)");
         }
-        let mut config = AgentConfig::new(name, profile.identity()?);
+        let mut config = AgentConfig::new(name, key);
         config.network = args.network;
         config.services = profile.network_services();
         config.bind = args.listen;

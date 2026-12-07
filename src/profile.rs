@@ -13,7 +13,7 @@
 //! one is unset, and secrets stored under service `p2pagents` are read (and copied
 //! forward), so agent identities and their endpoint ids don't change.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,11 +58,18 @@ pub enum SecretStore {
 
 impl SecretStore {
     pub fn for_profile(profile: &Profile) -> Self {
+        Self::for_profile_in(profile, home_setting().as_deref())
+    }
+
+    /// [`SecretStore::for_profile`] in a process whose `PROOFKIN_HOME` is `home`.
+    fn for_profile_in(profile: &Profile, home: Option<&OsStr>) -> Self {
         match env_setting("SECRET_STORE").as_deref() {
             Some("file") => Self::Files,
             Some("keyring") => Self::Keyring,
-            _ if !profile.is_in_default_profiles_folder() => Self::Files,
-            _ if keyring::Entry::store_status().is_ok() => Self::Keyring,
+            _ if !profile.is_in_default_profiles_folder_in(home) => Self::Files,
+            _ if test_keyring::entries().is_some() || keyring::Entry::store_status().is_ok() => {
+                Self::Keyring
+            }
             _ => Self::Files,
         }
     }
@@ -72,6 +79,78 @@ impl SecretStore {
             Self::Keyring => "OS credential store",
             Self::Files => "owner-only files in the profile's secrets folder",
         }
+    }
+}
+
+/// An in-memory stand-in for the OS credential store, for tests that must not touch the
+/// machine's real one: once [`enable`](test_keyring::enable)d, this process keeps the
+/// secrets it would keep in the OS credential store here instead.
+#[doc(hidden)]
+pub mod test_keyring {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    type Entries = BTreeMap<(String, String), String>;
+
+    static ENTRIES: OnceLock<Mutex<Entries>> = OnceLock::new();
+
+    pub fn enable() {
+        ENTRIES.get_or_init(Default::default);
+    }
+
+    /// Forgets every secret kept in the test keyring.
+    pub fn clear() {
+        if let Some(mut entries) = entries() {
+            entries.clear();
+        }
+    }
+
+    /// The secret kept under `service` for `account`.
+    pub fn get(service: &str, account: &str) -> Option<String> {
+        entries()?
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned()
+    }
+
+    /// Keeps `value` under `service` for `account`, enabling the test keyring.
+    pub fn set(service: &str, account: &str, value: &str) {
+        enable();
+        if let Some(mut entries) = entries() {
+            entries.insert((service.to_owned(), account.to_owned()), value.to_owned());
+        }
+    }
+
+    pub(super) fn entries() -> Option<MutexGuard<'static, Entries>> {
+        Some(
+            ENTRIES
+                .get()?
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+}
+
+/// How the OS credential store shows the entry of `account` under `service`: Windows
+/// Credential Manager's target name, elsewhere the service and account.
+fn keyring_target(service: &str, account: &str) -> String {
+    if cfg!(windows) {
+        format!("{account}.{service}")
+    } else {
+        format!("{service} ({account})")
+    }
+}
+
+/// Where a profile's secrets are kept in the OS credential store: `current`, then the
+/// services they may have been kept under before, read (and copied forward) when
+/// `current` has none.
+struct KeyringServices {
+    current: String,
+    older: Vec<String>,
+}
+
+impl KeyringServices {
+    fn all(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.current.as_str()).chain(self.older.iter().map(String::as_str))
     }
 }
 
@@ -752,9 +831,24 @@ impl fmt::Debug for CopilotCredentials {
 /// Root folder for profiles and the installed bridge: `$PROOFKIN_HOME`, else
 /// `~/.proofkin` (or `~/.p2pagents`, from before the rename, while that's all there is).
 pub fn data_root() -> Result<PathBuf> {
-    if let Some(root) = env_setting_os("HOME") {
-        return Ok(PathBuf::from(root));
+    data_root_in(home_setting().as_deref())
+}
+
+/// The Proofkin home `PROOFKIN_HOME` names, as it names it.
+fn home_setting() -> Option<OsString> {
+    env_setting_os("HOME")
+}
+
+/// [`data_root`] in a process whose `PROOFKIN_HOME` is `home`.
+fn data_root_in(home: Option<&OsStr>) -> Result<PathBuf> {
+    match home {
+        Some(root) => Ok(PathBuf::from(root)),
+        None => default_data_root(),
     }
+}
+
+/// The Proofkin home without `PROOFKIN_HOME`.
+fn default_data_root() -> Result<PathBuf> {
     let (current, legacy) = standard_data_roots()?;
     Ok(current_or_legacy(current, legacy))
 }
@@ -1483,31 +1577,46 @@ impl Profile {
         )
     }
 
-    fn is_in_default_profiles_folder(&self) -> bool {
+    /// Whether this profile is in the profiles folder of the Proofkin home a process whose
+    /// `PROOFKIN_HOME` is `home` uses, or in the one from before the rename.
+    fn is_in_default_profiles_folder_in(&self, home: Option<&OsStr>) -> bool {
         self.dir.parent().is_some_and(|folder| {
-            profiles_root().is_ok_and(|root| same_folder(folder, &root))
+            data_root_in(home).is_ok_and(|root| same_folder(folder, &root.join("profiles")))
                 || standard_data_roots()
                     .is_ok_and(|(_, legacy)| same_folder(folder, &legacy.join("profiles")))
         })
     }
 
     fn secret_get(&self, key: &str) -> Result<Option<String>> {
-        match SecretStore::for_profile(self) {
+        self.secret_lookup(home_setting().as_deref(), key, true)
+    }
+
+    /// The secret `key` as a process whose `PROOFKIN_HOME` is `home` reads it. With
+    /// `copy_forward`, one found under an older keyring service is copied to the current one.
+    fn secret_lookup(
+        &self,
+        home: Option<&OsStr>,
+        key: &str,
+        copy_forward: bool,
+    ) -> Result<Option<String>> {
+        match SecretStore::for_profile_in(self, home) {
             SecretStore::Keyring => {
-                let (current, legacy) = self.keyring_services()?;
-                if let Some(value) = self.keyring_get(&current, key)? {
+                let services = self.keyring_services_in(home)?;
+                if let Some(value) = self.keyring_get(&services.current, key)? {
                     return Ok(Some(value));
                 }
-                let Some(legacy) = legacy else {
-                    return Ok(None);
-                };
-                // Stored before the rename: copy it forward, so the profile keeps its
-                // identity (endpoint id) and sign-ins. A failed copy is retried next time.
-                let value = self.keyring_get(&legacy, key)?;
-                if let Some(value) = &value {
-                    let _ = self.keyring_entry(&current, key)?.set_password(value);
+                for service in &services.older {
+                    if let Some(value) = self.keyring_get(service, key)? {
+                        // Stored before the rename, or by a run that named the default home:
+                        // copy it forward, so the profile keeps its identity (endpoint id)
+                        // and sign-ins. A failed copy is retried next time.
+                        if copy_forward {
+                            let _ = self.keyring_set(&services.current, key, &value);
+                        }
+                        return Ok(Some(value));
+                    }
                 }
-                Ok(value)
+                Ok(None)
             }
             SecretStore::Files => {
                 let path = self.secret_file(key);
@@ -1520,21 +1629,11 @@ impl Profile {
         }
     }
 
-    fn keyring_get(&self, service: &str, key: &str) -> Result<Option<String>> {
-        match self.keyring_entry(service, key)?.get_password() {
-            Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e).context("reading the OS credential store"),
-        }
-    }
-
     fn secret_set(&self, key: &str, value: &str) -> Result<()> {
         match SecretStore::for_profile(self) {
             SecretStore::Keyring => {
-                let (current, _) = self.keyring_services()?;
-                self.keyring_entry(&current, key)?
-                    .set_password(value)
-                    .context("saving to the OS credential store")
+                let services = self.keyring_services_in(home_setting().as_deref())?;
+                self.keyring_set(&services.current, key, value)
             }
             SecretStore::Files => write_private_file(&self.secret_file(key), value),
         }
@@ -1543,14 +1642,11 @@ impl Profile {
     fn secret_delete(&self, key: &str) -> Result<()> {
         match SecretStore::for_profile(self) {
             SecretStore::Keyring => {
-                // Legacy first: a read in between finds neither, instead of copying
-                // the legacy secret forward again (see `secret_get`).
-                let (current, legacy) = self.keyring_services()?;
-                for service in legacy.into_iter().chain([current]) {
-                    match self.keyring_entry(&service, key)?.delete_credential() {
-                        Ok(()) | Err(keyring::Error::NoEntry) => {}
-                        Err(e) => return Err(e).context("deleting from the OS credential store"),
-                    }
+                // Older services first: a read in between finds none, instead of copying
+                // an older secret forward again (see `secret_lookup`).
+                let services = self.keyring_services_in(home_setting().as_deref())?;
+                for service in services.older.iter().chain([&services.current]) {
+                    self.keyring_delete(service, key)?;
                 }
                 Ok(())
             }
@@ -1562,15 +1658,45 @@ impl Profile {
         }
     }
 
-    /// The current service and, for default profiles only, its name before the rename.
-    fn keyring_services(&self) -> Result<(String, Option<String>)> {
-        if self.is_in_default_profiles_folder() {
-            return Ok(match env_setting("HOME") {
-                Some(root) => (
-                    format!("proofkin:{root}"),
-                    Some(format!("p2pagents:{root}")),
-                ),
-                None => ("proofkin".to_owned(), Some("p2pagents".to_owned())),
+    /// The keyring services of this profile's secrets in a process whose `PROOFKIN_HOME`
+    /// is `home`. They depend on which home that is, not on how it's named: naming the
+    /// default home uses the default home's service, `proofkin`, and reads keys that runs
+    /// naming it kept under `proofkin:<home>` (#1307). Another home's service is
+    /// `proofkin:<home>`, as `home` names it. Both read keys kept before the rename.
+    fn keyring_services_in(&self, home: Option<&OsStr>) -> Result<KeyringServices> {
+        if self.is_in_default_profiles_folder_in(home) {
+            let default = default_data_root().ok();
+            let names_default = |root: &OsStr| {
+                default
+                    .as_deref()
+                    .is_some_and(|default| same_folder(Path::new(root), default))
+            };
+            if let Some(root) = home.filter(|root| !names_default(root)) {
+                let root = root.to_string_lossy();
+                return Ok(KeyringServices {
+                    current: format!("proofkin:{root}"),
+                    older: vec![format!("p2pagents:{root}")],
+                });
+            }
+            let names: Vec<_> = home
+                .map(|root| root.to_string_lossy().into_owned())
+                .into_iter()
+                .chain(default.map(|root| root.to_string_lossy().into_owned()))
+                .collect();
+            let mut older = Vec::new();
+            let named =
+                |prefix: &'static str| names.iter().map(move |root| format!("{prefix}:{root}"));
+            for service in named("proofkin")
+                .chain(["p2pagents".to_owned()])
+                .chain(named("p2pagents"))
+            {
+                if !older.contains(&service) {
+                    older.push(service);
+                }
+            }
+            return Ok(KeyringServices {
+                current: "proofkin".to_owned(),
+                older,
             });
         }
 
@@ -1580,14 +1706,54 @@ impl Profile {
         let folder = std::path::absolute(&self.dir).context("resolving the profile folder")?;
         let hash = Sha256::digest(folder.as_os_str().as_encoded_bytes());
         let folder_id = data_encoding::HEXLOWER.encode(&hash);
-        Ok((format!("proofkin-profile:{folder_id}"), None))
+        Ok(KeyringServices {
+            current: format!("proofkin-profile:{folder_id}"),
+            older: Vec::new(),
+        })
+    }
+
+    fn keyring_account(&self, key: &str) -> String {
+        format!("{}/{key}", self.name)
     }
 
     fn keyring_entry(&self, service: &str, key: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(service, &format!("{}/{key}", self.name))
+        keyring::Entry::new(service, &self.keyring_account(key))
             .context("opening the OS credential store")
     }
 
+    fn keyring_get(&self, service: &str, key: &str) -> Result<Option<String>> {
+        if let Some(entries) = test_keyring::entries() {
+            let entry = (service.to_owned(), self.keyring_account(key));
+            return Ok(entries.get(&entry).cloned());
+        }
+        match self.keyring_entry(service, key)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e).context("reading the OS credential store"),
+        }
+    }
+
+    fn keyring_set(&self, service: &str, key: &str, value: &str) -> Result<()> {
+        if let Some(mut entries) = test_keyring::entries() {
+            let entry = (service.to_owned(), self.keyring_account(key));
+            entries.insert(entry, value.to_owned());
+            return Ok(());
+        }
+        self.keyring_entry(service, key)?
+            .set_password(value)
+            .context("saving to the OS credential store")
+    }
+
+    fn keyring_delete(&self, service: &str, key: &str) -> Result<()> {
+        if let Some(mut entries) = test_keyring::entries() {
+            entries.remove(&(service.to_owned(), self.keyring_account(key)));
+            return Ok(());
+        }
+        match self.keyring_entry(service, key)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).context("deleting from the OS credential store"),
+        }
+    }
     fn secret_file(&self, key: &str) -> PathBuf {
         self.dir.join("secrets").join(key)
     }
@@ -1608,25 +1774,75 @@ impl Profile {
     /// This profile's agent identity (ed25519 key), created on first use and
     /// kept in the secret store. Its public half is the endpoint id. With
     /// `PROOFKIN_IDENTITY_FILE` set it comes from that file instead (see
-    /// [`Profile::identity_file`]), and nothing is created or stored.
+    /// [`Profile::identity_file`]), and nothing is created or stored. A profile already in
+    /// use gets no new key in the OS credential store (see `check_new_identity`).
     pub fn identity(&self) -> Result<iroh::SecretKey> {
         if let Some(path) = self.identity_file() {
             return read_identity_file(&path);
         }
-        match self.secret_get("identity")? {
-            Some(hex) => hex.parse().map_err(|e| {
-                anyhow!(
-                    "stored identity for profile '{}' is invalid: {e}",
-                    self.name
-                )
-            }),
-            None => {
-                let key = iroh::SecretKey::generate();
-                self.secret_set("identity", &data_encoding::HEXLOWER.encode(&key.to_bytes()))
-                    .context("saving the agent identity")?;
-                Ok(key)
-            }
+        if let Some(hex) = self.secret_get("identity")? {
+            return self.parse_identity(&hex);
         }
+        self.check_new_identity()?;
+        let key = iroh::SecretKey::generate();
+        self.secret_set("identity", &data_encoding::HEXLOWER.encode(&key.to_bytes()))
+            .context("saving the agent identity")?;
+        Ok(key)
+    }
+
+    /// The identity this profile's agent finds when its `PROOFKIN_HOME` is `home`, without
+    /// making or copying a key: None if it would make a new one.
+    pub fn identity_in_home(&self, home: &Path) -> Result<Option<iroh::SecretKey>> {
+        if let Some(path) = self.identity_file() {
+            return read_identity_file(&path).map(Some);
+        }
+        self.secret_lookup(Some(home.as_os_str()), "identity", false)?
+            .map(|hex| self.parse_identity(&hex))
+            .transpose()
+    }
+
+    fn parse_identity(&self, hex: &str) -> Result<iroh::SecretKey> {
+        hex.parse().map_err(|e| {
+            anyhow!(
+                "stored identity for profile '{}' is invalid: {e}",
+                self.name
+            )
+        })
+    }
+
+    /// Refuses a new identity in the OS credential store for a profile already in use, one
+    /// with peers, tasks or an invite: its key is kept under another service than the one
+    /// looked under, and a new key would cut the agent off from its peers (#1307).
+    fn check_new_identity(&self) -> Result<()> {
+        if SecretStore::for_profile(self) != SecretStore::Keyring {
+            return Ok(());
+        }
+        let invited = ["invite-ticket", "invites.json"]
+            .iter()
+            .any(|file| self.dir.join(file).is_file());
+        let used = if !self.trust()?.peers.is_empty() {
+            "peers"
+        } else if self.tasks_path().is_file() {
+            "tasks"
+        } else if invited {
+            "an invite"
+        } else {
+            return Ok(());
+        };
+        let services = self.keyring_services_in(home_setting().as_deref())?;
+        let account = self.keyring_account("identity");
+        let targets: Vec<_> = services
+            .all()
+            .map(|service| keyring_target(service, &account))
+            .collect();
+        bail!(
+            "profile '{}' has {used}, but the OS credential store has no identity key for it \
+             under {}; not starting it under a new identity its peers don't know. Run it with \
+             the PROOFKIN_HOME its key was saved under, or restore the key to {}",
+            self.name,
+            targets.join(" or "),
+            targets[0],
+        )
     }
 
     /// The file this profile's identity comes from instead of the secret store: the one

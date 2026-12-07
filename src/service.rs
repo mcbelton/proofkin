@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::Profile;
@@ -107,6 +107,7 @@ pub struct Status {
 }
 
 pub fn install(profile: &Profile, args: Vec<String>) -> Result<()> {
+    check_identity(profile)?;
     let exe = std::env::current_exe().context("finding the installed Proofkin executable")?;
     let working_dir = std::env::current_dir().context("finding the agent's working folder")?;
     let settings = Settings {
@@ -119,6 +120,40 @@ pub fn install(profile: &Profile, args: Vec<String>) -> Result<()> {
 
 pub fn status(profile: &Profile) -> Result<Status> {
     scheduler::Scheduler::current()?.status(profile)
+}
+
+/// The Proofkin home the service starts `profile`'s agent with (`PROOFKIN_HOME`): the folder
+/// its profiles folder is in.
+fn agent_home(profile: &Profile) -> Result<PathBuf> {
+    let dir = std::path::absolute(&profile.dir)?;
+    dir.parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .context("finding the Proofkin home")
+}
+
+/// Refuses a service that would start `profile`'s agent under another endpoint id than
+/// `proofkin peers id` gives here. It looks for the service's key without making one.
+pub fn check_identity(profile: &Profile) -> Result<()> {
+    ensure!(
+        profile.exists()?,
+        "profile '{}' does not exist",
+        profile.name
+    );
+    let id = profile.identity()?.public();
+    let home = agent_home(profile)?;
+    let service = match profile.identity_in_home(&home)? {
+        Some(key) if key.public() == id => return Ok(()),
+        Some(key) => format!("as {}", key.public()),
+        None => "under a new identity".to_owned(),
+    };
+    bail!(
+        "not installed: the service would start profile '{0}' {service}, not as {id}, the \
+         endpoint id `proofkin peers id --profile {0}` gives. It runs the agent with \
+         PROOFKIN_HOME={1}, where the profile's key isn't the same",
+        profile.name,
+        home.display(),
+    )
 }
 
 pub fn uninstall(profile: &Profile) -> Result<()> {
