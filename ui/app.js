@@ -2763,7 +2763,10 @@ function approvalsNode(a) {
   }
   if (a.stale?.length) parts.push([`stale after a push: ${a.stale.map((n) => `@${n}`).join(", ")}`]);
   if (a.last_push && !a.last_push.approved) {
-    parts.push([`last push by @${a.last_push.pusher}: needs someone else's approval`]);
+    const again = a.last_push.asked_again ?? [];
+    parts.push([again.length
+      ? `last push by @${a.last_push.pusher}: waits for a review of the new push from ${mentions(again)}`
+      : `last push by @${a.last_push.pusher}: needs someone else's approval`]);
   }
   for (const why of a.not_asked ?? []) parts.push([`couldn't ask ${why}`]);
   for (const what of a.unreadable ?? []) parts.push([`couldn't read ${what}`]);

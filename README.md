@@ -3297,7 +3297,64 @@ ship after ok pr @alice:shop
   (its git note) is its own, signed for you. It then pushes the branch and opens the pull
   request with its owner's GitHub account. The pull request closes the issues the work is
   for (`Closes #N`, on a [tracked run](#tracked-work)), carries the commit's
-  [proof](#pull-request-proof), and says who asked for it.
+  [proof](#pull-request-proof), and says who asked for it and who did the work (#1208):
+  - **who asked**: the asking agent, by the name the folder's allowlist has for it, and the
+    GitHub account it [proved](#linked-repositories-follow-githubs-permissions) it signs in
+    with (#1204), as a link that notifies no one;
+  - **the plan run**: the plan and the evidence run the step is part of;
+  - **who did it**: the agent that signed the work, the agent release it worked as (if
+    any), and the AI agent and model that made the change, as the work's commit names
+    them (on the route it fell back to, if it did).
+
+  For example:
+
+  ```text
+  Opened by Proofkin for **boss**, as a pull request step of their plan 136 (run `20261205-235915-688d4`).
+  **boss** proved they sign in to GitHub as [boss-gh](https://github.com/boss-gh).
+  Done by **worker** with Copilot, model `gpt-5.1`.
+  ```
+
+  The sign-offs and the proof follow. Tests:
+  `lib::pulls::a_pull_requests_description_names_who_asked_their_github_account_and_who_did_the_work`
+  and `agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged`.
+- **Commits by the folder's owner, marked as an AI agent's.** Task commits, and the commits
+  the step's rounds push (CI fixes, review fixes, merges of the base and conflict
+  resolutions), are authored and committed by the folder owner's GitHub account, never as
+  `proofkin@localhost`, so commit-email rules accept them. The email is the owner's git
+  `user.email` when GitHub verified it for the account, else the account's public email,
+  else its `ID+login@users.noreply.github.com` address, which GitHub links to the account
+  without showing an email. The name is the one on the account's profile, else the owner's
+  git `user.name`, else the login. (Reading the verified emails needs the token's
+  `user:email` scope; without it, commits use the public or noreply address.) A folder whose
+  profile has no GitHub account uses the owner's git name and email, or
+  `Proofkin <noreply@proofkin.invalid>` without them. Each commit's last lines say which AI
+  agent and model made the change:
+
+  ```text
+  Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+  AI-Model: gpt-5.1
+  ```
+
+  Claude's say `Co-authored-by: Claude <noreply@anthropic.com>` and Codex's
+  `Co-authored-by: Codex <noreply@openai.com>`.
+- **Signed commits.** When the folder owner's git is set to sign commits
+  (`commit.gpgsign=true`, or `gpg.format=ssh` with `user.signingkey`), task and round
+  commits are signed with that key, as the owner's own commits are; otherwise they aren't
+  signed. `proofkin doctor --profile P` reads each linked repository's base branch rules (a
+  ruleset's `required_signatures` rule, or classic branch protection) and warns when they
+  require signed commits and git isn't set to sign:
+
+  ```text
+    MISS github shop (signed commits) acme/shop's rules require signed commits on main, and git isn't set to sign in its clone, so GitHub would refuse its pull requests' commits: set commit.gpgsign=true with your GPG key, or gpg.format=ssh with user.signingkey
+  ```
+
+  Tests: `lib::authorship::a_commit_is_authored_with_the_owners_verified_public_or_noreply_github_email`,
+  `lib::authorship::commits_are_signed_as_the_owners_git_signing_settings_say`,
+  `lib::authorship::ai_trailers_name_the_agent_and_model_and_the_model_reads_back`,
+  `lib::worktree::task_and_round_commits_are_by_the_owner_and_signed_when_their_git_signs`,
+  `agents::a_task_with_skills_commits_with_its_title_as_the_subject`,
+  `lib::pulls::approvals::signed_commits_are_required_by_rulesets_or_branch_protection` and
+  `lib::setup::doctor_warns_when_rules_require_signed_commits_and_git_doesnt_sign`.
 - If GitHub refuses a push with no reason (`(failed)`), an Internal Server Error or
   other HTTP 5xx, a connection reset or a timeout, the step says why and tries again
   up to three times, waiting 5, 15 and 45 seconds. Non-fast-forward updates, stale
@@ -3358,6 +3415,22 @@ ship after ok pr @alice:shop
   asks the author or the last pusher, since GitHub doesn't count their approvals, nor
   anyone whose review is already requested. Requests GitHub refuses are shown with its
   reason and not repeated.
+
+  **A push after an approval.** When the base branch requires an approval of the most
+  recent push (`require_last_push_approval`), GitHub doesn't count an approval of an
+  earlier head, nor one from the account that pushed. So when one of the step's rounds
+  pushes after someone approved (whether the push dismissed their approval or not), the
+  step asks those who approved an earlier head to review the new push, once per head, and
+  says why once on the pull request:
+
+  ```text
+  Proofkin pushed `1a2b3c4` after @alice approved an earlier commit. The base branch requires an approval of the most recent push from someone other than the account that pushed it, so Proofkin asked @alice to review the new push; this pull request waits for that review.
+  ```
+
+  Its card then waits for "a review of the new push from @alice", and the approvals line
+  says `last push by @worker: waits for a review of the new push from @alice`. A head
+  someone else pushed asks no one again. Test:
+  `lib::pulls::approvals::a_push_after_an_approval_asks_its_approvers_again_and_says_why`.
 
   The card shows it on an approvals line, for example `Approvals: 1 of 2 · src/: needs
   @alice or @bob (asked 12 min ago) · docs/: ✓ @carol`. The line also lists stale

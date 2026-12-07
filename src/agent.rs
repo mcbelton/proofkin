@@ -16,6 +16,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::audit::{AuditEntry, AuditLog, Outcome, QuestionFailure};
+use crate::authorship;
 use crate::chat_context as context;
 use crate::check_slots::{MACHINE_FULL, Machine, RunningTask, machine_id};
 use crate::evidence::{
@@ -146,6 +147,8 @@ struct VerifiedPullTask {
     answers: Vec<ReviewAnswer>,
     /// A merge resolution that needs a fix commit: `tree` is the merge commit's.
     unverified: Option<UnverifiedMerge>,
+    /// The trailers that say which AI agent and model made the change (#1208).
+    ai: Vec<String>,
 }
 
 struct CheckBaseline<'a> {
@@ -895,6 +898,9 @@ pub struct AgentConfig {
     /// GitHub accounts may read and write the repositories (see [`crate::repo_access`]).
     /// None: it doesn't check.
     pub repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
+    /// The folder owner's GitHub account, whom its tasks' commits are authored by (see
+    /// [`crate::authorship`]). None: their git identity.
+    pub commit_author: Option<Arc<dyn crate::authorship::OwnerAccount>>,
 }
 
 impl AgentConfig {
@@ -949,6 +955,7 @@ impl AgentConfig {
             recovery: None,
             watch_delegation: false,
             repo_access: None,
+            commit_author: None,
         }
     }
 }
@@ -2262,6 +2269,8 @@ struct Inner {
     /// What other people's peers may do in its linked repositories (see
     /// [`AgentConfig::repo_access`]).
     repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
+    /// Whom its tasks' commits are by (see [`AgentConfig::commit_author`]).
+    commit_author: Option<Arc<dyn crate::authorship::OwnerAccount>>,
     /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
     rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
     toolchains: Mutex<crate::setup::Toolchains>,
@@ -2486,6 +2495,7 @@ impl Agent {
             shares: Mutex::new(config.shares),
             repos_path: config.repos_path,
             repo_access: config.repo_access,
+            commit_author: config.commit_author,
             rust_tools: config.rust_tools,
             toolchains: Mutex::default(),
             github_policy: config.github_policy,
@@ -6867,12 +6877,23 @@ impl Inner {
             let mut checked = ask.clone();
             checked.signoffs.retain(|s| s.checks_out(&id.to_string()));
             let left_out = ask.signoffs.len() - checked.signoffs.len();
+            // Who asked, by the GitHub account they proved (#1204), and who did the work (#1208).
+            let github = {
+                let live = self.trust.lock().unwrap();
+                match &self.repo_access {
+                    Some(access) => access.trust_now(&live).proven_github(id).cloned(),
+                    None => live.proven_github(id).cloned(),
+                }
+            };
+            let model = authorship::commit_model(&share.path, &ask.commit).await;
             let mut asked = crate::pulls::Asked {
                 by: from.to_owned(),
                 run: origin.and_then(|o| o.run.clone()),
                 plan: origin.and_then(|o| o.plan),
                 step: origin.and_then(|o| o.step.clone()),
                 approval: None,
+                github,
+                done_by: Some(crate::pulls::DoneBy::of(&signed, model)),
             };
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval
@@ -7784,6 +7805,20 @@ impl Inner {
                 )
                 .await
                 .or(approvals.take());
+            // Why it asked again after its own push, said once on the pull request (#1208).
+            if let Some(notice) = approvals_watch.take_notice()
+                && let Err(error) = pulls.comment(&share.name, &tip.id, &notice).await
+            {
+                eprintln!(
+                    "{}",
+                    crate::redact::redact(&format!(
+                        "couldn't say on pull request #{} why it asked for a review again: \
+                         {error:#}",
+                        opened.number
+                    ))
+                    .0
+                );
+            }
             // A draft is marked ready for review before its approvals: reviewers come then.
             let promote = ask.draft && now.can_mark_ready() && waiting.is_empty();
             if let Some(approvals) = &approvals {
@@ -8369,6 +8404,7 @@ impl Inner {
             &tip.commit,
         )
         .await?;
+        wt.commit_as_owner(self.commit_author.as_deref()).await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
         let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
         let result = self
@@ -8415,9 +8451,8 @@ impl Inner {
         );
         let mut problems = Vec::new();
         let commit = if fixed_count > 0 {
-            let commit = wt
-                .commit_pull_changes(&result.tree, "Address review comments")
-                .await?;
+            let message = authorship::with_trailers("Address review comments", &result.ai);
+            let commit = wt.commit_pull_changes(&result.tree, &message).await?;
             creds
                 .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
                 .await?;
@@ -8567,6 +8602,7 @@ impl Inner {
                 &tip.commit,
             )
             .await?;
+            wt.commit_as_owner(self.commit_author.as_deref()).await;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let (merged, base_commit) =
                 Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
@@ -8595,9 +8631,8 @@ impl Inner {
             if self.pull_update_access(id, share)?.0 < access {
                 bail!("the requester's access changed while fixing CI");
             }
-            let commit = wt
-                .commit_pull_changes(&fixed.tree, &format!("Fix CI: {job}"))
-                .await?;
+            let message = authorship::with_trailers(&format!("Fix CI: {job}"), &fixed.ai);
+            let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
             let paths = wt
                 .pull_changed_files(&commit)
                 .await
@@ -8957,6 +8992,7 @@ impl Inner {
                 &conflict.head_commit,
             )
             .await?;
+            wt.commit_as_owner(self.commit_author.as_deref()).await;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let Some(mut merge) = wt.merge_base(&fetched).await? else {
                 return Ok(None);
@@ -8973,6 +9009,9 @@ impl Inner {
             // The merge commit a fix commit was made on, when the merge needed one.
             let mut fixed_merge = None;
             let resolved;
+            // The merge commit's message: with the AI trailers when the model resolved its
+            // conflicts (#1208).
+            let mut merge_message = subject.clone();
             let (tree, note, finished, unverified) = if merge.conflicts.is_empty() {
                 let (markers, outside) = wt.stage_resolution(&merge).await?;
                 if !markers.is_empty() {
@@ -9041,6 +9080,7 @@ impl Inner {
                         pulls.maintenance_check_timeout(),
                     )
                     .await?;
+                merge_message = authorship::with_trailers(&subject, &resolution.ai);
                 resolved =
                     format!("Merged {target} into {branch} and pushed after resolving {files}.");
                 (
@@ -9059,7 +9099,7 @@ impl Inner {
                 Some(unverified) => {
                     // The merge commit keeps only the resolution; a fix commit on it may
                     // change any file, as a CI fix does.
-                    let merge_commit = wt.commit_merge(&tree, &fetched, &subject).await?;
+                    let merge_commit = wt.commit_merge(&tree, &fetched, &merge_message).await?;
                     wt.continue_from(&merge_commit).await?;
                     merge_failures = std::mem::take(&mut retry.failures);
                     let fix = self
@@ -9102,12 +9142,11 @@ impl Inner {
                             );
                         }
                     };
-                    let commit = wt
-                        .commit_pull_changes(
-                            &fixed.tree,
-                            &format!("Fix the merge of {base} into {branch}"),
-                        )
-                        .await?;
+                    let message = authorship::with_trailers(
+                        &format!("Fix the merge of {base} into {branch}"),
+                        &fixed.ai,
+                    );
+                    let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
                     let paths = wt
                         .pull_changed_files(&commit)
                         .await
@@ -9172,7 +9211,7 @@ impl Inner {
             let commit = if fixed_merge.is_some() {
                 tree
             } else {
-                wt.commit_merge(&tree, &fetched, &subject).await?
+                wt.commit_merge(&tree, &fetched, &merge_message).await?
             };
             self.pull_update_access(id, share)?;
             creds
@@ -9797,6 +9836,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(error);
                     }
                 };
+                let ai = authorship::ai_trailers(provider, ran.model.as_deref());
                 let staged = work.stage(wt, &workspace).await?;
                 let changed = staged.changed;
                 if !staged.markers.is_empty() {
@@ -9834,6 +9874,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             checks: Vec::new(),
                             outside: staged.outside,
                         }),
+                        ai,
                     });
                 }
                 let answers = match work.answers(&ran.output, changed) {
@@ -9976,6 +10017,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                 checks: results,
                                 outside: Vec::new(),
                             }),
+                            ai,
                         });
                     }
                     if used == attempts {
@@ -10030,6 +10072,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     ci_reason,
                     answers,
                     unverified: None,
+                    ai,
                 });
             }
             unreachable!("both attempts return or retry")
@@ -10937,13 +10980,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             )
             .await
             .context("creating the task's worktree")?;
+            // Its commits are by the folder's owner, signed when their git signs (#1208).
+            wt.commit_as_owner(self.commit_author.as_deref()).await;
             // If the task stops before its work is committed (it is cancelled, or this agent
             // stops), what the model changed stays on the task's branch.
             let (subject, own) = commit_subject(task);
-            wt.keep_unfinished(format!(
-                "{subject} (unfinished)\n\n{}Task {task_id} from {from}: it stopped before it finished. Kept by {} with Proofkin.",
+            let unfinished = format!(
+                "{subject} (unfinished)\n\n{}Task {task_id} from {from}: it stopped before it \
+                 finished. Kept by {} with Proofkin.",
                 own.map(|o| format!("{o}\n\n")).unwrap_or_default(),
                 self.name
+            );
+            wt.keep_unfinished(authorship::with_trailers(
+                &unfinished,
+                &[authorship::co_author(task.provider)],
             ));
             ctx.workspace = wt.path.clone();
             Some(wt)
@@ -11665,19 +11715,17 @@ Your task:
                 self.name
             );
             // The issues it is for (checked: they come from the peer), as trailers a
-            // pull request from the branch closes them by.
-            let refs: Vec<&String> = task
+            // pull request from the branch closes them by; then the AI agent and the model
+            // that made the change (#1208).
+            let mut trailers: Vec<String> = task
                 .issues
                 .iter()
                 .filter(|r| crate::tracker::valid_ref(r))
                 .take(20)
+                .map(|r| format!("Refs: {r}"))
                 .collect();
-            if !refs.is_empty() {
-                message += "\n";
-                for r in refs {
-                    message += &format!("\nRefs: {r}");
-                }
-            }
+            trailers.extend(authorship::ai_trailers(prompt.provider, model.as_deref()));
+            message = authorship::with_trailers(&message, &trailers);
             if stopped.is_some() {
                 message = unfinished_message(task, task_id, from, &self.name, "the task stopped");
             }
@@ -11838,11 +11886,12 @@ async fn keep_unfinished_work(
 
 fn unfinished_message(task: &LlmTask, task_id: u64, from: &str, name: &str, why: &str) -> String {
     let (subject, own) = commit_subject(task);
-    format!(
+    let message = format!(
         "{subject} (unfinished)\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
          Proofkin.",
         own.map(|o| format!("{o}\n\n")).unwrap_or_default()
-    )
+    );
+    authorship::with_trailers(&message, &[authorship::co_author(task.provider)])
 }
 
 fn unfinished_location(record: &GitCommit) -> String {

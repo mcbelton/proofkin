@@ -598,6 +598,37 @@ pub struct Asked {
     pub step: Option<String>,
     /// This agent's owner approved opening it (the folder has them approve each one).
     pub approval: Option<OwnerApproval>,
+    /// The GitHub account the asking peer proved it signs in with (#1204), if it did.
+    pub github: Option<crate::trust::ProvenGithub>,
+    /// Who did the work (#1208); none: the description doesn't say.
+    pub done_by: Option<DoneBy>,
+}
+
+/// The agent and the model that did a pull request's work, as its description names them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoneBy {
+    /// The agent that did it, by the name its signed record has.
+    pub agent: String,
+    /// The release it worked as, if any (see [`Evidence::agent`]).
+    pub release: Option<String>,
+    /// The AI agent it ran.
+    pub provider: Option<crate::llm::Provider>,
+    /// The model, as the work's commit names it.
+    pub model: Option<String>,
+}
+
+impl DoneBy {
+    /// Who did the work `signed` records: on the route it fell back to if it did, with the
+    /// model its commit names (`model`), else that route's.
+    pub fn of(signed: &Evidence, model: Option<String>) -> Self {
+        let route = signed.fallback.as_ref().map(|fallback| &fallback.to);
+        Self {
+            agent: signed.signer.clone(),
+            release: signed.agent.clone(),
+            provider: route.map(|route| route.provider).or(signed.provider),
+            model: model.or_else(|| route.and_then(|route| route.model.clone())),
+        }
+    }
 }
 
 /// A folder owner's answer approving a pull request, before it is opened.
@@ -949,6 +980,29 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
         }
         (None, None, _) => format!("Opened by Proofkin for **{by}**, who asked for it.\n"),
     };
+    // The GitHub account they proved they sign in with (#1204), as a link: it notifies no one.
+    if let Some(account) = asked.github.as_ref().filter(|account| {
+        crate::github::login_ok(&account.login) && crate::authorship::host_ok(&account.host)
+    }) {
+        body += &format!(
+            "**{by}** proved they sign in to GitHub as [{login}](https://{host}/{login}).\n",
+            login = account.login,
+            host = account.host.to_ascii_lowercase(),
+        );
+    }
+    if let Some(done) = &asked.done_by {
+        let mut line = format!("Done by **{}**", clean(&done.agent));
+        if let Some(release) = done.release.as_deref().map(code).filter(|r| !r.is_empty()) {
+            line += &format!(" as agent `{release}`");
+        }
+        if let Some(provider) = done.provider {
+            line += &format!(" with {}", crate::authorship::agent_name(provider));
+        }
+        if let Some(model) = done.model.as_deref().map(code).filter(|m| !m.is_empty()) {
+            line += &format!(", model `{model}`");
+        }
+        body += &format!("{line}.\n");
+    }
     if let Some(approval) = &asked.approval {
         let note = code(&approval.note);
         body += &format!(
@@ -1502,6 +1556,7 @@ mod tests {
                 by: "alice".into(),
                 note: "fine, @team see `x`".into(),
             }),
+            ..Default::default()
         };
         assert_eq!(
             description(&[], "acme/app", &from_run, &[]),
@@ -1522,6 +1577,7 @@ mod tests {
             plan: Some(136),
             step: Some("ship".into()),
             approval: None,
+            ..Default::default()
         };
         assert_eq!(
             description(&["acme/app#3".into()], "acme/app", &asked, &[]),
@@ -1537,6 +1593,92 @@ mod tests {
             "Opened by Proofkin for **boss**, who asked for it from their plan 136 (evidence run \
              `20261205-235915-688d4`).\n"
         );
+    }
+
+    /// #1208: a pull request's description names who asked for it with the GitHub account
+    /// they proved (#1204), as a link that notifies no one, its plan's run, and the agent,
+    /// release, AI agent and model that did the work; the work's proof follows it (see
+    /// [`ProfilePulls::open`]).
+    #[test]
+    fn a_pull_requests_description_names_who_asked_their_github_account_and_who_did_the_work() {
+        let asked = Asked {
+            by: "boss".into(),
+            run: Some("20261205-235915-688d4".into()),
+            plan: Some(136),
+            step: Some("ship".into()),
+            github: Some(crate::trust::ProvenGithub {
+                login: "boss-gh".into(),
+                host: "GitHub.com".into(),
+            }),
+            done_by: Some(DoneBy {
+                agent: "work*er".into(),
+                release: Some("fixer `2`".into()),
+                provider: Some(crate::llm::Provider::Copilot),
+                model: Some("gpt-5.1\n".into()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            description(&[], "acme/app", &asked, &[]),
+            "Opened by Proofkin for **boss**, as a pull request step of their plan 136 (run \
+             `20261205-235915-688d4`).\n**boss** proved they sign in to GitHub as \
+             [boss-gh](https://github.com/boss-gh).\nDone by **worker** as agent `fixer '2'` \
+             with Copilot, model `gpt-5.1`.\n"
+        );
+        // Without a proven account, a release or a known model, it says what it knows.
+        let plain = Asked {
+            github: None,
+            done_by: Some(DoneBy {
+                agent: "worker".into(),
+                provider: Some(crate::llm::Provider::Claude),
+                ..Default::default()
+            }),
+            ..asked.clone()
+        };
+        assert!(
+            description(&[], "acme/app", &plain, &[])
+                .ends_with("(run `20261205-235915-688d4`).\nDone by **worker** with Claude.\n")
+        );
+        // An account that isn't a GitHub login isn't linked.
+        let odd = Asked {
+            github: Some(crate::trust::ProvenGithub {
+                login: "x](https://evil.example".into(),
+                host: "github.com".into(),
+            }),
+            ..plain
+        };
+        assert!(!description(&[], "acme/app", &odd, &[]).contains("proved"));
+
+        // Who did it, from the signed record: the route it fell back to, unless the commit
+        // names the model.
+        let mut signed = Evidence::new(
+            EvidenceKind::Task,
+            "worker",
+            iroh::SecretKey::generate().public(),
+            iroh::SecretKey::generate().public(),
+            7,
+        );
+        signed.provider = Some(crate::llm::Provider::Copilot);
+        signed.fallback = Some(crate::factory::routing::Fallback {
+            from: crate::factory::routing::Route {
+                provider: crate::llm::Provider::Copilot,
+                model: Some("gpt-5".into()),
+                effort: None,
+            },
+            to: crate::factory::routing::Route {
+                provider: crate::llm::Provider::Claude,
+                model: Some("sonnet".into()),
+                effort: None,
+            },
+            error: "refused".into(),
+        });
+        let done = DoneBy::of(&signed, None);
+        assert_eq!(
+            (done.agent.as_str(), done.provider, done.model.as_deref()),
+            ("worker", Some(crate::llm::Provider::Claude), Some("sonnet"))
+        );
+        let named = DoneBy::of(&signed, Some("opus".into()));
+        assert_eq!(named.model.as_deref(), Some("opus"));
     }
 
     #[test]
@@ -1579,6 +1721,7 @@ mod tests {
                 plan: None,
                 step: Some("ship".into()),
                 approval: None,
+                ..Default::default()
             },
             &[good],
         );

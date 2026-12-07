@@ -9,6 +9,7 @@ pub mod agent;
 pub mod audit;
 pub mod audit_export;
 pub mod auth;
+pub mod authorship;
 pub mod awake;
 pub mod boundary;
 pub mod capacity;
