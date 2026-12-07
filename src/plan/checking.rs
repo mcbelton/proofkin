@@ -1,0 +1,2536 @@
+//! The plan check ([`preflight`]): what would keep a plan from running, or make it run
+//! otherwise than meant, found before anything runs, with the fixes the web UI offers.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use iroh::EndpointId;
+use serde::Serialize;
+
+use super::finished_runs::base_patch;
+use super::parsing::{TODO_CLAIM, TODO_TASK, is_option, with_agent, without_code_spans};
+use super::pull_requests::{PullRequestRoutes, reviewer_problems};
+use super::{ANY_SQUAD, ClaimDef, Plan, Recipients, SquadStore, Step, Target, ancestors};
+use crate::agent::{PauseSource, PeerInfo, PeerPaused};
+use crate::knowledge::{KnowledgeBase, check_topics, union_labels};
+use crate::llm::Provider;
+use crate::skills::Skills;
+use crate::workiq::content::Audience;
+
+/// A problem `preflight` found: errors stop the plan from running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Problem {
+    pub step: Option<String>,
+    /// The claim it is about, if any (the plan builder shows it there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// What kind of problem it is, for the plan builder, which says some of them on
+    /// the field itself: `todo-task`, `todo-claim`, `unchecked-claim`, `unproven-claim`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    pub error: bool,
+    pub message: String,
+    /// Changes to the plan that resolve it, which the web UI offers as buttons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<Fix>,
+}
+
+/// A change to the plan that resolves a problem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Fix {
+    /// What it does, as its button says.
+    pub label: String,
+    /// The changes to the plan text, in order (ui/plan-text.js makes them).
+    pub edits: Vec<Edit>,
+}
+
+/// One change to plan text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Edit {
+    /// Adds an option (`claims=C-1`) to a step; a list option adds its values.
+    Add { step: String, option: String },
+    /// Removes an option's values (`claims=C-1`) from a step.
+    Remove { step: String, option: String },
+    /// Puts a new line after a step's line.
+    AddLine { after: String, line: String },
+    /// Sets or removes a plan header.
+    SetHeader {
+        header: &'static str,
+        value: Option<String>,
+    },
+    /// Adds a header line that a plan may have several of (`wait: plan 175`), unless the plan
+    /// has that line already.
+    AddHeader { header: &'static str, value: String },
+    /// Removes a claim's line.
+    RemoveClaim { claim: String },
+}
+
+/// A step name like `base` that `plan` doesn't use yet (base, base-2, ...).
+fn free_id(plan: &Plan, base: &str) -> String {
+    let taken = |id: &str| plan.steps.iter().any(|s| s.id == id);
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| !taken(id))
+        .expect("a free name")
+}
+
+/// How `step`, which claims `claim` but has no checks, can stop leaving it unverified:
+/// let a sign-off prove it instead, or check the step's work with its folder's check.
+fn unchecked_fixes(plan: &Plan, peers: &[PeerInfo], step: &Step, claim: &str) -> Vec<Fix> {
+    use crate::llm::Access;
+    let option = format!("claims={claim}");
+    let drop = Edit::Remove {
+        step: step.id.clone(),
+        option: option.clone(),
+    };
+    let mut fixes = Vec::new();
+    if let Some(s) = plan
+        .steps
+        .iter()
+        .find(|s| s.approve && s.claims.iter().any(|c| c == claim))
+    {
+        fixes.push(Fix {
+            label: format!("Let {} prove {claim}", s.id),
+            edits: vec![drop],
+        });
+    } else if let Some(s) = plan
+        .steps
+        .iter()
+        .find(|s| s.approve && s.after.contains(&step.id))
+    {
+        fixes.push(Fix {
+            label: format!("Let {} prove {claim}", s.id),
+            edits: vec![
+                drop,
+                Edit::Add {
+                    step: s.id.clone(),
+                    option,
+                },
+            ],
+        });
+    } else {
+        let id = free_id(plan, "review");
+        fixes.push(Fix {
+            label: format!("Prove {claim} with your sign-off on {}", step.id),
+            edits: vec![
+                drop,
+                Edit::AddLine {
+                    after: step.id.clone(),
+                    line: format!(
+                        "{id} after {0} approve @me {option} Check the result of {0} and approve it",
+                        step.id
+                    ),
+                },
+            ],
+        });
+    }
+    let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+    if let Target::Peer(name) = &step.target
+        && let Some(share) = peers
+            .iter()
+            .find(|p| &p.name == name)
+            .and_then(|p| p.shares.iter().find(|s| s.name == folder))
+        && share.access >= Access::Full
+        && let Some(check) = share.checks.first()
+    {
+        fixes.push(Fix {
+            label: format!("Check {}'s work with the folder's {check} check", step.id),
+            edits: vec![Edit::Add {
+                step: step.id.clone(),
+                option: format!("verify={check}"),
+            }],
+        });
+    }
+    fixes
+}
+
+/// How `claim`, which no step proves, can be proven by a sign-off, or removed.
+fn unproven_fixes(plan: &Plan, claim: &ClaimDef) -> Vec<Fix> {
+    let option = format!("claims={}", claim.id);
+    let mut fixes = Vec::new();
+    if let Some(s) = plan.steps.iter().rev().find(|s| s.approve) {
+        fixes.push(Fix {
+            label: format!("Let {} prove {}", s.id, claim.id),
+            edits: vec![Edit::Add {
+                step: s.id.clone(),
+                option,
+            }],
+        });
+    } else if let Some(last) = plan.steps.last() {
+        let id = free_id(plan, "review");
+        fixes.push(Fix {
+            label: format!("Prove {} with your sign-off", claim.id),
+            edits: vec![Edit::AddLine {
+                after: last.id.clone(),
+                line: format!(
+                    "{id} after {} approve @me {option} Approve if {} holds: {}",
+                    last.id, claim.id, claim.text
+                ),
+            }],
+        });
+    }
+    fixes.push(Fix {
+        label: format!("Remove claim {}", claim.id),
+        edits: vec![Edit::RemoveClaim {
+            claim: claim.id.clone(),
+        }],
+    });
+    fixes
+}
+
+/// Why `peer` can't open a pull request in its folder `folder` for you, if it can't: it
+/// doesn't share it, the folder doesn't take pull request steps, or you lack edit access.
+pub fn pull_request_refusal(peer: &PeerInfo, folder: &str) -> Option<String> {
+    use crate::llm::Access;
+    match peer.shares.iter().find(|s| s.name == folder) {
+        None => Some(format!(
+            "{} shares no folder '{folder}' with you, so it can't open its pull request",
+            peer.name
+        )),
+        Some(share) if !share.pull_requests => Some(format!(
+            "folder '{folder}' on {} doesn't take pull request steps (its owner allows them with: proofkin share pull-requests {folder}), or its agent is older",
+            peer.name
+        )),
+        Some(share) if share.access < Access::WorkspaceWrite => Some(format!(
+            "a pull request step needs edit access in '{folder}' on {}; you have {}",
+            peer.name, share.access
+        )),
+        Some(_) => None,
+    }
+}
+
+// Conflict updates, review fixes and CI fixes without required checks shipped in v0.35.0
+// (#427, #465, #467 and #475).
+pub(super) fn pull_request_version_warning(step: &Step, peer: &PeerInfo) -> Option<String> {
+    let version = peer.version.as_deref().filter(|_| step.pr)?;
+    let mut missing = [
+        (!step.ci_off, "fix CI", "0.35.0"),
+        (!step.update_off, "update for merge conflicts", "0.35.0"),
+        (!step.comments_off, "fix review comments", "0.35.0"),
+    ]
+    .into_iter()
+    .filter(|(on, _, since)| *on && peer.older_than(since))
+    .map(|(_, action, since)| format!("won't {action} (v{since} does)"));
+    let first = missing.next()?;
+    let mut warning = format!(
+        "{} runs v{version}: its pull request step {first}",
+        peer.name
+    );
+    for action in missing {
+        warning.push_str("; ");
+        warning.push_str(&action);
+    }
+    Some(warning)
+}
+
+/// What a pull request step's card says when its boss's **Ask Copilot to review each pull
+/// request** is on but `peer` runs a release from before [`crate::pulls::COPILOT_ASK_SINCE`],
+/// which opens the pull request without asking Copilot on that switch (#1282).
+pub(super) fn copilot_version_note(peer: &PeerInfo) -> Option<String> {
+    let since = crate::pulls::COPILOT_ASK_SINCE;
+    let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
+    Some(format!(
+        "Copilot wasn't asked to review on your setting: {} runs v{version} (v{since} asks)",
+        peer.name
+    ))
+}
+
+pub(super) fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Option<String> {
+    if !step.pr {
+        return None;
+    }
+    let warnings: Vec<_> = peers
+        .iter()
+        .filter_map(|peer| pull_request_version_warning(step, peer))
+        .collect();
+    if warnings.is_empty() {
+        None
+    } else if matches!(step.target, Target::Squad(_)) {
+        Some(format!(
+            "skipping older squad members: {}",
+            warnings.join("; ")
+        ))
+    } else {
+        Some(warnings.join("; "))
+    }
+}
+
+/// Why `peer` can't run `step`, if it can't: provider, folder, checks, access.
+pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
+    use crate::llm::Access;
+    if step.pr {
+        return pull_request_refusal(peer, step.share.as_deref().unwrap_or_default()).or_else(
+            || {
+                if matches!(step.target, Target::Squad(_)) {
+                    pull_request_version_warning(step, peer)
+                } else {
+                    None
+                }
+            },
+        );
+    }
+    if step.team.is_some() {
+        let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+        return match peer.shares.iter().find(|s| s.name == folder) {
+            None => Some(format!(
+                "{} shares no folder '{folder}' with you, so its team can't take it",
+                peer.name
+            )),
+            Some(share) if !share.team => Some(format!(
+                "folder '{folder}' on {} has no team plan (its owner sets one with: proofkin share team {folder} FILE), or its agent is older",
+                peer.name
+            )),
+            Some(share) if share.access < Access::WorkspaceWrite => Some(format!(
+                "a team step needs edit access in '{folder}' on {}; you have {}",
+                peer.name, share.access
+            )),
+            Some(_) => None,
+        };
+    }
+    if !peer.capabilities.contains(&step.provider) {
+        return Some(format!("{} doesn't serve {}", peer.name, step.provider));
+    }
+    let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+    let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
+        let shared: Vec<&str> = peer.shares.iter().map(|s| s.name.as_str()).collect();
+        return Some(format!(
+            "{} shares no folder '{folder}' with you (it shares: {})",
+            peer.name,
+            if shared.is_empty() {
+                "none".into()
+            } else {
+                shared.join(", ")
+            }
+        ));
+    };
+    if step.checks.iter().any(|c| c == crate::spec::DEPS)
+        && let Some(reason) =
+            crate::shares::deps_refusal(share.access, share.worktrees, || share.cargo_lock)
+    {
+        return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+    }
+    if step.checks.iter().any(|c| c == crate::spec::CHANGED) {
+        if peer.older_than(crate::changed_tests::SINCE) {
+            return Some(format!(
+                "{} runs v{}: it has no check {} (v{} does)",
+                peer.name,
+                peer.version.as_deref().unwrap_or_default(),
+                crate::spec::CHANGED,
+                crate::changed_tests::SINCE
+            ));
+        }
+        if let Some(reason) = crate::shares::changed_refusal(share.access) {
+            return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+        }
+    }
+    let missing: Vec<&str> = step
+        .checks
+        .iter()
+        .filter(|c| !crate::spec::is_built_in(c) && !share.checks.contains(c))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "folder '{folder}' on {} has no check {} (it has: {}); its owner adds checks with share add --check NAME=COMMAND{}",
+            peer.name,
+            missing.join(", "),
+            if share.checks.is_empty() {
+                "none".into()
+            } else {
+                share.checks.join(", ")
+            },
+            crate::spec::group_hint(&missing)
+        ));
+    }
+    if step.checks.iter().any(|c| !crate::spec::is_built_in(c)) && share.access < Access::Full {
+        return Some(format!(
+            "verify= with the folder's own checks needs full access, you have {} in '{folder}' on {} (built-in spec:, design: and review: checks need only read access)",
+            share.access, peer.name
+        ));
+    }
+    if (step.apply.is_some() || step.base.is_some())
+        && !(share.worktrees && share.access >= Access::WorkspaceWrite)
+    {
+        return Some(format!(
+            "{}= needs edit access in a folder shared with --worktrees; '{folder}' on {} isn't",
+            if step.apply.is_some() {
+                "apply"
+            } else {
+                "base"
+            },
+            peer.name
+        ));
+    }
+    let missing: Vec<&str> = step
+        .mcp
+        .iter()
+        .filter(|m| !share.mcp.contains(m))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "folder '{folder}' on {} offers you no MCP server {} (you may use: {}); its owner adds servers with mcp add",
+            peer.name,
+            missing.join(", "),
+            if share.mcp.is_empty() {
+                "none".into()
+            } else {
+                share.mcp.join(", ")
+            }
+        ));
+    }
+    if !step.mcp.is_empty() && step.provider == Provider::Codex {
+        return Some("mcp= needs copilot or claude; Codex tasks can't use MCP servers".into());
+    }
+    None
+}
+
+/// The one repository reported for the plan's work folders, if there is one. A squad
+/// may run a step on any of its capable peers, so consider each of their folders.
+pub(crate) fn work_repo<'a>(
+    plan: &Plan,
+    peers: &'a [PeerInfo],
+    squads: &SquadStore,
+) -> Option<(&'a str, &'a str)> {
+    let routes = PullRequestRoutes::new(plan, squads);
+    let mut repo: Option<(&str, &str)> = None;
+    for step in &plan.steps {
+        let Some(folder) = step.share.as_deref() else {
+            continue;
+        };
+        if step.approve || step.team.is_some() {
+            continue;
+        }
+        let candidates: Vec<&PeerInfo> = match &step.target {
+            Target::Peer(name) => peers.iter().filter(|p| &p.name == name).collect(),
+            Target::Squad(name) => squads
+                .online(name, peers)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| unable(step, p).is_none() && routes.refusal(step, p, None).is_none())
+                .collect(),
+            Target::Workiq => continue,
+        };
+        for (host, slug) in candidates
+            .into_iter()
+            .filter_map(|peer| peer.shares.iter().find(|s| s.name == folder)?.repo_parts())
+        {
+            match repo {
+                None => repo = Some((host, slug)),
+                Some((other_host, other_slug))
+                    if host.eq_ignore_ascii_case(other_host)
+                        && slug.eq_ignore_ascii_case(other_slug) => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    repo
+}
+
+/// Who `step` goes to, by name: the connected peer it names, or the members of its squad (also
+/// those that are offline, as they may be sent it later).
+fn receivers_of(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> Vec<(String, EndpointId)> {
+    if step.availability.is_some() {
+        return Vec::new();
+    }
+    match &step.target {
+        Target::Squad(name) if squads.is_any(name) => {
+            let mut all: Vec<(String, EndpointId)> =
+                peers.iter().map(|p| (p.name.clone(), p.id)).collect();
+            for peer in &recipients.trust.peers {
+                if !all.iter().any(|(name, _)| name == &peer.name) {
+                    all.push((peer.name.clone(), peer.id));
+                }
+            }
+            all
+        }
+        Target::Squad(name) => squads
+            .get(name)
+            .map(|squad| {
+                squad
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        let id = peers
+                            .iter()
+                            .find(|p| &p.name == member)
+                            .map(|p| p.id)
+                            .or_else(|| recipients.trust.get_by_name(member).map(|p| p.id))?;
+                        Some((member.clone(), id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Target::Workiq => Vec::new(),
+        Target::Peer(name) => peers
+            .iter()
+            .filter(|p| &p.name == name)
+            .map(|p| (p.name.clone(), p.id))
+            .collect(),
+    }
+}
+
+/// Checks `plan` against what is known now (connected peers, their folders, checks
+/// and access, squads, knowledge and skills) so problems show before anything runs.
+pub fn preflight(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    kb: &KnowledgeBase,
+    skills: &Skills,
+    recipients: &Recipients,
+) -> Vec<Problem> {
+    let marked = plan.marked(kb);
+    let routes = PullRequestRoutes::new(&marked, squads);
+    // What the steps with `workiq=` bring: the labels a granted peer's grant allows are
+    // known now; what an own worker's results hold is known only when the step runs.
+    let workiq_steps: HashSet<String> = plan
+        .steps
+        .iter()
+        .filter(|s| s.brings_m365())
+        .map(|s| s.id.clone())
+        .collect();
+    let mut seeds: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending: HashSet<String> = HashSet::new();
+    for step in plan.steps.iter().filter(|s| s.brings_m365()) {
+        let mut granted: Vec<String> = Vec::new();
+        for (_, id) in receivers_of(step, peers, squads, recipients) {
+            match recipients.audience_of(&id) {
+                Some(Audience::Peer { labels }) => granted = union_labels(&granted, &labels),
+                Some(Audience::Local) => {
+                    pending.insert(step.id.clone());
+                }
+                None => {}
+            }
+        }
+        if step.is_workiq() {
+            // Run by this agent: what it finds is known only when it runs.
+            pending.insert(step.id.clone());
+        }
+        seeds.insert(step.id.clone(), granted);
+    }
+    let seeded = plan.marked_with(kb, &seeds);
+    let mut problems: Vec<Problem> = plan
+        .steps
+        .iter()
+        .filter(|step| step.prompt == TODO_TASK)
+        .map(|step| Problem {
+            step: Some(step.id.clone()),
+            claim: None,
+            code: Some("todo-task"),
+            error: true,
+            message: format!("the task is still \"{TODO_TASK}\": say what the step should do"),
+            fixes: Vec::new(),
+        })
+        .collect();
+    let mut report = |step: Option<&Step>, error: bool, message: String| {
+        problems.push(Problem {
+            step: step.map(|s| s.id.clone()),
+            claim: None,
+            code: None,
+            error,
+            message,
+            fixes: Vec::new(),
+        })
+    };
+    if plan.model.is_some()
+        && !plan
+            .steps
+            .iter()
+            .any(|s| s.runs_model() && s.model.is_none())
+    {
+        report(
+            None,
+            false,
+            "model: has no model step without its own model=".into(),
+        );
+    }
+    if plan.effort.is_some()
+        && !plan
+            .steps
+            .iter()
+            .any(|s| s.runs_model() && s.effort.is_none())
+    {
+        report(
+            None,
+            false,
+            "effort: has no model step without its own effort=".into(),
+        );
+    }
+    if plan.context_window.is_some()
+        && !plan
+            .steps
+            .iter()
+            .any(|s| s.runs_model() && s.context_window.is_none())
+    {
+        report(
+            None,
+            false,
+            "context: has no model step without its own context=max or context=default".into(),
+        );
+    }
+    for own in &marked.steps {
+        if own.availability.is_some()
+            && let Target::Peer(name) = &own.target
+        {
+            match peers.iter().find(|peer| &peer.name == name) {
+                Some(peer) if !peer.can_control && !recipients.workers.contains(&peer.id) => {
+                    let boss = recipients.profile.as_deref().unwrap_or("this agent");
+                    report(
+                        Some(own),
+                        true,
+                        format!(
+                            "{name} doesn't let {boss} take it online, paused or offline: run `proofkin peers control {boss} on` on its machine"
+                        ),
+                    );
+                }
+                None => {
+                    report(Some(own), false, format!("{name} is not connected"));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let step = &match with_agent(own, plan, skills) {
+            Ok(step) => step,
+            Err(e) => {
+                report(Some(own), true, format!("{e:#}"));
+                own.clone()
+            }
+        };
+        // A deprecated factory agent works, but plans are pointed to its replacement.
+        if let Some(name) = own.agent.as_ref().filter(|_| !own.is_workiq())
+            && let Ok(agent) = skills.agent(name)
+            && let Some(why) = agent.deprecated
+        {
+            report(Some(own), false, why);
+        }
+        let prose = without_code_spans(&step.prompt);
+        if let Some(word) = prose.split_whitespace().find(|w| is_option(w)) {
+            report(
+                Some(step),
+                false,
+                format!(
+                    "{word} is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
+                ),
+            );
+        }
+        if let Err(e) = skills.instructions(&step.skills) {
+            report(Some(step), true, format!("{e:#}"));
+        }
+        if let Err(e) = check_topics(kb, &step.context) {
+            report(Some(step), true, format!("{e:#}"));
+        }
+        if step.brings_m365() && !recipients.workiq_account {
+            let profile = recipients
+                .profile
+                .as_ref()
+                .map(|p| format!(" --profile {p}"))
+                .unwrap_or_default();
+            let what = if step.is_workiq() {
+                "a @workiq step"
+            } else {
+                "workiq="
+            };
+            report(
+                Some(step),
+                true,
+                format!(
+                    "{what} needs this profile's Work IQ sign-in, and there is none; run: proofkin auth login workiq{profile}"
+                ),
+            );
+        }
+        if let Some(proposer) = step.applies_changes()
+            && !recipients.workiq_changes
+        {
+            let profile = recipients
+                .profile
+                .as_ref()
+                .map(|p| format!(" --profile {p}"))
+                .unwrap_or_default();
+            report(
+                Some(step),
+                true,
+                format!(
+                    "it makes the Microsoft 365 changes step '{proposer}' proposes, and this profile doesn't allow changes; turn them on with: proofkin workiq changes on{profile}"
+                ),
+            );
+        }
+        if step.pr {
+            for (error, message) in reviewer_problems(plan, step, recipients) {
+                report(Some(step), error, message);
+            }
+        }
+        if let (Some(base), Some(dir)) = (&step.base, &recipients.runs_dir)
+            && let Err(e) = base_patch(dir, base)
+        {
+            report(Some(step), true, format!("base={base}: {e:#}"));
+        }
+        let candidates: Vec<&PeerInfo> = match &step.target {
+            Target::Workiq => continue,
+            Target::Peer(name) if name == "me" => {
+                if !step.approve {
+                    report(
+                        Some(step),
+                        true,
+                        "@me can only approve (approve @me); tasks run on peers".into(),
+                    );
+                }
+                continue;
+            }
+            Target::Peer(name) => {
+                let found: Vec<&PeerInfo> = peers.iter().filter(|p| &p.name == name).collect();
+                if let Some(fallback) = &step.fallback
+                    && squads.online(&fallback.squad, peers).is_none()
+                {
+                    report(
+                        Some(step),
+                        true,
+                        format!("its fallback #{} is not a squad", fallback.squad),
+                    );
+                } else if let Some(fallback) = &step.fallback
+                    && found.is_empty()
+                {
+                    report(
+                        Some(step),
+                        false,
+                        format!(
+                            "{name} is not connected: it goes to #{} instead",
+                            fallback.squad
+                        ),
+                    );
+                    continue;
+                }
+                if found.is_empty() {
+                    if !step.approve && recipients.trust.get_by_name(name).is_some_and(|p| p.paused)
+                    {
+                        let pause = PeerPaused {
+                            name: name.clone(),
+                            source: PauseSource::You,
+                            standby: false,
+                        };
+                        report(Some(step), false, pause.waiting());
+                    } else if !step.approve
+                        && recipients
+                            .trust
+                            .get_by_name(name)
+                            .is_some_and(|peer| recipients.workers.contains(&peer.id))
+                    {
+                        // It can be started by an online step even when it has no connection yet.
+                        report(Some(step), false, format!("{name} is not connected"));
+                    } else {
+                        report(Some(step), true, format!("{name} is not connected"));
+                    }
+                    continue;
+                }
+                found
+            }
+            Target::Squad(name) => match squads.online(name, peers) {
+                None => {
+                    report(Some(step), true, format!("there is no squad #{name}"));
+                    continue;
+                }
+                Some(online) => {
+                    if name == ANY_SQUAD && !squads.is_any(name) {
+                        report(
+                            Some(step),
+                            false,
+                            format!(
+                                "#{ANY_SQUAD} is your own squad {ANY_SQUAD}, saved before #{ANY_SQUAD} was built in: it hides the built-in #{ANY_SQUAD} (every peer on your allowlist); remove it (proofkin squad remove {ANY_SQUAD}) to use that one"
+                            ),
+                        );
+                    }
+                    if online.is_empty() {
+                        let message = if squads.is_any(name) {
+                            "no peer can run it: none on your allowlist is connected".to_owned()
+                        } else {
+                            format!("no member of #{name} is online")
+                        };
+                        report(Some(step), true, message);
+                        continue;
+                    }
+                    online
+                }
+            },
+        };
+        let via_workiq = !step.workiq.is_empty()
+            || ancestors(plan, &step.id)
+                .iter()
+                .any(|a| workiq_steps.contains(a));
+        if step.m365.is_some() || via_workiq {
+            let receivers = receivers_of(step, peers, squads, recipients);
+            let labels = if step.workiq.is_empty() {
+                seeded
+                    .steps
+                    .iter()
+                    .find(|s| s.id == step.id)
+                    .and_then(|s| s.m365.clone())
+                    .unwrap_or_default()
+            } else {
+                // Its own results can't be outside its receiver's grant: only what it
+                // gets from the steps before it counts.
+                let mut labels = step.m365.clone().unwrap_or_default();
+                for before in ancestors(plan, &step.id) {
+                    if let Some(found) = seeded
+                        .steps
+                        .iter()
+                        .find(|s| s.id == before)
+                        .and_then(|s| s.m365.as_ref())
+                    {
+                        labels = union_labels(&labels, found);
+                    }
+                }
+                labels
+            };
+            let mut warned = false;
+            for (name, id) in receivers {
+                let why = if via_workiq {
+                    recipients.refusal_for_labels(step, &labels, &name, &id)
+                } else {
+                    recipients.refusal(step, &name, &id)
+                };
+                if let Some(why) = why {
+                    report(Some(step), true, why);
+                }
+                let own_worker = matches!(recipients.audience_of(&id), Some(Audience::Local));
+                let waits_for_worker = ancestors(plan, &step.id)
+                    .iter()
+                    .any(|a| pending.contains(a));
+                if !own_worker && waits_for_worker && !warned {
+                    warned = true;
+                    let answered = ancestors(plan, &step.id)
+                        .iter()
+                        .any(|a| plan.steps.iter().any(|s| &s.id == a && s.is_workiq()));
+                    let message = if answered {
+                        format!(
+                            "{name} gets a Work IQ answer from a @workiq step: its labels are known when the plan runs, and checked when the step is sent; an answer with a citation that has no label stays on this machine"
+                        )
+                    } else {
+                        format!(
+                            "{name} gets Microsoft 365 content from a workiq= step on one of your own workers: its labels are known when the plan runs, and checked when the step is sent"
+                        )
+                    };
+                    report(Some(step), false, message);
+                }
+            }
+        }
+        if step.approve {
+            continue;
+        }
+        let (mut able, mut reasons) = (Vec::new(), Vec::new());
+        for &peer in &candidates {
+            match unable(step, peer).or_else(|| routes.refusal(step, peer, None)) {
+                Some(why) => reasons.push(why),
+                None => able.push(peer),
+            }
+        }
+        if able.is_empty() {
+            let reasons = reasons.join("; ");
+            // Only the agent's MCP servers stand in the way: say so.
+            let message = match &step.agent {
+                Some(agent) if candidates.iter().any(|p| unable(own, p).is_none()) => {
+                    format!("agent {agent} can't work here: {reasons}")
+                }
+                _ if matches!(&step.target, Target::Squad(name) if squads.is_any(name)) => {
+                    format!("no peer can run it: {reasons}")
+                }
+                _ => reasons,
+            };
+            report(Some(step), true, message);
+        } else if let Some(note) = pull_request_routing_note(step, &candidates) {
+            report(Some(step), false, note);
+        }
+        if let Some(why) = checks_own_work(plan, step, &able, peers, squads, skills) {
+            report(Some(step), false, why);
+        }
+        if let Some(why) = toolchain_warning(step, &able) {
+            report(Some(step), false, why);
+        }
+        // A squad can run the step if any eligible member allows the settings together.
+        let model_peers = if able.is_empty() { &candidates } else { &able };
+        if !step.runs_model() || model_peers.iter().any(|p| admits_step(p, step)) {
+            continue;
+        }
+        let mut warned = false;
+        if let Some(model) = &step.model {
+            let refusing: Vec<String> = model_peers
+                .iter()
+                .filter_map(|p| {
+                    let choice = p.models.get(&step.provider)?;
+                    (!choice.allows(model))
+                        .then(|| format!("{} allows only {}", p.name, choice.allowed.join(", ")))
+                })
+                .collect();
+            if refusing.len() == model_peers.len() {
+                warned = true;
+                report(
+                    Some(step),
+                    false,
+                    format!(
+                        "model={model} would be refused for {}: {}",
+                        step.provider,
+                        refusing.join("; ")
+                    ),
+                );
+            }
+        }
+        if let Some(effort) = &step.effort {
+            let refusing: Vec<String> = model_peers
+                .iter()
+                .filter_map(|p| {
+                    let choice = p.models.get(&step.provider)?;
+                    (!choice.allows_effort(effort))
+                        .then(|| format!("{} allows only {}", p.name, choice.efforts.join(", ")))
+                })
+                .collect();
+            if refusing.len() == model_peers.len() {
+                warned = true;
+                report(
+                    Some(step),
+                    false,
+                    format!(
+                        "effort={effort} would be refused for {}: {}",
+                        step.provider,
+                        refusing.join("; ")
+                    ),
+                );
+            }
+        }
+        if !warned && let (Some(model), Some(effort)) = (&step.model, &step.effort) {
+            report(
+                Some(step),
+                false,
+                format!(
+                    "model={model} and effort={effort} would be refused for {}: no eligible squad member allows both",
+                    step.provider
+                ),
+            );
+        }
+    }
+    // Each claim needs a step that can prove it: one with checks, or a sign-off.
+    for claim in &plan.claims {
+        let mut warn =
+            |step: Option<&Step>, code: &'static str, message: String, fixes: Vec<Fix>| {
+                problems.push(Problem {
+                    step: step.map(|s| s.id.clone()),
+                    claim: Some(claim.id.clone()),
+                    code: Some(code),
+                    error: false,
+                    message,
+                    fixes,
+                })
+            };
+        if claim.text == TODO_CLAIM {
+            warn(
+                None,
+                "todo-claim",
+                format!(
+                    "claim {} still says \"{TODO_CLAIM}\": say what must be true",
+                    claim.id
+                ),
+                Vec::new(),
+            );
+        }
+        let proving: Vec<&Step> = plan
+            .steps
+            .iter()
+            .filter(|s| s.claims.contains(&claim.id))
+            .collect();
+        if proving.is_empty() {
+            warn(
+                None,
+                "unproven-claim",
+                format!(
+                    "Nothing proves {0}, so it will end unverified. Give it to a sign-off or to a step with a check (claims={0} verify=...), or remove it.",
+                    claim.id
+                ),
+                unproven_fixes(plan, claim),
+            );
+        }
+        let signoff = proving.iter().find(|s| s.approve);
+        // A team step is proven by its team run's own claims.
+        for step in proving
+            .iter()
+            .filter(|s| !s.approve && s.team.is_none() && s.checks.is_empty())
+        {
+            let outcome = match signoff {
+                Some(s) => format!(
+                    "so {} will end unverified even if the sign-off {} is approved",
+                    claim.id, s.id
+                ),
+                None => format!("so {} can only end unverified", claim.id),
+            };
+            warn(
+                Some(step),
+                "unchecked-claim",
+                format!(
+                    "{} claims {} but nothing checks its work, {outcome}. Only a check the peer runs (verify=) or a sign-off can prove a claim.",
+                    step.id, claim.id
+                ),
+                unchecked_fixes(plan, peers, step, &claim.id),
+            );
+        }
+    }
+    problems.extend(machine_budget_warnings(plan, peers, squads));
+    problems
+}
+
+/// Warnings for steps that can run at once on one machine's agents, more of them than its
+/// task budget lets run: the others wait there for a free slot. A step runs on a machine when
+/// it names a peer there, or every member of its squad that can run it is there. Steps at the
+/// same depth of `after=` can run at once.
+fn machine_budget_warnings(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> Vec<Problem> {
+    fn machine_of(peer: &PeerInfo) -> Option<String> {
+        peer.machine.as_ref().map(|m| m.id.clone())
+    }
+    let lands_on = |step: &Step| -> Option<String> {
+        if step.approve
+            || step.is_workiq()
+            || step.availability.is_some()
+            || step.applies_changes().is_some()
+        {
+            return None;
+        }
+        match &step.target {
+            Target::Peer(name) => machine_of(peers.iter().find(|p| &p.name == name)?),
+            Target::Squad(name) => {
+                let able: Vec<&PeerInfo> = squads
+                    .online(name, peers)?
+                    .into_iter()
+                    .filter(|p| unable(step, p).is_none())
+                    .collect();
+                let first = machine_of(able.first()?)?;
+                able.iter()
+                    .all(|p| machine_of(p).as_ref() == Some(&first))
+                    .then_some(first)
+            }
+            Target::Workiq => None,
+        }
+    };
+    let mut depth: HashMap<&str, usize> = HashMap::new();
+    for _ in 0..plan.steps.len() {
+        for step in &plan.steps {
+            let level = step
+                .after
+                .iter()
+                .map(|dep| depth.get(dep.as_str()).map_or(1, |level| level + 1))
+                .max()
+                .unwrap_or(0);
+            depth.insert(step.id.as_str(), level);
+        }
+    }
+    let mut together: BTreeMap<(usize, String), Vec<&Step>> = BTreeMap::new();
+    for step in &plan.steps {
+        if let Some(machine) = lands_on(step) {
+            let level = depth.get(step.id.as_str()).copied().unwrap_or(0);
+            together.entry((level, machine)).or_default().push(step);
+        }
+    }
+    let mut warnings = Vec::new();
+    for ((_, machine), steps) in together {
+        let agents: Vec<&PeerInfo> = peers
+            .iter()
+            .filter(|p| machine_of(p).as_deref() == Some(machine.as_str()))
+            .collect();
+        let reported = agents
+            .iter()
+            .filter_map(|p| p.machine.as_ref()?.task_budget)
+            .min();
+        let budget = reported.unwrap_or_else(|| {
+            agents
+                .iter()
+                .map(|p| {
+                    p.load
+                        .map_or(crate::agent::MAX_CONCURRENT_TASKS as u32, |load| load.slots)
+                })
+                .sum()
+        });
+        if steps.len() as u32 <= budget {
+            continue;
+        }
+        let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+        let names: Vec<&str> = agents.iter().map(|p| p.name.as_str()).collect();
+        warnings.push(Problem {
+            step: Some(steps[0].id.clone()),
+            claim: None,
+            code: None,
+            error: false,
+            message: format!(
+                "steps {} can run at once on one machine ({}), more than its task budget of {budget}: the others wait there for a free slot",
+                ids.join(", "),
+                names.join(", ")
+            ),
+            fixes: Vec::new(),
+        });
+    }
+    warnings
+}
+
+pub(crate) fn admits_step(peer: &PeerInfo, step: &Step) -> bool {
+    peer.models
+        .get(&step.provider)
+        .is_none_or(|choice| choice.admits(step.model.as_deref(), step.effort.as_deref()))
+}
+
+/// Of the squad members that can run `step` (`able`), the ones it goes to: those that
+/// allow its model and reasoning effort (their hello says which; one that doesn't say
+/// allows any), as the others would turn it down; all of them if none does.
+pub(super) fn allowing<'a>(step: &Step, able: Vec<&'a PeerInfo>) -> Vec<&'a PeerInfo> {
+    if able.iter().any(|p| admits_step(p, step)) {
+        able.into_iter().filter(|p| admits_step(p, step)).collect()
+    } else {
+        able
+    }
+}
+
+/// What the card and result of a step that checks another step's work say when it ran on
+/// `peer`, the peer that made that work.
+pub(super) fn same_peer_note(peer: &str) -> String {
+    format!("checked by the same peer that made the work ({peer}): no other member could run it")
+}
+
+/// A step whose work `step` applies and checks, rather than building on it for a new issue.
+pub(super) fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> {
+    let source = step.apply.as_ref()?;
+    let made = plan.steps.iter().find(|s| &s.id == source)?;
+    if let Some(issue) = &step.issue {
+        let prior = made.issue.as_ref()?;
+        let repo = plan.tracking_repo();
+        if issue.identity(repo) != prior.identity(repo) {
+            return None;
+        }
+    }
+    Some(made)
+}
+
+/// The folder `step` runs in, as `peer` shares it, if it does.
+fn step_share<'a>(step: &Step, peer: &'a PeerInfo) -> Option<&'a crate::shares::ShareInfo> {
+    let share = step.share.as_deref()?;
+    peer.shares.iter().find(|s| s.name == share)
+}
+
+/// Why `peer` can't pass `step`'s checks in its folder, as it told: its Rust toolchain's
+/// warning when that holds work back (see [`crate::protocol::ShareToolchain::holds_back`]),
+/// then each missing or too old tool's (issue #1154). Empty when nothing holds it back.
+pub(super) fn checks_held_back(step: &Step, peer: &PeerInfo) -> Vec<String> {
+    let Some(folder) = step_share(step, peer) else {
+        return Vec::new();
+    };
+    let rust = folder
+        .toolchain
+        .iter()
+        .filter(|t| t.holds_back(&step.checks))
+        .filter_map(crate::protocol::ShareToolchain::warning);
+    let tools = folder
+        .tools
+        .iter()
+        .filter(|t| t.holds_back(&step.checks))
+        .filter_map(crate::protocol::ShareTool::warning);
+    rust.chain(tools).collect()
+}
+
+/// The plan check's warning for a step whose `verify=` names a check that will fail wherever
+/// it can run (`able`): on each of those peers, the folder's Rust toolchain is too old,
+/// doesn't answer or lacks a component the check uses, or a tool the check needs is missing
+/// or too old (issue #1154).
+fn toolchain_warning(step: &Step, able: &[&PeerInfo]) -> Option<String> {
+    let share = step.share.as_deref()?;
+    if step.checks.is_empty() || able.is_empty() {
+        return None;
+    }
+    let fails = |failing: &[String]| failing.iter().any(|c| step.checks.contains(c));
+    let failing = able
+        .iter()
+        .map(|peer| {
+            let folder = step_share(step, peer)?;
+            let rust = folder
+                .toolchain
+                .iter()
+                .filter(|t| fails(&t.failing))
+                .filter_map(crate::protocol::ShareToolchain::warning);
+            let tools = folder
+                .tools
+                .iter()
+                .filter(|t| fails(&t.failing))
+                .filter_map(crate::protocol::ShareTool::warning);
+            let why: Vec<String> = rust.chain(tools).collect();
+            (!why.is_empty()).then(|| format!("{}'s '{share}': {}", peer.name, why.join("; ")))
+        })
+        .collect::<Option<Vec<String>>>()?;
+    let (on, machines) = if failing.len() == 1 {
+        ("on", "its machine")
+    } else {
+        ("on every peer that can run it:", "their machines")
+    };
+    Some(format!(
+        "verify={} will fail {on} {}; on {machines}, proofkin doctor --profile <its profile> \
+         names the fix",
+        step.checks.join(","),
+        failing.join("; ")
+    ))
+}
+
+/// The plan check's warning for a step that checks the work of the step it applies
+/// (`apply=`) on the peer that made it: both name the same peer, or only one member of its
+/// squad can run it (of those in `able`, the ones it would go to), and that member can run
+/// the other step too.
+fn checks_own_work(
+    plan: &Plan,
+    step: &Step,
+    able: &[&PeerInfo],
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    skills: &Skills,
+) -> Option<String> {
+    let made = checked_step(plan, step)?;
+    if able.is_empty() || step.is_workiq() || made.is_workiq() {
+        return None;
+    }
+    let same = |peer: &str| {
+        format!(
+            "step {} checks the work of {} on the same peer ({peer})",
+            step.id, made.id
+        )
+    };
+    match &step.target {
+        Target::Peer(name) if made.target == step.target => {
+            Some(format!("{}: name another peer, or use a squad", same(name)))
+        }
+        Target::Squad(squad) => {
+            let pool = allowing(step, able.to_vec());
+            let [only] = pool[..] else {
+                return None;
+            };
+            let agented = with_agent(made, plan, skills);
+            let made = agented.as_ref().unwrap_or(made);
+            let could_make = match &made.target {
+                Target::Peer(name) => *name == only.name,
+                Target::Squad(other) => squads
+                    .online(other, peers)
+                    .is_some_and(|members| members.iter().any(|p| p.name == only.name)),
+                Target::Workiq => false,
+            };
+            if could_make && unable(made, only).is_none() {
+                let by = &only.name;
+                Some(format!("{}: only {by} in #{squad} can run it", same(by)))
+            } else {
+                None
+            }
+        }
+        Target::Peer(_) | Target::Workiq => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge::with_mark;
+    use crate::llm::Access;
+    use crate::plan::testing::{
+        any_peer, checked_peers, machine_with, missing_pnpm, rust_toolchain, worktree_peers,
+    };
+    use crate::plan::{NamedIssue, Squad};
+    use crate::shares::ShareInfo;
+    use crate::trust::TrustStore;
+
+    #[test]
+    fn steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        skills
+            .add_agent(
+                "arch",
+                "---\ndescription: Architect\nmodel: claude-opus-5.5\n---\nDesign it.",
+            )
+            .unwrap();
+        let plan = Plan::parse(
+            "a @x model=gpt-5.5 Build it\nb @x agent=arch Design it\nc @x agent=arch model=gpt-5.5 Design it fast\nd @x Plain",
+        )
+        .unwrap();
+        assert_eq!(plan.steps[0].model.as_deref(), Some("gpt-5.5"));
+        // A step with an agent and no model of its own runs on the agent's.
+        let ready = plan.prepare(&kb, &skills).unwrap();
+        let models: Vec<Option<&str>> = ready.steps.iter().map(|s| s.model.as_deref()).collect();
+        assert_eq!(
+            models,
+            [
+                Some("gpt-5.5"),
+                Some("claude-opus-5.5"),
+                Some("gpt-5.5"),
+                None
+            ]
+        );
+        let fails = |text: &str, expected: &str| {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        };
+        fails("a @x model=a model=b do", "model= is given twice");
+        fails("a @x model=`x` do", "model= needs a model's name");
+        fails("ok approve @me model=x Fine", "is a person's sign-off");
+        fails("t team @lead:app model=x Do", "is a team step");
+        fails("w @workiq model=x Ask", "is answered by Work IQ");
+        // effort= names one of the reasoning efforts, once, on steps a model runs.
+        let effort = Plan::parse("a @x model=gpt-5.5 effort=MAX Build it\nb @x Plain").unwrap();
+        assert_eq!(effort.steps[0].effort.as_deref(), Some("max"));
+        assert_eq!(effort.steps[1].effort, None);
+        fails("a @x effort=low effort=max do", "effort= is given twice");
+        fails(
+            "a @x effort=turbo do",
+            "effort= needs a reasoning effort (minimal, low, medium, high, xhigh, max)",
+        );
+        fails(
+            "ok approve @me effort=max Fine",
+            "effort= is for steps a model runs",
+        );
+        fails("t team @lead:app effort=max Do", "is a team step");
+
+        // The check warns when the step's peer says it doesn't allow the model.
+        let mut models = crate::models::Models::new();
+        crate::models::set_allowed(&mut models, Provider::Copilot, &["gpt-5.5".into()]).unwrap();
+        let peer = PeerInfo {
+            name: "x".into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![ShareInfo {
+                name: "data".into(),
+                access: Access::ReadOnly,
+                ..Default::default()
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models,
+            offers: Default::default(),
+        };
+        let problems = preflight(
+            &plan,
+            std::slice::from_ref(&peer),
+            &SquadStore::default(),
+            &kb,
+            &skills,
+            &Recipients::default(),
+        );
+        let about_models: Vec<(Option<&str>, bool, &str)> = problems
+            .iter()
+            .filter(|p| p.message.contains("model="))
+            .map(|p| (p.step.as_deref(), p.error, p.message.as_str()))
+            .collect();
+        assert_eq!(
+            about_models,
+            [(
+                Some("b"),
+                false,
+                "model=claude-opus-5.5 would be refused for copilot: x allows only gpt-5.5"
+            )]
+        );
+        // And when it doesn't allow the reasoning effort.
+        let mut efforts = crate::models::Models::new();
+        crate::models::set_efforts(
+            &mut efforts,
+            Provider::Copilot,
+            &["low".into(), "medium".into()],
+        )
+        .unwrap();
+        let deep = Plan::parse("e @x effort=max Think hard\nf @x effort=low Quick").unwrap();
+        let problems = preflight(
+            &deep,
+            &[PeerInfo {
+                models: efforts,
+                ..peer
+            }],
+            &SquadStore::default(),
+            &kb,
+            &skills,
+            &Recipients::default(),
+        );
+        let about_efforts: Vec<(Option<&str>, bool, &str)> = problems
+            .iter()
+            .filter(|p| p.message.contains("effort="))
+            .map(|p| (p.step.as_deref(), p.error, p.message.as_str()))
+            .collect();
+        assert_eq!(
+            about_efforts,
+            [(
+                Some("e"),
+                false,
+                "effort=max would be refused for copilot: x allows only low, medium"
+            )]
+        );
+    }
+
+    #[test]
+    fn plan_check_warns_about_refused_and_unused_model_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let peer = PeerInfo {
+            name: "x".into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![ShareInfo {
+                name: "data".into(),
+                access: Access::ReadOnly,
+                ..Default::default()
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: BTreeMap::from([(
+                Provider::Copilot,
+                crate::models::ModelChoice {
+                    allowed: vec!["gpt-5.5".into()],
+                    efforts: vec!["low".into()],
+                    ..Default::default()
+                },
+            )]),
+            offers: Default::default(),
+        };
+        let check = |text: &str| {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                std::slice::from_ref(&peer),
+                &SquadStore::default(),
+                &kb,
+                &skills,
+                &Recipients::default(),
+            )
+        };
+        let problems = check(
+            "model: claude-sonnet-5.5\neffort: high\na @x Do it\nb @x model=gpt-5.5 effort=low Check it",
+        );
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .all(|p| !p.error && p.step.as_deref() == Some("a"))
+        );
+        assert!(problems[0].message.contains("model=claude-sonnet-5.5"));
+        assert!(problems[1].message.contains("effort=high"));
+        for body in [
+            "ok approve @me Approve it",
+            "a @x model=gpt-5.5 effort=low Do it",
+        ] {
+            let problems = check(&format!("model: ignored\neffort: high\n{body}"));
+            assert_eq!(problems.len(), 2, "{problems:?}");
+            assert!(problems.iter().all(|p| !p.error && p.step.is_none()));
+            assert!(problems[0].message.starts_with("model: has no model step"));
+            assert!(problems[1].message.starts_with("effort: has no model step"));
+        }
+    }
+
+    #[test]
+    fn words_in_backticks_are_examples_not_misplaced_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |task: &str| -> Vec<String> {
+            let plan = Plan::parse(&format!("a @alice:app {task}")).unwrap();
+            preflight(&plan, &[], &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .map(|p| p.message)
+                .filter(|m| m.contains("task text"))
+                .collect()
+        };
+        assert!(warned("Explain `skill=adr` to the model").is_empty());
+        assert!(warned("Explain ``a skill=adr b`` to the model").is_empty());
+        assert!(warned("Explain `unclosed skill=adr").is_empty());
+        assert_eq!(
+            warned("Explain `skill=adr` and verify=test"),
+            [
+                "verify=test is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
+            ]
+        );
+    }
+
+    #[test]
+    fn preflight_finds_what_would_fail_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let share = |name: &str, access: Access, checks: &[&str], worktrees: bool| ShareInfo {
+            name: name.into(),
+            access,
+            repo: None,
+            checks: checks.iter().map(|c| (*c).to_owned()).collect(),
+            worktrees,
+            cargo_lock: false,
+            mcp: if worktrees {
+                vec!["browser".into()]
+            } else {
+                vec![]
+            },
+            mcp_about: Default::default(),
+            team: false,
+            pull_requests: false,
+            pull_request_takeover: false,
+            pull_request_approval: false,
+            toolchain: None,
+            tools: Vec::new(),
+            ci_checks: Vec::new(),
+            github_check: None,
+            task_limit: None,
+            tasks: None,
+        };
+        let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot, Provider::Codex],
+            shares,
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let peers = vec![
+            peer("alice", vec![share("app", Access::Full, &["test"], true)]),
+            peer(
+                "bob",
+                vec![share("app", Access::WorkspaceWrite, &["test"], false)],
+            ),
+        ];
+        let mut squads = SquadStore::default();
+        squads
+            .set("qa", vec!["bob".into(), "carol".into()])
+            .unwrap();
+        let none = Recipients::default();
+        let check = |text: &str| {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &squads,
+                &kb,
+                &skills,
+                &none,
+            )
+            .into_iter()
+            .map(|p| {
+                format!(
+                    "{}{}: {}",
+                    if p.error { "E " } else { "W " },
+                    p.step.unwrap_or_default(),
+                    p.message
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let good = "claim: C-1 tests pass\nfix @alice:app verify=test skill=implement-change claims=C-1 Fix it\nok after fix approve @me claims=C-1 Approve\nlook @alice:app mcp=browser Open the app";
+        assert!(check(good).is_empty(), "{:?}", check(good));
+        // An agent's MCP servers must be offered by the step's folder, like its own.
+        skills
+            .add_agent("web", "---\nmcp-servers: [browser]\n---\nTest the web app.")
+            .unwrap();
+        assert!(check("a @alice:app agent=web Test it").is_empty());
+        let agents = check("b @bob:app agent=web Test it\nc @alice:app agent=ghost Do it");
+        assert!(
+            agents[0].starts_with(
+                "E b: agent web can't work here: folder 'app' on bob offers you no MCP server browser"
+            ),
+            "{agents:?}"
+        );
+        let own_too = check("b @bob:app agent=web mcp=db Test it");
+        assert!(
+            own_too[0].starts_with("E b: folder 'app' on bob offers you no MCP server browser, db"),
+            "the step's own servers are missing too: {own_too:?}"
+        );
+        assert!(
+            agents
+                .iter()
+                .any(|p| p.starts_with("E c: there is no agent 'ghost'")),
+            "{agents:?}"
+        );
+        let spec_on_bob = "s @bob:app verify=spec:spec,spec:trace skill=write-spec Write the spec";
+        assert!(
+            check(spec_on_bob).iter().all(|p| !p.starts_with("E ")),
+            "built-in checks need no owner check or full access: {:?}",
+            check(spec_on_bob)
+        );
+        // A group's name where its checks are meant says what they are called.
+        let group = check("s @alice:app verify=spec Check the spec");
+        assert!(
+            group[0].ends_with(
+                "; the built-in spec checks are spec:spec, spec:api, spec:ux, spec:trace (verify=spec:spec,spec:api,spec:ux,spec:trace)"
+            ),
+            "{group:?}"
+        );
+
+        let bad = check(
+            "a @zed do\nb @alice:web do\nc @alice:app verify=lint do\nd @bob:app verify=test do\n\
+             e after c #qa:app apply=c do\nf #ops do\ng @me do\nh @alice:app skill=nope context=gone do\n\
+             i @bob:app mcp=browser do\nj @alice:app using codex mcp=browser do",
+        );
+        let expect = [
+            "E a: zed is not connected",
+            "E b: alice shares no folder 'web' with you (it shares: app)",
+            "E c: folder 'app' on alice has no check lint (it has: test)",
+            "E d: verify= with the folder's own checks needs full access, you have workspace-write in 'app' on bob",
+            "E e: apply= needs edit access in a folder shared with --worktrees; 'app' on bob isn't",
+            "E f: there is no squad #ops",
+            "E g: @me can only approve",
+            "E h: there is no skill 'nope'",
+            "E h: the knowledge base has no topic 'gone'",
+            "E i: folder 'app' on bob offers you no MCP server browser (you may use: none)",
+            "E j: mcp= needs copilot or claude",
+        ];
+        for e in expect {
+            assert!(
+                bad.iter().any(|b| b.starts_with(e)),
+                "missing {e:?} in {bad:#?}"
+            );
+        }
+        let claims = check("claim: C-1 x\nclaim: C-2 y\na @alice:app claims=C-1 do");
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.starts_with("W : Nothing proves C-2, so it will end unverified.")),
+            "{claims:?}"
+        );
+        assert!(
+            claims.iter().any(|c| c.starts_with(
+                "W a: a claims C-1 but nothing checks its work, so C-1 can only end unverified."
+            )),
+            "{claims:?}"
+        );
+
+        // Claim problems come with the changes that fix them.
+        let fixes = |text: &str| {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &squads,
+                &kb,
+                &skills,
+                &none,
+            )
+            .into_iter()
+            .map(|p| (p.step, p.message, p.fixes))
+            .collect::<Vec<_>>()
+        };
+        let remove = |step: &str, option: &str| Edit::Remove {
+            step: step.into(),
+            option: option.into(),
+        };
+        let add = |step: &str, option: &str| Edit::Add {
+            step: step.into(),
+            option: option.into(),
+        };
+        // A sign-off proves the claim too: the step without checks only spoils it.
+        let both = fixes(
+            "claim: C-1 x\nstep1 @alice:app claims=C-1 Write it\nreview after step1 approve @me claims=C-1 Check it",
+        );
+        assert_eq!(both.len(), 1, "{both:?}");
+        let (step, message, offered) = &both[0];
+        assert_eq!(step.as_deref(), Some("step1"));
+        assert!(
+            message.contains("so C-1 will end unverified even if the sign-off review is approved"),
+            "{message}"
+        );
+        assert_eq!(
+            offered,
+            &[
+                Fix {
+                    label: "Let review prove C-1".into(),
+                    edits: vec![remove("step1", "claims=C-1")],
+                },
+                Fix {
+                    label: "Check step1's work with the folder's test check".into(),
+                    edits: vec![add("step1", "verify=test")],
+                },
+            ]
+        );
+        // No check to offer on bob's folder (not full access); a sign-off after it
+        // takes the claim over, or a new one is added.
+        let after = fixes("claim: C-1 x\na @bob:app claims=C-1 do\nok after a approve @me Approve");
+        assert_eq!(
+            after[0].2,
+            [Fix {
+                label: "Let ok prove C-1".into(),
+                edits: vec![remove("a", "claims=C-1"), add("ok", "claims=C-1")],
+            }]
+        );
+        let alone = fixes("claim: C-1 x\nreview @bob:app do\na @bob:app claims=C-1 do");
+        assert_eq!(
+            alone[0].2,
+            [Fix {
+                label: "Prove C-1 with your sign-off on a".into(),
+                edits: vec![
+                    remove("a", "claims=C-1"),
+                    Edit::AddLine {
+                        after: "a".into(),
+                        line: "review-2 after a approve @me claims=C-1 Check the result of a and approve it".into(),
+                    },
+                ],
+            }]
+        );
+        let unproven = fixes("claim: C-1 x\nclaim: C-2 y\na @alice:app verify=test claims=C-1 do");
+        assert_eq!(
+            unproven[0].2,
+            [
+                Fix {
+                    label: "Prove C-2 with your sign-off".into(),
+                    edits: vec![Edit::AddLine {
+                        after: "a".into(),
+                        line: "review after a approve @me claims=C-2 Approve if C-2 holds: y"
+                            .into(),
+                    }],
+                },
+                Fix {
+                    label: "Remove claim C-2".into(),
+                    edits: vec![Edit::RemoveClaim {
+                        claim: "C-2".into()
+                    }],
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&unproven[0].2[0].edits[0]).unwrap(),
+            serde_json::json!({ "do": "add_line", "after": "a", "line": "review after a approve @me claims=C-2 Approve if C-2 holds: y" })
+        );
+        let late = check("a @alice:app Fix it skill=implement-change");
+        assert_eq!(
+            late,
+            [
+                "W a: skill=implement-change is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
+            ]
+        );
+        assert!(check("a @alice:app Set the=value and verify the result").is_empty());
+        // The plan editor's placeholders, never typed over.
+        let todo = check(
+            "claim: C-1 What must be true at the end\na @alice:app verify=test claims=C-1 What to do",
+        );
+        assert_eq!(
+            todo,
+            [
+                "E a: the task is still \"What to do\": say what the step should do",
+                "W : claim C-1 still says \"What must be true at the end\": say what must be true",
+            ]
+        );
+        // Coded, for the plan builder to say on the field instead.
+        let coded = |text: &str| {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &squads,
+                &kb,
+                &skills,
+                &none,
+            )
+            .into_iter()
+            .map(|p| (p.code, p.step, p.claim))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            coded("claim: C-1 What must be true at the end\na @alice:app claims=C-1 What to do"),
+            [
+                (Some("todo-task"), Some("a".to_owned()), None),
+                (Some("todo-claim"), None, Some("C-1".to_owned())),
+                (
+                    Some("unchecked-claim"),
+                    Some("a".to_owned()),
+                    Some("C-1".to_owned())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn squads_require_the_release_for_each_enabled_pull_request_feature() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.version = Some("0.34.0".into());
+        worker.shares[0].pull_requests = true;
+        let mut ship = Plan::parse(
+            "build #any:app Work
+ship after build pr #any:app",
+        )
+        .unwrap()
+        .steps
+        .remove(1);
+        for (off, action) in [
+            ((false, true, true), "fix CI"),
+            ((true, false, true), "update for merge conflicts"),
+            ((true, true, false), "fix review comments"),
+        ] {
+            (ship.ci_off, ship.update_off, ship.comments_off) = off;
+            assert_eq!(
+                unable(&ship, &worker),
+                Some(format!(
+                    "worker runs v0.34.0: its pull request step won't {action} (v0.35.0 does)"
+                )),
+            );
+        }
+        (ship.ci_off, ship.update_off, ship.comments_off) = (true, true, true);
+        assert_eq!(unable(&ship, &worker), None);
+        (ship.ci_off, ship.update_off, ship.comments_off) = (false, false, false);
+        for version in ["0.35.0", "0.100.0"] {
+            worker.version = Some(version.into());
+            assert_eq!(unable(&ship, &worker), None, "v{version}");
+        }
+    }
+
+    /// Issue #1319: the plan check accepts `changed` in `verify=` where the folder can run
+    /// it (a worker on v0.56.0 or later, with full access in it), and says why elsewhere.
+    #[test]
+    fn the_plan_check_accepts_the_changed_check_where_the_folder_can_run_it() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        worker.shares[0].checks = vec!["fmt".into(), "clippy".into()];
+        let step = Plan::parse("fix @worker:app verify=fmt,clippy,changed Fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        for version in [None, Some("0.56.0"), Some("0.100.0")] {
+            worker.version = version.map(str::to_owned);
+            assert_eq!(unable(&step, &worker), None, "{version:?}");
+        }
+        worker.version = Some("0.55.1".into());
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some("worker runs v0.55.1: it has no check changed (v0.56.0 does)")
+        );
+        worker.version = None;
+        worker.shares[0].access = Access::WorkspaceWrite;
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some(
+                "folder 'app' on worker: check changed runs the folder's tests, so it needs \
+                 full access"
+            )
+        );
+    }
+
+    #[test]
+    fn the_plan_check_says_whether_any_peer_can_run_an_any_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let check = |peers: &[PeerInfo], squads: &SquadStore, text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, peers, squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let copilot = || vec![Provider::Copilot];
+        let plan = "fix #any:proofkin Fix the parser";
+        let none = SquadStore::default();
+        let sharing = [
+            any_peer("alice", copilot(), &["data"]),
+            any_peer("bob", copilot(), &["data", "proofkin"]),
+        ];
+        assert!(
+            check(&sharing, &none, plan).is_empty(),
+            "{:?}",
+            check(&sharing, &none, plan)
+        );
+        let elsewhere = [any_peer("alice", copilot(), &["data"])];
+        assert_eq!(
+            check(&elsewhere, &none, plan),
+            [
+                "E fix: no peer can run it: alice shares no folder 'proofkin' with you (it shares: data)"
+            ]
+        );
+        assert_eq!(
+            check(&[], &none, plan),
+            ["E fix: no peer can run it: none on your allowlist is connected"]
+        );
+        // Sign-offs still go to a person.
+        let err = Plan::parse("a approve #any ok?").unwrap_err().to_string();
+        assert!(err.contains("needs a person: @name or @me"), "{err}");
+        // A squad saved as `any` before it was built in still checks out, with a warning.
+        let mut legacy = SquadStore::default();
+        legacy.squads.push(Squad {
+            name: "any".into(),
+            members: vec!["bob".into()],
+        });
+        assert_eq!(
+            check(&sharing, &legacy, plan),
+            [
+                "W fix: #any is your own squad any, saved before #any was built in: it hides the built-in #any (every peer on your allowlist); remove it (proofkin squad remove any) to use that one"
+            ]
+        );
+    }
+
+    /// The plan check warns (a plan may mean it) when a step checks the work of the step it
+    /// applies on the peer that made it: both name the same peer, or only one member of its
+    /// squad (`#any` too) can run it and that member can make the work. Not when another
+    /// member can run it, or the one that can't make the work.
+    #[test]
+    fn the_plan_check_warns_when_a_step_checks_its_own_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        let warned_plan = |peers: &[PeerInfo], plan: &Plan| {
+            preflight(plan, peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("checks the work of"))
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let warned =
+            |peers: &[PeerInfo], text: &str| warned_plan(peers, &Plan::parse(text).unwrap());
+        let mut peers = worktree_peers(&["w1", "w2"]);
+        let mut chain = Plan::parse(
+            "tracker: acme/app\n\
+             impl @w1:app issue=#10 make it\n\
+             review after impl @w1:app apply=impl issue=#11 build on it",
+        )
+        .unwrap();
+        assert!(warned_plan(&peers, &chain).is_empty());
+        let same_peer = [
+            "W review: step review checks the work of impl on the same peer (w1): name another peer, or use a squad",
+        ];
+        chain.steps[1].issue = None;
+        assert_eq!(warned_plan(&peers, &chain), same_peer);
+        // Parsing rejects duplicate issues, so set the same issue after parsing.
+        chain.steps[1].issue = Some(NamedIssue::parse("ACME/APP#10").unwrap());
+        assert_eq!(warned_plan(&peers, &chain), same_peer);
+        chain.steps[0].issue = None;
+        assert!(warned_plan(&peers, &chain).is_empty());
+
+        let other = "impl @w1:app make it\nreview after impl @w2:app apply=impl check it";
+        assert_eq!(warned(&peers, other), Vec::<String>::new());
+        let squad = "impl #dev:app make it\nreview after impl #dev:app apply=impl check it";
+        assert_eq!(
+            warned(&peers, squad),
+            Vec::<String>::new(),
+            "w1 and w2 can both run it"
+        );
+        // w2 doesn't share app with worktrees: only w1 can run the review.
+        peers[1].shares[0].worktrees = false;
+        assert_eq!(
+            warned(&peers, squad),
+            [
+                "W review: step review checks the work of impl on the same peer (w1): only w1 in #dev can run it"
+            ]
+        );
+        chain.steps[1].target = Target::Squad("dev".into());
+        assert!(warned_plan(&peers, &chain).is_empty());
+
+        let any = "impl #any:app make it\nreview after impl #any:app apply=impl check it";
+        assert_eq!(
+            warned(&peers, any),
+            [
+                "W review: step review checks the work of impl on the same peer (w1): only w1 in #any can run it"
+            ]
+        );
+        let elsewhere = "impl @w2:app make it\nreview after impl #dev:app apply=impl check it";
+        assert_eq!(
+            warned(&peers, elsewhere),
+            Vec::<String>::new(),
+            "w1 can't have made the work"
+        );
+    }
+
+    /// The plan check warns on a step whose `verify=` names a Cargo check that will fail on
+    /// every peer that can run it, with what each reports and where the fix is; not when a
+    /// member can pass it, the step's checks aren't the failing ones, or it checks nothing.
+    #[test]
+    fn the_plan_check_warns_when_a_steps_cargo_checks_will_fail_wherever_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |peers: &[PeerInfo], text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("will fail"))
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            warned(&peers, "work @w1:app verify=test check it"),
+            [
+                "W work: verify=test will fail on w1's 'app': Rust 1.93.1, needs 1.94: its lint \
+                 and test checks will fail; on its machine, proofkin doctor --profile \
+                 <its profile> names the fix"
+            ]
+        );
+        let any = "work #any:app verify=test check it";
+        assert!(warned(&peers, any).is_empty(), "w2 can pass it");
+        assert!(warned(&peers, "work @w1:app check it").is_empty());
+        assert!(warned(&peers, "work @w1:web verify=test check it").is_empty());
+
+        peers[1].shares[0].toolchain = Some(rust_toolchain(None, &["clippy"], &["lint"]));
+        assert!(warned(&peers, any).is_empty(), "w2's test passes");
+        assert_eq!(
+            warned(&peers, "work #any:app verify=lint check it"),
+            [
+                "W work: verify=lint will fail on every peer that can run it: w1's 'app': Rust \
+                 1.93.1, needs 1.94: its lint and test checks will fail; w2's 'app': Rust 1.93.1 \
+                 without clippy: its lint check will fail; on their machines, proofkin doctor \
+                 --profile <its profile> names the fix"
+            ]
+        );
+    }
+
+    /// The plan check warns on a step whose `verify=` names a check that needs a tool missing
+    /// or too old on every peer that can run it, with what each reports (#1154); not when a
+    /// member can pass it or the step's checks don't need the tool.
+    #[test]
+    fn the_plan_check_warns_when_a_steps_checks_need_a_tool_missing_wherever_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |peers: &[PeerInfo], text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("will fail"))
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].tools = vec![missing_pnpm()];
+        assert_eq!(
+            warned(&peers, "work @w1:app verify=test check it"),
+            [
+                "W work: verify=test will fail on w1's 'app': pnpm isn't installed: its test \
+                 check will fail; on its machine, proofkin doctor --profile <its profile> names \
+                 the fix"
+            ]
+        );
+        let any = "work #any:app verify=test check it";
+        assert!(warned(&peers, any).is_empty(), "w2 can pass it");
+        assert!(warned(&peers, "work @w1:app verify=lint check it").is_empty());
+
+        peers[1].shares[0].tools = vec![crate::protocol::ShareTool {
+            tool: "Node".into(),
+            version: Some("18.17.0".into()),
+            needs: Some("engines.node >=20".into()),
+            fix: Some("install Node 20 or later (nvm install 20, or https://nodejs.org)".into()),
+            failing: vec!["lint".into(), "test".into()],
+        }];
+        assert_eq!(
+            warned(&peers, any),
+            [
+                "W work: verify=test will fail on every peer that can run it: w1's 'app': pnpm \
+                 isn't installed: its test check will fail; w2's 'app': Node 18.17.0, needs \
+                 engines.node >=20: its lint and test checks will fail; on their machines, \
+                 proofkin doctor --profile <its profile> names the fix"
+            ]
+        );
+    }
+
+    /// The plan check warns when more steps can run at once on one machine's agents (named,
+    /// or a squad all on it) than its task budget: the one its agents report, or else the
+    /// sum of their slots. Steps after others, and squads across machines, don't add up.
+    #[test]
+    fn the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for peer in &mut peers[..2] {
+            peer.machine = Some(machine_with("shared", (12, 16), (400, 500), 10));
+        }
+        peers[2].machine = Some(machine_with("other", (12, 16), (400, 500), 10));
+        let mut squads = SquadStore::default();
+        squads.set("pair", vec!["w1".into(), "w2".into()]).unwrap();
+        let warnings = |peers: &[PeerInfo], text: &str| {
+            machine_budget_warnings(&Plan::parse(text).unwrap(), peers, &squads)
+                .into_iter()
+                .map(|p| format!("{}: {}", p.step.unwrap_or_default(), p.message))
+                .collect::<Vec<_>>()
+        };
+        let five = "a @w1:app do a\nb @w1:app do b\nc @w2:app do c\nd #pair:app do d\n\
+                    e @w2:app do e\nf #any:app do f\ng @w3:app do g";
+        assert_eq!(
+            warnings(&peers, five),
+            [
+                "a: steps a, b, c, d, e can run at once on one machine (w1, w2), more than its task budget of 4: the others wait there for a free slot"
+            ]
+        );
+        let later = "a @w1:app do a\nb @w1:app do b\nc @w2:app do c\nd #pair:app do d\n\
+                     e after a @w2:app do e";
+        assert!(warnings(&peers, later).is_empty());
+
+        for peer in &mut peers[..2] {
+            peer.machine.as_mut().unwrap().task_budget = Some(3);
+        }
+        assert!(warnings(&peers, "a @w1:app do a\nb @w2:app do b\nc #pair:app do c").is_empty());
+        assert_eq!(
+            warnings(
+                &peers,
+                "a @w1:app do a\nb @w2:app do b\nc #pair:app do c\nd @w1:app do d"
+            ),
+            [
+                "a: steps a, b, c, d can run at once on one machine (w1, w2), more than its task budget of 3: the others wait there for a free slot"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_plan_check_needs_changes_on_for_a_step_that_makes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let plan = Plan::parse(
+            "draft @workiq Draft the replies\nok after draft approve @me Send them?\nsend after ok @workiq apply=draft",
+        )
+        .unwrap();
+        let mut recipients = Recipients {
+            profile: Some("boss".into()),
+            workiq_account: true,
+            ..Recipients::default()
+        };
+        let errors = |recipients: &Recipients| -> Vec<String> {
+            preflight(&plan, &[], &SquadStore::default(), &kb, &skills, recipients)
+                .into_iter()
+                .filter(|p| p.error)
+                .map(|p| p.message)
+                .collect()
+        };
+        let found = errors(&recipients);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("it makes the Microsoft 365 changes step 'draft' proposes")
+                && found[0].contains("proofkin workiq changes on --profile boss"),
+            "{}",
+            found[0]
+        );
+        recipients.workiq_changes = true;
+        assert!(errors(&recipients).is_empty());
+    }
+
+    #[test]
+    fn the_plan_check_needs_the_work_iq_account_for_workiq_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let peer = PeerInfo {
+            name: "plain".into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![ShareInfo {
+                name: crate::shares::DATA_SHARE.into(),
+                access: Access::ReadOnly,
+                repo: None,
+                checks: Vec::new(),
+                worktrees: false,
+                cargo_lock: false,
+                mcp: Vec::new(),
+                mcp_about: Default::default(),
+                team: false,
+                pull_requests: false,
+                pull_request_takeover: false,
+                pull_request_approval: false,
+                toolchain: None,
+                tools: Vec::new(),
+                ci_checks: Vec::new(),
+                github_check: None,
+                task_limit: None,
+                tasks: None,
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let mut trust = TrustStore::default();
+        trust.allow(crate::trust::TrustedPeer {
+            name: peer.name.clone(),
+            id: peer.id,
+            addrs: Default::default(),
+            can_delegate: false,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 5,
+            access: Access::ReadOnly,
+            shares: vec![crate::shares::DATA_SHARE.into()],
+            m365: None,
+            own: false,
+            github: None,
+            agents: Vec::new(),
+        });
+        let mut recipients = Recipients::new(trust, Vec::new());
+        recipients.profile = Some("boss".into());
+        let errors = |text: &str, recipients: &Recipients| -> Vec<String> {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                std::slice::from_ref(&peer),
+                &SquadStore::default(),
+                &kb,
+                &skills,
+                recipients,
+            )
+            .into_iter()
+            .filter(|p| p.error)
+            .map(|p| p.message)
+            .collect()
+        };
+
+        let found = errors("a @workiq What changed?", &recipients);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("a @workiq step needs this profile's Work IQ sign-in")
+                && found[0].contains("proofkin auth login workiq --profile boss"),
+            "{}",
+            found[0]
+        );
+
+        recipients.workiq_account = true;
+        assert!(errors("a @workiq What changed?", &recipients).is_empty());
+
+        // A peer with no Microsoft 365 grant can't take a step after it.
+        let found = errors("a @workiq What changed?\nb after a @plain use", &recipients);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("step 'b'") && found[0].contains("no Microsoft 365 grant"),
+            "{}",
+            found[0]
+        );
+    }
+
+    #[test]
+    fn the_plan_check_needs_a_sign_in_and_a_recipient_for_workiq_steps() {
+        use crate::trust::{M365Grant, TrustedPeer};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let peer = |name: &str| PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![ShareInfo {
+                name: crate::shares::DATA_SHARE.into(),
+                access: Access::ReadOnly,
+                repo: None,
+                checks: Vec::new(),
+                worktrees: false,
+                cargo_lock: false,
+                mcp: Vec::new(),
+                mcp_about: Default::default(),
+                team: false,
+                pull_requests: false,
+                pull_request_takeover: false,
+                pull_request_approval: false,
+                toolchain: None,
+                tools: Vec::new(),
+                ci_checks: Vec::new(),
+                github_check: None,
+                task_limit: None,
+                tasks: None,
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let peers = vec![peer("open"), peer("plain"), peer("wide"), peer("helper")];
+        let grants = [
+            Some(vec!["General", "HR"]),
+            None,
+            Some(vec!["General"]),
+            None,
+        ];
+        let mut trust = TrustStore::default();
+        for (p, labels) in peers.iter().zip(grants) {
+            trust.allow(TrustedPeer {
+                name: p.name.clone(),
+                id: p.id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: vec![crate::shares::DATA_SHARE.into()],
+                m365: labels.map(|labels| M365Grant {
+                    labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                    tools: false,
+                }),
+                own: false,
+                github: None,
+                agents: Vec::new(),
+            });
+        }
+        let helper = peers[3].id;
+        let mut recipients = Recipients::new(trust, vec![helper]);
+        recipients.profile = Some("boss".into());
+        let check = |text: &str, recipients: &Recipients| -> (Vec<String>, Vec<String>) {
+            let problems = preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &SquadStore::default(),
+                &kb,
+                &skills,
+                recipients,
+            );
+            let by = |error: bool| {
+                problems
+                    .iter()
+                    .filter(|p| p.error == error)
+                    .map(|p| p.message.clone())
+                    .collect()
+            };
+            (by(true), by(false))
+        };
+
+        let (errors, _) = check("a @helper workiq=all find", &recipients);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("proofkin auth login workiq --profile boss"),
+            "{}",
+            errors[0]
+        );
+
+        recipients.workiq_account = true;
+        assert!(check("a @helper workiq=all find", &recipients).0.is_empty());
+        assert!(check("a @wide workiq=email find", &recipients).0.is_empty());
+        let (errors, _) = check("a @plain workiq=email find", &recipients);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        for part in [
+            "step 'a'",
+            "plain may not receive",
+            "no Microsoft 365 grant",
+            &format!("proofkin peers allow {} --name plain", peers[1].id),
+        ] {
+            assert!(errors[0].contains(part), "{part}: {}", errors[0]);
+        }
+
+        // A peer gets what its grant allows: a step after that goes to a peer with a
+        // narrower grant is an error now.
+        let (errors, _) = check("a @open workiq=all find\nb after a @wide use", &recipients);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("grant doesn't include HR"),
+            "{}",
+            errors[0]
+        );
+
+        // From an own worker the labels are only known when it runs: a warning, and the
+        // step is checked when it is sent.
+        let (errors, warnings) = check(
+            "a @helper workiq=all find\nb after a @wide use",
+            &recipients,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("checked when the step is sent")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn the_plan_check_stops_marked_steps_for_peers_that_may_not_have_them() {
+        use crate::trust::{M365Grant, TrustedPeer};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        kb.write(
+            "hr",
+            &with_mark("Pay bands", &["HR".into(), "General".into()]),
+            "",
+        )
+        .unwrap();
+        let peer = |name: &str| PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![ShareInfo {
+                name: crate::shares::DATA_SHARE.into(),
+                access: Access::ReadOnly,
+                repo: None,
+                checks: Vec::new(),
+                worktrees: false,
+                cargo_lock: false,
+                mcp: Vec::new(),
+                mcp_about: Default::default(),
+                team: false,
+                pull_requests: false,
+                pull_request_takeover: false,
+                pull_request_approval: false,
+                toolchain: None,
+                tools: Vec::new(),
+                ci_checks: Vec::new(),
+                github_check: None,
+                task_limit: None,
+                tasks: None,
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let granted = |labels: &[&str]| {
+            Some(M365Grant {
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                tools: false,
+            })
+        };
+        let peers = vec![peer("open"), peer("plain"), peer("wide"), peer("helper")];
+        let mut trust = TrustStore::default();
+        let grants = [
+            granted(&["general", "hr"]),
+            None,
+            granted(&["General"]),
+            None,
+        ];
+        for (p, m365) in peers.iter().zip(grants) {
+            trust.allow(TrustedPeer {
+                name: p.name.clone(),
+                id: p.id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: vec![crate::shares::DATA_SHARE.into()],
+                m365,
+                own: false,
+                github: None,
+                agents: Vec::new(),
+            });
+        }
+        let id = |name: &str| peers.iter().find(|p| p.name == name).unwrap().id;
+        let recipients = Recipients::new(trust, vec![id("helper")]);
+        let mut squads = SquadStore::default();
+        squads
+            .set("mixed", vec!["open".into(), "wide".into()])
+            .unwrap();
+        squads
+            .set("friends", vec!["open".into(), "helper".into()])
+            .unwrap();
+        let errors = |text: &str| -> Vec<String> {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &squads,
+                &kb,
+                &skills,
+                &recipients,
+            )
+            .into_iter()
+            .filter(|p| p.error)
+            .map(|p| p.message)
+            .collect()
+        };
+
+        assert!(
+            errors("a @open context=hr do").is_empty(),
+            "labels match without case"
+        );
+        assert!(
+            errors("a @helper context=hr do").is_empty(),
+            "a digital worker is the owner's"
+        );
+        assert!(errors("a #friends context=hr do").is_empty());
+        assert!(
+            errors("a @plain do").is_empty(),
+            "nothing marked, nothing to refuse"
+        );
+
+        let found = errors("a @plain context=hr do");
+        assert_eq!(found.len(), 1, "{found:?}");
+        for part in [
+            "step 'a'".to_owned(),
+            "plain may not receive".to_owned(),
+            "labels: HR, General".to_owned(),
+            "no Microsoft 365 grant".to_owned(),
+            format!(
+                "proofkin peers allow {} --name plain --m365 HR,General",
+                id("plain")
+            ),
+        ] {
+            assert!(found[0].contains(&part), "{part}: {}", found[0]);
+        }
+
+        let found = errors("a @wide context=hr do");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("grant doesn't include HR"),
+            "{}",
+            found[0]
+        );
+        assert!(found[0].contains("--m365 General,HR"), "{}", found[0]);
+
+        let found = errors("a @helper context=hr do\nb after a @plain do");
+        assert_eq!(found.len(), 1, "after a marked step: {found:?}");
+        assert!(
+            found[0].contains("step 'b'") && found[0].contains("plain"),
+            "{found:?}"
+        );
+        let found = errors("a @helper context=hr do\nb after a approve @plain Approve it");
+        assert_eq!(found.len(), 1, "a person's approval sees it too: {found:?}");
+
+        let found = errors("a #mixed context=hr do");
+        assert_eq!(found.len(), 1, "any member the squad may pick: {found:?}");
+        assert!(found[0].contains("wide may not receive"), "{}", found[0]);
+    }
+}

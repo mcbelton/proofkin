@@ -32,7 +32,7 @@
       "area": "plans",
       "claim": "Squad placement doesn't pick a member whose queue is full and says it skipped it. A step pinned to a peer whose queue is full waits at the boss (\"waiting: w1's queue is full, 10 of 10\") instead of failing, and starts when the queue has room. Peers that don't report a queue limit keep today's behavior (issue #1107).",
       "tests": [
-        "lib::plan::squad_placement_skips_a_member_with_a_full_queue_and_a_pinned_step_waits",
+        "lib::plan::placement::squad_placement_skips_a_member_with_a_full_queue_and_a_pinned_step_waits",
         "control::a_step_pinned_to_a_peer_with_a_full_queue_waits_at_the_boss_and_starts_when_there_is_room"
       ]
     },

@@ -5,7 +5,7 @@
       "area": "plans",
       "claim": "A running plan step moves too (issue #1309): Move to… on its card or chip, or POST /api/plans/ID/steps/STEP/move with {\"to\": \"@peer\" or \"#squad\", \"why\": optional reason of at most 300 characters}, stops it on its peer (its model and checks; what it hasn't committed is dropped) and runs it on the peer or squad chosen. A pull request step moves once its pull request is open, only to a place whose folder takes over pull requests in its repository, and takes it over there as a resumed run's takeover does, going on with the next round. The answer says it stops on its peer; the API refuses the peer it runs on (409), a step making Microsoft 365 changes once started (409) and a reason too long (400). Its card while it runs there and once done, and the run record, say who moved it, from which peer and why (moved by you from w1: …).",
       "tests": [
-        "lib::plan::a_pull_request_step_moves_once_open_to_a_folder_that_can_take_it_over",
+        "lib::plan::controls::a_pull_request_step_moves_once_open_to_a_folder_that_can_take_it_over",
         "lib::ui::moving_and_pausing_a_running_pull_request_step_through_the_api",
         "ui::a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_and_why",
         "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first",

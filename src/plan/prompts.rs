@@ -1,0 +1,219 @@
+//! A step's prompt: the tasks and results of the steps it builds on and the issue it works on,
+//! and what a person reads in an approval.
+
+use super::{MAX_DEP_CHARS, MAX_DEP_TASK_CHARS, NamedIssue, Step};
+
+/// A finished step a later one builds on: what it was asked, and what it returned.
+#[derive(Debug, Clone, Copy)]
+pub struct Earlier<'a> {
+    pub id: &'a str,
+    pub peer: &'a str,
+    /// The step's own words ([`Step::own_text`]).
+    pub task: &'a str,
+    pub output: &'a str,
+}
+
+/// `text` cut to `max` characters, saying so.
+pub(crate) fn cut_text(text: &str, max: usize) -> String {
+    let mut cut: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        cut += "\n[... truncated]";
+    }
+    cut
+}
+
+/// The prompt a step runs with: the tasks and results of its prerequisites, then its
+/// task. Those (and any knowledge) are external content: other peers or models wrote
+/// them, so they are wrapped and the prompt starts with the rule for them.
+pub fn step_prompt(step: &Step, deps: &[Earlier]) -> String {
+    step_prompt_with(step, deps, "")
+}
+
+/// The issue a step works on, for its prompt (see [`step_prompt_with`]): its tracker's
+/// text of it, as external content (people wrote it).
+pub fn issue_section(step: &Step, text: &str) -> String {
+    let source = match &step.issue {
+        Some(NamedIssue::Local(n)) => format!("issue:{n}"),
+        Some(issue) => format!("issue:{issue}"),
+        None => "issue".to_owned(),
+    };
+    format!(
+        "The issue this task works on:\n{}\n",
+        crate::boundary::wrap(&source, text)
+    )
+}
+
+/// [`step_prompt`] with `work` in front of the task: the issue the step works on (see
+/// [`issue_section`]) and the Microsoft 365 section of what its `workiq=` search found,
+/// either or both (empty if none).
+pub fn step_prompt_with(step: &Step, deps: &[Earlier], work: &str) -> String {
+    if deps.is_empty() && work.is_empty() {
+        return crate::boundary::guard(&step.prompt);
+    }
+    let mut prompt = String::new();
+    if !deps.is_empty() {
+        prompt += "Results of the earlier steps this task builds on:\n";
+    }
+    for dep in deps {
+        let (id, peer) = (dep.id, dep.peer);
+        let output = cut_text(dep.output, MAX_DEP_CHARS);
+        // What it was asked, so a review or a follow-up knows what the result answers.
+        let text = match dep.task.trim() {
+            "" => output,
+            task => format!(
+                "Its task:\n{}\n\nIts result:\n{output}",
+                cut_text(task, MAX_DEP_TASK_CHARS)
+            ),
+        };
+        prompt += &format!(
+            "\n### Step {id} (done by {peer})\n{}\n",
+            crate::boundary::wrap(&format!("step:{id} peer:{peer}"), &text)
+        );
+    }
+    if !work.is_empty() {
+        prompt += &format!("\n{work}");
+    }
+    prompt += &format!("\n---\nYour task:\n{}", step.prompt);
+    crate::boundary::guard(&prompt)
+}
+
+/// What a person reads in an approval: the prompt without the rule for models and
+/// without the `<external_content>` envelope lines around earlier results.
+pub(super) fn approval_text(prompt: &str) -> String {
+    let tag = crate::boundary::TAG;
+    let (open, close) = (format!("<{tag} source="), format!("</{tag}>"));
+    prompt
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(prompt)
+        .lines()
+        .filter(|l| !l.starts_with(&open) && l.trim_end() != close)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::Plan;
+
+    #[test]
+    fn an_approvals_text_has_no_external_content_wrappers() {
+        let step = Step {
+            prompt: "Approve the facts".into(),
+            ..Plan::parse("a @x Approve the facts").unwrap().steps[0].clone()
+        };
+        let prompt = step_prompt(
+            &step,
+            &[Earlier {
+                id: "find",
+                peer: "worker",
+                task: "Find the facts",
+                output: "the facts\nsecond line",
+            }],
+        );
+        assert!(prompt.contains("<external_content source="), "{prompt}");
+        let text = approval_text(&prompt);
+        assert!(!text.contains("external_content"), "{text}");
+        assert!(!text.contains("Rule for external content"), "{text}");
+        assert!(
+            text.contains(
+                "### Step find (done by worker)\nIts task:\nFind the facts\n\nIts result:\nthe facts\nsecond line\n"
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("Your task:\nApprove the facts"), "{text}");
+    }
+
+    /// A step that works on an issue gets its tracker's text of it in front of its task,
+    /// as external content; with earlier steps' results, after them.
+    #[test]
+    fn a_step_working_on_an_issue_gets_its_text_as_external_content() {
+        let plan = Plan::parse("docs @x issue=#12 Document it").unwrap();
+        let step = &plan.steps[0];
+        let issue = issue_section(step, "acme/app#12 Document the API\n\nEvery endpoint.");
+        let prompt = step_prompt_with(step, &[], &issue);
+        assert!(prompt.starts_with(crate::boundary::DIRECTIVE), "{prompt}");
+        assert!(
+            prompt.contains(
+                "The issue this task works on:\n<external_content source=\"issue:12\">\nacme/app#12 Document the API\n\nEvery endpoint.\n</external_content>"
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("---\nYour task:\nDocument it"), "{prompt}");
+        let earlier = Earlier {
+            id: "api",
+            peer: "w",
+            task: "Add the API",
+            output: "done",
+        };
+        let both = step_prompt_with(step, &[earlier], &issue);
+        assert!(
+            both.find("### Step api").unwrap() < both.find("The issue this task works on").unwrap(),
+            "{both}"
+        );
+    }
+
+    /// A step gets what each step it waits for was asked (its own words, cut), with
+    /// what it returned, inside the same envelope; a task-less one only its result.
+    #[test]
+    fn a_step_gets_the_tasks_of_the_steps_it_waits_for_with_their_results() {
+        let plan =
+            Plan::parse("answer @a skill=x Reply: delta\nreview after answer @a Is it right?")
+                .unwrap();
+        let mut answer = plan.steps[0].clone();
+        answer.keep_brief();
+        answer.prompt = format!(
+            "Follow these instructions:\nbe terse\n---\n{}",
+            answer.prompt
+        );
+        let long = "y".repeat(MAX_DEP_TASK_CHARS + 5);
+        let prompt = step_prompt(
+            &plan.steps[1],
+            &[
+                Earlier {
+                    id: "answer",
+                    peer: "a",
+                    task: answer.own_text(),
+                    output: "delta",
+                },
+                Earlier {
+                    id: "long",
+                    peer: "b",
+                    task: &long,
+                    output: "ok",
+                },
+                Earlier {
+                    id: "bare",
+                    peer: "c",
+                    task: " ",
+                    output: "just this",
+                },
+            ],
+        );
+        assert!(
+            prompt.contains(
+                "### Step answer (done by a)\n<external_content source=\"step:answer peer:a\">\nIts task:\nReply: delta\n\nIts result:\ndelta\n</external_content>"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("be terse"),
+            "its skills stay out: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!(
+                "{}\n[... truncated]\n\nIts result:\nok",
+                "y".repeat(MAX_DEP_TASK_CHARS)
+            )),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("peer:c\">\njust this\n</external_content>"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.ends_with("---\nYour task:\nIs it right?"),
+            "{prompt}"
+        );
+    }
+}

@@ -681,11 +681,11 @@
       "claim": "A boss groups peers into squads; a squad step runs on an online member that serves the provider and the folder, preferring the least busy one. #any is a built-in squad of every peer on the boss's allowlist (issue #401), so plans need no squad set up: a step on #any[:folder] (or /delegate <provider>@#any) goes to the least busy connected peer that can run it there (its provider, folder, checks, access and MCP servers), leaving out those that can't, and while one peer is busy the next #any step goes to another. With no peer able, the plan check and the pick say so and why, naming #any. The name any is reserved: SquadStore::set, proofkin squad create and the web UI's New squad refuse it (any is built in: every peer on your allowlist), while a squad named any saved before keeps working and the plan check warns that it hides the built-in one. proofkin squad list shows #any (built in) first, the web UI lists it as a fixed first row of the Squads card (no Change or Remove) and in its peer choices, the drafting prompt puts steps any peer sharing the folder can do on #any:folder unless the goal names a peer or a squad (sign-offs still go to a person), and playbook explain names #any and says it needs no squad created.",
       "tests": [
         "lib::plan::squads_persist_and_validate",
-        "lib::plan::squad_steps_pick_the_least_busy_capable_member",
+        "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member",
         "agents::plans_run_dependent_steps_across_squads",
         "lib::plan::a_squad_named_any_is_refused_as_any_is_built_in",
-        "lib::plan::any_steps_go_to_the_least_busy_connected_peer_that_can_run_them",
-        "lib::plan::the_plan_check_says_whether_any_peer_can_run_an_any_step",
+        "lib::plan::placement::any_steps_go_to_the_least_busy_connected_peer_that_can_run_them",
+        "lib::plan::checking::the_plan_check_says_whether_any_peer_can_run_an_any_step",
         "lib::plan_draft::the_prompt_says_steps_any_peer_sharing_the_folder_can_do_go_on_any",
         "lib::plan_draft::a_draft_for_a_profile_without_squads_may_put_its_steps_on_any",
         "lib::playbooks::explaining_a_playbook_on_any_names_it_and_says_no_squad_is_created",
@@ -700,10 +700,10 @@
       "area": "squads",
       "claim": "Plans run steps in dependency order and in parallel where possible, give each step the tasks and results of the steps it depends on (each task cut at 1,000 characters, each result at 8,000, inside the same external-content envelope), skip steps whose prerequisites failed, and reject cycles and unknown steps before running anything.",
       "tests": [
-        "lib::plan::parses_plan_text",
-        "lib::plan::rejects_cycles_and_unknown_dependencies",
+        "lib::plan::parsing::parses_plan_text",
+        "lib::plan::parsing::rejects_cycles_and_unknown_dependencies",
         "agents::plans_run_dependent_steps_across_squads",
-        "lib::plan::a_step_gets_the_tasks_of_the_steps_it_waits_for_with_their_results",
+        "lib::plan::prompts::a_step_gets_the_tasks_of_the_steps_it_waits_for_with_their_results",
         "agents::plan_steps_after_a_failure_are_skipped"
       ],
       "live": ["boss's plan ran a dependent step with its prerequisite's result"]
@@ -796,7 +796,7 @@
       "area": "evidence",
       "claim": "Plans declare claims; a claim is proven only by finished steps backed by verified runtime evidence (passing checks or a sign-off), never by a model's word, failed checks or a bad signature. Every plan run is saved with a report, and re-verifying it from run.json alone checks each signature, that each record was requested by the run's boss, signed by the step's peer, produced during the run and not reused, and recomputes the verdict from that.",
       "tests": [
-        "lib::plan::parses_claims_checks_patches_and_approvals",
+        "lib::plan::parsing::parses_claims_checks_patches_and_approvals",
         "lib::runs::claims_are_proven_only_by_verified_runtime_evidence",
         "lib::runs::runs_are_saved_listed_reported_and_reverified",
         "lib::runs::utc_formats_dates",
@@ -961,10 +961,10 @@
       "area": "plans",
       "claim": "A plan step's task text continues on the lines indented under it, keeping lists, paragraphs and deeper indentation, with options only on the step line and errors naming the step's first line; the plan editor and builder read and write those lines with their step.",
       "tests": [
-        "lib::plan::indented_lines_after_a_step_continue_its_task_text",
-        "lib::plan::plans_indented_uniformly_parse_as_before",
-        "lib::plan::option_looking_words_in_continuation_lines_are_text",
-        "lib::plan::a_step_error_names_its_first_line",
+        "lib::plan::parsing::indented_lines_after_a_step_continue_its_task_text",
+        "lib::plan::parsing::plans_indented_uniformly_parse_as_before",
+        "lib::plan::parsing::option_looking_words_in_continuation_lines_are_text",
+        "lib::plan::parsing::a_step_error_names_its_first_line",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
     },
@@ -987,7 +987,7 @@
         "ui::peers_show_announced_versions_and_route_without_a_version_as_current",
         "ui::a_squad_routes_a_pull_request_to_the_peer_that_can_maintain_it",
         "ui::a_named_old_peer_gets_its_pull_request_step_with_the_version_warning",
-        "lib::plan::squads_require_the_release_for_each_enabled_pull_request_feature",
+        "lib::plan::checking::squads_require_the_release_for_each_enabled_pull_request_feature",
         "lib::protocol::hello_with_addresses_round_trips",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
@@ -1001,10 +1001,10 @@
         "lib::github::only_transient_git_push_refusals_are_retried",
         "pull_reviews::a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_request",
         "pull_reviews::a_pull_request_step_fails_without_retrying_a_non_fast_forward_push",
-        "lib::plan::pull_request_steps_open_the_work_before_them_in_their_folder",
-        "lib::plan::only_pull_request_steps_can_turn_off_automatic_updates",
-        "lib::plan::only_pull_request_steps_can_turn_off_addressing_review_comments",
-        "lib::plan::only_pull_request_steps_can_turn_off_ci_fixes",
+        "lib::plan::pull_requests::pull_request_steps_open_the_work_before_them_in_their_folder",
+        "lib::plan::parsing::only_pull_request_steps_can_turn_off_automatic_updates",
+        "lib::plan::parsing::only_pull_request_steps_can_turn_off_addressing_review_comments",
+        "lib::plan::parsing::only_pull_request_steps_can_turn_off_ci_fixes",
         "lib::pulls::reviews::answers_are_read_from_a_fenced_reply_and_before_the_runtime_s_changed_files",
         "pull_reviews::a_pull_request_step_answers_a_reviewer_sharing_its_github_account",
         "pull_reviews::a_pull_request_step_does_not_repeat_a_legacy_unmarked_reply",
@@ -1062,9 +1062,9 @@
       "area": "plans",
       "claim": "Features that build on each other can run in one plan in the same folder. Each pull request step opens only the work it waits for that was not covered by an earlier pull request step it waits for. The plan check rejects unordered work and pull request steps with no new work. When a work step waits for a merged pull request, it fetches again before creating its worktree and names the starting commit in progress. Its pull request contains only the new work. Closing the earlier pull request without merging fails that step and skips the steps that depend on it. The plan drafter shows how to write a chain with one pull request per feature.",
       "tests": [
-        "lib::plan::pull_request_steps_cover_only_the_work_since_the_previous_pull_request",
-        "lib::plan::a_pull_request_refuses_unordered_work_even_when_there_is_an_earlier_pull_request",
-        "lib::plan::a_second_pull_request_in_the_folder_needs_new_work",
+        "lib::plan::pull_requests::pull_request_steps_cover_only_the_work_since_the_previous_pull_request",
+        "lib::plan::parsing::a_pull_request_refuses_unordered_work_even_when_there_is_an_earlier_pull_request",
+        "lib::plan::parsing::a_second_pull_request_in_the_folder_needs_new_work",
         "lib::plan_draft::the_prompt_shows_dependent_features_in_one_plan_with_a_pull_request_each",
         "pull_updates::a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work",
         "pull_updates::closing_a_pull_request_without_merging_skips_the_rest_of_the_chain"
@@ -1089,7 +1089,7 @@
       "claim": "The opening profile opts in to GitHub Copilot code reviews (off by default) in the GitHub card or with proofkin github copilot-review on|off --profile P. A pull request step asks via GitHub after opening and after its own successful pushes while review rounds remain. HTTP 409 is already requested; 403 and 422 are reported once and stop requests for that PR; 429 and 503 are reported and retried only after the next eligible push. The step waits for a submitted Copilot review of the requested head, including a review with no line comments, and remembers outstanding requests across retries. The progress line names blockers (telling failed GitHub checks from ones still running) and reports ready to merge only at CLEAN with no unresolved qualifying review threads (even with comments=off) and no pending requested Copilot review of that head. Its own Ready to merge comment is posted once per head commit, also across retries. Only a pull request step accepts draft=on; it opens a draft, marks it ready for review once mergeable with no blocking checks or reviews, and waits for CLEAN before calling it ready to merge. The step still never merges the pull request.",
       "tests": [
         "pull_reviews::pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness",
-        "lib::plan::only_pull_request_steps_can_open_a_draft",
+        "lib::plan::parsing::only_pull_request_steps_can_open_a_draft",
         "ui::the_github_card_switch_and_cli_save_the_same_profile_copilot_setting",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
@@ -1181,8 +1181,8 @@
         "lib::plan_draft::changing_a_plan_gives_the_model_the_plan_and_the_note",
         "lib::plan_draft::a_request_needs_a_goal_an_issue_or_a_plan_and_a_note",
         "lib::tracker::a_plan_drafted_for_an_issue_gets_its_parent_and_text",
-        "lib::plan::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
-        "lib::plan::the_format_reference_says_a_steps_issue_cant_be_the_runs_own_track",
+        "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
+        "lib::plan::parsing::the_format_reference_says_a_steps_issue_cant_be_the_runs_own_track",
         "ui::the_owner_drafts_a_plan_with_the_profiles_model_through_the_api",
         "ui::an_untracked_draft_is_preserved_and_describe_shows_the_notice",
         "ui::plan_draft_refuses_disallowed_models_and_efforts_before_reading_an_issue",
@@ -1200,10 +1200,10 @@
       "area": "plans",
       "claim": "A plan says what kind of work it is and describes it, before its claims and steps: at most one kind: line (bug, feature, enhancement, docs or task, in any case, kept in lower case; another value or a second line is refused, naming the five) and at most one about: line, whose text and the lines indented under it (as a step's text continues, kept as written) are its Markdown description, its first line the summary, at most 6,000 characters (a longer or second one is refused). Both are optional in a saved plan, so plans and runs without them parse and load as before, and the format reference names both. A drafted plan is asked to start with both: the kind from what the plan should do (and the issue's text for an issue), the about text in Markdown with short bold headings by kind, using only what the owner said or the issue's text and marking the rest to confirm. The web UI's plan editor and Builder keep both lines as written, the about's indented lines with it, and write them after track: and the model settings; a Kind choice beside Track on GitHub (Plan mode and the plan editor) reads, writes and removes the kind: line and, when the run is tracked, says the label and type its issues get.",
       "tests": [
-        "lib::plan::a_plan_says_what_kind_of_work_it_is_in_any_case_and_refuses_another_or_a_second",
-        "lib::plan::an_about_line_and_the_lines_indented_under_it_describe_the_plan",
-        "lib::plan::plans_without_kind_or_about_parse_and_load_as_before",
-        "lib::plan::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
+        "lib::plan::parsing::a_plan_says_what_kind_of_work_it_is_in_any_case_and_refuses_another_or_a_second",
+        "lib::plan::parsing::an_about_line_and_the_lines_indented_under_it_describe_the_plan",
+        "lib::plan::parsing::plans_without_kind_or_about_parse_and_load_as_before",
+        "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
         "lib::plan_draft::the_prompt_asks_for_the_kind_and_an_about_text_with_headings_by_kind",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::the_page_follows_the_ux_guidelines"
@@ -1411,9 +1411,9 @@
       "area": "squads",
       "claim": "Before a plan runs it is checked against what exists now: connected peers, the folders they share with you with their checks, access and worktrees, squads, knowledge topics and skills. A plan with errors is refused with every reason, in the terminal and the web UI, and the web UI checks plans as you type. A malformed line is explained with what a step line looks like, repeating a list option adds to it (one-value options can't be repeated), and options typed into the task text are flagged (text in backticks isn't). A claim that would end unverified (nothing proves it, or a step without checks claims it) is flagged on the step, saying why, with the changes that fix it: let a sign-off prove it, add your sign-off, use the folder's own check, or remove the claim.",
       "tests": [
-        "lib::plan::preflight_finds_what_would_fail_before_anything_runs",
-        "lib::plan::step_lines_say_what_is_wrong_and_repeated_options_add_up",
-        "lib::plan::words_in_backticks_are_examples_not_misplaced_options",
+        "lib::plan::checking::preflight_finds_what_would_fail_before_anything_runs",
+        "lib::plan::parsing::step_lines_say_what_is_wrong_and_repeated_options_add_up",
+        "lib::plan::checking::words_in_backticks_are_examples_not_misplaced_options",
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks"
       ],
       "live": ["a plan with errors was refused before anything ran"]
@@ -1476,7 +1476,7 @@
       "tests": [
         "agents::built_in_spec_checks_prove_a_spec_package_with_read_only_access",
         "lib::spec::built_in_checks_do_not_follow_symbolic_links",
-        "lib::plan::preflight_finds_what_would_fail_before_anything_runs"
+        "lib::plan::checking::preflight_finds_what_would_fail_before_anything_runs"
       ],
       "live": ["worker2 proved the spec package with the built-in checks, without full access"]
     },
@@ -1562,7 +1562,7 @@
       "tests": [
         "lib::boundary::external_content_cannot_close_or_reopen_its_envelope",
         "lib::plan::steps_use_and_grow_the_knowledge_base",
-        "lib::plan::an_approvals_text_has_no_external_content_wrappers",
+        "lib::plan::prompts::an_approvals_text_has_no_external_content_wrappers",
         "agents::plans_run_dependent_steps_across_squads",
         "ui::ui_runs_plans_and_shows_squads",
         "lib::llm::copilot::mcp_results_reach_the_model_in_an_envelope"
@@ -1590,7 +1590,7 @@
         "lib::mcp::servers_are_validated_and_secrets_never_listed",
         "lib::shares::mcp_servers_are_offered_by_name_only_at_enough_access",
         "agents::peers_use_only_the_mcp_servers_a_folder_offers_them",
-        "lib::plan::preflight_finds_what_would_fail_before_anything_runs",
+        "lib::plan::checking::preflight_finds_what_would_fail_before_anything_runs",
         "ui::ui_previews_prototypes_and_review_packs_in_a_sandbox_by_capability"
       ],
       "live": ["a Copilot task on worker2 used the MCP server its owner offered"]
@@ -1734,7 +1734,7 @@
         "lib::skills::agent_files_name_their_skills_and_mcp_servers_in_any_list_form",
         "lib::skills::agents_come_from_the_profile_and_plugins_with_their_plugins_skills",
         "lib::plan::steps_act_as_agents_with_their_skills_and_mcp_servers",
-        "lib::plan::preflight_finds_what_would_fail_before_anything_runs",
+        "lib::plan::checking::preflight_finds_what_would_fail_before_anything_runs",
         "lib::plugins::plugins_are_inspected_in_every_layout_and_import_runs_nothing",
         "lib::plugins::plugins_install_offer_update_disable_and_remove",
         "ui::ui_imports_plugins_and_configures_mcp_servers_and_skills",
@@ -2006,7 +2006,7 @@
         "agents::a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_restart",
         "agents::a_paused_agent_keeps_following_its_pull_request",
         "agents::named_and_squad_steps_wait_until_both_kinds_of_pause_clear",
-        "lib::plan::squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why",
+        "lib::plan::placement::squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why",
         "lib::protocol::load_announces_pause_and_older_load_defaults_to_unpaused",
         "ui::peer_badges_show_work_waiting_outside_task_slots",
         "ui::peer_cards_offer_local_pause_only_for_work_and_keep_resume",
@@ -2059,8 +2059,8 @@
       "area": "plans",
       "claim": "The plan text editor and Builder read and write `online @peer`, `pause @peer` and `offline @peer [now]` steps. The plan check requires the peer to allow control (except for the boss's own digital workers), and warns if a remote peer is disconnected. The boss sends a control request, not a task, and signs the outcome. Its step card names the action and controlled peer, and its plan chip names the peer. Offline when idle reports the steps left and finishes only once the peer is on standby; offline now stops steps for automatic resume. Other steps wait for the peer to come back online. A schedule can run an availability plan, and the peer's control audit names its run and step.",
       "tests": [
-        "lib::plan::availability_steps_round_trip_without_a_task",
-        "lib::plan::availability_steps_refuse_bad_targets_options_text_and_reserved_names",
+        "lib::plan::parsing::availability_steps_round_trip_without_a_task",
+        "lib::plan::parsing::availability_steps_refuse_bad_targets_options_text_and_reserved_names",
         "lib::ui::availability_step_cards_keep_the_controlled_peer_as_the_target",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::running_task_cards_show_activity_and_warn_after_ten_minutes_without_events",
@@ -2130,11 +2130,11 @@
         "agents::squad_steps_move_to_another_member_when_theirs_refuses_them",
         "agents::two_steps_sent_together_to_a_squad_go_to_different_machines",
         "agents::a_squad_step_continues_from_a_stopped_members_work",
-        "lib::plan::only_a_squad_step_that_has_not_been_handed_on_can_continue_stopped_work",
+        "lib::plan::routing::only_a_squad_step_that_has_not_been_handed_on_can_continue_stopped_work",
         "agents::steps_that_take_longer_than_their_timeout_are_cancelled",
-        "lib::plan::team_steps_and_timeouts_parse_and_are_checked",
-        "lib::plan::checks_waiting_for_a_machine_slot_count_against_its_members",
-        "lib::plan::peers_without_machine_reports_keep_the_task_count_order",
+        "lib::plan::parsing::team_steps_and_timeouts_parse_and_are_checked",
+        "lib::plan::placement::checks_waiting_for_a_machine_slot_count_against_its_members",
+        "lib::plan::forecast::peers_without_machine_reports_keep_the_task_count_order",
         "lib::check_slots::machine_ids_are_random_and_scoped_to_the_proofkin_home",
         "lib::check_slots::machine_load_counts_only_live_tasks_check_slots_and_waiters",
         "lib::agent::peers_report_check_pressure_even_without_a_task_change",
@@ -2149,7 +2149,7 @@
         "agents::team_steps_hand_work_down_a_level_and_prove_it_through_the_whole_tree",
         "lib::team::a_team_plan_is_filled_in_with_the_task_handed_down",
         "lib::team::team_plans_need_the_task_and_stay_within_the_levels_allowed",
-        "lib::plan::team_steps_and_timeouts_parse_and_are_checked"
+        "lib::plan::parsing::team_steps_and_timeouts_parse_and_are_checked"
       ],
       "live": [
         "a team step went through worker2's team to worker1's real Copilot, signed all the way down",
@@ -2196,13 +2196,13 @@
         "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
               "lib::tracker::runs_at_the_same_time_on_an_issue_dont_share_a_steps_sub_issue",
         "lib::tracker::a_run_that_takes_over_an_earlier_runs_sub_issue_gives_it_its_steps_title_and_text",
-        "lib::plan::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues",
+        "lib::plan::parsing::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues",
         "lib::tracker::a_step_issue_github_refuses_is_a_problem_saying_why_and_nothing_uses_it",
         "lib::tracker::a_full_run_issue_is_continued_once_and_the_refused_step_issues_go_there",
         "lib::tracker::a_later_run_finds_the_continuation_by_its_comment_and_makes_none",
         "lib::tracker::a_full_continuation_is_followed_to_the_next_one",
-        "lib::plan::tracker_headers_and_qualified_issues_are_read_without_changing_bare_issues",
-        "lib::plan::the_plan_check_compares_the_repository_and_number_of_named_issues",
+        "lib::plan::parsing::tracker_headers_and_qualified_issues_are_read_without_changing_bare_issues",
+        "lib::plan::parsing::the_plan_check_compares_the_repository_and_number_of_named_issues",
         "lib::tracker::an_explicit_tracker_creates_issues_without_a_link_and_uses_the_main_board_when_linked",
         "lib::tracker::a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused",
         "ui::the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link"
@@ -2451,7 +2451,7 @@
         "lib::knowledge::a_topic_with_front_matter_keeps_its_source_after_it",
         "lib::plan::steps_with_microsoft_365_content_are_marked_through_context_and_after",
         "lib::plan::save_writes_a_marked_steps_mark_into_its_topic",
-        "lib::plan::the_plan_check_stops_marked_steps_for_peers_that_may_not_have_them",
+        "lib::plan::checking::the_plan_check_stops_marked_steps_for_peers_that_may_not_have_them",
         "agents::a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sent"
       ]
     },
@@ -2484,7 +2484,7 @@
         "lib::workiq::content::an_empty_retrieval_reports_only_positive_search_totals",
         "lib::workiq::content::no_results_give_an_empty_section",
         "lib::plan::a_workiq_step_is_marked_and_its_grant_labels_go_to_the_steps_after",
-        "lib::plan::the_plan_check_needs_a_sign_in_and_a_recipient_for_workiq_steps",
+        "lib::plan::checking::the_plan_check_needs_a_sign_in_and_a_recipient_for_workiq_steps",
         "ui::a_workiq_sign_in_made_while_the_agent_runs_counts_at_once",
         "workiq_e2e::a_work_iq_sign_in_made_while_the_agent_runs_counts_for_its_next_plan",
         "ui::the_plan_editor_keeps_plans_valid",
@@ -2502,9 +2502,9 @@
       "area": "work-iq",
       "claim": "A step whose target is @workiq is run by the plan's own agent, never sent to a peer: it calls Work IQ's ask tool through the audited client with the step's own words plus the results of the steps it runs after (capped like other steps), and agent=<id> (letters, digits and - _ . : @, at most 200 characters) is sent as agentId. Its output is the answer and its cited sources for the local audience; the step is marked as Microsoft 365 content with its citations' labels, and a citation without label information adds the label unknown, which no peers allow --m365 grant can include, so no peer gets that output (a later step on a peer without a grant, or with a narrower one, is refused). The answer reaches later steps through after, and save= writes the mark and a source note saying it was a Work IQ answer. Plan errors say an answer is context and never proof for claims=, verify=, apply=, mcp=, skill=, attempts=, levels=, team and approve on a @workiq step. The plan check needs the profile's Work IQ account. The run shows it as done by workiq (or workiq:<agent id>), with no evidence and not verified: its report heads it (Work IQ) on workiq, naming neither the plan's provider nor a peer, and says No evidence: an answer from Microsoft 365 Copilot is context, never proof (a peer's step without evidence still says the peer runs an older version). The web UI's task for it reads Step <id> · Microsoft 365 Copilot (Work IQ), or Microsoft 365 agent <id> (Work IQ) when it asks one, never the plan's provider, and its target keeps who answered it as it is (workiq:<agent id>, though the id has colons). proofkin workiq agents lists the agents list_agents returns (name and id), from structuredContent or, as Work IQ gives them, from the JSON list in the text content. The plan editor knows the @workiq target. An Ask from chat or the terminal uses the same content policy and a local audit entry that hashes the current question only. A digital worker with Work IQ enabled uses its owner's account and daily budget, not its own. Withheld sources or result rows are counted, never rendered or included in a follow-up.",
       "tests": [
-        "lib::plan::a_workiq_step_parses_and_everything_that_would_make_an_answer_proof_is_refused",
+        "lib::plan::parsing::a_workiq_step_parses_and_everything_that_would_make_an_answer_proof_is_refused",
         "lib::plan::a_workiq_step_is_marked_and_save_keeps_the_mark_and_says_it_was_an_answer",
-        "lib::plan::the_plan_check_needs_the_work_iq_account_for_workiq_steps",
+        "lib::plan::checking::the_plan_check_needs_the_work_iq_account_for_workiq_steps",
         "lib::workiq::content::agents_are_read_from_the_common_list_shapes_and_ones_without_an_id_are_left_out",
         "lib::workiq::content::agents_listed_as_json_text_are_read_as_work_iq_lists_them",
         "lib::trust::m365_off_removes_the_grant_and_bad_specs_are_refused",
@@ -2667,9 +2667,9 @@
         "lib::workiq::changes::a_404_given_as_text_in_a_json_text_reply_fails",
         "lib::workiq::changes::an_answered_503_leaves_the_outcome_unknown_and_says_to_check_before_retrying",
         "lib::workiq::changes::the_instruction_shows_a_block_that_parses",
-        "lib::plan::a_step_that_makes_changes_runs_after_your_own_sign_off_and_is_the_only_one",
-        "lib::plan::the_plan_check_needs_changes_on_for_a_step_that_makes_them",
-        "lib::plan::an_apply_step_fails_on_an_answered_403_and_sends_no_later_changes",
+        "lib::plan::parsing::a_step_that_makes_changes_runs_after_your_own_sign_off_and_is_the_only_one",
+        "lib::plan::checking::the_plan_check_needs_changes_on_for_a_step_that_makes_them",
+        "lib::plan::m365::an_apply_step_fails_on_an_answered_403_and_sends_no_later_changes",
         "lib::tracker::proposed_microsoft_365_changes_and_their_outcomes_stay_off_github",
         "agents::a_plan_makes_the_microsoft_365_changes_you_sign_off_once_and_in_order"
       ]
@@ -2844,7 +2844,7 @@
       "area": "models",
       "claim": "A task chooses its model: a plan step's model= option (given once, a model's name, not on sign-offs, team steps or @workiq steps; a step with agent= and no model= takes the agent's model), /ask and /delegate --model right after the target, the web UI's Run task form (a Model list of what the chosen peer or this agent lets you pick, see MDL-10) and the model argument of the MCP and A2A delegate; the plan editor and builder read and write model=. The step's task carries it, the plan check warns when every peer a step may go to says it doesn't allow the model, the worker refuses a task asking for a model its owner doesn't allow (a refusal naming the allowed ones) and runs an allowed one, and the result, get_task and the A2A metadata name the model that did the work.",
       "tests": [
-        "lib::plan::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
+        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
         "lib::models::a_task_runs_on_the_model_it_asks_for_if_allowed_else_the_default",
         "bin::delegated_tasks_may_name_their_model_right_after_the_target",
         "agents::owners_set_the_default_model_and_which_ones_tasks_may_ask_for",
@@ -2962,7 +2962,7 @@
       "area": "squads",
       "claim": "A squad step or task that names a model goes to a member that allows it (as the members' hellos say; one that says nothing allows any), even when another member is less busy; if none does, it goes to the least busy as before, which refuses it saying why.",
       "tests": [
-        "lib::plan::squad_steps_pick_the_least_busy_capable_member"
+        "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member"
       ]
     },
     {
@@ -2979,7 +2979,7 @@
       "claim": "The squad dialog says what each peer would take as a member: whose digital worker it is and its role, the providers it runs with their default model and reasoning, and the folders it shares (marked when they have a team plan); an offline one says that shows when it connects. A peer that runs no providers and leads no team plan (an agent that only delegates), or shares no folder, takes no squad steps, as the plan check says (sign-offs need a person): the dialog and the squads card say so and why, the card warns when no online member can take its steps, and a squad whose members all take none isn't saved.",
       "tests": [
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
-        "lib::plan::squad_steps_pick_the_least_busy_capable_member"
+        "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member"
       ]
     },
     {
@@ -2987,9 +2987,9 @@
       "area": "squads",
       "claim": "A step with apply=X checks X's work if it has no issue= or names the same issue as X. If it names an issue X does not, it builds new work instead (issue #509): there is no same-peer warning, and a squad picks as usual, so the maker can continue the work. A check on a squad (#any included) is independent by default (issue #402): it goes to a member other than the peer that did X (as X's finished state says) when another member can run it, even when that peer is the least busy, and when it moves after a refusal the next member isn't that peer either. When only that peer can run it, it runs there, and its card and result (the run report, runs show, the web UI's task card, and a tracked run's comment on its issue) say checked by the same peer that made the work (worker): no other member could run it. The plan check warns, without stopping the plan, when a step checks its own work: both steps name the same @peer (name another peer, or use a squad), or only one member of the squad can run the check, and that member can run X too (only worker in #dev can run it); not when two members can run it. For an apply= step, Resume's Run it again lists the places on peers other than the one that made the applied work first.",
       "tests": [
-        "lib::plan::squad_steps_that_check_work_go_to_a_member_other_than_the_one_that_made_it",
-        "lib::plan::squad_steps_that_build_on_work_can_run_on_the_member_that_made_it",
-        "lib::plan::the_plan_check_warns_when_a_step_checks_its_own_work",
+        "lib::plan::placement::squad_steps_that_check_work_go_to_a_member_other_than_the_one_that_made_it",
+        "lib::plan::placement::squad_steps_that_build_on_work_can_run_on_the_member_that_made_it",
+        "lib::plan::checking::the_plan_check_warns_when_a_step_checks_its_own_work",
         "lib::resume::a_step_that_checks_work_lists_the_other_peers_first_to_run_again_on",
         "lib::tracker::a_step_comment_says_when_it_checked_work_on_the_peer_that_made_it",
         "agents::a_squad_step_that_checks_work_goes_to_a_member_other_than_the_one_that_made_it",
@@ -3003,8 +3003,8 @@
       "tests": [
         "lib::check_history::typical_times_are_the_median_of_the_last_five_passing_runs",
         "lib::check_history::the_history_reads_saved_runs_again_only_when_they_change",
-        "lib::plan::squad_steps_with_checks_go_to_the_member_whose_checks_take_the_least_time",
-        "lib::plan::squad_steps_leave_out_a_member_whose_last_check_timed_out",
+        "lib::plan::placement::squad_steps_with_checks_go_to_the_member_whose_checks_take_the_least_time",
+        "lib::plan::placement::squad_steps_leave_out_a_member_whose_last_check_timed_out",
         "agents::a_squad_step_skips_the_member_whose_last_run_of_its_check_timed_out",
         "agents::the_cli_squad_list_says_how_long_members_checks_typically_take",
         "ui::squad_members_say_how_long_their_checks_typically_take",
@@ -3047,7 +3047,7 @@
       "claim": "A pull request step asks the people who signed off before it to review the pull request it opens, by GitHub account: the profile's own (its GitHub sign-in) for the owner's sign-offs, and for a peer's, the account the peer proved (PEER-ACCOUNT-PROOF-1204); a login typed for it (peers allow --github, peers github, or the web UI's allowlist dialog; kept when the peer is allowed again, empty forgets it) is only shown, and isn't asked. reviewers= names others instead (me, an allowlisted peer, or a GitHub login, each once, at most 10; none asks no one; only on pull request steps), and the plan check warns about each one whose account it doesn't know, saying why. The folder's agent asks GitHub for each one separately when it opens the pull request (never again for one it opened before), doesn't ask its own account (the author), and its signed result says who was asked, and who wasn't and why.",
       "tests": [
         "agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged",
-        "lib::plan::pull_request_steps_ask_who_signed_off_or_the_reviewers_they_name",
+        "lib::plan::pull_requests::pull_request_steps_ask_who_signed_off_or_the_reviewers_they_name",
         "lib::pulls::reviewers_are_asked_once_each_and_the_output_says_who_was_not",
         "lib::github::reviewers_are_github_logins_and_a_refusal_says_why_in_a_few_words",
         "ui::delegate_only_agents_allowlist_chat_peers_from_the_ui",
@@ -3060,7 +3060,7 @@
       "claim": "A folder that takes pull request steps can have its owner approve each one (share pull-requests --approve, or Ask me to approve each one in the web UI; peers learn that it does): the request waits in the owner's approvals saying who asks, the title, branch and commit, the sign-offs, reviewers and issues; nothing is pushed or opened until they approve, a rejection fails the step with their reason, the pull request says they approved it with their note, and one an earlier try opened isn't asked about again. A finished run's card lists the work a pull request can be opened from (each signed commit a model's step made in a peer's folder that no other step of the run builds on, unless a pull request step of the run saw it merged) and why it can't be now; Open pull request (POST /api/runs/ID/pull-request with a title and reviewers) sends the folder's agent the ask with the run's sign-offs on that work and the reviewers resolved as reviewers= does, and the pull request says who asked for it from which evidence run.",
       "tests": [
         "agents::a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one",
-        "lib::plan::a_finished_runs_work_opens_with_the_sign_offs_on_it",
+        "lib::plan::finished_runs::a_finished_runs_work_opens_with_the_sign_offs_on_it",
         "lib::pulls::a_description_closes_the_issues_and_names_who_asked",
         "lib::shares::only_folders_with_worktrees_take_pull_request_steps",
         "ui::a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_now"
@@ -3104,7 +3104,7 @@
       "tests": [
         "agents::a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_was",
         "agents::asking_for_changes_after_a_review_step_reaches_the_work_it_reviewed",
-        "lib::plan::sign_offs_say_how_often_their_approver_may_ask_for_changes",
+        "lib::plan::parsing::sign_offs_say_how_often_their_approver_may_ask_for_changes",
         "ui::ui_previews_prototypes_and_review_packs_in_a_sandbox_by_capability",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
@@ -3116,7 +3116,7 @@
       "tests": [
         "agents::a_step_starts_from_an_earlier_runs_unmerged_commit",
         "agents::a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_the_conflict",
-        "lib::plan::a_step_starts_from_an_earlier_runs_work_as_its_record_has_it",
+        "lib::plan::finished_runs::a_step_starts_from_an_earlier_runs_work_as_its_record_has_it",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
     },
@@ -3148,7 +3148,7 @@
         "lib::evidence::a_retry_after_a_failed_assertion_does_not_ask_to_fix_machine_errors",
         "lib::protocol::a_stopped_result_carries_its_patch_outside_the_signed_record",
         "agents::a_squad_step_continues_from_a_stopped_members_work",
-        "lib::plan::only_a_squad_step_that_has_not_been_handed_on_can_continue_stopped_work",
+        "lib::plan::routing::only_a_squad_step_that_has_not_been_handed_on_can_continue_stopped_work",
         "lib::plan::a_failed_step_says_what_its_peer_said_and_only_a_success_needs_its_record"
       ]
     },
@@ -3224,7 +3224,7 @@
         "ui::the_owners_answer_wins_while_the_delegate_is_reviewing",
         "ui::a_model_failure_or_incomplete_review_leaves_the_sign_off_open_with_a_reason",
         "ui::delegated_review_leaves_a_patch_over_four_mb_for_the_owner",
-        "lib::plan::delegated_review_uses_verify_checks_and_only_prs_waiting_for_the_signoff",
+        "lib::plan::pull_requests::delegated_review_uses_verify_checks_and_only_prs_waiting_for_the_signoff",
         "lib::signoff::the_review_prompt_bounds_and_contains_untrusted_work",
         "lib::signoff::the_review_lists_and_keeps_patches_and_results_larger_than_the_prompt",
         "lib::signoff::a_review_refuses_to_stage_a_signed_patch_over_four_mb",
@@ -3304,10 +3304,10 @@
       "area": "models",
       "claim": "A plan can set model: and effort: once each for its model steps. A step's own model= or effort= wins; sign-off, pull request, team and @workiq steps don't inherit either. The parser refuses duplicate or invalid settings and a model: line with mixed providers. The check warns when a step would be refused or when no step uses a setting. In Plan mode and the editor, labeled Model and Reasoning choices read and write those lines beside Run plan. The model menu offers what the steps' peers allow in common and names their shared default; only reasoning is selectable with mixed providers. The Builder keeps the lines and names the inherited choices, and each dispatched task and signed result use the effective settings.",
       "tests": [
-        "lib::plan::plan_model_defaults_apply_only_to_model_steps_and_each_override_wins",
-        "lib::plan::plan_model_headers_reject_duplicates_bad_values_and_models_for_mixed_providers",
-        "lib::plan::plan_check_warns_about_refused_and_unused_model_defaults",
-        "lib::plan::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
+        "lib::plan::parsing::plan_model_defaults_apply_only_to_model_steps_and_each_override_wins",
+        "lib::plan::parsing::plan_model_headers_reject_duplicates_bad_values_and_models_for_mixed_providers",
+        "lib::plan::checking::plan_check_warns_about_refused_and_unused_model_defaults",
+        "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
         "agents::plan_defaults_reach_the_worker_and_its_signed_result",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
@@ -3322,7 +3322,7 @@
         "lib::models::a_task_works_at_the_effort_it_asks_for_else_the_default_fitted_to_its_model",
         "lib::models::what_copilot_says_about_a_model_is_read_leniently",
         "lib::llm::copilot::the_models_that_answered_come_from_the_agents_own_usage_events",
-        "lib::plan::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
+        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
         "lib::protocol::hello_with_addresses_round_trips",
         "bin::delegated_tasks_may_name_their_model_right_after_the_target",
         "agents::tasks_work_at_the_owners_reasoning_effort_unless_they_ask_for_another",
@@ -3354,7 +3354,7 @@
       "claim": "A step that names an issue (issue=#N) on a tracked run gets the issue's title and body, as its tracker has them, in front of its task as external content (Proofkin's own markers left out, secrets redacted, cut at 20,000 characters saying how much was left out and where the whole issue is; after the earlier steps' results), so the plan needn't repeat them and the model needn't look them up; a sign-off shows them to the person. Its commit is titled with the issue's title, the step's own first line under it. Steps that name no issue get none.",
       "tests": [
         "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
-        "lib::plan::a_step_working_on_an_issue_gets_its_text_as_external_content",
+        "lib::plan::prompts::a_step_working_on_an_issue_gets_its_text_as_external_content",
         "agents::a_step_gets_the_text_of_the_issue_it_works_on",
         "lib::tracker::an_issue_steps_title_is_read_back_from_its_text",
         "lib::tracker::a_long_issue_comes_whole_and_one_past_the_limit_says_what_was_cut"
@@ -3489,8 +3489,8 @@
       "tests": [
         "lib::models::a_task_may_ask_only_for_the_reasoning_efforts_its_agent_allows",
         "lib::protocol::hello_with_addresses_round_trips",
-        "lib::plan::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
-        "lib::plan::squad_steps_pick_the_least_busy_capable_member",
+        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
+        "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member",
         "agents::workers_allow_only_some_efforts_and_tell_peers_the_models_they_offer",
         "bin::models_allow_takes_the_models_the_efforts_or_both"
       ],
@@ -3526,7 +3526,7 @@
       "tests": [
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
         "ui::any_peer_tasks_go_to_a_peer_that_allows_their_model",
-        "lib::plan::squad_steps_pick_the_least_busy_capable_member"
+        "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member"
       ]
     },
     {
@@ -3662,7 +3662,7 @@
         "lib::factory::memory::knowledge_in_front_of_a_task_is_cut_to_the_limit",
         "lib::factory::memory::lessons_are_kept_once_marked_capped_and_pruned",
         "lib::factory::memory::a_worker_learns_into_its_lessons_topic_and_only_there",
-        "lib::plan::what_a_result_holds_marks_what_is_sent_after_it_and_a_mark_without_labels_stays",
+        "lib::plan::m365::what_a_result_holds_marks_what_is_sent_after_it_and_a_mark_without_labels_stays",
         "factory::a_workers_memory_copies_its_topics_with_their_marks_from_its_owner",
         "agents::a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it",
         "agents::a_task_its_checks_verified_teaches_its_worker_a_lesson_once",
@@ -4312,8 +4312,8 @@
       "claim": "The plan editor reads plan text as the plan parser does, part by part, for its colors and its suggestions as you type (issue #884). ui/plan-text.js tokenize splits each line into parts with where each starts and ends, in order and never overlapping: comments (// lines), headers (claim:, tracker:, track:, retro:, resume:, delegate:, model:, effort:, kind:, about:) and their values, a claim line's id, a step's name (marked when the parser refuses it, such as a reserved name), after and the steps it names, step kinds (approve, team, pr, online, pause, offline, and now after offline @peer), targets (@peer, @peer:folder, @me, @workiq, #squad, #squad:folder), using and its provider, options (key=value; the steps apply= names, the claims claims= names) and issue references (#N and owner/repo#N in text, issue=#N, track: #N). A key=value whose key the parser doesn't take is marked unknown, and what to do starts there, as the parser reads it; words after what to do starts are text, and lines indented under a step or about: continue its text: they are never steps or headers. Its headers, option keys, step kinds and reserved step names are the ones the parser takes, no more and no fewer, checked against the parser itself. typingAt says what is typed at the caret and which part a suggestion replaces: a target after @ or # in a step's who-runs-it place (with the step's kind), an issue in issue= or after # in track:, the value of a known option after = (one of a list option's comma-separated values, with the others), or a step name in after or apply= (with the step's own name); anywhere else, nothing.",
       "tests": [
         "ui::the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_the_caret",
-        "lib::plan::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes",
-        "lib::plan::the_format_reference_names_every_step_kind_and_option_the_parser_takes"
+        "lib::plan::parsing::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes",
+        "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes"
       ]
     },
     {
@@ -4357,7 +4357,7 @@
         "ui::hovering_or_focusing_a_plan_part_shows_what_it_means",
         "ui::the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_the_caret",
         "ui::plan_colors_come_from_the_theme_and_meet_wcag_aa_contrast_in_light_and_dark",
-        "lib::plan::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes"
+        "lib::plan::parsing::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes"
       ]
     },
     {
@@ -4684,10 +4684,10 @@
       "claim": "After how busy members are and their check history, a squad or #any step prefers the member whose machine has clearly more headroom (the scarcest of available memory, free disk and idle processors, by at least 10 points) and says so in its progress; it skips a member whose machine is under its memory or disk floor while another member can run it, saying why ('belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor'), and never picks an agent on the boss's own machine (the same machine ID) while another member can run it. A squad step its worker has held back for 30 minutes for memory, disk, the processors or a free task slot on its machine moves to another member that can run it, as a turned-down step moves ('it waited 30 minutes for its machine: ...'). The plan check warns when more steps can run at once on one machine's agents than that machine's task budget (the budget its agents report, else the sum of their slots). The web UI's Peers list groups peers by machine, older agents last, each machine showing its CPU, memory available out of total, disk free, tasks out of its budget, checks out of its check slots and a warning chip for each floor or ceiling crossed (issue #977).",
       "tests": [
         "lib::protocol::a_machine_report_says_when_it_is_under_a_floor_and_its_headroom",
-        "lib::plan::squad_steps_prefer_machines_with_more_room_and_skip_those_under_a_floor",
-        "lib::plan::squad_steps_avoid_the_boss_machine_while_another_member_can_run_them",
-        "lib::plan::a_squad_step_held_back_on_its_machine_for_long_moves_to_another_member",
-        "lib::plan::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
+        "lib::plan::forecast::squad_steps_prefer_machines_with_more_room_and_skip_those_under_a_floor",
+        "lib::plan::placement::squad_steps_avoid_the_boss_machine_while_another_member_can_run_them",
+        "lib::plan::running::a_squad_step_held_back_on_its_machine_for_long_moves_to_another_member",
+        "lib::plan::checking::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
         "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings"
       ]
     },
@@ -4698,7 +4698,7 @@
       "tests": [
         "lib::shares::peers_report_each_folders_task_limit_and_tasks_and_older_ones_count_as_one",
         "lib::agent::an_agent_reports_each_folders_tasks_and_how_many_are_the_peers",
-        "lib::plan::a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task"
+        "lib::plan::placement::a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task"
       ]
     },
     {
@@ -4706,7 +4706,7 @@
       "area": "squads",
       "claim": "The boss places a squad step only on a member whose folder can start it now: it never sends the step to a member whose folder is at its task limit while another member's folder is free, and the choice says why. If no member can start it, the step waits at the boss and its card says so ('waiting for a free proofkin folder on #devboxes (6 busy)'); it goes to the first member that frees up (issue #1286).",
       "tests": [
-        "lib::plan::a_squad_step_goes_only_where_its_folder_can_start_it_now"
+        "lib::plan::placement::a_squad_step_goes_only_where_its_folder_can_start_it_now"
       ]
     },
     {
@@ -4714,7 +4714,7 @@
       "area": "squads",
       "claim": "A squad step queued at a member whose model hasn't started moves before its model starts: to another member that can start it now, and when its member leaves the squad; it stays while no other member can start it now. A step whose model has started doesn't move (issue #1286).",
       "tests": [
-        "lib::plan::a_queued_squad_step_moves_before_its_model_starts"
+        "lib::plan::running::a_queued_squad_step_moves_before_its_model_starts"
       ]
     },
     {
@@ -4722,7 +4722,7 @@
       "area": "squads",
       "claim": "Until its model starts, a squad step sent to a member doesn't count as running: its card and progress say what it waits for instead of Running ('sent to worker3: waiting for it to start', or 'waiting for worker3's proofkin folder: plan 402's build is using it' when queued there for its folder) (issue #1286).",
       "tests": [
-        "lib::plan::until_its_model_starts_a_squad_steps_card_says_what_it_waits_for"
+        "lib::plan::running::until_its_model_starts_a_squad_steps_card_says_what_it_waits_for"
       ]
     },
     {

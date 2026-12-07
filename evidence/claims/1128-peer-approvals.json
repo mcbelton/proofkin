@@ -52,7 +52,7 @@
       "area": "plans",
       "claim": "A pr step takes approvers=auto|ask|people|none: auto (the default) asks peers that offer approving before people, else people at once; ask only peers that ask their owners, then people; people only people; none no one.",
       "tests": [
-        "lib::plan::approvers_say_who_a_pull_request_step_asks_to_approve",
+        "lib::plan::parsing::approvers_say_who_a_pull_request_step_asks_to_approve",
         "lib::plan::peer_approvals::people_wait_for_peers_or_are_never_asked_with_approvers_none"
       ]
     },

@@ -23,7 +23,7 @@
       "area": "plans",
       "claim": "A plan step's context=max or context=default, and a plan's context: for its model steps that set none, parse and check like effort= and effort: (one window per step, given once, only on steps a model runs; a plan's context: that no model step takes is flagged when the plan is checked). max and default, in any case, name the window and every other context= value stays a knowledge topic, so context=max,arch does both, and a topic named max or default is put in only by context=all.",
       "tests": [
-        "lib::plan::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics"
+        "lib::plan::parsing::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics"
       ]
     },
     {

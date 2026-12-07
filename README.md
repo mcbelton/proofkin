@@ -650,7 +650,7 @@ Tests: `lib::models::copilot_context_windows_come_from_its_models_list_not_from_
 `bridge::claude_and_codex_ask_for_a_larger_context_window_only_where_their_sdk_offers_one`,
 `agents::tasks_run_on_the_largest_context_window_their_worker_allows_and_say_which`,
 `deploy::a_task_that_falls_back_to_another_model_runs_on_the_context_window_resolved_for_it`,
-`lib::plan::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics`
+`lib::plan::parsing::steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics`
 and `bin::ask_and_delegate_take_a_context_window_like_effort`.
 
 A task picks its model and effort with `model=` and `effort=` in a plan step,
@@ -1477,7 +1477,7 @@ tests: `lib::account_proof::a_proof_for_the_pair_is_accepted`,
 `lib::account_proof::a_proof_for_another_endpoint_an_expired_one_or_one_not_made_by_the_account_is_refused`,
 `lib::account_proof::an_account_github_no_longer_finds_or_reports_suspended_is_refused`,
 `lib::account_proof::signatures_are_ssh_signatures_as_ssh_keygen_makes_them`,
-`lib::plan::a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review`,
+`lib::plan::pull_requests::a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review`,
 `lib::trust::a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own`,
 `lib::trust::a_peer_reviews_and_approves_only_as_the_account_it_proved`,
 `lib::trust::a_held_peer_has_no_grants_until_released_and_keeps_its_owners_edits_meanwhile`,
@@ -1648,7 +1648,7 @@ connects a worker to another person's boss. The boss gets slots and room but no 
 history, and `proofkin machines` says why, until the worker's owner opts it in; then it gets
 both. `lib::agent::a_load_without_the_machine_says_its_slots_and_whether_there_is_room`,
 `lib::capacity::a_peer_withholding_its_machine_has_room_by_what_it_says` and
-`lib::plan::a_member_withholding_its_machine_readings_is_placed_by_its_room` check what such a
+`lib::plan::forecast::a_member_withholding_its_machine_readings_is_placed_by_its_room` check what such a
 peer sends and how the boss places work by it.
 `lib::trust::machine_readings_go_to_own_peers_and_to_another_persons_only_once_opted_in` and
 `lib::trust::a_rotated_key_keeps_the_machine_readings_choice` check the default and that the
@@ -3844,7 +3844,7 @@ ship after ok pr @alice:shop
   Tests: `lib::pulls::peer_approve::*`, `lib::plan::peer_approvals::*`,
   `lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them`,
   `lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead`,
-  `lib::plan::approvers_say_who_a_pull_request_step_asks_to_approve`,
+  `lib::plan::parsing::approvers_say_who_a_pull_request_step_asks_to_approve`,
   `ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer`,
   `ui::the_pull_request_card_says_who_approves_what_and_the_state`,
   `ui::the_peers_card_badges_peers_that_approve_automatically_or_by_asking`,
@@ -9925,7 +9925,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Develop tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
-- [src/plan.rs](src/plan.rs): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)
+- [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)
 - [src/team.rs](src/team.rs): team steps: team plans, handing work down a level, and the lead's team run with its progress reported upward
 - [src/evidence.rs](src/evidence.rs): signed evidence records, owner-defined checks (run with a timeout, process tree killed) and retry prompts
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps

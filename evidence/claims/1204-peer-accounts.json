@@ -9,7 +9,7 @@
         "lib::account_proof::a_proof_for_another_endpoint_an_expired_one_or_one_not_made_by_the_account_is_refused",
         "lib::account_proof::an_account_github_no_longer_finds_or_reports_suspended_is_refused",
         "lib::account_proof::signatures_are_ssh_signatures_as_ssh_keygen_makes_them",
-        "lib::plan::a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review",
+        "lib::plan::pull_requests::a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review",
         "lib::trust::a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own",
         "lib::trust::a_peer_reviews_and_approves_only_as_the_account_it_proved",
         "lib::trust::a_held_peer_has_no_grants_until_released_and_keeps_its_owners_edits_meanwhile",
