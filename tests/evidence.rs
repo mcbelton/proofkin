@@ -520,8 +520,14 @@ fn the_summary_for_ci_has_the_gates_counts_and_only_unproven_claims_and_stays_sm
     let text = stdout(&out);
     assert!(!out.status.success(), "{text}");
     let dir = repo.path().join("target/evidence");
-    let report = std::fs::read_to_string(dir.join("report.md")).unwrap();
-    let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+    // The script writes the platform's line ends: CRLF on Windows.
+    let read = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let report = read("report.md");
+    let summary = read("summary.md");
     assert!(report.len() > 1024 * 1024, "{}", report.len());
     assert!(summary.len() < 64 * 1024, "{summary}");
 
