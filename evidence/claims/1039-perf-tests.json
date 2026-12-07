@@ -25,7 +25,7 @@
       "claim": "A model reads a perf run's metrics (and its profile, when the tool writes one) and writes perf/analysis.md: what is slow, the likely causes in the code and suggested fixes. The built-in perf:analysis check holds it to the run, so it must name the endpoint measured slowest, and keeps it signed with the run's metrics; each fix becomes an issue on the tracker on request, an enhancement labeled performance that says what is slow, the cause, where and the fix.",
       "tests": [
         "lib::perf::the_analysis_must_name_the_slowest_endpoint_measured",
-        "lib::tracker::a_perf_analysis_by_a_fake_model_names_the_slowest_endpoint_and_files_its_fixes_on_request"
+        "lib::tracker::filing::a_perf_analysis_by_a_fake_model_names_the_slowest_endpoint_and_files_its_fixes_on_request"
       ]
     },
     {

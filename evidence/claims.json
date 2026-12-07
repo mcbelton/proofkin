@@ -976,7 +976,7 @@
         "ui::a_plan_goes_on_after_its_agent_restarts",
         "agents::a_restarted_requester_gets_the_same_plan_steps_progress_and_result",
         "lib::agent::connections::only_plan_steps_get_the_longer_awake_reconnect_grace",
-        "lib::tracker::a_run_that_goes_on_after_a_restart_keeps_its_issues_as_they_are"
+        "lib::tracker::tracking::a_run_that_goes_on_after_a_restart_keeps_its_issues_as_they_are"
       ]
     },
     {
@@ -1180,7 +1180,7 @@
         "lib::plan_draft::the_plan_is_read_from_the_fenced_block_and_the_prose_around_it_dropped",
         "lib::plan_draft::changing_a_plan_gives_the_model_the_plan_and_the_note",
         "lib::plan_draft::a_request_needs_a_goal_an_issue_or_a_plan_and_a_note",
-        "lib::tracker::a_plan_drafted_for_an_issue_gets_its_parent_and_text",
+        "lib::tracker::issues::a_plan_drafted_for_an_issue_gets_its_parent_and_text",
         "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
         "lib::plan::parsing::the_format_reference_says_a_steps_issue_cant_be_the_runs_own_track",
         "ui::the_owner_drafts_a_plan_with_the_profiles_model_through_the_api",
@@ -1223,7 +1223,7 @@
         "lib::resume::the_cli_asks_what_the_api_asks_and_each_step_goes_on_one_way",
         "lib::resume::a_run_still_going_or_being_resumed_is_not_resumed",
         "lib::resume::what_cant_be_resumed_is_refused_saying_why",
-        "lib::tracker::a_resumed_run_takes_up_the_stopped_runs_issue_and_its_steps_sub_issues",
+        "lib::tracker::tracking::a_resumed_run_takes_up_the_stopped_runs_issue_and_its_steps_sub_issues",
         "ui::a_stopped_run_resumes_through_the_api",
         "ui::a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api",
         "ui::a_peer_reply_racing_cancellation_only_saves_the_plan_once",
@@ -1331,10 +1331,10 @@
       "area": "tracking",
       "claim": "Every tracked plan has a structured plan record on GitHub (part 2 of issue #1030). When the plan starts, the boss posts one comment on the run's issue, in place of the earlier about-text comment. It holds: a heading \"Plan 136 · run `<id>` · **<boss>** · started <UTC> UTC · <status>\"; a line with the plan's kind, effort, tracker and the issues it works on; a table of its steps (step, runs on, provider and model, effort, checks, attempts, timeout, after and apply, issue, status); its about: text; each step's instructions in a collapsed details; and the plan's text in a collapsed fenced block. Everything is redacted like other GitHub posts, and local paths and endpoint IDs are taken out too. A record over GitHub's 65,536-character limit leaves out the steps' instructions, then the plan's text, then its description, and says what it left out. The boss edits the comment in place (updateIssueComment) as steps change, at most once every 30 seconds, putting later changes into the next edit; the run's end edits it at once. The record then shows each step's status, start and end, result (failed with why, or skipped), pull request and merge commit, the resumes with both plan and run IDs, and the verdict. A step's own issue gets \"Plan N (run `<id>`) works on this in step `<step>` on <agent:folder>\", linking the record, when the step starts. The end comment and a resume's 🔁 comment name the plan IDs, a resume both, and link the record, and a pull request step's description names its plan and run. With proofkin tracker link <repo> --plan-details off, step instructions and the plan's text stay off GitHub: not in the record, the step issues (titled \"Step <id>\") or the run's issue, which keep the table and statuses.",
       "tests": [
-        "lib::tracker::a_plan_record_has_the_plan_and_run_ids_the_steps_table_instructions_and_text_redacted",
-        "lib::tracker::the_plan_record_is_edited_as_steps_go_at_most_every_30_seconds_until_the_verdict",
-        "lib::tracker::a_steps_issue_is_told_its_step_started_and_a_resume_names_both_plans",
-        "lib::tracker::with_plan_details_off_instructions_and_plan_text_stay_off_github",
+        "lib::tracker::record::a_plan_record_has_the_plan_and_run_ids_the_steps_table_instructions_and_text_redacted",
+        "lib::tracker::record::the_plan_record_is_edited_as_steps_go_at_most_every_30_seconds_until_the_verdict",
+        "lib::tracker::record::a_steps_issue_is_told_its_step_started_and_a_resume_names_both_plans",
+        "lib::tracker::record::with_plan_details_off_instructions_and_plan_text_stay_off_github",
         "lib::pulls::a_pull_requests_description_names_its_plan_id_and_run"
       ]
     },
@@ -1442,7 +1442,7 @@
         "lib::gh_auth::the_agent_stopping_mid_flow_still_switches_gh_back",
         "lib::gh_auth::one_flow_waits_at_a_time_and_unknown_accounts_are_refused",
         "lib::gh_auth::the_github_cli_runner_passes_the_arguments_and_reads_the_output",
-        "lib::tracker::without_the_project_scope_tracking_keeps_to_issues_and_says_how_to_fix_it",
+        "lib::tracker::issues::without_the_project_scope_tracking_keeps_to_issues_and_says_how_to_fix_it",
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks"
       ]
     },
@@ -2192,19 +2192,19 @@
       "area": "tracking",
       "claim": "A plan is tracked with the profile's GitHub account in tracker: owner/repo (one valid repository slug at most) or the repository in track: owner/repo#N, which must agree with tracker: if both are given. No tracker link is required for either. Without an explicit repository the linked defaults apply; without one a plan that names issues is refused with a hint to add tracker: owner/repo. In the selected repository the run gets an issue (or works on an existing one with track: #N or track: owner/repo#N; track: <title> names a new one and track: off leaves the run untracked) and each step a sub-issue of it (or an existing issue named with issue=#N in the run's repository or issue=owner/repo#N in any repository, made a sub-issue of the run's where GitHub allows it), assigned to the profile's GitHub account and blocked by the issues of the steps it runs after. A linked repository uses its linked board, and an unlinked one uses the main tracker's board if present. Refusal to link a cross-repository sub-issue is a tracking problem, not a failed run: the step still works on and references the issue. On the board each item says which agent does it (an Agent field, added if the board has none).       A later run on the same issue takes up its steps' open sub-issues again, unless a run at the same time works on them: then it makes its own. A sub-issue it takes up gets its step's title and text in that run, and a comment that the run took it over. A plan can't give two steps one issue, or a step the run's own, comparing the repository and number in either form. An issue GitHub refuses to make (it answers no issue) is none: the run's problems say why, in GitHub's words (step <id> has no issue: GitHub refused it: ...), and nothing else is done with it. In any tracked repository, GitHub allows an issue 100 sub-issues: when the run's issue has that many, the run continues it in the issue a comment on it names with the marker <!-- proofkin:continued-in #M --> (written by the account or by someone who can push to the repository), and in that one's continuation while it is full too. If there is none, it makes a new one titled <title> (continued), with the full issue's labels, issue type and board status, whose text says it continues it (with the marker <!-- proofkin:continues #N -->), and comments the marker on the full issue. The step issues GitHub refused go under the continuation, the run is tracked there (Tracking the run on GitHub: issue #M, which continues #N (full)), and like a named issue it stays open. A later run on the issue finds the continuation before it makes any issue and makes no new one.",
       "tests": [
-        "lib::tracker::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
-        "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
-              "lib::tracker::runs_at_the_same_time_on_an_issue_dont_share_a_steps_sub_issue",
-        "lib::tracker::a_run_that_takes_over_an_earlier_runs_sub_issue_gives_it_its_steps_title_and_text",
+        "lib::tracker::run::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
+        "lib::tracker::run::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
+              "lib::tracker::tracking::runs_at_the_same_time_on_an_issue_dont_share_a_steps_sub_issue",
+        "lib::tracker::run::a_run_that_takes_over_an_earlier_runs_sub_issue_gives_it_its_steps_title_and_text",
         "lib::plan::parsing::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues",
-        "lib::tracker::a_step_issue_github_refuses_is_a_problem_saying_why_and_nothing_uses_it",
-        "lib::tracker::a_full_run_issue_is_continued_once_and_the_refused_step_issues_go_there",
-        "lib::tracker::a_later_run_finds_the_continuation_by_its_comment_and_makes_none",
-        "lib::tracker::a_full_continuation_is_followed_to_the_next_one",
+        "lib::tracker::issues::a_step_issue_github_refuses_is_a_problem_saying_why_and_nothing_uses_it",
+        "lib::tracker::continuations::a_full_run_issue_is_continued_once_and_the_refused_step_issues_go_there",
+        "lib::tracker::continuations::a_later_run_finds_the_continuation_by_its_comment_and_makes_none",
+        "lib::tracker::continuations::a_full_continuation_is_followed_to_the_next_one",
         "lib::plan::parsing::tracker_headers_and_qualified_issues_are_read_without_changing_bare_issues",
         "lib::plan::parsing::the_plan_check_compares_the_repository_and_number_of_named_issues",
-        "lib::tracker::an_explicit_tracker_creates_issues_without_a_link_and_uses_the_main_board_when_linked",
-        "lib::tracker::a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused",
+        "lib::tracker::settings::an_explicit_tracker_creates_issues_without_a_link_and_uses_the_main_board_when_linked",
+        "lib::tracker::run::a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused",
         "ui::the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link"
       ]
     },
@@ -2214,7 +2214,7 @@
       "claim": "A folder linked with repo link advertises its repository as owner/repo (with a host prefix off github.com) only to peers it is shared with. Unlinked folders omit it and older peer info without it still parses. /peers and the Run task and plan editor folder choices name it. The plan check warns when the plan's repository-reporting work folders all belong to one other repository on the profile's GitHub host; sign-offs, @workiq, team steps and steps without a folder don't count. There is no suggestion for track: off, a plan that names its repository (tracker: or track: owner/repo#N), or kind: task. The warning offers an explicit fix that adds tracker: owner/repo and preserves existing step issue references; if replacing a named run issue it says it will track on a new issue. Tracking never switches repositories on its own. Drafting lists the folders' repositories and tells the model when to write tracker: for its work.",
       "tests": [
         "lib::shares::older_share_info_has_no_repository",
-        "lib::tracker::the_work_repo_warning_is_only_for_a_single_other_repository",
+        "lib::tracker::linking::the_work_repo_warning_is_only_for_a_single_other_repository",
         "lib::plan_draft::the_prompt_lists_folder_repositories_and_says_to_track_the_plan_with_its_work",
         "ui::peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_the_work",
         "ui::the_plan_editor_keeps_plans_valid"
@@ -2225,14 +2225,14 @@
       "area": "tracking",
       "claim": "The board follows a tracked run: a step's item is In progress while it runs (with the peer doing it, moved once however often the peer reports), In review while its committed work waits for a pull request or its sign-off for a person, and Done once closed; a step that changed no files is closed when it is done; a failed or skipped step goes back to Todo. Each result and failure is commented on its issue with its signed evidence (signer, checks, commit and branch),       and the run's issue gets the verdict and its claims; it is closed once all its sub-issues are, waiting in review while its own steps' pull requests are open (and where it was while other work is), and it goes back to where it was if the run failed. Only an issue a run made (its body has the run marker: track: <title>, or no track: line) is closed, set In review or Done, or left for settling: an issue a person named with track: #N or track: owner/repo#N goes back where it was and stays open, and the run's comment says why; one that was Done goes to Todo instead while it is open, as the board's workflow would close it (it stays Done if a person closed it while the run ran); settling lets go of one an earlier version left waiting, without closing it. Without the project scope tracking keeps to the issues and says how to grant it, and tracking never fails or holds up the plan's steps.",
       "tests": [
-        "lib::tracker::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
-        "lib::tracker::without_the_project_scope_tracking_keeps_to_issues_and_says_how_to_fix_it",
-        "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
-              "lib::tracker::a_passed_runs_issue_waits_for_its_other_open_work_then_closes",
-              "lib::tracker::a_run_never_closes_an_issue_a_person_named",
-        "lib::tracker::a_named_issue_that_was_done_is_left_open_with_the_to_do_status",
-        "lib::tracker::a_named_issue_goes_back_to_any_other_earlier_status",
-        "lib::tracker::a_named_issue_closed_while_its_run_ran_goes_back_to_done"
+        "lib::tracker::run::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
+        "lib::tracker::issues::without_the_project_scope_tracking_keeps_to_issues_and_says_how_to_fix_it",
+        "lib::tracker::run::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
+              "lib::tracker::settling::a_passed_runs_issue_waits_for_its_other_open_work_then_closes",
+              "lib::tracker::run::a_run_never_closes_an_issue_a_person_named",
+        "lib::tracker::run::a_named_issue_that_was_done_is_left_open_with_the_to_do_status",
+        "lib::tracker::run::a_named_issue_goes_back_to_any_other_earlier_status",
+        "lib::tracker::run::a_named_issue_closed_while_its_run_ran_goes_back_to_done"
       ]
     },
     {
@@ -2241,9 +2241,9 @@
       "claim": "A tracked step's task carries its issue and those of the steps whose work it applies. The worker's commit references them in Refs: trailers (only well-formed owner/repo#N references, since they come from a peer, as is the subject a step that works on an issue asks for, of which only the first line is used), its task branch lists them, and a pull request opened from the branch (repo pr or the web UI) closes them, using the qualified reference when it is in another repository, so GitHub links the pull request to the issues and closes them when it merges.",
       "tests": [
         "agents::a_task_with_skills_commits_with_its_title_as_the_subject",
-        "lib::tracker::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
-        "lib::tracker::projects_refs_and_statuses_are_read_strictly",
-        "lib::tracker::a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused"
+        "lib::tracker::run::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
+        "lib::tracker::settings::projects_refs_and_statuses_are_read_strictly",
+        "lib::tracker::run::a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused"
       ]
     },
     {
@@ -2252,9 +2252,9 @@
       "claim": "A profile links its tracker with its GitHub account (proofkin tracker link, or the web UI's Tracker card), which checks the repository and the board (a project given by its address or owner/number) and shows the board's statuses, or why the board isn't used and the command that fixes it. Every request is GitHub GraphQL through the GitHub CLI, on stdin, with the token only in gh's environment.       The board's items (or the open issues) are listed by status with their agent, assignees, sub-issue progress and closing pull requests, and Plan it starts a plan on an item, of the kind its labels say, with a step per open issue at the bottom of its open sub-issue tree ordered by what they need (TRK-13) tracked on the item, or a single step with issue=#N when there are none, tracked under the item's parent if it has one, using the item's repository even for a task plan, while Draft with a model… opens the plan editor's Describe view on it (Plan › From an issue… lists them too); tracker add (or Add existing issues) puts the repository's issues and pull requests on the board with a status from their state (open issues to do, open pull requests in review, closed and merged ones done), keeping statuses already set. Tracked steps, plans and runs link their issues, and the plan editor knows tracker:, track: and issue=.",
       "tests": [
         "github::linked_repositories_clone_share_sync_push_and_open_pull_requests",
-        "lib::tracker::projects_refs_and_statuses_are_read_strictly",
-              "lib::tracker::existing_issues_and_pull_requests_go_on_the_board_with_a_status_from_their_state",
-        "lib::tracker::board_items_say_their_labels",
+        "lib::tracker::settings::projects_refs_and_statuses_are_read_strictly",
+              "lib::tracker::board::existing_issues_and_pull_requests_go_on_the_board_with_a_status_from_their_state",
+        "lib::tracker::items::board_items_say_their_labels",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::the_page_follows_the_ux_guidelines"
       ]
@@ -2264,10 +2264,10 @@
       "area": "tracking",
       "claim": "The Tracker card, tracker status and tracker sync say what each run issue left open is waiting for: the run's number, title and link, how many of its sub-issues are closed, and each open sub-issue with the pull request that will close it, or that no pull request does yet. Runs waiting in repositories other than the linked trackers are kept by repository in tracker-runs.json, listed with their repository, and settled by tracker sync, Check now and the periodic check. Waiting runs are read in one GraphQL query per repository and returned as waiting by GET /api/tracker and POST /api/tracker/sync (under other for unlinked runs), which also returns the run issues it closed. Runs that are closed or gone are left out.",
       "tests": [
-        "lib::tracker::a_left_open_run_lists_its_sub_issues_with_the_pull_requests_that_close_them",
-        "lib::tracker::a_sync_says_what_it_closed_and_what_is_still_open",
+        "lib::tracker::settling::a_left_open_run_lists_its_sub_issues_with_the_pull_requests_that_close_them",
+        "lib::tracker::settling::a_sync_says_what_it_closed_and_what_is_still_open",
         "ui::the_page_follows_the_ux_guidelines",
-        "lib::tracker::an_explicit_tracker_creates_issues_without_a_link_and_uses_the_main_board_when_linked",
+        "lib::tracker::settings::an_explicit_tracker_creates_issues_without_a_link_and_uses_the_main_board_when_linked",
         "ui::tracker_status_and_sync_follow_open_runs_without_a_linked_tracker",
         "ui::the_tracker_card_lists_and_checks_runs_without_a_linked_tracker",
         "ui::periodic_settle_closes_runs_on_both_trackers_and_in_unlinked_repositories",
@@ -2582,7 +2582,7 @@
       "area": "work-iq",
       "claim": "Microsoft 365 content never goes on GitHub through a tracked run (issue #250): the tracker comments each step's result, or why it failed, on its issue, and the repository may be public, so what a step that may hold Microsoft 365 content ended with stays in the run's record, and its comment says so and names the agent that has it. A step may hold it if it brings some (workiq=, @workiq), its model may read some (mcp=workiq), it is marked with some (a context= topic from Microsoft 365), its signed evidence names labels, or a step it waits for held some. Other steps' results, and a sign-off's note (its approver's own words), are posted as before. The plan editor's tracking note says so. A plan imported from a Microsoft 365 document (spec import --from, issue #261) quotes the document in its claims and steps, which a tracked run posts, so it says track: off right after its comments, after a comment saying why that names the document's sensitivity label (no label information without one): its runs aren't tracked unless the user takes that line out, and the import's summary says so. A Spec Kit or OpenSpec folder's plan has no track: line.",
       "tests": [
-        "lib::tracker::microsoft_365_content_stays_off_github",
+        "lib::tracker::tracking::microsoft_365_content_stays_off_github",
         "ui::the_plan_editor_keeps_plans_valid",
         "lib::spec_import::imported_documents_are_not_tracked_on_github_and_say_why"
       ]
@@ -2670,7 +2670,7 @@
         "lib::plan::parsing::a_step_that_makes_changes_runs_after_your_own_sign_off_and_is_the_only_one",
         "lib::plan::checking::the_plan_check_needs_changes_on_for_a_step_that_makes_them",
         "lib::plan::m365::an_apply_step_fails_on_an_answered_403_and_sends_no_later_changes",
-        "lib::tracker::proposed_microsoft_365_changes_and_their_outcomes_stay_off_github",
+        "lib::tracker::tracking::proposed_microsoft_365_changes_and_their_outcomes_stay_off_github",
         "agents::a_plan_makes_the_microsoft_365_changes_you_sign_off_once_and_in_order"
       ]
     },
@@ -2814,7 +2814,7 @@
         "lib::llm::model_names_keep_only_what_model_names_use",
         "lib::protocol::progress_load_and_origins_keep_older_peers_working",
         "lib::runs::tasks_on_their_own_keep_what_proves_them_as_one_step_runs",
-        "lib::tracker::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
+        "lib::tracker::run::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
         "agents::the_worker_says_which_model_did_the_work",
         "bridge::sends_task_fields_and_returns_text",
         "bridge::claude_tool_policy_confines_paths_and_tools",
@@ -2991,7 +2991,7 @@
         "lib::plan::placement::squad_steps_that_build_on_work_can_run_on_the_member_that_made_it",
         "lib::plan::checking::the_plan_check_warns_when_a_step_checks_its_own_work",
         "lib::resume::a_step_that_checks_work_lists_the_other_peers_first_to_run_again_on",
-        "lib::tracker::a_step_comment_says_when_it_checked_work_on_the_peer_that_made_it",
+        "lib::tracker::comments::a_step_comment_says_when_it_checked_work_on_the_peer_that_made_it",
         "agents::a_squad_step_that_checks_work_goes_to_a_member_other_than_the_one_that_made_it",
         "agents::a_squad_step_that_checks_work_moves_to_a_member_other_than_the_one_that_made_it"
       ]
@@ -3275,7 +3275,7 @@
       "claim": "When signed in to GitHub, even with no tracker linked, Plan mode and the plan editor offer Track on GitHub beside Run plan: a new issue (with a sub-issue per step), an existing issue it works on (#N or owner/repo#N) or don't track, which reads and writes the plan's track: line (a title, #N or N, off in any case; a track: line in a step's text isn't the plan's). Repository shows the effective repository and writes tracker: when changed, taking out the header when cleared or set to the linked default. The plan editor preserves the header. If no repository is chosen and none is linked, the note says the run is not tracked yet. GET /api/tracker/repo?name=owner/repo looks up the chosen repository and its board. The line under it says what running the plan does there before it runs: the repository and the board (links that open a new tab), the account the issues are assigned to, the new issue's title when the plan names one, and that anyone can read them when the repository is public (the tracker reads its visibility; tracker status says it too), or that nothing goes to GitHub. An existing issue is looked up as its number is typed (GET /api/tracker/issues/N?repo=owner/repo): its title, with a warning when it is closed (running reopens it), doesn't exist (the plan would run untracked) or can't be looked up; Run plan and Schedule… ask for the number when it is missing instead of opening a new issue.",
       "tests": [
         "ui::the_plan_editor_keeps_plans_valid",
-        "lib::tracker::the_web_ui_learns_who_can_read_the_issues_and_looks_up_the_one_a_run_works_on",
+        "lib::tracker::issues::the_web_ui_learns_who_can_read_the_issues_and_looks_up_the_one_a_run_works_on",
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks",
         "ui::the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link"
       ]
@@ -3353,7 +3353,7 @@
       "area": "tracking",
       "claim": "A step that names an issue (issue=#N) on a tracked run gets the issue's title and body, as its tracker has them, in front of its task as external content (Proofkin's own markers left out, secrets redacted, cut at 20,000 characters saying how much was left out and where the whole issue is; after the earlier steps' results), so the plan needn't repeat them and the model needn't look them up; a sign-off shows them to the person. Its commit is titled with the issue's title, the step's own first line under it. Steps that name no issue get none.",
       "tests": [
-        "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
+        "lib::tracker::run::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
         "lib::plan::prompts::a_step_working_on_an_issue_gets_its_text_as_external_content",
         "agents::a_step_gets_the_text_of_the_issue_it_works_on",
         "lib::tracker::an_issue_steps_title_is_read_back_from_its_text",
@@ -3365,9 +3365,9 @@
       "area": "tracking",
       "claim": "Putting issues on the board (Add existing issues, tracker add, and a tracked run's issues) holds when GitHub answers a batch of adds with an error: each add that fails is looked up on the board first, as GitHub may have carried it out (an HTTP 502 for a batch it did) or put it there itself (a board's Auto-add sub-issues workflow adds a run's sub-issues when the run's issue goes on it, and adding them then says \"Content already exists in this project\"); those still missing are added again, five to a request, and only what still fails is a problem, once. Every item it added gets its status (and a run's items their agent). Queries GitHub answers with a 502, 503 or 504 are asked again, twice at most; mutations never are.",
       "tests": [
-        "lib::tracker::adds_github_answers_with_an_error_are_found_on_the_board_or_made_again",
-        "lib::tracker::a_board_that_puts_sub_issues_on_itself_still_gets_the_steps_fields",
-        "lib::tracker::queries_are_asked_again_after_a_server_error_but_mutations_never"
+        "lib::tracker::board::adds_github_answers_with_an_error_are_found_on_the_board_or_made_again",
+        "lib::tracker::board::a_board_that_puts_sub_issues_on_itself_still_gets_the_steps_fields",
+        "lib::tracker::api::queries_are_asked_again_after_a_server_error_but_mutations_never"
       ]
     },
     {
@@ -3375,13 +3375,13 @@
       "area": "tracking",
       "claim": "A tracked run's issues say what kind of work the plan is and describe it. With kind:, the issues the run makes get the kind's label (bug, feature, enhancement, documentation for docs, task) and an issue type: the run's issue Bug for bug, Feature for feature and enhancement, Task for docs and task; each step issue Task. Labels and types are found by name in the repository, ignoring case, when the run's tracking starts, and given as the issues are created; a missing label is created first, with a fixed colour and a one-line description; a repository without issue types, or without that type, gives no type; a label or type that can't be found or made leaves the issues without it, the issues are still made, and the run's tracking problems say so. The run's issue holds the about: text, redacted and cut at 6,000 characters, in an About section before What it must prove and Steps, and is titled by its first line unless track: gives a title. Issues a person named (track: #N, issue=#N, a step sub-issue taken over from an earlier run) keep their type and labels as they keep their text; on track: #N the about text reaches the issue once, when the run starts, in its plan record (PLAN-RECORD-1). A plan without kind: and about: makes the same GitHub calls as before, but for its plan record.",
       "tests": [
-        "lib::tracker::a_bug_plans_run_issue_is_a_bug_and_its_step_issues_tasks_all_labelled_bug",
-        "lib::tracker::a_missing_label_is_made_before_the_issues_that_get_it",
-        "lib::tracker::a_repository_without_issue_types_gets_labels_only",
-        "lib::tracker::issues_are_made_without_a_label_that_cant_be_made_and_the_problems_say_so",
-        "lib::tracker::a_named_issue_keeps_its_labels_and_type_and_gets_the_description_once",
-        "lib::tracker::a_run_issue_holds_the_description_in_its_about_section_and_is_titled_by_it",
-        "lib::tracker::a_plan_without_kind_or_about_makes_the_same_calls_as_before"
+        "lib::tracker::marks::a_bug_plans_run_issue_is_a_bug_and_its_step_issues_tasks_all_labelled_bug",
+        "lib::tracker::marks::a_missing_label_is_made_before_the_issues_that_get_it",
+        "lib::tracker::marks::a_repository_without_issue_types_gets_labels_only",
+        "lib::tracker::marks::issues_are_made_without_a_label_that_cant_be_made_and_the_problems_say_so",
+        "lib::tracker::marks::a_named_issue_keeps_its_labels_and_type_and_gets_the_description_once",
+        "lib::tracker::run::a_run_issue_holds_the_description_in_its_about_section_and_is_titled_by_it",
+        "lib::tracker::marks::a_plan_without_kind_or_about_makes_the_same_calls_as_before"
       ]
     },
     {
@@ -3389,15 +3389,15 @@
       "area": "tracking",
       "claim": "A profile links a separate tracker and optional board for kind: task plans (tracker link/status/items/add/unlink --for tasks, and the Tracker card). Unless the plan names a repository, task plans use that tracker if linked and otherwise fall back to the main tracker; other plans use the main tracker. Bare issue numbers refer to the selected repository. Tracker sync and the agent's periodic settlement check both trackers. A resumed run takes up its issues in the recorded repository, with the profile's GitHub account and the board a new run in that repository would use, even if neither tracker matches. The plan check warns but does not refuse a tracked task plan whose issues would be public, including with an explicit tracker: repository; it suggests a private tracker: repository, linking one for tasks, or track: off. The drafting prompt names the tasks tracker and its visibility or says that none is linked. The Tracker API returns the tasks tracker separately, and Track on GitHub shows the repository and visibility for the selected plan kind.",
       "tests": [
-        "lib::tracker::tasks_tracker_routes_task_issues_and_boards_but_not_software_plans",
-        "lib::tracker::resuming_uses_the_runs_repository_even_if_it_moves_or_is_unlinked",
+        "lib::tracker::settings::tasks_tracker_routes_task_issues_and_boards_but_not_software_plans",
+        "lib::tracker::tracking::resuming_uses_the_runs_repository_even_if_it_moves_or_is_unlinked",
         "lib::plan_draft::the_prompt_names_the_tasks_trackers_repository_and_visibility_or_says_none",
         "ui::tasks_tracker_settings_and_plan_checks_use_the_matching_repository",
         "ui::tasks_tracker_cli_links_reports_and_unlinks_its_own_repository",
         "ui::tracker_sync_closes_runs_on_both_trackers",
         "ui::periodic_settle_closes_runs_on_both_trackers_and_in_unlinked_repositories",
         "ui::the_plan_editor_keeps_plans_valid",
-        "lib::tracker::taking_up_an_unlinked_run_keeps_its_cross_repository_step_issue",
+        "lib::tracker::tracking::taking_up_an_unlinked_run_keeps_its_cross_repository_step_issue",
         "ui::the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link"
       ]
     },
@@ -3406,11 +3406,11 @@
       "area": "tracking",
       "claim": "The tracker's items (tracker items, GET /api/tracker/items) keep their earlier fields and give each issue its sub-issues three levels down, with number, title, state, board status when on the board, and repository when not the tracker's. They are read one query per level, 50 issues to a query. Each issue also lists what it needs: GitHub's blocked-by issues first, then each issue named by Needs #N or Needs owner/repo#N in its text (also needs:, lists, any case; not code, not itself, each once). Needs not on the board are looked up in one query for their title and state; one GitHub doesn't have stays without them. Where GitHub has no blockedBy field, the items are read without it from then on, and the notes say so once.       Limits: 50 sub-issues an issue are read first; while an issue has open sub-issues not yet read (from GitHub's sub-issue summary), the next pages are read for its open ones only, up to GitHub's 100, so every open sub-issue is listed; the rest are counted (more), with how many of them are closed (more_closed) when every open one was read. The sub-issues of 200 issues a level, 20 needs an item and 100 looked up.",
       "tests": [
-        "lib::tracker::board_items_list_their_sub_issues_three_levels_deep_with_board_statuses",
-        "lib::tracker::an_items_needs_come_from_blocked_by_and_needs_lines_in_its_text",
-        "lib::tracker::without_blocked_by_on_github_needs_come_from_the_text_and_it_says_so_once",
-              "lib::tracker::item_sub_issues_and_needs_stop_at_their_limits",
-              "lib::tracker::open_sub_issues_after_the_first_50_are_all_read"
+        "lib::tracker::items::board_items_list_their_sub_issues_three_levels_deep_with_board_statuses",
+        "lib::tracker::items::an_items_needs_come_from_blocked_by_and_needs_lines_in_its_text",
+        "lib::tracker::items::without_blocked_by_on_github_needs_come_from_the_text_and_it_says_so_once",
+              "lib::tracker::items::item_sub_issues_and_needs_stop_at_their_limits",
+              "lib::tracker::items::open_sub_issues_after_the_first_50_are_all_read"
       ]
     },
     {
@@ -4525,7 +4525,7 @@
       "area": "lead sessions",
       "claim": "The lead's file_issue tool files an issue in the tracker this agent links, with its kind's label (bug, feature or task) and issue type and any labels it names, as a sub-issue of the parent it names and with the board's ready status (To do); a parent that doesn't exist is refused before anything is filed.",
       "tests": [
-        "lib::tracker::a_filed_issue_gets_its_kinds_label_and_type_its_parent_and_ready_on_the_board"
+        "lib::tracker::filing::a_filed_issue_gets_its_kinds_label_and_type_its_parent_and_ready_on_the_board"
       ]
     },
     {

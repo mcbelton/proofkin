@@ -1,0 +1,1394 @@
+//! A tracked run: setting up its issues, following its steps on them and on the board, and
+//! ending it.
+
+use super::*;
+
+impl Run {
+    pub(super) fn problem(&mut self, what: impl Into<String>) {
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push(what.into());
+        }
+    }
+
+    /// Runs `ops`; their failures (except `ignore`d ones) become problems.
+    pub(super) async fn apply_ops(&mut self, name: &str, ops: Vec<Op>, what: &str) {
+        let results = self.tracker.run_ops(name, ops).await;
+        for e in results.into_iter().filter_map(Result::err) {
+            let message = format!("{e:#}");
+            if !message.to_lowercase().contains("already") {
+                self.problem(format!("{what}: {message}"));
+            }
+        }
+    }
+
+    pub(super) fn tracked(&self) -> TrackedRun {
+        TrackedRun {
+            repo: Some(self.tracker.config.repo.clone()),
+            issue: Some(IssueRef {
+                number: self.issue.number,
+                url: self.issue.url.clone(),
+            }),
+            continues: self.continues,
+            steps: self
+                .steps
+                .iter()
+                .map(|(id, s)| {
+                    (
+                        id.clone(),
+                        IssueRef {
+                            number: s.number,
+                            url: s.url.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            board: self.tracker.board.as_ref().map(|b| b.url.clone()),
+            problems: self.problems.clone(),
+            record: self.record.comment.clone(),
+        }
+    }
+
+    /// Who an approval's `peer` is on GitHub: you (the plan's owner) is the account.
+    pub(super) fn person(&self, peer: &str) -> String {
+        if peer == "you" || peer == "me" {
+            self.tracker.login.clone()
+        } else {
+            peer.to_owned()
+        }
+    }
+
+    /// Who does `step`, as the board's Agent field says before it runs.
+    fn planned_agent(&self, step: &Step) -> String {
+        match &step.target {
+            Target::Peer(name) if step.approve => self.person(name),
+            Target::Peer(name) => name.clone(),
+            Target::Squad(name) => format!("#{name}"),
+            Target::Workiq => step.workiq_name(),
+        }
+    }
+
+    /// The agent that keeps what `step` ended with, when it may hold Microsoft 365 content
+    /// (`m365`) and so stays off GitHub. A sign-off's note (its approver's own words) and a
+    /// pull request step's result (Proofkin's own) are posted as they are.
+    pub(super) fn keeper(&self, step: &Step, m365: bool) -> Option<&str> {
+        (m365 && !step.approve && !step.pr).then_some(self.agent.as_str())
+    }
+
+    /// Sets up the run's issues (see the module docs).
+    pub(super) async fn begin(
+        tracker: Tracker,
+        plan: &Plan,
+        run_id: &str,
+        agent: &str,
+        open_runs: Option<OpenRuns>,
+        info: &PlanInfo,
+    ) -> Result<Run> {
+        let plan_id = info.plan;
+        let hide = tracker.config.hide_plan_details;
+        let repo = &tracker.config.repo;
+        let issue_repo = |issue: &NamedIssue| {
+            issue
+                .repo()
+                .filter(|name| !name.eq_ignore_ascii_case(repo))
+                .unwrap_or(repo)
+                .to_owned()
+        };
+        let wanted = plan
+            .steps
+            .iter()
+            .filter_map(|step| step.issue.as_ref())
+            .chain(plan.run_issue())
+            .map(|issue| (issue_repo(issue), issue.number()))
+            .collect::<Vec<_>>();
+        let existing = tracker
+            .issues_by_repo(wanted.iter().map(|(repo, number)| (repo.as_str(), *number)))
+            .await?;
+        let mut problems = Vec::new();
+        // The kind's label and issue types, looked up once the run makes an issue.
+        let mut marks = None;
+        // The run's issue, then the issues that continue it while each has GitHub's
+        // maximum of sub-issues: the run is tracked on the last.
+        let mut chain = match &plan.track {
+            Some(Track::Issue(issue)) => {
+                let mut chain = vec![existing[repo.as_str()][&issue.number()].clone()];
+                tracker
+                    .follow_continuations(&mut chain, &mut problems)
+                    .await;
+                chain
+            }
+            other => {
+                let title = match other {
+                    Some(Track::New(title)) => title.clone(),
+                    _ => default_title(plan, hide),
+                };
+                let found = tracker.marks(plan.kind, &mut problems).await;
+                let issue = NewIssue {
+                    title,
+                    body: run_body(plan, run_id, agent, plan_id, hide),
+                    labels: found.label.iter().cloned().collect(),
+                    issue_type: found.run_type.clone(),
+                    ..NewIssue::default()
+                };
+                let (mut made, refused) = tracker.create(&[issue]).await;
+                let issue = made.remove(0).context("creating the run's issue")?;
+                // The steps' issues go without them too when GitHub refused them.
+                marks = Some(match refused {
+                    Some(why) => {
+                        problems.push(unmarked(plan.kind, &why));
+                        Marks::default()
+                    }
+                    None => found,
+                });
+                vec![issue]
+            }
+        };
+        // The steps' issues: named ones, earlier runs' sub-issues (unless a run at the
+        // same time works on them), else new ones. An earlier run's sub-issue gets the
+        // step's title and text in this run, and a comment that this run took it over.
+        let mut claim = Claim::new(&tracker.config);
+        let mut steps: BTreeMap<String, Issue> = BTreeMap::new();
+        let mut new = Vec::new();
+        let mut link = Vec::new();
+        let mut taken = Vec::new();
+        for step in &plan.steps {
+            if let Some(named) = &step.issue {
+                let issue = &existing[issue_repo(named).as_str()][&named.number()];
+                claim.take(issue);
+                let parent_repo = issue.parent_repo.as_deref().unwrap_or(&issue.repo);
+                match issue.parent {
+                    Some(parent) if chain.iter().any(|entry| entry.number == parent && entry.repo.eq_ignore_ascii_case(parent_repo)) => {}
+                    Some(parent) if issue.repo.eq_ignore_ascii_case(repo) && parent_repo.eq_ignore_ascii_case(repo) => problems.push(format!(
+                        "#{} (step {}) is a sub-issue of #{parent}, so it stays there", issue.number, step.id
+                    )),
+                    Some(parent) => problems.push(format!(
+                        "{}#{} (step {}) is a sub-issue of {parent_repo}#{parent}, so it stays there", issue.repo, issue.number, step.id
+                    )),
+                    None => link.push((step.id.as_str(), issue)),
+                }
+                steps.insert(step.id.clone(), issue.clone());
+            } else if let Some(sub) = chain
+                .iter()
+                .rev()
+                .flat_map(|i| &i.subs)
+                .find(|s| s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s))
+            {
+                let (title, body) = (
+                    step_title(step, hide),
+                    step_body(step, run_id, agent, plan_id, hide),
+                );
+                let said = format!(
+                    "🔁 {} of **{agent}** took this issue over for its step `{}`: the title and text above are that step's now (the earlier run's are in the issue's history).",
+                    run_name_first(plan_id, run_id),
+                    step.id
+                );
+                taken.push(op(
+                    "updateIssue",
+                    "UpdateIssueInput",
+                    json!({ "id": sub.id, "title": title, "body": body }),
+                ));
+                taken.push(op(
+                    "addComment",
+                    "AddCommentInput",
+                    json!({ "subjectId": sub.id, "body": said }),
+                ));
+                steps.insert(
+                    step.id.clone(),
+                    Issue {
+                        title,
+                        body,
+                        ..sub.clone()
+                    },
+                );
+            } else {
+                new.push((
+                    step.id.clone(),
+                    NewIssue {
+                        title: step_title(step, hide),
+                        body: step_body(step, run_id, agent, plan_id, hide),
+                        ..NewIssue::default()
+                    },
+                ));
+            }
+        }
+        if !new.is_empty() {
+            let marks = match marks {
+                Some(marks) => marks,
+                None => tracker.marks(plan.kind, &mut problems).await,
+            };
+            for (_, issue) in &mut new {
+                issue.labels = marks.label.iter().cloned().collect();
+                issue.issue_type.clone_from(&marks.step_type);
+            }
+        }
+        // Under the run's issue, or the one that continues it once it is full.
+        let issues: Vec<NewIssue> = new.iter().map(|(_, n)| n.clone()).collect();
+        let (made, refused) = tracker
+            .place(&mut chain, &issues, &link, &mut problems)
+            .await;
+        if let Some(why) = refused {
+            problems.push(unmarked(plan.kind, &why));
+        }
+        for ((step, _), result) in new.iter().zip(made) {
+            match result {
+                Ok(issue) => {
+                    claim.take(&issue);
+                    steps.insert(step.clone(), issue);
+                }
+                Err(e) => problems.push(format!("step {step} has no issue: {e:#}")),
+            }
+        }
+        let first = chain.first().map(|i| i.number);
+        let run_issue = chain.pop().context("the run has no issue")?;
+        let continues = first.filter(|n| *n != run_issue.number);
+        let mut ops = Vec::new();
+        if !run_issue.open {
+            ops.push(op(
+                "reopenIssue",
+                "ReopenIssueInput",
+                json!({ "issueId": run_issue.id }),
+            ));
+        }
+        // Issues that were there already get the owner as assignee too.
+        let assign: Vec<&Issue> = std::iter::once(&run_issue)
+            .filter(|_| matches!(plan.track, Some(Track::Issue(_))))
+            .chain(
+                plan.steps
+                    .iter()
+                    .filter(|s| s.issue.is_some())
+                    .filter_map(|s| steps.get(&s.id)),
+            )
+            .collect();
+        for issue in assign {
+            ops.push(op(
+                "addAssigneesToAssignable",
+                "AddAssigneesToAssignableInput",
+                json!({ "assignableId": issue.id, "assigneeIds": [tracker.viewer] }),
+            ));
+        }
+        for step in &plan.steps {
+            let Some(issue) = steps.get(&step.id) else {
+                continue;
+            };
+            for dep in &step.after {
+                if let Some(blocking) = steps.get(dep) {
+                    ops.push(op(
+                        "addBlockedBy",
+                        "AddBlockedByInput",
+                        json!({ "issueId": issue.id, "blockingIssueId": blocking.id }),
+                    ));
+                }
+            }
+        }
+        let mut run = Run {
+            issue: StepIssue::from(&run_issue),
+            previous: run_issue.status.clone(),
+            own_issue: made_by_a_run(&run_issue),
+            continues,
+            texts: plan
+                .steps
+                .iter()
+                .filter(|s| s.issue.is_some())
+                .filter_map(|s| {
+                    let issue = steps.get(&s.id)?;
+                    Some((s.id.clone(), issue_text(&issue.repo, issue)))
+                })
+                .collect(),
+            steps: steps
+                .iter()
+                .map(|(id, i)| (id.clone(), StepIssue::from(i)))
+                .collect(),
+            tracker,
+            run_id: run_id.to_owned(),
+            agent: agent.to_owned(),
+            problems,
+            last: HashMap::new(),
+            open_runs,
+            _claim: claim,
+            record: Record::new(plan, info, None),
+        };
+        run.issue.open = true;
+        run.seed_record().await;
+        run.post_record().await;
+        run.apply_ops("TakeOver", taken, "taking over earlier runs' sub-issues")
+            .await;
+        run.apply_ops("LinkIssues", ops, "linking the issues").await;
+        if run.tracker.board.is_some() {
+            run.put_on_board(plan).await;
+        }
+        Ok(run)
+    }
+
+    /// Puts the run's issues on the board: the run in progress (by its agent), its
+    /// steps to do (by who will do them).
+    async fn put_on_board(&mut self, plan: &Plan) {
+        let mut missing: Vec<(Option<String>, String)> = Vec::new();
+        if self.issue.item.is_none() {
+            missing.push((None, self.issue.id.clone()));
+        }
+        for (step, issue) in &self.steps {
+            if issue.item.is_none() {
+                missing.push((Some(step.clone()), issue.id.clone()));
+            }
+        }
+        let ids: Vec<String> = missing.iter().map(|(_, id)| id.clone()).collect();
+        let added = self.tracker.board_add(&ids).await;
+        for ((step, _), result) in missing.into_iter().zip(added) {
+            match (step, result) {
+                (None, Ok(item)) => self.issue.item = Some(item),
+                (Some(step), Ok(item)) => {
+                    if let Some(s) = self.steps.get_mut(&step) {
+                        s.item = Some(item);
+                    }
+                }
+                (step, Err(e)) => self.problem(format!(
+                    "putting {} on the board: {e:#}",
+                    step.map(|s| format!("step {s}'s issue"))
+                        .unwrap_or_else(|| "the run's issue".into())
+                )),
+            }
+        }
+        let mut ops = Vec::new();
+        if let Some(item) = &self.issue.item {
+            ops.extend(self.tracker.status_op(item, Status::InProgress));
+            ops.extend(self.tracker.agent_op(item, &self.agent));
+        }
+        for step in &plan.steps {
+            let Some(item) = self.steps.get(&step.id).and_then(|s| s.item.clone()) else {
+                continue;
+            };
+            ops.extend(self.tracker.status_op(&item, Status::Todo));
+            ops.extend(self.tracker.agent_op(&item, &self.planned_agent(step)));
+        }
+        self.apply_ops("BoardFields", ops, "setting the board's fields")
+            .await;
+    }
+
+    /// Files an issue for each gap of the production readiness report that step `step`'s
+    /// signed `ready:gaps` check listed (see [`crate::ready`]), once the step is done and
+    /// verified: a sub-issue of the run's issue, labeled `readiness`, ready to plan, with
+    /// what done means. A gap a sub-issue of the run's issue was filed for already (its
+    /// marker) isn't filed again. The step's issue lists the issues filed. Nothing goes on
+    /// GitHub if the step may hold Microsoft 365 content (`m365`).
+    async fn file_gaps(&mut self, step: &Step, state: &StepState, m365: bool) {
+        let StepState::Done {
+            evidence: Some(evidence),
+            verified: true,
+            ..
+        } = state
+        else {
+            return;
+        };
+        if !step.checks.iter().any(|c| c == crate::ready::GAPS) {
+            return;
+        }
+        let Some(check) = evidence
+            .checks
+            .iter()
+            .find(|c| c.name == crate::ready::GAPS && c.passed)
+        else {
+            return;
+        };
+        if m365 {
+            self.problem(format!(
+                "step '{}' may hold Microsoft 365 content, so its readiness gaps aren't filed on GitHub",
+                step.id
+            ));
+            return;
+        }
+        let (gaps, count) = crate::ready::parse_gaps(&check.output);
+        if let Some(count) = count
+            && count > gaps.len()
+        {
+            self.problem(format!(
+                "only {} of the {count} readiness gaps of step '{}' were in its check's output, so only they are filed",
+                gaps.len(),
+                step.id
+            ));
+        }
+        if gaps.is_empty() {
+            return;
+        }
+        let filed_before: HashSet<String> = match self
+            .tracker
+            .issues_in(&self.issue.repo, &[self.issue.number])
+            .await
+        {
+            Ok(mut found) => found
+                .remove(&self.issue.number)
+                .map(|i| {
+                    i.subs
+                        .iter()
+                        .filter_map(|s| crate::ready::marked_gap(&s.body))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(e) => {
+                self.problem(format!(
+                    "the readiness gaps of step '{}' weren't filed: the run's issue can't be read: {e:#}",
+                    step.id
+                ));
+                return;
+            }
+        };
+        let parent = self
+            .issue
+            .repo
+            .eq_ignore_ascii_case(&self.tracker.config.repo)
+            .then_some(self.issue.number);
+        let run = run_name(self.record.info.plan, &self.run_id);
+        let mut filed = Vec::new();
+        for gap in gaps.iter().filter(|g| !filed_before.contains(&g.id)) {
+            let issue = IssueToFile {
+                title: safe(&gap.title(), 200),
+                body: safe(&gap.body(&run), MAX_TEXT),
+                kind: Kind::Enhancement,
+                parent,
+                labels: vec![crate::ready::LABEL.to_owned()],
+            };
+            match self.tracker.file_issue(&issue).await {
+                Ok(made) => {
+                    for p in &made.problems {
+                        self.problem(format!("readiness gap {} (#{}): {p}", gap.id, made.number));
+                    }
+                    filed.push(format!("- #{} {}", made.number, made.title));
+                }
+                Err(e) => self.problem(format!("readiness gap {} wasn't filed: {e:#}", gap.id)),
+            }
+        }
+        if filed.is_empty() {
+            return;
+        }
+        if let Some(subject) = self.steps.get(&step.id).map(|s| s.id.clone()) {
+            let body = format!(
+                "Filed an issue for each gap of the readiness report, ready to plan:\n\n{}",
+                filed.join("\n")
+            );
+            let comment = op(
+                "addComment",
+                "AddCommentInput",
+                json!({ "subjectId": subject, "body": body }),
+            );
+            self.apply_ops("ReadinessGaps", vec![comment], "listing the readiness gaps")
+                .await;
+        }
+    }
+
+    /// Follows step `step` to `state` in the plan record and on its issue. When what it
+    /// ended with may hold Microsoft 365 content (`m365`, see [`holds_m365`]), its comment
+    /// and its line in the record leave that out.
+    pub(super) async fn update(&mut self, step: &Step, state: &StepState, m365: bool) {
+        self.note_step(step, state, m365).await;
+        self.file_gaps(step, state, m365).await;
+        let Some(issue) = self.steps.get(&step.id).cloned() else {
+            return;
+        };
+        let mut ops = Vec::new();
+        let comment = |body: String| {
+            op(
+                "addComment",
+                "AddCommentInput",
+                json!({ "subjectId": issue.id, "body": body }),
+            )
+        };
+        let close = |reason: &str| {
+            op(
+                "closeIssue",
+                "CloseIssueInput",
+                json!({ "issueId": issue.id, "stateReason": reason }),
+            )
+        };
+        let (status, who, open) = match state {
+            StepState::Waiting | StepState::WaitingForPeer { .. } => return,
+            StepState::Running { peer, .. } => {
+                let (status, who) = if step.approve {
+                    (Status::InReview, self.person(peer))
+                } else if step.pr {
+                    // Its pull request is open: it waits for a review and a merge.
+                    (Status::InReview, peer.clone())
+                } else {
+                    (Status::InProgress, peer.clone())
+                };
+                if self.last.get(&step.id) == Some(&(status, who.clone())) {
+                    return;
+                }
+                if !issue.open {
+                    ops.push(op(
+                        "reopenIssue",
+                        "ReopenIssueInput",
+                        json!({ "issueId": issue.id }),
+                    ));
+                }
+                if self.record.announced.insert((step.id.clone(), who.clone())) {
+                    ops.push(comment(self.start_comment(step, &who)));
+                }
+                (status, who, true)
+            }
+            StepState::Done {
+                peer,
+                output,
+                evidence,
+                verified,
+                model,
+                note,
+                ..
+            } => {
+                let who = if step.approve {
+                    self.person(peer)
+                } else {
+                    peer.clone()
+                };
+                let to_merge = !step.approve
+                    && evidence
+                        .as_ref()
+                        .and_then(|e| e.git.as_ref())
+                        .is_some_and(|g| g.commit.is_some());
+                ops.push(comment(done_comment(
+                    step,
+                    &who,
+                    output,
+                    evidence.as_ref(),
+                    *verified,
+                    &self.run_id,
+                    self.record.info.plan,
+                    model.as_deref(),
+                    note.as_deref(),
+                    self.keeper(step, m365),
+                )));
+                if to_merge {
+                    (Status::InReview, who, true)
+                } else {
+                    ops.push(close("COMPLETED"));
+                    (Status::Done, who, false)
+                }
+            }
+            StepState::Failed {
+                peer,
+                error,
+                evidence,
+                verified,
+                model,
+                note,
+                machine_stop: _,
+            } => {
+                let who = peer
+                    .as_deref()
+                    .map(|p| self.person(p))
+                    .unwrap_or_else(|| self.planned_agent(step));
+                ops.push(comment(failed_comment(
+                    step,
+                    peer.as_deref().map(|_| who.as_str()),
+                    error,
+                    evidence.as_ref(),
+                    *verified,
+                    &self.run_id,
+                    self.record.info.plan,
+                    model.as_deref(),
+                    note.as_deref(),
+                    self.keeper(step, m365),
+                )));
+                (Status::Todo, who, issue.open)
+            }
+            StepState::Skipped { reason } => {
+                ops.push(comment(format!(
+                    "⏭️ Step `{}` of {} was skipped: {}. This issue is back to do.",
+                    step.id,
+                    run_name(self.record.info.plan, &self.run_id),
+                    safe(reason, 500)
+                )));
+                (Status::Todo, self.planned_agent(step), issue.open)
+            }
+            StepState::Cancelled { peer, by } => {
+                let who = peer
+                    .as_deref()
+                    .map(|p| self.person(p))
+                    .unwrap_or_else(|| self.planned_agent(step));
+                ops.push(comment(format!(
+                    "Step `{}` of {} was cancelled by {}. This issue is back to do.",
+                    step.id,
+                    run_name(self.record.info.plan, &self.run_id),
+                    safe(by, 100)
+                )));
+                (Status::Todo, who, issue.open)
+            }
+        };
+        if let Some(item) = &issue.item {
+            ops.extend(self.tracker.status_op(item, status));
+            ops.extend(self.tracker.agent_op(item, &who));
+        }
+        self.last.insert(step.id.clone(), (status, who));
+        if let Some(s) = self.steps.get_mut(&step.id) {
+            s.open = open;
+        }
+        self.apply_ops(
+            "StepUpdate",
+            ops,
+            &format!("updating step {}'s issue", step.id),
+        )
+        .await;
+    }
+
+    /// Ends the run on its issue: the verdict, then done (nothing left to merge), in
+    /// review (its steps' work waits for pull requests) or back where it was (to do if that
+    /// was Done and the issue is open: the board would close it). An issue a person named
+    /// (`track: #N`, see [`made_by_a_run`]), or one continuing it, always goes back where it
+    /// was, and stays open.
+    pub(super) async fn finish(&mut self, run: &RunRecord) {
+        let succeeded = run.passed()
+            || (run.claims.is_empty()
+                && run
+                    .steps
+                    .iter()
+                    .all(|s| matches!(s.state, StepState::Done { .. })));
+        self.record.verdict = Some((run.passed(), run.verdict_line()));
+        self.record.ended = Some(crate::runs::unix_now());
+        self.edit_record().await;
+        let mut comment = run_comment(
+            run,
+            &self.steps,
+            &self.tracker.login,
+            self.record.comment.as_ref().map(|c| c.url.as_str()),
+        );
+        if succeeded && !self.own_issue {
+            let why = match self.continues {
+                Some(n) => format!("continues #{n}"),
+                None => format!("was named with `track: #{}`", self.issue.number),
+            };
+            comment += &format!(
+                "\n\nThis issue stays open: a run closes only an issue it made (`track: <title>`, \
+                 or no `track:`), and this one {why}, so it may hold other work."
+            );
+        }
+        let mut ops = vec![op(
+            "addComment",
+            "AddCommentInput",
+            json!({ "subjectId": self.issue.id, "body": comment }),
+        )];
+        let now = match self.tracker.issues(&[self.issue.number]).await {
+            Ok(mut now) => now.remove(&self.issue.number),
+            Err(e) => {
+                self.problem(format!("reading the run's issue: {e:#}"));
+                None
+            }
+        };
+        // Whether the issue is open now: a person may have closed it while the run ran.
+        let open = now.as_ref().map_or(self.issue.open, |i| i.open);
+        let open_subs: Vec<String> = now
+            .iter()
+            .flat_map(|i| &i.subs)
+            .filter(|s| s.open)
+            .map(|s| s.id.clone())
+            .collect();
+        let ours: HashSet<&String> = self.steps.values().map(|s| &s.id).collect();
+        // A run that passed leaves its own issue open only while some of its sub-issues
+        // are: in review if they are all its own steps' (waiting for pull requests), else
+        // back where it was (other work). Either way it is closed once they all are.
+        let closes = succeeded && self.own_issue;
+        let keep_open = closes && !open_subs.is_empty();
+        let status = if closes && open_subs.is_empty() {
+            ops.push(op(
+                "closeIssue",
+                "CloseIssueInput",
+                json!({ "issueId": self.issue.id, "stateReason": "COMPLETED" }),
+            ));
+            Some(Status::Done)
+        } else if closes && open_subs.iter().all(|n| ours.contains(n)) {
+            Some(Status::InReview)
+        } else {
+            None
+        };
+        if let Some(item) = self.issue.item.clone() {
+            let set = match status {
+                Some(status) => self.tracker.status_op(&item, status),
+                // Back where it was, but to do instead of Done while the issue is open: the
+                // board's workflow would close it (#801).
+                None => self
+                    .previous
+                    .as_deref()
+                    .filter(|name| !(open && self.tracker.status_is(name, Status::Done)))
+                    .and_then(|name| self.tracker.status_named_op(&item, name))
+                    .or_else(|| self.tracker.status_op(&item, Status::Todo)),
+            };
+            ops.extend(set);
+        }
+        self.apply_ops("RunEnd", ops, "ending the run's issue")
+            .await;
+        if let Some(store) = self.open_runs.clone() {
+            if keep_open {
+                let saved = store.update(&self.tracker.config, |numbers| {
+                    if numbers.contains(&self.issue.number) {
+                        false
+                    } else {
+                        numbers.push(self.issue.number);
+                        true
+                    }
+                });
+                if let Err(err) = saved {
+                    self.problem(format!("saving the tracker: {err:#}"));
+                }
+            }
+            let mut numbers = match store.load(&self.tracker.config) {
+                Ok(numbers) => numbers,
+                Err(err) => {
+                    self.problem(format!("reading open run issues: {err:#}"));
+                    return;
+                }
+            };
+            numbers.retain(|num| *num != self.issue.number);
+            if !numbers.is_empty() {
+                let mut tracker = self.tracker.clone();
+                tracker.config.open_runs = numbers;
+                if let Err(err) = settle_tracker(&store, &mut tracker).await {
+                    self.problem(format!("settling earlier runs: {err:#}"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracker::testing::{
+        CROSS_REPO_PLAN, Fake, FakeIssue, PLAN, config, cross_repository_fake, done, evidence,
+        running,
+    };
+    use crate::tracker::tracking::start_with;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused() {
+        let plan = Plan::parse(CROSS_REPO_PLAN).unwrap();
+        for refused in [false, true] {
+            let (fake, repo) = cross_repository_fake(refused);
+            let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            assert_eq!(tracking.tracked.issue.as_ref().unwrap().number, 10);
+            assert_eq!(tracking.tracked.steps["docs"].number, 10);
+            assert!(
+                tracking.tracked.steps["docs"]
+                    .url
+                    .contains("acme/docs/issues/10")
+            );
+            assert!(tracking.texts["docs"].starts_with("acme/docs#10 Document the API"));
+            assert_eq!(tracking.refs["docs"], ["acme/docs#10"]);
+            assert_eq!(
+                closing_lines(&tracking.refs["docs"], "acme/app"),
+                "Closes acme/docs#10\n"
+            );
+            assert_eq!(
+                fake.calls("addSubIssue")[0],
+                json!({ "issueId": "I10", "subIssueId": "I90" })
+            );
+            assert_eq!(
+                fake.issues.lock().unwrap()[&90].parent,
+                if refused { None } else { Some(10) }
+            );
+            if refused {
+                assert_eq!(
+                    tracking.tracked.problems,
+                    [
+                        "linking acme/docs#10 (step docs) as a sub-issue: issues must have the same owner"
+                    ]
+                );
+            } else {
+                assert!(
+                    tracking.tracked.problems.is_empty(),
+                    "{:?}",
+                    tracking.tracked.problems
+                );
+            }
+            let completed = done("worker", None);
+            tracking.update("docs", &completed);
+            let states = BTreeMap::from([("docs".to_owned(), completed)]);
+            let run = RunRecord::new("boss", "id", CROSS_REPO_PLAN, &plan, &states, 0);
+            tracking.finish(&run).await;
+            assert!(fake.open(10) && !fake.open(90));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it() {
+        let fake = Fake::with(&[]);
+        let plan = Plan::parse(PLAN).unwrap();
+        let tracking = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+
+        // The run's issue, titled by its claim, and a sub-issue per step, assigned.
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 4);
+        assert_eq!(created[0]["title"], "The tracker shows plan runs");
+        assert!(
+            created[0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("plan run `r1`")
+        );
+        assert_eq!(created[1]["title"], "Add the API");
+        assert_eq!(created[3]["title"], "Sign-off: Approve the change");
+        for c in &created[1..] {
+            assert_eq!(c["parentIssueId"], "I1");
+        }
+        assert!(created.iter().all(|c| c["assigneeIds"] == json!(["U1"])));
+        let body = created[2]["body"].as_str().unwrap();
+        assert!(
+            body.contains("Show it in the web UI") && body.contains("<!-- proofkin:step=ui -->"),
+            "{body}"
+        );
+        assert!(
+            body.contains("`@worker:app` does it with copilot"),
+            "{body}"
+        );
+        // Dependencies are "blocked by"; the board gets an Agent field and every issue.
+        let blocked: Vec<(Value, Value)> = fake
+            .calls("addBlockedBy")
+            .iter()
+            .map(|c| (c["issueId"].clone(), c["blockingIssueId"].clone()))
+            .collect();
+        assert_eq!(
+            blocked,
+            [(json!("I3"), json!("I2")), (json!("I4"), json!("I3"))]
+        );
+        assert_eq!(fake.calls("createProjectV2Field")[0]["name"], "Agent");
+        assert_eq!(fake.calls("addProjectV2ItemById").len(), 4);
+        assert_eq!(fake.status(1).as_deref(), Some("🏗 In progress"));
+        assert_eq!(fake.status(2).as_deref(), Some("Todo"));
+        let agents: Vec<Value> = fake
+            .calls("updateProjectV2ItemFieldValue")
+            .iter()
+            .filter_map(|c| c.pointer("/value/text").cloned())
+            .collect();
+        assert_eq!(
+            agents,
+            [
+                json!("boss"),
+                json!("worker"),
+                json!("worker"),
+                json!("alice")
+            ]
+        );
+        // Tasks carry their issue, and the issues of the work they apply.
+        assert_eq!(tracking.refs["api"], ["acme/app#2"]);
+        assert_eq!(tracking.refs["ui"], ["acme/app#3", "acme/app#2"]);
+        assert_eq!(tracking.tracked.issue.as_ref().unwrap().number, 1);
+        assert_eq!(tracking.tracked.steps["signoff"].number, 4);
+        assert!(
+            tracking.tracked.problems.is_empty(),
+            "{:?}",
+            tracking.tracked.problems
+        );
+
+        // The board follows the steps.
+        tracking.update("api", &running("worker"));
+        tracking.update("api", &running("worker"));
+        tracking.update(
+            "api",
+            &done("worker", Some(evidence(Some("0123456789abcdef")))),
+        );
+        tracking.update("ui", &running("worker"));
+        tracking.update("ui", &done("worker", Some(evidence(None))));
+        tracking.update("signoff", &running("you"));
+        tracking.update("signoff", &done("you", None));
+        let mut states = BTreeMap::new();
+        for (id, state) in [
+            (
+                "api",
+                done("worker", Some(evidence(Some("0123456789abcdef")))),
+            ),
+            ("ui", done("worker", Some(evidence(None)))),
+            ("signoff", done("you", None)),
+        ] {
+            states.insert(id.to_owned(), state);
+        }
+        let mut record = RunRecord::new("boss", "id", PLAN, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+
+        // Work to merge waits in review; the rest is done and closed.
+        assert!(fake.open(2) && fake.status(2).as_deref() == Some("👀 In review"));
+        assert!(!fake.open(3) && fake.status(3).as_deref() == Some("Done"));
+        assert!(!fake.open(4) && fake.status(4).as_deref() == Some("Done"));
+        let comments: Vec<String> = fake
+            .calls("addComment")
+            .iter()
+            .map(|c| c["body"].as_str().unwrap().to_owned())
+            .collect();
+        // A step's comment names the model that did its work, as its peer said.
+        assert!(
+            comments[0]
+                .starts_with("✅ **worker** did step `api` of run `r1` with `claude-sonnet-5.5`."),
+            "{}",
+            comments[0]
+        );
+        assert!(
+            comments[0].contains("Signed by **worker** (verified): ✓ `test`."),
+            "{}",
+            comments[0]
+        );
+        assert!(
+            comments[0].contains("commit `0123456789ab` (1 file) is on branch `p2p/boss/7-1`")
+                && comments[0].contains("a pull request from that branch closes this issue"),
+            "{}",
+            comments[0]
+        );
+        assert!(
+            comments[1].contains("It changed no files"),
+            "{}",
+            comments[1]
+        );
+        assert!(
+            comments[2].starts_with("✅ **alice** signed off step `signoff`"),
+            "{}",
+            comments[2]
+        );
+        let end = comments.last().unwrap();
+        assert!(
+            end.contains("PASS: 1/1 claims proven")
+                && end.contains("- `api`: done by worker (#2)")
+                && end.contains("- `signoff`: done by alice (#4)"),
+            "{end}"
+        );
+        // Its run waits in review for the pull request.
+        assert!(fake.open(1) && fake.status(1).as_deref() == Some("👀 In review"));
+        // "worker" moved to In progress once, though it said so twice.
+        let progress = fake
+            .calls("updateProjectV2ItemFieldValue")
+            .iter()
+            .filter(|c| {
+                c["itemId"] == "PVTI2"
+                    && c.pointer("/value/singleSelectOptionId") == Some(&json!("o-prog"))
+            })
+            .count();
+        assert_eq!(progress, 1);
+
+        // Once the pull request closes its last sub-issue, settling closes the run.
+        fake.issues.lock().unwrap().get_mut(&2).unwrap().open = false;
+        let mut tracker = Tracker::connect(
+            fake.clone(),
+            TrackerConfig {
+                open_runs: vec![1],
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tracker.settle().await.unwrap(), [1]);
+        assert!(tracker.config.open_runs.is_empty());
+        assert!(!fake.open(1) && fake.status(1).as_deref() == Some("Done"));
+    }
+
+    /// The run's issue holds the plan's description, secrets redacted, in an About section
+    /// after its first line and before what it must prove and its steps, and is titled by
+    /// the description's first line unless `track:` names a title (#354).
+    #[tokio::test]
+    async fn a_run_issue_holds_the_description_in_its_about_section_and_is_titled_by_it() {
+        let fake = Fake::with(&[]);
+        // A repository of its own: claims are per process, and tests run at once (its
+        // three runs make issues up to #12, which other tests' runs take over).
+        let repo = || TrackerConfig {
+            repo: "acme/about".into(),
+            ..config()
+        };
+        let secret = format!("ghp_{}", "Zx9".repeat(12));
+        let about = format!("about: Plans  say their kind\n  **Why**\n\n  - asked in {secret}");
+        let plan = Plan::parse(&format!("{about}\n{PLAN}")).unwrap();
+        start_with(fake.clone(), repo(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let created = fake.calls("createIssue");
+        assert_eq!(created[0]["title"], "Plans say their kind");
+        let body = created[0]["body"].as_str().unwrap();
+        let (first, rest) = body.split_once('\n').unwrap();
+        assert!(first.contains("plan run `r1`"), "{body}");
+        let section = "\n**About**\n\nPlans  say their kind\n**Why**\n\n- asked in \
+                       [REDACTED:github-token]\n\n**What it must prove**\n";
+        assert!(rest.starts_with(section), "{body}");
+        assert!(rest.contains("\n**Steps**\n"), "{body}");
+        assert!(!body.contains("Zx9Zx9"), "{body}");
+
+        let text = format!("track: Ship plan kinds\n{about}\n{PLAN}");
+        let named = Plan::parse(&text).unwrap();
+        start_with(fake.clone(), repo(), &named, "r2", "boss", None)
+            .await
+            .unwrap();
+        let text = format!("about: {}\n{PLAN}", "word ".repeat(60));
+        let long = Plan::parse(&text).unwrap();
+        start_with(fake.clone(), repo(), &long, "r3", "boss", None)
+            .await
+            .unwrap();
+        let created = fake.calls("createIssue");
+        assert_eq!(created[4]["title"], "Ship plan kinds");
+        let title = created[8]["title"].as_str().unwrap();
+        assert_eq!(title, format!("{}…", "word ".repeat(40).trim_end()));
+    }
+
+    /// A run that takes over an earlier run's sub-issue for a step of the same name gives it
+    /// that step's title and text in this run, and says so on it (#247); the issue a step
+    /// names keeps its own words, as the run's does.
+    #[tokio::test]
+    async fn a_run_that_takes_over_an_earlier_runs_sub_issue_gives_it_its_steps_title_and_text() {
+        let earlier = Plan::parse("review @worker:app Review Work IQ in the web UI").unwrap();
+        let fake = Fake::with(&[
+            FakeIssue {
+                number: 10,
+                title: "Work IQ".into(),
+                open: true,
+                body: "The epic".into(),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 11,
+                title: step_title(&earlier.steps[0], false),
+                open: true,
+                body: step_body(&earlier.steps[0], "r1", "boss", None, false),
+                parent: Some(10),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 12,
+                title: "Document the API".into(),
+                open: true,
+                body: "Every endpoint, with an example.".into(),
+                ..FakeIssue::default()
+            },
+        ]);
+        // A repository of its own: claims are per process, and tests run at once.
+        let config = TrackerConfig {
+            repo: "acme/takeover".into(),
+            ..config()
+        };
+        let text = "track: #10\nreview @worker:app Review the plan builder and Knowledge parts\n\
+                    docs @worker:app issue=#12 Document it";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), config, &plan, "r2", "boss", None)
+            .await
+            .unwrap();
+        assert!(
+            tracking.tracked.problems.is_empty(),
+            "{:?}",
+            tracking.tracked.problems
+        );
+        assert_eq!(tracking.refs["review"], ["acme/takeover#11"]);
+        assert!(fake.calls("createIssue").is_empty());
+        // #11 is run r2's step now: its title, and its text (with the marker a later run
+        // finds it by).
+        let issue = |n: u64| fake.issues.lock().unwrap()[&n].clone();
+        assert_eq!(
+            issue(11).title,
+            "Review the plan builder and Knowledge parts"
+        );
+        assert_eq!(
+            issue(11).body,
+            step_body(&plan.steps[0], "r2", "boss", None, false)
+        );
+        let comments = fake.calls("addComment");
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert_eq!(comments[0]["subjectId"], "I11");
+        let took = "🔁 Run `r2` of **boss** took this issue over for its step `review`: \
+                    the title and text above are that step's now (the earlier run's are in \
+                    the issue's history).";
+        assert_eq!(comments[0]["body"], took);
+        // The issue the docs step names, and the run's, are people's: they stay as they are.
+        assert_eq!(fake.calls("updateIssue").len(), 1);
+        assert_eq!(issue(12).title, "Document the API");
+        assert_eq!(issue(12).body, "Every endpoint, with an example.");
+        assert_eq!(issue(10).body, "The epic");
+    }
+
+    #[tokio::test]
+    async fn a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do() {
+        let fake = Fake::with(&[
+            FakeIssue {
+                number: 10,
+                open: true,
+                body: "The feature".into(),
+                status: Some("Todo".into()),
+                item: Some("PVTI10".into()),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 11,
+                open: true,
+                body: format!("Earlier run\n{}", step_marker("api")),
+                parent: Some(10),
+                item: Some("PVTI11".into()),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 12,
+                title: "Document the API".into(),
+                open: false,
+                body: format!(
+                    "Every endpoint, with an example.\nThe deploy token is ghp_{}\n{}",
+                    "Zx9".repeat(12),
+                    step_marker("docs")
+                ),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 13,
+                open: true,
+                body: "Another part".into(),
+                parent: Some(10),
+                ..FakeIssue::default()
+            },
+        ]);
+        let text = "track: #10\napi @worker:app Add the API\ndocs after api @worker:app issue=#12 Document it";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), config(), &plan, "r3", "boss", None)
+            .await
+            .unwrap();
+        assert!(
+            fake.calls("createIssue").is_empty(),
+            "{:?}",
+            fake.calls("createIssue")
+        );
+        assert_eq!(fake.calls("addSubIssue")[0]["subIssueId"], "I12");
+        assert_eq!(fake.calls("addAssigneesToAssignable").len(), 2);
+        assert_eq!(tracking.refs["docs"], ["acme/app#12"]);
+        // The step that names #12 gets its title and body, its secrets redacted and
+        // Proofkin's own marker left out; the others get no issue text.
+        let text = &tracking.texts["docs"];
+        assert!(
+            text.starts_with("acme/app#12 Document the API\n\nEvery endpoint, with an example."),
+            "{text}"
+        );
+        assert!(
+            text.contains("[REDACTED:github-token]") && !text.contains("Zx9Zx9"),
+            "{text}"
+        );
+        assert!(!text.contains("proofkin:step"), "{text}");
+        assert!(!tracking.texts.contains_key("api"));
+        assert_eq!(fake.status(10).as_deref(), Some("🏗 In progress"));
+
+        tracking.update(
+            "api",
+            &StepState::failed(Some("worker".into()), "check test failed".into()),
+        );
+        tracking.update(
+            "docs",
+            &StepState::Skipped {
+                reason: "step api did not succeed".into(),
+            },
+        );
+        let states = BTreeMap::from([
+            (
+                "api".to_owned(),
+                StepState::failed(Some("worker".into()), "check test failed".into()),
+            ),
+            (
+                "docs".to_owned(),
+                StepState::Skipped {
+                    reason: "step api did not succeed".into(),
+                },
+            ),
+        ]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r3".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        // Both stay open, back to do; #12 was closed and stays so (it never ran).
+        assert!(fake.open(11) && fake.status(11).as_deref() == Some("Todo"));
+        assert_eq!(fake.status(12).as_deref(), Some("Todo"));
+        let comments = fake.calls("addComment");
+        // #11 was an earlier run's: the first comment says this run took it over.
+        assert!(
+            comments[1]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("❌ Step `api` of run `r3` failed on **worker**")
+        );
+        assert!(
+            comments[2]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("⏭️ Step `docs` of run `r3` was skipped")
+        );
+        // The run's issue goes back to where it was, and isn't left for settling.
+        assert!(fake.open(10) && fake.status(10).as_deref() == Some("Todo"));
+    }
+
+    /// An issue a person named with `track: #N` (an epic, a bucket of findings) may hold
+    /// other work: a run that passed comments on it and puts it back where it was, but
+    /// neither closes it nor waits to. One an earlier version left waiting is let go by
+    /// settling, still open, while a run's own issue and one that can't be read now stay.
+    #[tokio::test]
+    async fn a_run_never_closes_an_issue_a_person_named() {
+        let fake = Fake::with(&[
+            FakeIssue {
+                number: 10,
+                open: true,
+                body: "Small findings, one sub-issue each.".into(),
+                status: Some("Todo".into()),
+                item: Some("PVTI10".into()),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 11,
+                open: true,
+                body: format!("A run's issue.\n\n{RUN_MARKER}r0 -->\n"),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 12,
+                open: true,
+                body: "Its work, waiting for a pull request.".into(),
+                parent: Some(11),
+                ..FakeIssue::default()
+            },
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tracker.json");
+        config().save(&path).unwrap();
+        let text = "track: #10\nnotes @worker Write the release notes";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(
+            fake.clone(),
+            config(),
+            &plan,
+            "r5",
+            "boss",
+            Some(OpenRuns::Linked(path.clone())),
+        )
+        .await
+        .unwrap();
+        tracking.update("notes", &done("worker", None));
+        let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r5".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        // Its step changed no files, so its sub-issue is done: #10 has nothing open, yet it
+        // stays open, back where it was, and isn't left for settling.
+        assert!(!fake.open(tracked.steps["notes"].number));
+        assert!(fake.open(10) && fake.status(10).as_deref() == Some("Todo"));
+        assert!(
+            fake.calls("closeIssue")
+                .iter()
+                .all(|c| c["issueId"] != "I10")
+        );
+        let config_now = TrackerConfig::load(&path).unwrap().unwrap();
+        assert!(config_now.open_runs.is_empty());
+        let comments = fake.calls("addComment");
+        let end = comments
+            .iter()
+            .rfind(|c| c["subjectId"] == "I10")
+            .and_then(|c| c["body"].as_str())
+            .unwrap();
+        let stays = "This issue stays open: a run closes only an issue it made (`track: \
+                     <title>`, or no `track:`), and this one was named with `track: #10`, so \
+                     it may hold other work.";
+        assert!(end.contains("ended") && end.ends_with(stays), "{end}");
+
+        // An earlier version left #10 waiting, next to a run's own #11 and #99, which can't
+        // be read now; a run added #13 to the file meanwhile.
+        let before = vec![10, 11, 99];
+        let saved = TrackerConfig {
+            open_runs: vec![10, 11, 99, 13],
+            ..config()
+        };
+        saved.save(&path).unwrap();
+        let mut tracker = Tracker::connect(
+            fake.clone(),
+            TrackerConfig {
+                open_runs: before.clone(),
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            settle_tracker(&OpenRuns::Linked(path.clone()), &mut tracker)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fake.open(10) && fake.open(11));
+        assert_eq!(tracker.config.open_runs, [11, 99]);
+        let config_now = TrackerConfig::load(&path).unwrap().unwrap();
+        assert_eq!(config_now.open_runs, [11, 99, 13]);
+    }
+
+    /// Issue #10, open and on the board in `status`: one a person names with `track: #10`.
+    fn named_issue(status: &str) -> FakeIssue {
+        FakeIssue {
+            number: 10,
+            open: true,
+            body: "Small findings, one sub-issue each.".into(),
+            status: Some(status.into()),
+            item: Some("PVTI10".into()),
+            ..FakeIssue::default()
+        }
+    }
+
+    /// Runs a plan with `track: #10` in `repo` (one of its own: claims are per process, and
+    /// tests run at once) while `meanwhile` happens: its one step is done, changing no
+    /// files, so the run passes.
+    async fn pass_a_run_on_issue_10(fake: &Arc<Fake>, repo: &str, meanwhile: impl FnOnce()) {
+        let tracker = TrackerConfig {
+            repo: repo.into(),
+            ..config()
+        };
+        let text = "track: #10\nnotes @worker Write the release notes";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        tracking.update("notes", &done("worker", None));
+        meanwhile();
+        let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+    }
+
+    /// An issue a person named that is Done on the board yet open (closed, then reopened by
+    /// hand) goes to do when a run leaves it open, and the run says it stays open: back to
+    /// Done, the board's Auto-close issue workflow would close it (#801).
+    #[tokio::test]
+    async fn a_named_issue_that_was_done_is_left_open_with_the_to_do_status() {
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(BTreeMap::from([(10, named_issue("Done"))])),
+            review_column: true,
+            auto_close_done: true,
+            ..Fake::default()
+        });
+        pass_a_run_on_issue_10(&fake, "acme/reopened", || {}).await;
+        assert!(fake.open(10) && fake.status(10).as_deref() == Some("Todo"));
+        let comments = fake.calls("addComment");
+        let end = comments
+            .iter()
+            .rfind(|c| c["subjectId"] == "I10")
+            .and_then(|c| c["body"].as_str())
+            .unwrap();
+        let stays = "This issue stays open: a run closes only an issue it made (`track: \
+                     <title>`, or no `track:`), and this one was named with `track: #10`, so \
+                     it may hold other work.";
+        assert!(end.ends_with(stays), "{end}");
+    }
+
+    /// A named issue a run leaves open goes back to any status it had other than Done.
+    #[tokio::test]
+    async fn a_named_issue_goes_back_to_any_other_earlier_status() {
+        for status in ["Todo", "🏗 In progress", "👀 In review"] {
+            let fake = Fake::with(&[named_issue(status)]);
+            pass_a_run_on_issue_10(&fake, "acme/earlier", || {}).await;
+            assert!(fake.open(10), "{status}");
+            assert_eq!(fake.status(10).as_deref(), Some(status));
+        }
+    }
+
+    /// A named issue that was Done goes back to Done if a person closed it while the run
+    /// ran: only one the run leaves open goes to do instead.
+    #[tokio::test]
+    async fn a_named_issue_closed_while_its_run_ran_goes_back_to_done() {
+        let fake = Fake::with(&[named_issue("Done")]);
+        let close = || fake.issues.lock().unwrap().get_mut(&10).unwrap().open = false;
+        pass_a_run_on_issue_10(&fake, "acme/closed", close).await;
+        assert!(!fake.open(10));
+        assert_eq!(fake.status(10).as_deref(), Some("Done"));
+    }
+}
