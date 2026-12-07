@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-STEP-MOVES-1309-1",
+      "area": "plans",
+      "claim": "A running plan step moves too (issue #1309): Move to… on its card or chip, or POST /api/plans/ID/steps/STEP/move with {\"to\": \"@peer\" or \"#squad\", \"why\": optional reason of at most 300 characters}, stops it on its peer (its model and checks; what it hasn't committed is dropped) and runs it on the peer or squad chosen. A pull request step moves once its pull request is open, only to a place whose folder takes over pull requests in its repository, and takes it over there as a resumed run's takeover does, going on with the next round. The answer says it stops on its peer; the API refuses the peer it runs on (409), a step making Microsoft 365 changes once started (409) and a reason too long (400). Its card while it runs there and once done, and the run record, say who moved it, from which peer and why (moved by you from w1: …).",
+      "tests": [
+        "lib::plan::a_pull_request_step_moves_once_open_to_a_folder_that_can_take_it_over",
+        "lib::ui::moving_and_pausing_a_running_pull_request_step_through_the_api",
+        "ui::a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_and_why",
+        "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first",
+        "pull_updates::a_pull_request_step_moved_during_a_round_is_taken_over_where_it_goes"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-ROUND-1309-2",
+      "area": "plans",
+      "claim": "Pause step stops a pull request step's round in progress (issue #1309), not only between rounds: its peer drops the round (its model and checks, and what it changed and hadn't committed), pushes and posts nothing, and its progress says which round it stopped. While a round runs, the card's Pause step asks first, saying the round stops; the API's answer names the round. Resume step goes on with a new round.",
+      "tests": [
+        "pull_updates::pausing_a_pull_request_step_stops_its_round_and_resume_runs_a_new_one",
+        "lib::ui::moving_and_pausing_a_running_pull_request_step_through_the_api",
+        "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first"
+      ]
+    }
+  ]
+}

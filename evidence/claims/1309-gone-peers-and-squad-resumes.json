@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-GONE-PEER-1309-4",
+      "area": "plans",
+      "claim": "A peer gone on purpose moves the plan steps on it at once (issue #1309), rather than the boss waiting 15 minutes for it and then up to an hour for it to come back. A peer is gone on purpose when its owner removes it from the allowlist (it is told to stop the tasks the boss gave it, and they fail at once) or when it says it is stopping (its tasks end with '… stopped before it finished the task'). A step a model runs that was on a squad, or pinned to that peer with a fallback squad, goes to another member of its squad at once; when no member can take it, it waits at the boss, its card saying why (waiting for a member of #squad to take it: w1 stopped on purpose; …), and goes to the first member that can, or where its owner moves it. A step pinned to a peer removed from the allowlist with no squad waits at the boss too, saying so, until the peer is allowed again and connects or its owner moves it. No step goes to a gone peer while it closes its connection, and a peer that connects again is no longer gone.",
+      "tests": [
+        "ui::removing_a_peer_from_the_allowlist_moves_its_pinned_and_running_steps_at_once",
+        "ui::a_peer_stopping_on_purpose_moves_its_pinned_and_running_steps_at_once"
+      ]
+    },
+    {
+      "id": "PLAN-SQUAD-RESUME-1309-5",
+      "area": "plans",
+      "claim": "A resumed step that was on a squad goes on only with a member of that squad, as the squad is now (issue #1309): a pull request step takes its open pull request over with the peer that followed it while that peer is still a member, else with another member whose folder can take it over, never with another peer on the allowlist. When no member can, the boss watches the pull request for merging and says so (… no other member of #squad can take it over), and the automatic resume's message says why. A step pinned to a peer still goes to any peer that can take its pull request over.",
+      "tests": [
+        "lib::resume::a_resumed_squad_pull_request_step_goes_only_to_a_member_of_its_squad"
+      ]
+    }
+  ]
+}

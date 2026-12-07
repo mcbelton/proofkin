@@ -4501,11 +4501,23 @@ async fn delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest()
 }
 
 /// Runs the tasks it is given like [`Echo`], holding those whose prompt has a gate until
-/// it opens; it notes each task as it starts and ends.
+/// it opens; it notes each task as it starts and ends, and each one stopped before it ended.
 struct Gated {
     gates: std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>,
     started: std::sync::Mutex<Vec<String>>,
     ended: std::sync::Mutex<Vec<String>>,
+    stopped: std::sync::Mutex<Vec<String>>,
+}
+
+/// Notes a task's prompt in `stopped` when its work is dropped before it ends.
+struct NoteStop<'a>(&'a std::sync::Mutex<Vec<String>>, Option<String>);
+
+impl Drop for NoteStop<'_> {
+    fn drop(&mut self) {
+        if let Some(prompt) = self.1.take() {
+            self.0.lock().unwrap().push(prompt);
+        }
+    }
 }
 
 #[async_trait]
@@ -4516,9 +4528,11 @@ impl Executor for Gated {
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
         self.started.lock().unwrap().push(task.prompt.clone());
+        let mut stop = NoteStop(&self.stopped, Some(task.prompt.clone()));
         if let Some(gate) = self.gates.get(&task.prompt) {
             gate.acquire().await.unwrap().forget();
         }
+        stop.1 = None;
         self.ended.lock().unwrap().push(task.prompt.clone());
         Ok(Ran::new(format!("echo: {}", task.prompt), None))
     }
@@ -4560,6 +4574,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         .into(),
         started: Default::default(),
         ended: Default::default(),
+        stopped: Default::default(),
     });
     let mut worker = AgentConfig::new("worker", worker_key.clone());
     worker.network = Network::Local;
@@ -4819,13 +4834,23 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
 }
 
 /// A worker running [`Gated`] tasks, and a boss with the web UI that sends it plans, for the
-/// pause tests (#1035). The boss can stop and start again on the same profile.
+/// pause tests (#1035). The boss can stop and start again on the same profile. With a second
+/// worker, `worker2`, steps move between them (#1309).
 struct PauseRig {
     home: tempfile::TempDir,
     boss_key: SecretKey,
     worker_key: SecretKey,
     worker: Agent,
     _worker_events: tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>,
+    worked: Arc<Gated>,
+    second: Option<SecondWorker>,
+}
+
+/// The second worker of a [`PauseRig`], `worker2`: it holds none of its tasks.
+struct SecondWorker {
+    key: SecretKey,
+    agent: Agent,
+    _events: tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>,
     worked: Arc<Gated>,
 }
 
@@ -4856,6 +4881,37 @@ fn pause_trust(name: &str, key: &SecretKey, delegate: bool) -> TrustedPeer {
     }
 }
 
+/// A worker named `name` serving the boss of `boss_key` from `home`, running `gated`'s tasks.
+async fn pause_worker(
+    name: &str,
+    key: &SecretKey,
+    boss_key: &SecretKey,
+    home: &std::path::Path,
+    gated: &[&str],
+) -> (
+    Agent,
+    tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>,
+    Arc<Gated>,
+) {
+    let worked = Arc::new(Gated {
+        gates: gated
+            .iter()
+            .map(|prompt| ((*prompt).to_owned(), Arc::new(Semaphore::new(0))))
+            .collect(),
+        started: Default::default(),
+        ended: Default::default(),
+        stopped: Default::default(),
+    });
+    let mut worker = AgentConfig::new(name, key.clone());
+    worker.network = Network::Local;
+    worker.bind = Some("127.0.0.1:0".parse().unwrap());
+    worker.trust.allow(pause_trust("boss", boss_key, true));
+    worker.executor = Some(worked.clone());
+    worker.shares = ShareStore::with_data(home.join(format!("{name}-data")));
+    let (worker, events) = Agent::bind(worker).await.unwrap();
+    (worker, events, worked)
+}
+
 impl PauseRig {
     /// The worker holds the tasks whose prompt is one of `gated` until their gate opens.
     async fn new(gated: &[&str]) -> Self {
@@ -4868,6 +4924,7 @@ impl PauseRig {
                 .collect(),
             started: Default::default(),
             ended: Default::default(),
+            stopped: Default::default(),
         });
         let mut worker = AgentConfig::new("worker", worker_key.clone());
         worker.network = Network::Local;
@@ -4883,7 +4940,23 @@ impl PauseRig {
             worker,
             _worker_events: worker_events,
             worked,
+            second: None,
         }
+    }
+
+    /// As [`PauseRig::new`], with a second worker, `worker2`, that holds none of its tasks.
+    async fn with_second(gated: &[&str]) -> Self {
+        let mut rig = Self::new(gated).await;
+        let key = SecretKey::generate();
+        let (agent, events, worked) =
+            pause_worker("worker2", &key, &rig.boss_key, rig.home.path(), &[]).await;
+        rig.second = Some(SecondWorker {
+            key,
+            agent,
+            _events: events,
+            worked,
+        });
+        rig
     }
 
     /// Opens the gate of the tasks whose prompt is `prompt`, for `n` of them.
@@ -4920,6 +4993,11 @@ impl PauseRig {
         config
             .trust
             .allow(pause_trust("worker", &self.worker_key, false));
+        if let Some(second) = &self.second {
+            config
+                .trust
+                .allow(pause_trust("worker2", &second.key, false));
+        }
         config.task_ids = Some(profile.task_ids_path());
         config.task_grace = Duration::from_secs(3600);
         let (agent, events) = Agent::bind(config).await.unwrap();
@@ -4943,7 +5021,11 @@ impl PauseRig {
         .await
         .unwrap();
         agent.connect(self.worker.addr()).await.unwrap();
-        while agent.peers().is_empty() {
+        if let Some(second) = &self.second {
+            agent.connect(second.agent.addr()).await.unwrap();
+        }
+        let peers = 1 + usize::from(self.second.is_some());
+        while agent.peers().len() < peers {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
@@ -5246,6 +5328,474 @@ async fn the_web_ui_moves_a_step_that_hasnt_started_and_refuses_one_that_cant_mo
         status == 404 || (status == 409 && error == "step later has already ended"),
         "{status} {error}"
     );
+    boss.agent.shutdown().await;
+}
+
+/// Issue #1309: Move to… on a running step's card (`POST /api/plans/{id}/steps/{step}/move`)
+/// stops it on its peer, whose model stops, and runs it on the peer chosen. Its card says who
+/// moved it, from where and why while it runs there and once it is done, and so does the run
+/// record. It refuses the peer it runs on.
+#[tokio::test]
+async fn a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_and_why() {
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let rig = PauseRig::with_second(&["build"]).await;
+    let boss = rig.boss().await;
+    let plan = boss.plan("build @worker build").await;
+    rig.until_started("build", 1).await;
+    boss.until("its model runs on worker", |steps| {
+        let build = step_of(steps, "build");
+        build["status"] == "running" && build["progress"]["phase"] == "running"
+    })
+    .await;
+    let path = format!("/api/plans/{plan}/steps/build/move");
+    let runs_on = boss.send("POST", &path, json!({ "to": "@worker" })).await;
+    assert_eq!(runs_on.status, 409, "{}", runs_on.body);
+    assert_eq!(runs_on.json()["error"], "step build already runs on worker");
+
+    let why = "worker is overloaded";
+    let moved = boss
+        .send("POST", &path, json!({ "to": "@worker2", "why": why }))
+        .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    assert_eq!(
+        moved.json()["message"],
+        format!(
+            "Moving step build of plan {plan} from worker to @worker2: worker stops it now (its \
+             model and checks), and it runs there."
+        )
+    );
+    // The old peer's model stops; the step runs on worker2.
+    tokio::time::timeout(wait(), async {
+        while !rig
+            .worked
+            .stopped
+            .lock()
+            .unwrap()
+            .contains(&"build".to_owned())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker stopped the step's model");
+    let said = format!("moved by you from worker: {why}");
+    let steps = boss
+        .until("the step is done on worker2", |steps| {
+            status_of(steps, "build") == "done"
+        })
+        .await;
+    let build = step_of(&steps, "build");
+    assert!(
+        build["target"].as_str().unwrap().starts_with("worker2"),
+        "{build:#}"
+    );
+    assert!(
+        build["note"].as_str().unwrap_or_default().contains(&said),
+        "{build:#}"
+    );
+    let second = rig.second.as_ref().unwrap();
+    assert_eq!(*second.worked.ended.lock().unwrap(), ["build"]);
+    assert!(
+        rig.worked.ended.lock().unwrap().is_empty(),
+        "worker went on"
+    );
+
+    // The run record names the move.
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let id = build["run"].as_str().unwrap().to_owned();
+    let run = tokio::time::timeout(wait(), async {
+        loop {
+            if let Ok(run) = RunRecord::load(&profile.runs_dir(), &id) {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the run was saved");
+    let record = run.steps.iter().find(|r| r.step.id == "build").unwrap();
+    let StepState::Done { peer, note, .. } = &record.state else {
+        panic!("build didn't finish: {:?}", record.state);
+    };
+    assert_eq!(peer, "worker2");
+    assert!(
+        note.as_deref().unwrap_or_default().contains(&said),
+        "{note:?}"
+    );
+    boss.agent.shutdown().await;
+}
+
+impl PauseRig {
+    /// Waits until worker stopped the model of each step whose prompt is in `prompts`.
+    async fn until_stopped(&self, prompts: &[&str]) {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let stopped = last_lines(&self.worked.stopped);
+                if prompts.iter().all(|p| stopped.iter().any(|s| s == p)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("worker didn't stop {prompts:?}"));
+    }
+}
+
+/// The own one-line prompts of the tasks in `prompts`, without the context from earlier
+/// steps before them.
+fn last_lines(prompts: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.lines().last().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Whether step `step` of `steps` runs its model on its peer.
+fn model_runs(steps: &[Value], step: &str) -> bool {
+    let t = step_of(steps, step);
+    t["status"] == "running" && t["progress"]["phase"] == "running"
+}
+
+/// Issue #1309: Move to… on a plan's card (`POST /api/plans/{id}/move`) moves all its steps
+/// that haven't ended: the running one stops on its peer, whose model stops, and the waiting
+/// one goes there too, while one that already goes there stays and the answer says why. The
+/// answer says which moved and which stops first; each moved step's card and the run record
+/// say who moved it, from where and why.
+#[tokio::test]
+async fn a_plans_move_to_moves_its_running_and_waiting_steps() {
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let rig = PauseRig::with_second(&["build"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan(
+            "build @worker build\nlater after build @worker later\n\
+             docs after build @worker2 docs",
+        )
+        .await;
+    rig.until_started("build", 1).await;
+    boss.until("build's model runs on worker", |steps| {
+        model_runs(steps, "build") && status_of(steps, "later") == "waiting"
+    })
+    .await;
+    let path = format!("/api/plans/{plan}/move");
+    let why = "worker must go away";
+    let moved = boss
+        .send("POST", &path, json!({ "to": "@worker2", "why": why }))
+        .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let answer = moved.json();
+    assert_eq!(
+        answer["message"],
+        format!(
+            "Moving 2 of plan {plan}'s steps to @worker2: build (stops on worker first), later. \
+             Not moved: step docs already goes to @worker2."
+        )
+    );
+    assert_eq!(answer["moved"][0]["from"], "worker", "{answer:#}");
+    assert!(answer["moved"][1]["from"].is_null(), "{answer:#}");
+    assert_eq!(answer["kept"][0]["step"], "docs", "{answer:#}");
+    rig.until_stopped(&["build"]).await;
+
+    let said = format!("moved by you from worker: {why}");
+    let steps = boss
+        .until("the steps are done on worker2", |steps| {
+            steps.iter().all(|t| t["status"] == "done")
+        })
+        .await;
+    for step in ["build", "later"] {
+        let t = step_of(&steps, step);
+        assert!(
+            t["target"].as_str().unwrap().starts_with("worker2"),
+            "{t:#}"
+        );
+        assert!(
+            t["note"].as_str().unwrap_or_default().contains(&said),
+            "{t:#}"
+        );
+    }
+    let second = rig.second.as_ref().unwrap();
+    let mut ended = last_lines(&second.worked.ended);
+    ended.sort();
+    assert_eq!(ended, ["build", "docs", "later"]);
+    assert_eq!(rig.started("later"), 0, "later went to worker");
+    // Nothing of it is left to move.
+    let again = boss.send("POST", &path, json!({ "to": "@worker" })).await;
+    assert!([404, 409].contains(&again.status), "{}", again.body);
+
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let id = step_of(&steps, "build")["run"].as_str().unwrap().to_owned();
+    let run = tokio::time::timeout(wait(), async {
+        loop {
+            if let Ok(run) = RunRecord::load(&profile.runs_dir(), &id) {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the run was saved");
+    for record in run.steps.iter().filter(|r| r.step.id != "docs") {
+        let StepState::Done { peer, note, .. } = &record.state else {
+            panic!("{} didn't finish: {:?}", record.step.id, record.state);
+        };
+        assert_eq!(peer, "worker2", "{}", record.step.id);
+        assert!(
+            note.as_deref().unwrap_or_default().contains(&said),
+            "{}: {note:?}",
+            record.step.id
+        );
+    }
+    boss.agent.shutdown().await;
+}
+
+/// Issue #1309: Move its steps to… on a peer's card (`POST /api/peers/{id}/steps/move`)
+/// moves every plan step on that peer, of every plan running here: the running ones stop
+/// there and the waiting one goes too, and each card says who moved it and from where. It
+/// refuses moving them to that peer itself.
+#[tokio::test]
+async fn a_peers_move_its_steps_to_moves_every_plan_step_on_it() {
+    let rig = PauseRig::with_second(&["one", "three"]).await;
+    let boss = rig.boss().await;
+    let first = boss
+        .plan("one @worker one\ntwo after one @worker two")
+        .await;
+    let second_plan = boss.plan("three @worker three").await;
+    rig.until_started("one", 1).await;
+    rig.until_started("three", 1).await;
+    boss.until("one's and three's models run on worker", |steps| {
+        model_runs(steps, "one") && model_runs(steps, "three")
+    })
+    .await;
+    let path = format!("/api/peers/{}/steps/move", rig.worker.id());
+    let itself = boss.send("POST", &path, json!({ "to": "@worker" })).await;
+    assert_eq!(itself.status, 400, "{}", itself.body);
+    assert_eq!(
+        itself.json()["error"],
+        "pick a peer or squad other than worker for its steps"
+    );
+
+    let moved = boss.send("POST", &path, json!({ "to": "@worker2" })).await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let answer = moved.json();
+    let moved_steps: Vec<(u64, String)> = answer["moved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["plan"].as_u64().unwrap(),
+                m["step"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        moved_steps,
+        [
+            (first, "one".to_owned()),
+            (first, "two".to_owned()),
+            (second_plan, "three".to_owned()),
+        ],
+        "{answer:#}"
+    );
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Moving 3 of worker's steps to @worker2: "),
+        "{answer:#}"
+    );
+    rig.until_stopped(&["one", "three"]).await;
+
+    let steps = boss
+        .until("every step is done on worker2", |steps| {
+            steps.len() == 3 && steps.iter().all(|t| t["status"] == "done")
+        })
+        .await;
+    for step in ["one", "two", "three"] {
+        let t = step_of(&steps, step);
+        assert!(
+            t["target"].as_str().unwrap().starts_with("worker2"),
+            "{t:#}"
+        );
+        assert!(
+            t["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("moved by you from worker"),
+            "{t:#}"
+        );
+    }
+    let mut ended = last_lines(&rig.second.as_ref().unwrap().worked.ended);
+    ended.sort();
+    assert_eq!(ended, ["one", "three", "two"]);
+    // None is left on worker.
+    let none = boss.send("POST", &path, json!({ "to": "@worker2" })).await;
+    assert_eq!(none.status, 409, "{}", none.body);
+    assert_eq!(
+        none.json()["error"],
+        "no step of a plan running here is on worker"
+    );
+    boss.agent.shutdown().await;
+}
+
+impl PauseBoss {
+    /// Saves squad `name` of `members` in the boss's profile.
+    async fn squad(&self, name: &str, members: &[&str]) {
+        let made = self
+            .send(
+                "POST",
+                "/api/squads",
+                json!({ "name": name, "members": members }),
+            )
+            .await;
+        assert_eq!(made.status, 200, "{}", made.body);
+    }
+}
+
+/// Issue #1309: removing a peer from the allowlist (`DELETE /api/trust/{id}`) moves the plan
+/// steps on it at once, rather than waiting 15 minutes for it: it is told to stop them (their
+/// models stop there), the squad step running there goes to another member, and the running
+/// step pinned to it with a fallback goes to its squad. The waiting step pinned to it with no
+/// squad waits at the boss, saying why, rather than failing, and runs where its owner moves it.
+#[tokio::test]
+async fn removing_a_peer_from_the_allowlist_moves_its_pinned_and_running_steps_at_once() {
+    let rig = PauseRig::with_second(&["build", "pin"]).await;
+    let boss = rig.boss().await;
+    boss.squad("devs", &["worker", "worker2"]).await;
+    let plan = boss
+        .plan("build #devs build\npin @worker or #devs pin\nlater after build @worker later")
+        .await;
+    rig.until_started("build", 1).await;
+    rig.until_started("pin", 1).await;
+
+    let removed = boss.call("DELETE", "/api/trust/worker").await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    rig.until_stopped(&["build", "pin"]).await;
+    let why = "worker was removed from the allowlist";
+    let steps = boss
+        .until(
+            "build and pin are done on worker2, and later waits",
+            |steps| {
+                ["build", "pin"]
+                    .iter()
+                    .all(|step| status_of(steps, step) == "done")
+                    && step_of(steps, "later")["progress"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(why))
+            },
+        )
+        .await;
+    for step in ["build", "pin"] {
+        let t = step_of(&steps, step);
+        assert!(
+            t["target"].as_str().unwrap().starts_with("worker2"),
+            "{t:#}"
+        );
+    }
+    let later = step_of(&steps, "later");
+    assert_eq!(later["status"], "waiting", "{later:#}");
+    assert_eq!(
+        later["progress"]["text"],
+        format!(
+            "{why}: it waits here until worker is allowed again and connects, or you move it \
+             (Move to…)"
+        )
+    );
+
+    let moved = boss
+        .send(
+            "POST",
+            &format!("/api/plans/{plan}/steps/later/move"),
+            json!({ "to": "@worker2" }),
+        )
+        .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let steps = boss
+        .until("later is done on worker2", |steps| {
+            status_of(steps, "later") == "done"
+        })
+        .await;
+    let later = step_of(&steps, "later");
+    assert!(
+        later["target"].as_str().unwrap().starts_with("worker2"),
+        "{later:#}"
+    );
+    assert_eq!(rig.started("later"), 0, "later went to worker");
+    let mut ended = last_lines(&rig.second.as_ref().unwrap().worked.ended);
+    ended.sort();
+    assert_eq!(ended, ["build", "later", "pin"]);
+    boss.agent.shutdown().await;
+}
+
+/// Issue #1309: a peer that stops on purpose says so in its steps' results, and the plan steps
+/// on it move at once: the squad step running there goes to another member, and the running
+/// step pinned to it goes to its fallback squad. When no member of that squad can take it, it
+/// waits at the boss, saying why, rather than failing, and runs where its owner moves it.
+#[tokio::test]
+async fn a_peer_stopping_on_purpose_moves_its_pinned_and_running_steps_at_once() {
+    let rig = PauseRig::with_second(&["build", "pin"]).await;
+    let boss = rig.boss().await;
+    boss.squad("devs", &["worker", "worker2"]).await;
+    boss.squad("solo", &["worker"]).await;
+    let plan = boss
+        .plan("build #devs build\npin @worker or #solo pin")
+        .await;
+    rig.until_started("build", 1).await;
+    rig.until_started("pin", 1).await;
+
+    rig.worker.shutdown().await;
+    let steps = boss
+        .until(
+            "build is done on worker2, and pin waits for #solo",
+            |steps| {
+                status_of(steps, "build") == "done"
+                    && step_of(steps, "pin")["progress"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("waiting for a member of #solo"))
+            },
+        )
+        .await;
+    let build = step_of(&steps, "build");
+    assert!(
+        build["target"].as_str().unwrap().starts_with("worker2"),
+        "{build:#}"
+    );
+    let pin = step_of(&steps, "pin");
+    assert_eq!(pin["status"], "waiting", "{pin:#}");
+    let text = pin["progress"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("waiting for a member of #solo to take it: worker stopped on purpose; "),
+        "{text}"
+    );
+
+    let moved = boss
+        .send(
+            "POST",
+            &format!("/api/plans/{plan}/steps/pin/move"),
+            json!({ "to": "@worker2" }),
+        )
+        .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let steps = boss
+        .until("pin is done on worker2", |steps| {
+            status_of(steps, "pin") == "done"
+        })
+        .await;
+    let pin = step_of(&steps, "pin");
+    assert!(
+        pin["target"].as_str().unwrap().starts_with("worker2"),
+        "{pin:#}"
+    );
+    let mut ended = last_lines(&rig.second.as_ref().unwrap().worked.ended);
+    ended.sort();
+    assert_eq!(ended, ["build", "pin"]);
     boss.agent.shutdown().await;
 }
 
@@ -6524,6 +7074,44 @@ async fn a_merge_hold_or_release_records_where_it_came_from_and_the_activity_say
     server.stopped().await.unwrap();
 }
 
+/// Issue #1309: a running step's card offers Move to…, whose dialog says its peer stops it
+/// first (and that a pull request step's open pull request is taken over where it goes) and
+/// sends the reason given; Pause step while a pull request step's round runs asks first and
+/// says that round stops, and Resume step goes on (tests/step_move.test.cjs, run in node).
+#[test]
+fn a_running_steps_card_moves_it_and_pausing_a_round_asks_first() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_move.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step move card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1309: a plan's card offers Move to… for its steps that haven't ended, and a peer's
+/// card Move its steps to… for every plan step on it; the Move dialog says running steps stop
+/// first, leaves out the peer itself, sends where to and why to the API, and shows a refusal
+/// in the server's words (tests/group_move.test.cjs, run in node).
+#[test]
+fn a_plans_and_a_peers_cards_move_their_steps() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/group_move.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the group move card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1125, #1198: a pull request step's card says its merge is held, by whom and since
 /// when, and whether it is ready; it offers Hold merge ("Holding…" while it asks) next to Pause
 /// step, and once held, Release hold… in the notice of the hold, not in Hold merge's place: it
@@ -7546,14 +8134,23 @@ async fn the_keep_awake_card_round_trips_mode_and_updates_its_work_counts() {
     peer.shutdown().await;
 }
 
+/// The boss resumes a run whose squad step's only member stopped it as a machine stop (its
+/// model's run stopped), on another member once one is available, and both runs link. (A
+/// member that stops on purpose leaves the step waiting at the boss for another instead,
+/// #1309.)
 #[tokio::test]
 async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
     use proofkin::runs::RunRecord;
 
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "boss").unwrap();
-    let (original, mut events) =
-        auto_resume_worker(&profile, "original", SecretKey::generate(), Echo).await;
+    let (original, mut events) = auto_resume_worker(
+        &profile,
+        "original",
+        SecretKey::generate(),
+        StoppingProvider,
+    )
+    .await;
     let (page, server) = signoff_page(profile.clone(), None).await;
     connect_resume_worker(&page, "original", &original).await;
     // The pinned first result is signed; only the squad step gets a task again.
@@ -7573,8 +8170,8 @@ async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
     })
     .await
     .expect("the original peer started its squad step");
-    original.shutdown().await;
     let runs = saved_resume_run(&page, 1).await;
+    original.shutdown().await;
     let id = runs[0]["id"].as_str().unwrap();
     let earlier = RunRecord::load(&profile.runs_dir(), id).unwrap();
 
@@ -7582,6 +8179,7 @@ async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
         gates: Default::default(),
         started: Default::default(),
         ended: Default::default(),
+        stopped: Default::default(),
     };
     let (replacement, _) =
         auto_resume_worker(&profile, "replacement", SecretKey::generate(), works).await;
@@ -8755,6 +9353,7 @@ async fn a_peer_reply_racing_cancellation_only_saves_the_plan_once() {
             .collect(),
         started: Default::default(),
         ended: Default::default(),
+        stopped: Default::default(),
     });
     let mut worker = AgentConfig::new("worker", SecretKey::generate());
     worker.network = Network::Local;

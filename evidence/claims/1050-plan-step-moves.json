@@ -3,7 +3,7 @@
     {
       "id": "PLAN-STEP-MOVES-1050-1",
       "area": "plans",
-      "claim": "Move to… moves a plan step that hasn't started (waiting, waiting for its peer, or queued on it) to another peer or squad, from its chip or card in the web UI or with proofkin plan move <plan> <step> @peer|#squad, provided the target can run it (provider, folder, checks and access) and the pull request steps that open its branch; sign-off, pull request, team, availability and @workiq steps don't move, and a step queued on its peer is taken back first. The move is kept with the run. A pull request step goes to the peer that made the moved step's branch (issue #1050).",
+      "claim": "Move to… moves a plan step that hasn't started (waiting, waiting for its peer, or queued on it) to another peer or squad, from its chip or card in the web UI or with proofkin plan move <plan> <step> @peer|#squad, provided the target can run it (provider, folder, checks and access) and the pull request steps that open its branch; sign-off, team, availability and @workiq steps don't move, nor a pull request step before its pull request is open, and a step queued on its peer is taken back first. The move is kept with the run. A pull request step goes to the peer that made the moved step's branch (issue #1050).",
       "tests": [
         "lib::plan::a_moved_steps_pull_request_step_follows_the_peer_that_made_its_branch",
         "lib::plan::move_to_refuses_a_pull_request_step_and_a_peer_that_cant_run_the_step",

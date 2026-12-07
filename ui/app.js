@@ -1126,6 +1126,8 @@ function renderPeers() {
       p.can_control && p.paused ? peerPauseButton(p, true) : null,
       p.can_control && p.control_scope?.limits !== false ? peerLimitsButton(p) : null,
       p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
+      // Its plan steps move elsewhere at once, when its machine must go away (#1309).
+      typeof movePeerStepsButton === "function" ? movePeerStepsButton(p) : null,
       p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
@@ -3408,6 +3410,7 @@ function taskNode(t, planGoing = false) {
   }
   const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms ? null
     : stepPause ? { pause: false, label: "Resume step", busy: "Resuming…", title: pullRounds ? "Go on with its rounds" : "Start it again, alone, once the steps before it are done" }
+    : pullRounds && pullRoundRunning(t) ? { pause: true, label: "Pause step", busy: "Pausing…", title: "Stop the round in progress; no other round and no merge until you resume it", round: t.progress.text }
     : pullRounds ? { pause: true, label: "Pause step", busy: "Pausing…", title: "No review, conflict or CI round and no merge until you resume it" }
     : t.status === "running" && !t.approval ? { pause: true, label: "Stop step", busy: "Stopping…", title: "Stop it now and start it again when you resume it", stop: true }
     : t.status === "waiting" ? { pause: true, label: "Hold step", busy: "Holding…", title: "It doesn't start until you resume it; the steps after it wait" }
@@ -3441,7 +3444,8 @@ function taskNode(t, planGoing = false) {
   }
   const holdOffer = !mergeGoing || mergeHeld ? null
     : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
-  // A step that hasn't started moves to another peer or squad (#1050).
+  // A step moves to another peer or squad (#1050); a running one stops on its peer first, and
+  // a pull request step takes its pull request over there (#1309).
   const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
   if (pauseOffer || holdOffer || moveOffer) {
     node.append(el("div", { class: "task-actions" },
@@ -3627,7 +3631,7 @@ function planNode(planId, steps, plans = null) {
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
         el("span", { class: "chip-who", text: s.target }),
         chipText ? el("span", { class: "chip-review", text: chipText }) : null);
-        // A step that hasn't started moves from its chip too (#1050).
+        // A step moves from its chip too (#1050, #1309).
         return !ended && !lead && typeof stepMovable === "function" && stepMovable(s)
           ? el("span", { class: "step-chip-move" }, chip, moveStepButton(s, true))
           : chip;
@@ -3656,6 +3660,9 @@ function planNode(planId, steps, plans = null) {
       active && !lead ? pauseButton(planId, null, planPause
         ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
         : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
+      // All its steps that haven't ended move at once (#1309).
+      active && !lead && typeof movePlanButton === "function" && steps.some(stepMovable)
+        ? movePlanButton(planId, steps) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
@@ -3844,27 +3851,43 @@ const pauseRequests = new Map();
 
 /** The button that pauses or resumes plan `planId`, or its step `step` (with `merge`, holds
  * or releases the merge of its pull request, #1125): `label` is what it says, `title` what it
- * does. */
-function pauseButton(planId, step, { pause, label, busy, title, stop = false, merge = false }) {
+ * does. With `round`, what a pull request step's round in progress does: pausing stops it,
+ * after asking (#1309). */
+function pauseButton(planId, step, { pause, label, busy, title, stop = false, merge = false, round = null }) {
   const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   const going = pauseRequests.get(key);
   return el("button", {
     type: "button", class: "btn small", "data-pause": key, title,
     "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
     disabled: going ? true : undefined,
-    onclick: () => setPause(planId, step, { pause, busy, stop, merge }),
+    onclick: () => setPause(planId, step, { pause, busy, stop, merge, round }),
   }, stop ? icon(ICONS.stop) : null, going ?? label);
 }
 
-/** Pauses or resumes a plan, or one of its steps (stopping a running one asks first); with
- * `merge`, holds or releases its pull request's merge. */
-async function setPause(planId, step, { pause, busy, stop, merge = false }) {
+/** Whether pull request step `t`'s peer runs a round on its open pull request now (#1309):
+ * it works (a conflict, review or CI round, or checks), rather than waiting for something. */
+function pullRoundRunning(t) {
+  const working = ["pull_request", "running", "checking", "committing"];
+  return Boolean(t.pull_request && t.status === "running" && t.pull && t.progress
+    && !t.progress.waiting && working.includes(t.progress.phase));
+}
+
+/** Pauses or resumes a plan, or one of its steps (stopping a running one, or a pull request
+ * step's round in progress, asks first); with `merge`, holds or releases its pull request's
+ * merge. */
+async function setPause(planId, step, { pause, busy, stop, merge = false, round = null }) {
   const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   if (pauseRequests.has(key)) return;
   if (stop && !(await confirmDialog({
     title: `Stop step ${step}?`,
     body: `Its peer stops the step now; what it did so far is dropped. The rest of the plan goes on, and the steps after it wait. Resume step starts it again, reusing the plan's finished steps.`,
     confirm: "Stop step",
+    danger: true,
+  }))) return;
+  if (round && !(await confirmDialog({
+    title: `Pause step ${step} and stop its round?`,
+    body: `Its peer stops the round in progress now (${round}): its model and checks stop, and what it changed and hasn't committed is dropped. It makes no other round and doesn't merge until you resume it; Resume step goes on with a new round.`,
+    confirm: "Pause and stop round",
     danger: true,
   }))) return;
   const refocus = () => document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
@@ -3889,13 +3912,26 @@ async function setPause(planId, step, { pause, busy, stop, merge = false }) {
 
 const MOVE_WAITING_PHASES = ["queued", "peer_paused", "reconnecting"];
 
-/** Whether plan step `t` can move to another peer or squad (#1050): it hasn't started (it
- * waits, or its peer holds it for a free slot), and it is a step a model runs. */
+/** Whether plan step `t` can move to another peer or squad (#1050): a step a model runs,
+ * waiting or running (a running one stops on its peer first, #1309), or a running pull
+ * request step whose pull request is open, which takes it over where it goes. */
 function stepMovable(t) {
   if (!t.plan || t.step == null || t.for_peer || t.finished_ms) return false;
-  if (t.approval || t.team_step || t.availability || t.pull_request || t.workiq) return false;
-  return t.status === "waiting"
-    || (t.status === "running" && (!t.progress?.phase || MOVE_WAITING_PHASES.includes(t.progress.phase)));
+  if (t.approval || t.team_step || t.availability || t.workiq) return false;
+  if (t.pull_request) return t.status === "running" && Boolean(t.pull);
+  return t.status === "waiting" || t.status === "running";
+}
+
+/** Whether plan step `t` started on its peer: moving it stops it there first (#1309). */
+function stepStarted(t) {
+  if (t.status !== "running") return false;
+  return Boolean(t.pull_request && t.pull)
+    || Boolean(t.progress?.phase && !MOVE_WAITING_PHASES.includes(t.progress.phase));
+}
+
+/** The peer plan step `t` runs on now, from its card's target (`peer:folder`). */
+function stepPeer(t) {
+  return t.target.split(":")[0];
 }
 
 /** Where plan step `t` goes now: `@peer` or `#squad`, without its folder. */
@@ -3917,15 +3953,84 @@ function moveChoices(t) {
   return [...peers, ...squads].filter(([value]) => value !== now);
 }
 
-const moveDialog = { task: null, opener: null, busy: false };
+const moveDialog = { task: null, opener: null, busy: false, group: null };
+
+/** The steps of a plan running here that are on peer `name` (#1309): they run there, or wait
+ * to go there, and haven't ended. */
+function peerSteps(name) {
+  return (state.tasks ?? []).filter((t) => t.plan && t.step != null && !t.for_peer && !t.finished_ms
+    && !t.availability && !t.workiq && stepPeer(t).replace(/^@/, "") === name);
+}
+
+/** The button on a plan's card that moves all its steps that haven't ended (#1309). */
+function movePlanButton(planId, steps) {
+  const live = steps.filter((s) => !s.finished_ms);
+  return el("button", {
+    type: "button", class: "btn small", "data-move": `plan:${planId}`,
+    title: "Send its steps that haven't ended to another peer or squad; running ones stop on their peer first",
+    "aria-label": `Move plan ${planId}'s steps to another peer or squad`,
+    onclick: (event) => openGroupMoveDialog({ plan: planId, steps: live }, event.currentTarget),
+  }, "Move to…");
+}
+
+/** The button on peer `p`'s card that moves every plan step on it (#1309), for when its
+ * machine must go away or is overloaded; null when none is. */
+function movePeerStepsButton(p) {
+  const steps = peerSteps(p.name);
+  if (!steps.some(stepMovable)) return null;
+  return el("button", {
+    type: "button", class: "btn small", "data-move": `peer:${p.id}`,
+    title: `Send the ${steps.length} plan step${steps.length === 1 ? "" : "s"} on ${p.name} to another peer or squad; running ones stop there first`,
+    "aria-label": `Move ${p.name}'s plan steps to another peer or squad`,
+    onclick: (event) => openGroupMoveDialog({ peer: p, steps }, event.currentTarget),
+  }, "Move its steps to…");
+}
+
+/** What the Move dialog says it does to a plan's or a peer's steps (#1309). */
+function groupMoveIntro(group) {
+  const n = group.steps.length;
+  const steps = `${n} step${n === 1 ? "" : "s"}`;
+  const running = group.steps.filter(stepStarted).length;
+  const whose = group.peer
+    ? `the ${steps} of plans running here on ${group.peer.name}`
+    : `the ${steps} of plan ${group.plan} that haven't ended`;
+  const stop = running
+    ? ` ${running} running stop${running === 1 ? "s" : ""} first, dropping what ${running === 1 ? "it hasn't" : "they haven't"} committed; a pull request step takes its open pull request over there.`
+    : "";
+  return `Send ${whose} to another peer or squad. Each keeps its folder.${stop} Steps that can't move stay where they are, and Proofkin says why.`;
+}
+
+/** Opens the Move dialog for a plan's steps (`{ plan, steps }`) or a peer's
+ * (`{ peer, steps }`), #1309. */
+function openGroupMoveDialog(group, opener) {
+  Object.assign(moveDialog, { task: null, group, opener, busy: false });
+  $("#move-h").textContent = group.peer ? `Move ${group.peer.name}'s steps` : `Move plan ${group.plan}'s steps`;
+  $("#move-intro").textContent = groupMoveIntro(group);
+  const peers = state.peers.filter((p) => p.capabilities.length && p.name !== group.peer?.name)
+    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+  const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run each`]);
+  const choices = [...peers, ...squads];
+  const select = $("#move-to");
+  select.replaceChildren(...(choices.length
+    ? choices.map(([value, label]) => el("option", { value }, label))
+    : [el("option", { value: "" }, "No other peer or squad is connected")]));
+  $("#move-why").value = "";
+  $("#move-error").textContent = "";
+  renderMoveSubmit();
+  $("#move-dialog").showModal();
+  select.focus();
+}
 
 /** The button that opens the Move dialog for plan step `t` (`chip`: the one beside its chip
  * in the plan's graph). */
 function moveStepButton(t, chip = false) {
+  const started = stepStarted(t);
   return el("button", {
     type: "button", class: `btn small${chip ? " chip-move" : ""}`,
     "data-move": `${chip ? "chip:" : ""}${t.plan}:${t.step}`,
-    title: "Send this step, which hasn't started, to another peer or squad",
+    title: started
+      ? `Stop this step on ${stepPeer(t)} and run it on another peer or squad`
+      : "Send this step, which hasn't started, to another peer or squad",
     "aria-label": `Move step ${t.step} to another peer or squad`,
     onclick: (event) => openMoveDialog(t, event.currentTarget),
   }, chip ? "Move…" : "Move to…");
@@ -3934,17 +4039,36 @@ function moveStepButton(t, chip = false) {
 function renderMoveSubmit() {
   const submit = $("#move-submit");
   submit.disabled = moveDialog.busy || !$("#move-to").value;
-  submit.textContent = moveDialog.busy ? "Moving…" : "Move step";
+  const started = moveDialog.task && stepStarted(moveDialog.task);
+  submit.textContent = moveDialog.busy ? "Moving…"
+    : moveDialog.group ? "Move steps" : started ? "Stop and move" : "Move step";
+}
+
+/** What the Move dialog says it does to plan step `t`: a running one stops on its peer first,
+ * and a pull request step takes its pull request over where it goes (#1309). */
+function moveIntro(t) {
+  if (!stepStarted(t)) {
+    return "Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.";
+  }
+  const peer = stepPeer(t);
+  if (t.pull_request) {
+    return `${peer} stops the step now: a round in progress stops, and what it changed and hasn't committed is dropped. `
+      + `The peer or squad you pick takes over pull request #${t.pull.number} and goes on with the next round.`;
+  }
+  return `${peer} stops the step now, its model and checks, and what it hasn't committed is dropped. `
+    + "It then runs on the peer or squad you pick, in the same folder.";
 }
 
 function openMoveDialog(t, opener) {
-  Object.assign(moveDialog, { task: t, opener, busy: false });
+  Object.assign(moveDialog, { task: t, group: null, opener, busy: false });
   $("#move-h").textContent = `Move step ${t.step} of plan ${t.plan}`;
+  $("#move-intro").textContent = moveIntro(t);
   const choices = moveChoices(t);
   const select = $("#move-to");
   select.replaceChildren(...(choices.length
     ? choices.map(([value, label]) => el("option", { value }, label))
     : [el("option", { value: "" }, "No other peer or squad is connected")]));
+  $("#move-why").value = "";
   $("#move-error").textContent = "";
   renderMoveSubmit();
   $("#move-dialog").showModal();
@@ -3953,15 +4077,20 @@ function openMoveDialog(t, opener) {
 
 async function submitMove(e) {
   e.preventDefault();
-  const t = moveDialog.task;
+  const { task: t, group } = moveDialog;
   const to = $("#move-to").value;
-  if (!t || !to || moveDialog.busy) return;
+  if ((!t && !group) || !to || moveDialog.busy) return;
+  const why = $("#move-why").value.trim();
+  // One step, or a plan's or a peer's steps (#1309).
+  const route = group?.peer ? `/api/peers/${encodeURIComponent(group.peer.id)}/steps/move`
+    : group ? `/api/plans/${group.plan}/move`
+    : `/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`;
   moveDialog.busy = true;
   $("#move-error").textContent = "";
   renderMoveSubmit();
   try {
-    const result = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`, {
-      method: "POST", body: JSON.stringify({ to }),
+    const result = await api(route, {
+      method: "POST", body: JSON.stringify(why ? { to, why } : { to }),
     });
     moveDialog.busy = false;
     $("#move-dialog").close();

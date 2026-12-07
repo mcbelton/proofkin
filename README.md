@@ -1189,7 +1189,8 @@ it**. If the requester stays away for 24 hours, it says **stopped: boss was gone
 An agent that stops on purpose (Ctrl+C, or **Stop** on a digital worker) says so first:
 the tasks it runs for you fail at once ("worker stopped before it finished the task"),
 and it cancels the tasks it gave its peers, except requests saved to
-[resume a plan after restart](#plan-resume).
+[resume a plan after restart](#plan-resume). A plan's steps on it move at once
+([A gone peer's steps](#plan-gone-peer)).
 
 ### Running an agent unattended
 
@@ -2206,7 +2207,9 @@ report after api,tests @helper Write a one-paragraph status report
   the built-in one, so remove it (`proofkin squad remove any`) to use `#any`.
 - If a squad member turns a step down (it is over your hourly limit, or stopping) or goes
   away for good, the step moves to another member that can take it, and its task says
-  **moved here** and why. A step on a named `@peer` fails instead.
+  **moved here** and why. A step on a named `@peer` fails instead. When a member went away
+  on purpose and no other can take the step, it waits at the boss for one
+  ([A gone peer's steps](#plan-gone-peer)).
 - **A member that stops hands on its work.** If the model stops on its last attempt or
   a check times out or hits a known machine failure, a squad step (including `#any`)
   can go once to another member that can run it. The next member starts with the patch
@@ -2356,9 +2359,12 @@ proofkin plan resume 12 --profile boss               # or --step review
 - **A paused step**: **Hold step** on a waiting step keeps it from starting; the rest of
   the plan goes on, but the steps after it wait. **Stop step** stops a running step (its
   peer is told to stop, as for **Cancel**); its chip and card say **Paused**. **Pause
-  step** on a running pull request step pauses its rounds, as for a paused plan.
+  step** on a running pull request step pauses its rounds, as for a paused plan. A round
+  in progress stops at once: its peer drops it, with its model and checks and what it
+  changed and hadn't committed, and its card says which round it stopped. While a round
+  runs, **Pause step** asks first and names the round.
   **Resume step** starts a held or stopped step again, alone, reusing the plan's finished
-  work as resuming a stopped run does.
+  work as resuming a stopped run does; a pull request step goes on with a new round.
 - Pauses are kept with the run (`paused` in `runs-in-progress\<plan>.json`), so a paused
   plan or step stays paused when the agent restarts. Paused time doesn't count toward a
   step's `timeout=`, and nothing resumes a pause by itself: not the boss's
@@ -2449,16 +2455,18 @@ proofkin plan move 12 build @w2 --profile boss        # to a peer
 proofkin plan move 12 build '#devboxes' --profile boss # to a squad
 ```
 
-- Only a step that hasn't started moves: one waiting, waiting for its peer, or queued on
-  it (a queued one is taken back from its peer first). It keeps its folder (`@w2`, not
-  `@w2:app`), and goes there only if that peer, or a member of that squad, can run it:
-  its provider, folder, checks and access. Sign-off, pull request, team, availability and
-  `@workiq` steps don't move.
+- Only a step that hasn't started moves this way: one waiting, waiting for its peer, or
+  queued on it (a queued one is taken back from its peer first). A running step moves too,
+  as [below](#plan-move-running). It keeps its folder (`@w2`, not `@w2:app`), and goes
+  there only if that peer, or a member of that squad, can run it: its provider, folder,
+  checks and access. Sign-off, team, availability and `@workiq` steps don't move, nor a
+  pull request step before its pull request is open.
 - **A pull request step follows the branch.** The pull request step that opens a moved
   step's work goes to the peer that made it, as the routing rules for squads say, so the
   move is refused when that peer can't open it (*for pull request step ship (folder 'app'
   on w2 doesn't take pull request steps …)*).
-- The card shows where the step goes now and, once it runs, **moved here** and *by you*.
+- The card shows where the step goes now and, once it runs and once it is done, who moved
+  it, from where and why (*moved by you from w1*), as the run's record does.
   Moves are kept with the run (`moves` in `runs-in-progress\<plan>.json`), so they hold
   when the agent restarts.
 - **A pinned step can have a fallback.** `build @belton-devbox-office2:proofkin or
@@ -2474,9 +2482,80 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
   connected: it goes to #devboxes instead*). A fallback never goes to an agent on the
   boss's machine while [work is kept off it](#work-off).
 - The web UI does it with `POST /api/plans/{id}/steps/{step}/move` and
-  `{"to": "@peer"}` or `{"to": "#squad"}`. It answers `{"message": …}`, 404 for a plan not
-  running here or an unknown step, 400 for a place that can't run it, and 409 for a step
-  that started or ended, can't move, or already goes there.
+  `{"to": "@peer"}` or `{"to": "#squad"}`, with `"why"` for a reason if you give one (at
+  most 300 characters). It answers `{"message": …}`, 404 for a plan not running here or an
+  unknown step, 400 for a place that can't run it or a reason too long, and 409 for a step
+  that ended, can't move, already goes there or already runs on that peer.
+
+<a id="plan-move-running"></a>
+
+**A running step can move too: it stops on its peer first.** **Move to…** on a running
+step's card (or **Move…** on its chip) opens **Move step**, which says its peer stops it
+and drops what it hasn't committed. Add a reason under **Why** if you like, and **Stop and
+move**:
+
+- Its peer stops the step at once, its model and its checks, and it runs on the peer or
+  squad you picked, from the start, in the same folder. A step that makes Microsoft 365
+  changes doesn't stop to move once it started (none is made again).
+- **A pull request step moves once its pull request is open**, to a peer, or a squad with
+  a member, whose folder of the step takes over pull requests (pull requests, worktrees
+  and edit access) and is linked to the pull request's repository. Its peer stops: a
+  round in progress (a conflict, review or CI round) stops, and what it changed and hadn't
+  committed is dropped. The peer it goes to takes the pull request over, as after a
+  [resume](#run-resume), and goes on with the next round.
+- Its card says who moved it, from where and why (*moved by you from w1: w1 is
+  overloaded*) while it runs there and once it is done, and so does the run's record
+  (`note` of the step's state in its `run.json`).
+
+<a id="plan-move-all"></a>
+
+**A plan's or a peer's steps move at once.** When a machine must go away or is
+overloaded, you needn't move its steps one by one:
+
+- **Move to…** on a plan's card moves all its steps that haven't ended. **Move its steps
+  to…** on a peer's card (under **Details**) moves every step of the plans running here
+  that is on that peer: running there, or waiting to go there. Both open the Move dialog:
+  pick a peer or squad, add a reason under **Why** if you like, and **Move steps**.
+- Each step moves as it would alone: a running step stops on its peer first, as
+  [above](#plan-move-running), and a waiting one moves before it starts. A step that can't
+  move stays where it is (a sign-off, a pull request step whose pull request isn't open,
+  one that already goes there), and the answer says which and why (*Moving 2 of plan 12's
+  steps to @w2: build (stops on w1 first), test. Not moved: step ok can't move: a sign-off
+  waits for its person.*).
+- Each moved step's card and the run's record say who moved it, from where and why, as
+  for one step.
+- The web UI does it with `POST /api/plans/{id}/move` and `POST /api/peers/{id}/steps/move`
+  (the peer's endpoint id), with `{"to": "@peer"}` or `{"to": "#squad"}` and an optional
+  `"why"`. They answer `{"message": …, "moved": [{"plan", "step", "from", "message"}],
+  "kept": [{"plan", "step", "error"}]}` (`from`: the peer a running step stops on). When
+  no step moves, they answer 400 if none could run there and 409 otherwise, with why for
+  each step; 409 too when there is no step to move, 404 for a plan not running here, and
+  400 for moving a peer's steps to that peer, a peer not on the allowlist or a reason too
+  long.
+
+<a id="plan-gone-peer"></a>
+
+**A gone peer's steps move at once.** When a peer goes away on purpose, its steps don't
+wait for it: the boss doesn't give it 15 minutes to reconnect, nor wait up to an hour for
+it to come back. A peer is gone on purpose when you remove it from the allowlist in the web
+UI (**Remove peer**, `DELETE /api/trust/{id}`) or [revoke it](#rotating-and-revoking-keys),
+or when it stops on purpose and [says so](#internet-p2p) first (*w1 stopped before it
+finished the task*).
+
+- Removing a peer tells it to stop the steps it runs for you (their models and checks), and
+  they end at once. A peer that stops ends them itself.
+- A step a model runs that was on a squad, or pinned to that peer with a
+  [fallback](#plan-move) squad, goes to another member of its squad at once, as a turned-down
+  step does. No step goes to the gone peer while its connection closes.
+- **If no member can take it, it waits at the boss** and its card says why (*waiting for a
+  member of #devboxes to take it: w1 stopped on purpose; no online member of squad
+  #devboxes can run it*). It goes to the first member that can, or wherever you move it.
+- A step pinned to a peer you removed, with no squad to go to, waits at the boss too (*w1
+  was removed from the allowlist: it waits here until w1 is allowed again and connects, or
+  you move it (Move to…)*). One pinned to a peer that stopped fails as before, and the
+  boss [resumes it](#run-resume) once the peer is back.
+- A pull request step isn't moved this way: it is resumed and its pull request taken over,
+  as before. A peer that connects again is no longer gone.
 
 <a id="run-resume"></a>
 
@@ -2506,6 +2585,11 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   belton-devbox:proofkin (same repository)**. Choose one there, or use
   `--on STEP=@peer:folder`. If the original peer can't take the step, the default picks
   an eligible folder or has the boss watch for merging only, in that same repository.
+  **A step that was on a squad stays in it:** it goes on only with a member of that squad
+  as it is now (the peer that followed it while it is still one, else another member that
+  can take it over), never another peer on the allowlist. When no member can, the boss
+  watches it, saying so (*… because w1 was gone and no other member of #devboxes can take
+  it over*), and so does an automatic resume's message.
   If an older receipt doesn't name the step folder's repository, the step waits for the
   original signer or a person. The boss doesn't move it or watch it on its own.
 - **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
