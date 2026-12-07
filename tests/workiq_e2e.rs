@@ -928,6 +928,8 @@ async fn the_work_iq_commands_run_through_the_program_with_a_hosted_account() {
         "boss",
         "--m365",
         "General",
+        // The owner confirms what another person's peer gets as them (#1210).
+        "--yes",
     ])
     .await;
     let plan = home.path().join("launch.plan");

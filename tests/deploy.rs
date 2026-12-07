@@ -118,6 +118,8 @@ async fn world(deployed: Arc<Deployed>, executor: Arc<dyn Executor>) -> World {
         .unwrap();
     let mut docs = McpServer::local("fake-mcp", Vec::new());
     docs.access = Access::ReadOnly;
+    // It runs with alice's accounts: bob, another person's peer, is named (#1210).
+    docs.peers = vec!["bob".into()];
     shares.add_mcp("reports", "docs", docs).unwrap();
     shares
         .add_with(

@@ -3331,6 +3331,9 @@ async fn peers_use_only_the_mcp_servers_a_folder_offers_them() {
         .unwrap();
     grant.access = Access::WorkspaceWrite;
     grant.shares = vec!["app".into()];
+    // The owner's own boss: the servers run with the owner's accounts, so another
+    // person's peer would also need naming on each (#1210).
+    grant.own = true;
     let (worker, _we) = worker.start().await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();

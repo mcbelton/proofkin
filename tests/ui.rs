@@ -19719,9 +19719,11 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
     };
     let peer = SecretKey::generate().public();
     let change = format!("/api/trust/{peer}");
-    // Adding pal, with `m365` when given (null too).
+    // Adding pal, with `m365` when given (null too). pal names no GitHub account, so it is
+    // another person's peer: the owner confirms what it gets as them (#1210).
     let add = |m365: Option<Value>| {
-        let mut body = serde_json::json!({ "ticket": peer.to_string(), "name": "pal" });
+        let mut body =
+            serde_json::json!({ "ticket": peer.to_string(), "name": "pal", "confirm": true });
         if let Some(m365) = m365 {
             body["m365"] = m365;
         }
@@ -19742,7 +19744,7 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
 
     // Another grant replaces it, each label once whatever its case.
     let labels = ["Confidential", " confidential ", "unlabeled", ""];
-    let body = serde_json::json!({ "m365": { "labels": labels } });
+    let body = serde_json::json!({ "m365": { "labels": labels }, "confirm": true });
     let other = after("PUT", &change, body).await;
     let once = serde_json::json!({ "labels": ["Confidential", "unlabeled"], "tools": false });
     let said = format!("{chat}; Microsoft 365: Confidential, unlabeled");
