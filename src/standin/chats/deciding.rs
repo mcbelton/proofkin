@@ -1,0 +1,1529 @@
+//! Deciding on the questions the watcher finds, and posting the stand-in's replies: in
+//! the question's chat, quoting it, or in its thread in a watched channel.
+
+use super::*;
+
+/// What posts the stand-in's replies: the watcher's Work IQ connection, which records its
+/// calls on the stand-in's own budget, and its clock.
+pub struct Poster<'a> {
+    /// The connection to Work IQ, once there is one.
+    pub client: Option<&'a Client>,
+    pub clock: &'a dyn Clock,
+    /// When Outlook last confirmed that automatic replies go to everyone outside the tenant,
+    /// if that was the result of the latest read.
+    pub(super) external_allowed_at: Option<i64>,
+}
+
+/// Decides on the questions a poll found.
+#[async_trait::async_trait]
+pub trait Decide: Send + Sync {
+    /// Decides on `questions`, oldest first, to the owner whose Teams user ID is `owner`, away
+    /// as `absence` says, posting the replies with `poster` while Teams replies are on. When it
+    /// fails, the checkpoints stay where they were, so the next poll reads the questions
+    /// again: it must decide each question once all the same.
+    async fn decide(
+        &self,
+        owner: &str,
+        questions: &[Asked],
+        absence: &Absence,
+        poster: &Poster<'_>,
+    ) -> Result<()>;
+}
+
+/// The agent's [`Decide`]: the stand-in of a profile, which decides each question once and
+/// logs it, posting its reply in the question's chat while Teams replies are on, or else as a
+/// dry run, posting nothing.
+pub struct Decider {
+    pub(super) profile: Profile,
+    running: Option<Arc<dyn Executor>>,
+    bridge: PathBuf,
+    log: Log,
+}
+
+impl Decider {
+    /// The stand-in of `profile`, its model run by `running` when that runs the stand-in's
+    /// provider, or else started with the Node bridge `bridge` (see
+    /// [`StandIn::decide_when`]), logging what it decides to `log`.
+    pub fn new(
+        profile: &Profile,
+        running: Option<Arc<dyn Executor>>,
+        bridge: PathBuf,
+        log: Log,
+    ) -> Self {
+        Self {
+            profile: profile.clone(),
+            running,
+            bridge,
+            log,
+        }
+    }
+
+    /// Decides on `asked`, unless the stand-in's log has it already, and logs it. While Teams
+    /// replies are on, its reply is logged first, so it counts toward the limits, then posted
+    /// once with `poster` (see [`post_reply`]), never retried, and the result logged: a reply
+    /// that wasn't posted waits in the queue. With replies off, it is logged as a dry run.
+    async fn one(
+        &self,
+        profile: &Profile,
+        owner: &Owner,
+        asked: &Asked,
+        absence: &Absence,
+        poster: &Poster<'_>,
+    ) -> Result<()> {
+        // One question at a time, with the questions from peers and agents: the limits count
+        // the replies in the log.
+        let _one_at_a_time = super::super::peers::ASKING.lock().await;
+        if log::decided(profile, &asked.chat, &asked.id)? {
+            return Ok(());
+        }
+        let question = asked.question();
+        let thread = asked.thread.as_ref();
+        let judged = if asked.read {
+            Judgment {
+                decision: Decision::Skip,
+                rule: 0,
+                reason: READ.to_owned(),
+                reasons: vec![READ.to_owned()],
+                topic: None,
+                answer: None,
+                sources: Vec::new(),
+                reply: None,
+                model: None,
+            }
+        } else {
+            let standin = StandIn::load(&profile.standin_path())?;
+            let posted = log::replies(profile)?;
+            let running = self.running.as_deref();
+            let bridge = self.bridge.clone();
+            standin
+                .decide_when(profile, owner, &question, &posted, absence, running, bridge)
+                .await
+        };
+        // The settings as they are now, after the model: the owner may have changed them.
+        let standin = StandIn::load(&profile.standin_path())?;
+        let Some(reply) = judged.reply.as_ref().filter(|_| standin.teams_replies) else {
+            let entry = log::record_dry_run(profile, &question, thread, &judged)?;
+            (self.log)(&decided(&entry, asked));
+            return Ok(());
+        };
+        let entry = log::record(profile, &question, thread, &judged)?;
+        let now = poster.clock.now().timestamp();
+        let at = u64::try_from(now).unwrap_or_default();
+        let posting = match held(
+            profile,
+            &standin,
+            owner,
+            &question.asker,
+            poster.external_allowed_at,
+            now,
+        ) {
+            Some(why) => Posting::Failed {
+                at,
+                error: format!("not posted: {why}"),
+            },
+            None => match post_reply(poster.client, asked, reply).await {
+                Ok(id) => Posting::Posted { at, id },
+                Err(not_posted) => {
+                    if not_posted.refused() {
+                        self.refused(profile, now);
+                    }
+                    Posting::Failed {
+                        at,
+                        error: not_posted.describe(),
+                    }
+                }
+            },
+        };
+        let entry = log::record_posting(profile, &entry.id, posting)?;
+        (self.log)(&decided(&entry, asked));
+        Ok(())
+    }
+
+    /// Turns Teams replies off, noting when, after the tenant's Work IQ refused a reply at
+    /// `now` (HTTP 403), and logs what the admin must allow.
+    fn refused(&self, profile: &Profile, now: i64) {
+        let turned_off = StandIn::update(&profile.standin_path(), |standin| {
+            standin.teams_replies = false;
+            standin.teams_replies_refused = Some(now);
+            Ok(())
+        });
+        let line = match turned_off {
+            Ok(_) => format!(
+                "stand-in: the tenant's Work IQ refused a reply (HTTP 403), so Teams replies \
+                 are off and the stand-in is back to a dry run. Your admin must allow Work IQ's \
+                 do_action and create_entity; then: proofkin standin teams replies on \
+                 --profile {}",
+                profile.name
+            ),
+            Err(e) => format!(
+                "stand-in: the tenant's Work IQ refused a reply (HTTP 403), and turning Teams \
+                 replies off failed: {e:#}"
+            ),
+        };
+        (self.log)(&line);
+    }
+}
+
+/// Why the stand-in holds a reply to `asker` instead of posting it at `now`, if it does.
+fn held(
+    profile: &Profile,
+    standin: &StandIn,
+    owner: &Owner,
+    asker: &Asker,
+    external_allowed_at: Option<i64>,
+    now: i64,
+) -> Option<String> {
+    if !standin.enabled {
+        return Some("the stand-in was turned off before the reply was posted".to_owned());
+    }
+    let state = match standin.away {
+        Away::Auto => away::State::load(&away::path(profile)).unwrap_or_default(),
+        _ => away::State::default(),
+    };
+    if !Absence::at(standin.away, &state, now, &chrono::Utc).away {
+        return Some("you were back before the reply was posted".to_owned());
+    }
+    if let Err(e) = standin.teams_release(profile) {
+        return Some(super::super::brief_error(&e));
+    }
+    let Some(tenant) = owner.organization.as_deref() else {
+        return Some("your Teams organization isn't known".to_owned());
+    };
+    let external_allowed =
+        external_allowed_at.is_some_and(|read| (0..away::READ_EVERY_SECS).contains(&(now - read)));
+    (!asker.in_organization(tenant) && !external_allowed).then(|| {
+        "your Outlook automatic replies aren't confirmed to allow replies to everyone outside \
+         your organization"
+            .to_owned()
+    })
+}
+
+/// Why a reply wasn't posted, and whether it may have been all the same: Work IQ answered a
+/// server error, or the call timed out, after Teams may have taken it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotPosted {
+    pub failure: Failure,
+    pub uncertain: bool,
+}
+
+impl NotPosted {
+    fn of(failure: Failure) -> Self {
+        let uncertain = matches!(failure, Failure::Status(500..));
+        Self { failure, uncertain }
+    }
+
+    /// Whether the tenant's Work IQ refused the post (HTTP 403).
+    fn refused(self) -> bool {
+        matches!(self.failure, Failure::Policy | Failure::Status(403))
+    }
+
+    /// Why, in words, as the log keeps it: never what Work IQ said.
+    pub fn describe(self) -> String {
+        let mut text = self.failure.describe();
+        if self.uncertain {
+            text.push_str(", so the reply may or may not have been posted");
+        }
+        text.push_str("; it isn't retried");
+        text
+    }
+}
+
+/// Posts `reply` for the question `asked`, through `client`, on the stand-in's own budget: in
+/// a chat, quoting the question, with Work IQ's `do_action`
+/// `/chats/{chatId}/messages/replyWithQuote`; in a watched channel, in the question's thread,
+/// with `create_entity` `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`
+/// (see [`channels::reply_in_thread`]). The only code that posts the stand-in's replies in
+/// Teams, and only a [`Reply`], which carries the label (see [`StandIn::reply`]), in plain
+/// text, where the question was asked. It is sent once and never retried. Returns the posted
+/// message's ID; Work IQ's answer is never kept otherwise.
+pub async fn post_reply(
+    client: Option<&Client>,
+    asked: &Asked,
+    reply: &Reply,
+) -> Result<String, NotPosted> {
+    let context = CallContext::local(Purpose::StandIn);
+    let Some(thread) = &asked.thread else {
+        return post_quoting(client, &context, &asked.chat, &asked.id, reply.text()).await;
+    };
+    post_in_thread(client, &context, &asked.chat, thread, reply.text()).await
+}
+
+/// Posts the owner's own answer `text` where `to` says, as [`post_reply`] posts a reply: in a
+/// chat, quoting the question; in a watched channel, in the question's thread. But as a
+/// command the owner gives (on the profile's budget) and without the stand-in's label: these
+/// are the owner's words (see [`super::super::answers`]). It is sent once and never retried.
+/// Returns the posted message's ID.
+pub(in crate::standin) async fn post_owner_answer(
+    client: Option<&Client>,
+    to: &SendTo,
+    text: &str,
+) -> Result<String, NotPosted> {
+    let context = CallContext::command();
+    match to {
+        SendTo::Chat { chat, message } => post_quoting(client, &context, chat, message, text).await,
+        SendTo::Thread { channel, thread } => {
+            post_in_thread(client, &context, channel, thread, text).await
+        }
+    }
+}
+
+/// Posts `text` in `thread` of the channel `channel`, with Work IQ's `create_entity`
+/// `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies` through `client`, in
+/// `context` (see [`channels::reply_in_thread`]). It is sent once and never retried. Returns
+/// the posted message's ID.
+async fn post_in_thread(
+    client: Option<&Client>,
+    context: &CallContext,
+    channel: &str,
+    thread: &Thread,
+    text: &str,
+) -> Result<String, NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let change =
+        channels::reply_in_thread(channel, thread, text).ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, context, &change).await
+}
+
+/// Posts `text` in the chat `chat`, quoting its message `message`, with Work IQ's `do_action`
+/// `/chats/{chatId}/messages/replyWithQuote` through `client`, in `context`. It is sent once
+/// and never retried. Returns the posted message's ID.
+async fn post_quoting(
+    client: Option<&Client>,
+    context: &CallContext,
+    chat: &str,
+    message: &str,
+    text: &str,
+) -> Result<String, NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    check_chat_id(chat).map_err(|_| NotPosted::of(Failure::Failed))?;
+    let change = reply_with_quote(chat, message, text);
+    post_change(client, context, &change).await
+}
+
+/// Validates and sends a reply change once, returning the posted message's ID.
+async fn post_change(
+    client: &Client,
+    context: &CallContext,
+    change: &Change,
+) -> Result<String, NotPosted> {
+    changes::check(change).map_err(|_| NotPosted::of(Failure::Failed))?;
+    let result = client
+        .call_tool_in(context, &change.tool, change.arguments())
+        .await
+        .map_err(|e| {
+            let uncertain = e
+                .downcast_ref::<WorkIqError>()
+                .is_some_and(|e| e.class == Class::UncertainChange);
+            let not_posted = NotPosted::of(Failure::of(&e));
+            NotPosted {
+                uncertain: not_posted.uncertain || uncertain,
+                ..not_posted
+            }
+        })?;
+    let (answer, status) = result.answer_with_status();
+    let status = status.or_else(|| {
+        number(answer.pointer("/results/0/statusCode"))
+            .map(|status| u16::try_from(status).unwrap_or(u16::MAX))
+    });
+    if let Some(status @ 400..) = status {
+        return Err(NotPosted::of(Failure::Status(status)));
+    }
+    let id = ["/id", "/data/id", "/results/0/data/id", "/results/0/id"]
+        .iter()
+        .find_map(|pointer| answer.pointer(pointer).and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control));
+    Ok(id.map_or_else(|| NO_ID.to_owned(), str::to_owned))
+}
+
+/// The `do_action` call that posts `text` in the chat `chat`, quoting its message `message`,
+/// in plain text.
+fn reply_with_quote(chat: &str, message: &str, text: &str) -> Change {
+    Change {
+        tool: changes::ACTION_TOOL.to_owned(),
+        path: format!("/chats/{chat}/messages/replyWithQuote"),
+        body: Some(json!({
+            "messageIds": [message],
+            "replyMessage": { "body": { "contentType": "text", "content": text } },
+        })),
+        if_match: None,
+    }
+}
+
+#[async_trait::async_trait]
+impl Decide for Decider {
+    async fn decide(
+        &self,
+        owner: &str,
+        questions: &[Asked],
+        absence: &Absence,
+        poster: &Poster<'_>,
+    ) -> Result<()> {
+        let profile = self.profile.reload()?;
+        let owner = owner_in_teams(&profile, owner);
+        for asked in questions {
+            self.one(&profile, &owner, asked, absence, poster).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The owner of `profile` (see [`Owner::of`]) as Teams knows them: their Teams user ID `id`
+/// is theirs too, and their organization is their Work IQ account's tenant, which senders in
+/// Teams must be in. Without a tenant, it isn't known, and no sender counts as in it.
+fn owner_in_teams(profile: &Profile, id: &str) -> Owner {
+    let mut owner = Owner::of(profile);
+    owner.ids.push(id.to_owned());
+    owner.organization = profile
+        .config
+        .workiq
+        .as_ref()
+        .map(|account| account.tenant_id.trim())
+        .filter(|tenant| !tenant.is_empty())
+        .map(str::to_owned);
+    owner
+}
+
+/// What the agent logs about a decision logged as `entry` on the question `asked`: the kind of
+/// decision, its rule, whether it replied (posted, with the message's ID, failed and why, or a
+/// dry run), and the entry's ID, never the question, the reply, the asker or why.
+fn decided(entry: &Entry, asked: &Asked) -> String {
+    let reply = match &entry.posting {
+        Some(posting @ Posting::Failed { .. }) => {
+            format!("{}; it waits in your queue", posting.describe())
+        }
+        Some(posting) => posting.describe(),
+        None => "no reply".to_owned(),
+    };
+    let place = match asked.thread {
+        Some(_) => "a watched Teams channel",
+        None => "a Teams chat",
+    };
+    format!(
+        "stand-in: decided on a question to you in {place}: {} (rule {}); {reply} (log entry \
+         {})",
+        entry.decision.name(),
+        entry.rule,
+        entry.id
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::FixedOffset;
+    use serde_json::json;
+
+    use super::super::tests::{
+        ADELE, Alice, GROUP, MEGAN, NoWait, ONE, OWNER, PRIVATE, QUESTION, adele, busy, chat, iso,
+        list, megan, message, ms, ok, refused, user, utc,
+    };
+    use super::*;
+    use crate::standin::answers::{self, Answer};
+    use crate::workiq::audit::Audit;
+    use crate::workiq::changes::ACTION_TOOL as ACTION;
+    use crate::workiq::client::FixedToken;
+
+    /// Each question in the stand-in's log `entries`: its ID, the decision, the rule, and
+    /// whether it is a reply the dry run didn't post.
+    fn decisions(entries: &[Entry]) -> Vec<(&str, Decision, u8, bool)> {
+        entries
+            .iter()
+            .map(|entry| {
+                let id = entry.question_id.as_deref().unwrap_or_default();
+                let dry_run = entry.posting == Some(Posting::DryRun);
+                (id, entry.decision, entry.rule, dry_run)
+            })
+            .collect()
+    }
+
+    fn guest_asks<Tz: TimeZone>(alice: &Alice<Tz>, id: &str, at: &str) {
+        let guest_chat = "19:guest_alice@unq.gbl.spaces";
+        let guest_chats = vec![chat(guest_chat, "oneOnOne", at, None)];
+        alice.serve(CHATS, list(guest_chats, None));
+        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
+        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
+        let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
+        let asked = message(id, guest, at, &text, &[]);
+        alice.serve(&messages(guest_chat), list(vec![asked], None));
+    }
+
+    #[tokio::test]
+    async fn each_question_is_decided_as_a_dry_run_that_would_reply_and_posts_nothing() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // The question she read is skipped before the rules. The model routes the others to
+        // payments-release and answers them: replies the dry run doesn't post.
+        let entries = alice.entries();
+        assert_eq!(
+            decisions(&entries),
+            [
+                ("one-1", Decision::Skip, 0, false),
+                ("one-2", Decision::Answer, 8, true),
+                ("group-1", Decision::Answer, 8, true),
+                ("meeting-2", Decision::Answer, 8, true),
+            ]
+        );
+        assert_eq!(alice.asked(), 6);
+        let read = &entries[0];
+        assert_eq!((read.reason.as_str(), read.reply.as_ref()), (READ, None));
+        let answered = &entries[1];
+        let asker = log::Who {
+            id: ADELE.to_owned(),
+            name: "Adele Vance".to_owned(),
+        };
+        assert_eq!((&answered.asker, answered.chat.as_str()), (&asker, ONE));
+        assert_eq!(answered.at, utc("2026-12-15 09:01") as u64);
+        assert_eq!(
+            answered.question,
+            "QUESTION-TEXT When does the payments release ship?"
+        );
+        assert_eq!(answered.topic.as_deref(), Some("payments-release"));
+        let reply = answered.reply.as_deref().unwrap();
+        assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+        assert!(reply.contains("4 June"), "{reply}");
+        let shown = answered.describe();
+        assert!(
+            shown.contains("posting   dry run: would reply, nothing was posted"),
+            "{shown}"
+        );
+
+        // A guest from another tenant gets the take-a-message reply from the rules alone.
+        guest_asks(&alice, "guest-1", "2026-12-15 09:03");
+        alice.at("2026-12-15 09:04").await;
+        let entries = alice.entries();
+        let taken = ("guest-1", Decision::TakeMessage, 6, true);
+        assert_eq!(decisions(&entries)[4], taken);
+        assert_eq!(alice.asked(), 6);
+        let now = utc("2026-12-15 09:04") as u64;
+        let queue = log::queue(&alice.profile, now).unwrap();
+        let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(queued, [entries[4].id.as_str()]);
+
+        // The agent's log says what was decided, never the question, the asker or why.
+        let decided = |n: usize, what: &str| {
+            format!(
+                "stand-in: decided on a question to you in a Teams chat: {what} (log entry {})",
+                entries[n].id
+            )
+        };
+        let would = "dry run: would reply, nothing was posted";
+        assert_eq!(
+            alice.decided(),
+            [
+                decided(0, "skip (rule 0); no reply"),
+                decided(1, &format!("answer (rule 8); {would}")),
+                decided(2, &format!("answer (rule 8); {would}")),
+                decided(3, &format!("answer (rule 8); {would}")),
+                decided(4, &format!("take-message (rule 6); {would}")),
+            ]
+        );
+
+        // Nothing is posted: every Work IQ call was a fetch, which only reads.
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let calls = crate::workiq::audit::read(&audit).unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|call| call.tool == "fetch"));
+    }
+
+    /// The IDs of the questions in the stand-in's log `entries`.
+    fn question_ids(entries: &[Entry]) -> Vec<String> {
+        let id = |entry: &Entry| entry.question_id.clone().unwrap_or_default();
+        entries.iter().map(id).collect()
+    }
+
+    #[tokio::test]
+    async fn each_question_is_decided_once_across_polls_and_restarts() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+
+        // The agent stops after deciding on two questions, before saving the checkpoints.
+        *alice.recorder.fails_after.lock().unwrap() = Some(2);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(question_ids(&alice.entries()), ["one-1", "one-2"]);
+        assert_eq!(alice.asked(), 2);
+        assert_eq!(alice.decided().len(), 2);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(alice.kept(), Some(json!({ "since": since })));
+        assert_eq!(
+            alice.logged().last().unwrap(),
+            "stand-in: the agent stopped; the new messages in your Teams chats are read again \
+             at the next poll"
+        );
+        assert_eq!(alice.found().concat().len(), 4);
+
+        // Started again, it reads the same questions, but decides only on the two it hadn't.
+        *alice.recorder.fails_after.lock().unwrap() = None;
+        alice.restart();
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.found().concat().len(), 4);
+        let all = ["one-1", "one-2", "group-1", "meeting-2"];
+        assert_eq!(question_ids(&alice.entries()), all);
+        assert_eq!(alice.asked(), 6);
+        assert_eq!(alice.decided().len(), 2);
+        assert!(alice.kept().unwrap()["chats"].get(ONE).is_some());
+
+        // Later polls, and another restart, decide on none of them again.
+        alice.at("2026-12-15 09:06").await;
+        alice.restart();
+        alice.at("2026-12-15 09:08").await;
+        assert!(alice.found().is_empty());
+        assert_eq!(question_ids(&alice.entries()), all);
+        assert_eq!(alice.asked(), 6);
+        assert!(alice.decided().is_empty());
+    }
+
+    /// The posting of each question in the stand-in's log `entries`: its ID and posting.
+    fn postings(entries: &[Entry]) -> Vec<(String, Option<Posting>)> {
+        let id = |entry: &Entry| entry.question_id.clone().unwrap_or_default();
+        entries
+            .iter()
+            .map(|entry| (id(entry), entry.posting.clone()))
+            .collect()
+    }
+
+    /// A new question from Adele in the 1:1 chat at `at`, after the busy chats (see [`busy`]).
+    fn adele_asks_again<Tz: TimeZone>(alice: &Alice<Tz>, id: &str, at: &str) {
+        let chats = vec![chat(ONE, "oneOnOne", at, None)];
+        alice.serve(CHATS, list(chats, None));
+        let text = format!("<p>{QUESTION} And the release after that?</p>");
+        let asked = message(id, adele(), at, &text, &[]);
+        alice.serve(&messages(ONE), list(vec![asked], None));
+    }
+
+    /// The Work IQ tools called so far, in the order of the audit file.
+    fn tools(alice: &Alice<FixedOffset>) -> Vec<String> {
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let calls = crate::workiq::audit::read(&audit).unwrap();
+        calls.into_iter().map(|call| call.tool).collect()
+    }
+
+    #[tokio::test]
+    async fn replies_are_posted_quoting_the_question_with_the_label_once_within_the_limits() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.change(|standin| {
+            standin.limits.replies_per_asker_per_day = Some(1);
+            Ok(())
+        });
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // Adele's question and Megan's first get their replies, each posted once in its own
+        // chat, quoting the question, labeled, in plain text. Megan's second reaches her
+        // daily limit of one reply.
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 2);
+        for (post, (chat, question)) in posts.iter().zip([(ONE, "one-2"), (GROUP, "group-1")]) {
+            let url = format!("/chats/{chat}/messages/replyWithQuote");
+            assert_eq!(post["actionUrl"], json!(url));
+            let body = &post["jsonBody"];
+            assert_eq!(body["messageIds"], json!([question]));
+            let reply = &body["replyMessage"]["body"];
+            assert_eq!(reply["contentType"], "text");
+            let text = reply["content"].as_str().unwrap();
+            assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+            assert!(text.contains("4 June"), "{text}");
+            assert!(!text.contains(QUESTION), "{text}");
+        }
+        let entries = alice.entries();
+        let posted = |n: usize| Posting::Posted {
+            at: utc("2026-12-15 09:02") as u64,
+            id: format!("reply-{n}"),
+        };
+        assert_eq!(
+            postings(&entries),
+            [
+                ("one-1".to_owned(), None),
+                ("one-2".to_owned(), Some(posted(1))),
+                ("group-1".to_owned(), Some(posted(2))),
+                ("meeting-2".to_owned(), None),
+            ]
+        );
+        let content = posts[0]["jsonBody"]["replyMessage"]["body"]["content"].as_str();
+        assert_eq!(entries[1].reply.as_deref(), content);
+        let limited = &entries[3];
+        assert_eq!((limited.decision, limited.rule), (Decision::Skip, 4));
+        assert!(
+            limited.reason.contains("the daily limit is 1"),
+            "{}",
+            limited.reason
+        );
+
+        // The agent's log says what was decided and posted, never the question or the reply.
+        let decided = |n: usize, what: &str| {
+            format!(
+                "stand-in: decided on a question to you in a Teams chat: {what} (log entry {})",
+                entries[n].id
+            )
+        };
+        let at = "2026-12-15 09:02 UTC";
+        assert_eq!(
+            alice.decided(),
+            [
+                decided(0, "skip (rule 0); no reply"),
+                decided(
+                    1,
+                    &format!("answer (rule 8); posted {at} (message reply-1)")
+                ),
+                decided(
+                    2,
+                    &format!("answer (rule 8); posted {at} (message reply-2)")
+                ),
+                decided(3, "skip (rule 4); no reply"),
+            ]
+        );
+        let logged = alice.logged();
+        assert!(logged[0].ends_with(POSTS), "{}", logged[0]);
+        assert!(logged[1].ends_with(POSTS), "{}", logged[1]);
+
+        // After a restart, the limits still count the replies in the log: Adele's chat is in
+        // its cooldown, and Megan has had her reply for the day.
+        alice.restart();
+        adele_asks_again(&alice, "one-7", "2026-12-15 09:05");
+        alice.at("2026-12-15 09:06").await;
+        let group = vec![chat(GROUP, "group", "2026-12-15 09:30", None)];
+        alice.serve(CHATS, list(group, None));
+        let text = format!("<p><at id=\"0\">Alice</at> {QUESTION} and the build?</p>");
+        let again = message("group-4", megan(), "2026-12-15 09:30", &text, &[OWNER]);
+        alice.serve(&messages(GROUP), list(vec![again], None));
+        alice.restart();
+        alice.at("2026-12-15 09:32").await;
+        let entries = alice.entries();
+        let later: Vec<(&str, Decision, u8)> = entries[4..]
+            .iter()
+            .map(|entry| {
+                let id = entry.question_id.as_deref().unwrap_or_default();
+                (id, entry.decision, entry.rule)
+            })
+            .collect();
+        assert_eq!(
+            later,
+            [("one-7", Decision::Skip, 4), ("group-4", Decision::Skip, 4)]
+        );
+        assert!(
+            entries[4].reason.contains("cooldown"),
+            "{}",
+            entries[4].reason
+        );
+        assert!(
+            entries[5].reason.contains("the daily limit is 1"),
+            "{}",
+            entries[5].reason
+        );
+
+        // Nothing is posted again: one reply per question, across polls and restarts.
+        alice.at("2026-12-15 09:34").await;
+        alice.restart();
+        alice.at("2026-12-15 09:36").await;
+        assert_eq!(alice.posts().len(), 2);
+        assert_eq!(alice.entries().len(), 6);
+        let tools = tools(&alice);
+        assert_eq!(tools.iter().filter(|tool| *tool == ACTION).count(), 2);
+
+        // The audit file and the agent's log never keep the questions or the replies.
+        let audit = alice.audit();
+        let lines = [alice.logged(), alice.decided()].concat();
+        for text in [QUESTION, "4 June"] {
+            assert!(!audit.contains(text), "{audit}");
+            assert!(lines.iter().all(|line| !line.contains(text)), "{lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn external_teams_replies_require_outlook_permission_and_a_known_tenant() {
+        let start = utc("2026-12-15 09:00");
+        let end = utc("2026-12-16 17:00");
+        let now = utc("2026-12-15 09:02");
+        for (audience, known_tenant, allowed) in [
+            (Some("none"), true, false),
+            (Some("contactsOnly"), true, false),
+            (None, true, false),
+            (Some("all"), true, true),
+            (Some("all"), false, false),
+        ] {
+            let mut alice = Alice::new();
+            alice.set(true, Away::Auto);
+            away::State {
+                read: Some(away::LastRead {
+                    at: start,
+                    replies: Replies::Scheduled { start, end },
+                }),
+                ..away::State::default()
+            }
+            .save(&away::path(&alice.profile))
+            .unwrap();
+            alice.with_agent(true);
+            if !known_tenant {
+                alice
+                    .profile
+                    .config
+                    .workiq
+                    .as_mut()
+                    .unwrap()
+                    .tenant_id
+                    .clear();
+                alice.profile.save().unwrap();
+            }
+            alice.external_audience(audience);
+            guest_asks(&alice, "guest-1", "2026-12-15 09:01");
+            alice.at_unix(now).await;
+
+            let entries = alice.entries();
+            assert_eq!(
+                decisions(&entries),
+                [("guest-1", Decision::TakeMessage, 6, false)]
+            );
+            assert_eq!(alice.asked(), 0);
+            let entry = &entries[0];
+            let reply = entry.reply.as_deref().unwrap();
+            assert!(reply.contains("out until Dec 16"), "{reply}");
+            let posts = alice.posts();
+            assert_eq!(
+                posts.len(),
+                usize::from(allowed),
+                "{audience:?}, {known_tenant}"
+            );
+            if allowed {
+                assert!(matches!(entry.posting, Some(Posting::Posted { .. })));
+                let content = &posts[0]["jsonBody"]["replyMessage"]["body"]["content"];
+                assert_eq!(content.as_str(), Some(reply));
+            } else {
+                let Some(Posting::Failed { error, .. }) = &entry.posting else {
+                    panic!("expected a held reply, got {:?}", entry.posting);
+                };
+                let reason = if known_tenant {
+                    "Outlook automatic replies"
+                } else {
+                    "Teams organization isn't known"
+                };
+                assert!(
+                    error.starts_with("not posted: ") && error.contains(reason),
+                    "{error}"
+                );
+                let queue = log::queue(&alice.profile, now as u64).unwrap();
+                assert_eq!(question_ids(&queue), ["guest-1"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_teams_replies_use_the_refreshed_outlook_setting() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.external_audience(Some("none"));
+        alice.at("2026-12-15 09:00").await;
+
+        for (audience, id, sent, polled, posts) in [
+            ("none", "guest-1", "09:01", "09:02", 0),
+            ("all", "guest-2", "09:14", "09:15", 1),
+            ("none", "guest-3", "09:29", "09:30", 1),
+        ] {
+            alice.external_audience(Some(audience));
+            guest_asks(&alice, id, &format!("2026-12-15 {sent}"));
+            alice.at(&format!("2026-12-15 {polled}")).await;
+            assert_eq!(alice.posts().len(), posts, "{id}, {audience}");
+        }
+        let entries = alice.entries();
+        assert_eq!(question_ids(&entries), ["guest-1", "guest-2", "guest-3"]);
+        assert!(matches!(entries[0].posting, Some(Posting::Failed { .. })));
+        assert!(matches!(entries[1].posting, Some(Posting::Posted { .. })));
+        assert!(matches!(entries[2].posting, Some(Posting::Failed { .. })));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_posted_while_replies_are_off_or_once_the_owner_is_back() {
+        let mut alice = Alice::new();
+        // With an agent release that could post, but Teams replies off: a dry run.
+        alice.with_agent(false);
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert!(alice.posts().is_empty());
+        let entries = alice.entries();
+        let dry_runs = entries
+            .iter()
+            .filter(|e| e.posting == Some(Posting::DryRun));
+        assert_eq!(dry_runs.count(), 3);
+        assert!(alice.logged().iter().all(|line| line.ends_with(DRY_RUN)));
+
+        // On, but the owner comes back while the stand-in decides: the reply isn't posted,
+        // and waits in the queue.
+        alice.change(|standin| standin.set_teams_replies(&alice.profile, true));
+        *alice.recorder.back.lock().unwrap() = true;
+        adele_asks_again(&alice, "one-7", "2026-12-15 09:20");
+        alice.at("2026-12-15 09:21").await;
+        assert!(alice.posts().is_empty());
+        let entries = alice.entries();
+        let held = &entries[4];
+        assert_eq!(held.question_id.as_deref(), Some("one-7"));
+        assert_eq!(held.decision, Decision::Answer);
+        assert!(held.reply.is_some());
+        let at = utc("2026-12-15 09:21") as u64;
+        let not_posted = Posting::Failed {
+            at,
+            error: "not posted: you were back before the reply was posted".to_owned(),
+        };
+        assert_eq!(held.posting, Some(not_posted));
+        let queue = log::queue(&alice.profile, at).unwrap();
+        let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(queued, [held.id.as_str()]);
+        let decided = alice.decided();
+        assert!(
+            decided.last().unwrap().ends_with(&format!(
+                "answer (rule 8); failed 2026-12-15 09:21 UTC: not posted: you were back before \
+                 the reply was posted; it waits in your queue (log entry {})",
+                held.id
+            )),
+            "{decided:?}"
+        );
+
+        // Back, the watcher polls nothing more, and nothing is ever posted.
+        *alice.recorder.back.lock().unwrap() = false;
+        let fetches = alice.fetches();
+        alice.at("2026-12-15 09:30").await;
+        assert_eq!(alice.fetches(), fetches);
+        assert!(alice.posts().is_empty());
+        assert!(tools(&alice).iter().all(|tool| tool == "fetch"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_is_logged_and_queued_and_never_retried() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        let failed = json!({ "results": [
+            { "statusCode": 500, "data": { "error": { "message": PRIVATE } } },
+        ]});
+        alice.answers_post(Ok(failed));
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // Adele's reply fails; the others are posted.
+        assert_eq!(alice.posts().len(), 3);
+        let entries = alice.entries();
+        let at = utc("2026-12-15 09:02") as u64;
+        let error = "Work IQ answered 500, so the reply may or may not have been posted; it \
+                     isn't retried";
+        let failure = Posting::Failed {
+            at,
+            error: error.to_owned(),
+        };
+        assert_eq!(entries[1].posting, Some(failure));
+        assert!(matches!(entries[2].posting, Some(Posting::Posted { .. })));
+        assert!(matches!(entries[3].posting, Some(Posting::Posted { .. })));
+        let decided = alice.decided();
+        let expected = format!(
+            "stand-in: decided on a question to you in a Teams chat: answer (rule 8); failed \
+             2026-12-15 09:02 UTC: {error}; it waits in your queue (log entry {})",
+            entries[1].id
+        );
+        assert_eq!(decided[1], expected);
+        assert!(decided.iter().all(|line| !line.contains(PRIVATE)));
+        assert!(
+            !std::fs::read_to_string(alice.profile.standin_log_path())
+                .unwrap()
+                .contains(PRIVATE)
+        );
+
+        // It waits in the queue until Alice marks it done.
+        let queue = log::queue(&alice.profile, at).unwrap();
+        let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(queued, [entries[1].id.as_str()]);
+
+        // It is never retried, across polls and restarts; Teams replies stay on.
+        alice.at("2026-12-15 09:04").await;
+        alice.restart();
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(alice.posts().len(), 3);
+        assert!(alice.decided().is_empty());
+        assert!(
+            StandIn::load(&alice.profile.standin_path())
+                .unwrap()
+                .teams_replies
+        );
+
+        log::mark_done(&alice.profile, &entries[1].id, at + 60).unwrap();
+        assert!(log::queue(&alice.profile, at + 60).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_post_turns_teams_replies_off_and_show_says_what_to_allow() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.answers_post(Err(refused(PRIVATE)));
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // The first reply is refused: replies are off, and the others are a dry run.
+        assert_eq!(alice.posts().len(), 1);
+        let entries = alice.entries();
+        let at = utc("2026-12-15 09:02");
+        let refusal = Posting::Failed {
+            at: at as u64,
+            error: "a policy denies the call; it isn't retried".to_owned(),
+        };
+        assert_eq!(entries[1].posting, Some(refusal));
+        assert_eq!(entries[2].posting, Some(Posting::DryRun));
+        assert_eq!(entries[3].posting, Some(Posting::DryRun));
+        let standin = StandIn::load(&alice.profile.standin_path()).unwrap();
+        assert!(!standin.teams_replies);
+        assert_eq!(standin.teams_replies_refused, Some(at));
+        let shown = standin.describe_teams_replies(&alice.profile);
+        assert!(shown.contains("refused a reply"), "{shown}");
+        assert!(shown.contains("(HTTP 403)"), "{shown}");
+        assert!(shown.contains("do_action and create_entity"), "{shown}");
+        assert!(
+            shown.ends_with("proofkin standin teams replies on --profile alice"),
+            "{shown}"
+        );
+        let shown = standin.describe(&alice.profile);
+        let row = format!(
+            "\n  {:<11} off: the tenant's Work IQ refused a reply",
+            "teams"
+        );
+        assert!(shown.contains(&row), "{shown}");
+        let decided = alice.decided();
+        assert!(
+            decided[1].starts_with(
+                "stand-in: the tenant's Work IQ refused a reply (HTTP 403), so Teams replies \
+                 are off"
+            ),
+            "{decided:?}"
+        );
+        assert!(decided.iter().all(|line| !line.contains(PRIVATE)));
+
+        // The next poll is a dry run; turning replies on again forgets the refusal.
+        adele_asks_again(&alice, "one-7", "2026-12-15 09:20");
+        alice.at("2026-12-15 09:21").await;
+        assert_eq!(alice.posts().len(), 1);
+        assert!(alice.logged().last().unwrap().ends_with(DRY_RUN));
+        let standin = alice.change(|standin| standin.set_teams_replies(&alice.profile, true));
+        assert_eq!(standin.teams_replies_refused, None);
+    }
+
+    const TEAM: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+    /// A channel of the same team that Alice doesn't watch.
+    const RANDOM: &str = "19:random9f8e7d@thread.tacv2";
+
+    /// Alice watches the channel Releases of the team Payments, looked up, and the channel
+    /// General of the team Platform, written by hand without its IDs.
+    fn watch<Tz: TimeZone>(alice: &Alice<Tz>) {
+        alice.change(|standin| {
+            standin.channels = vec![
+                channels::Channel {
+                    team: "Payments".to_owned(),
+                    team_id: Some(TEAM.to_owned()),
+                    channel: "Releases".to_owned(),
+                    channel_id: Some(RELEASES.to_owned()),
+                    ..channels::Channel::default()
+                },
+                channels::Channel {
+                    team: "Platform".to_owned(),
+                    channel: "General".to_owned(),
+                    ..channels::Channel::default()
+                },
+            ];
+            Ok(())
+        });
+    }
+
+    /// The first delta call on Releases: its changes after `since` (see [`utc`]).
+    fn first_delta(since: &str) -> String {
+        channels::first_delta(TEAM, RELEASES, ms(since))
+    }
+
+    /// Microsoft Graph's delta link `token` on the channel `channel`, as Graph gives it.
+    fn delta_link(channel: &str, token: &str) -> String {
+        format!(
+            "https://graph.microsoft.com/v1.0/teams/{TEAM}/channels/{channel}/messages/delta?\
+             $deltatoken={token}"
+        )
+    }
+
+    /// The delta link `token` on Releases, as Proofkin calls and keeps it.
+    fn delta_path(token: &str) -> String {
+        format!("{}?$deltatoken={token}", channels::delta(TEAM, RELEASES))
+    }
+
+    /// A page of changes to Releases, ending with the delta link `token`.
+    fn changes(items: Vec<Value>, token: &str) -> Value {
+        ok(json!({ "value": items, "@odata.deltaLink": delta_link(RELEASES, token) }))
+    }
+
+    /// The replies to the message `root` of Releases.
+    fn thread(root: &str) -> String {
+        channels::replies(TEAM, RELEASES, root)
+    }
+
+    /// A thread's first message from `from`, sent at `at` and last changed at `changed`, in
+    /// HTML, @mentioning `mentions`.
+    fn root(
+        id: &str,
+        from: Value,
+        at: &str,
+        changed: &str,
+        html: &str,
+        mentions: &[&str],
+    ) -> Value {
+        let mut root = message(id, from, at, html, mentions);
+        root["lastModifiedDateTime"] = json!(iso(changed));
+        root
+    }
+
+    /// The channel checkpoint of Releases kept: the link and the time.
+    fn channel_kept<Tz: TimeZone>(alice: &Alice<Tz>) -> Value {
+        alice.kept().unwrap()["channels"][RELEASES].clone()
+    }
+
+    #[tokio::test]
+    async fn mentions_in_a_watched_channel_are_answered_in_their_threads_once() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        watch(&alice);
+        alice.serve(&first_delta("2026-12-15 09:00"), changes(Vec::new(), "t1"));
+        alice.at("2026-12-15 09:00").await;
+
+        // The first call reads the changes since she went away, and keeps the delta link.
+        assert_eq!(alice.functions(), [first_delta("2026-12-15 09:00")]);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "link": delta_path("t1"), "at": since })
+        );
+        assert_eq!(
+            alice.logged(),
+            [
+                "stand-in: you are away, so the agent polls your Teams chats and the watched \
+                 channel for questions to you sent since Tue 2026-12-15 10:00: every 2 minutes \
+                 in your working hours and every 15 minutes outside them (Teams replies are on: \
+                 it posts its replies)"
+            ]
+        );
+
+        // Megan @mentions Alice in a new thread; Adele in a reply to an older one.
+        let private = format!("<p>{PRIVATE}</p>");
+        let ask = format!("<p><at id=\"0\">Alice Smith</at> {QUESTION} Is it on track?</p>");
+        let again = format!("<p><at id=\"0\">Alice</at> {QUESTION} And the rollback plan?</p>");
+        let roots = vec![
+            root(
+                "1001",
+                megan(),
+                "2026-12-15 09:01",
+                "2026-12-15 09:01",
+                &ask,
+                &[OWNER],
+            ),
+            root(
+                "1002",
+                adele(),
+                "2026-12-15 08:30",
+                "2026-12-15 09:01:30",
+                &private,
+                &[OWNER],
+            ),
+            root(
+                "1003",
+                adele(),
+                "2026-12-15 09:01:10",
+                "2026-12-15 09:01:10",
+                &private,
+                &[],
+            ),
+        ];
+        alice.serve(&delta_path("t1"), changes(roots, "t2"));
+        alice.serve(&thread("1001"), list(Vec::new(), None));
+        alice.serve(&thread("1003"), list(Vec::new(), None));
+        let replies = |newest: Vec<Value>| {
+            let older = vec![
+                message("2002", megan(), "2026-12-15 09:01:30", &private, &[]),
+                message("2001", adele(), "2026-12-15 09:01:20", &again, &[OWNER]),
+                message("2000", adele(), "2026-12-15 08:40", &private, &[OWNER]),
+            ];
+            list([newest, older].concat(), None)
+        };
+        alice.serve(&thread("1002"), replies(Vec::new()));
+        alice.at("2026-12-15 09:02").await;
+
+        // The threads' replies are fetched in one batch, for each thread the delta gave.
+        assert_eq!(
+            alice.functions(),
+            [first_delta("2026-12-15 09:00"), delta_path("t1")]
+        );
+        let batch = vec![thread("1001"), thread("1002"), thread("1003")];
+        assert!(alice.batches().contains(&batch), "{:?}", alice.batches());
+        let found = alice.found().concat();
+        let questions: Vec<(&str, &str, Option<&str>, ChatKind, bool)> = found
+            .iter()
+            .map(|asked| {
+                let root = asked.thread.as_ref().map(|t| t.root.as_str());
+                (
+                    asked.id.as_str(),
+                    asked.chat.as_str(),
+                    root,
+                    asked.kind,
+                    asked.read,
+                )
+            })
+            .collect();
+        assert_eq!(
+            questions,
+            [
+                ("1001", RELEASES, Some("1001"), ChatKind::Channel, false),
+                ("2001", RELEASES, Some("1002"), ChatKind::Channel, false),
+            ]
+        );
+        assert!(
+            found
+                .iter()
+                .all(|asked| asked.thread.as_ref().unwrap().team == TEAM)
+        );
+        assert_eq!(found[0].sender.id, MEGAN);
+        assert_eq!(found[0].text, "Alice Smith QUESTION-TEXT Is it on track?");
+
+        // Megan's question gets its reply in its thread, labeled, in plain text. Adele's comes
+        // in the channel's cooldown, as in a chat.
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["parentUrl"], json!(thread("1001")));
+        let body = &posts[0]["jsonBody"]["body"];
+        assert_eq!(body["contentType"], "text");
+        let text = body["content"].as_str().unwrap();
+        assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+        assert!(
+            text.contains("4 June") && !text.contains(QUESTION),
+            "{text}"
+        );
+        let entries = alice.entries();
+        let posted = |n: usize, at: &str| Posting::Posted {
+            at: utc(at) as u64,
+            id: format!("reply-{n}"),
+        };
+        assert_eq!(
+            postings(&entries),
+            [
+                ("1001".to_owned(), Some(posted(1, "2026-12-15 09:02"))),
+                ("2001".to_owned(), None),
+            ]
+        );
+        assert_eq!(entries[0].chat, RELEASES);
+        assert_eq!((entries[1].decision, entries[1].rule), (Decision::Skip, 4));
+        assert!(
+            entries[1].reason.contains("cooldown"),
+            "{}",
+            entries[1].reason
+        );
+        let decided = |n: usize, what: &str| {
+            format!(
+                "stand-in: decided on a question to you in a watched Teams channel: {what} (log \
+                 entry {})",
+                entries[n].id
+            )
+        };
+        assert_eq!(
+            alice.decided(),
+            [
+                decided(
+                    0,
+                    "answer (rule 8); posted 2026-12-15 09:02 UTC (message reply-1)"
+                ),
+                decided(1, "skip (rule 4); no reply"),
+            ]
+        );
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "link": delta_path("t2"), "at": ms("2026-12-15 09:01:30") })
+        );
+
+        // After the cooldown, Adele asks again in the same thread: the reply goes there.
+        let roots = vec![root(
+            "1002",
+            adele(),
+            "2026-12-15 08:30",
+            "2026-12-15 09:19",
+            &private,
+            &[OWNER],
+        )];
+        alice.serve(&delta_path("t2"), changes(roots.clone(), "t3"));
+        let newest = message("2003", adele(), "2026-12-15 09:19", &again, &[OWNER]);
+        alice.serve(&thread("1002"), replies(vec![newest]));
+        alice.at("2026-12-15 09:20").await;
+        let ids: Vec<String> = alice.found().concat().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["2003"]);
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["parentUrl"], json!(thread("1002")));
+        assert_eq!(
+            postings(&alice.entries())[2],
+            ("2003".to_owned(), Some(posted(2, "2026-12-15 09:20")))
+        );
+
+        // The same thread changes again, and the agent restarts: nothing is answered twice.
+        alice.serve(&delta_path("t3"), changes(roots.clone(), "t4"));
+        alice.restart();
+        alice.at("2026-12-15 09:22").await;
+        alice.serve(&delta_path("t4"), changes(roots, "t5"));
+        alice.restart();
+        alice.at("2026-12-15 09:24").await;
+        assert_eq!(alice.functions().last(), Some(&delta_path("t4")));
+        assert!(alice.found().concat().is_empty());
+        assert_eq!(alice.posts().len(), 2);
+        assert_eq!(alice.entries().len(), 3);
+        let tools = tools(&alice);
+        assert_eq!(tools.iter().filter(|t| *t == "create_entity").count(), 2);
+        assert!(!tools.iter().any(|t| t == ACTION));
+
+        // Neither the checkpoints, the audit file nor the agent's log keep a message.
+        let kept = alice.kept().unwrap().to_string();
+        let audit = alice.audit();
+        let lines = [alice.logged(), alice.decided()].concat().join("\n");
+        for text in [QUESTION, PRIVATE, "4 June"] {
+            assert!(!kept.contains(text), "{kept}");
+            assert!(!lines.contains(text), "{lines}");
+        }
+        for text in [QUESTION, "4 June"] {
+            assert!(!audit.contains(text), "{audit}");
+        }
+    }
+
+    /// A guest's question in a watched channel, taken while Alice is away, keeps its thread in
+    /// the log; her answer from the queue is posted in that thread with `create_entity`, in
+    /// her own words without the stand-in's label, on the profile's budget, once, and never as
+    /// a `do_action` to a chat.
+    #[tokio::test]
+    async fn a_channel_question_taken_while_away_is_answered_from_the_queue_in_its_thread() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
+        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
+        let ask = format!("<p><at id=\"0\">Alice</at> {QUESTION} Can you send the contract?</p>");
+        let asked = root(
+            "1001",
+            guest,
+            "2026-12-15 09:00:30",
+            "2026-12-15 09:00:30",
+            &ask,
+            &[OWNER],
+        );
+        let delta = ok(json!({ "value": [asked] }));
+        alice.serve(&first_delta("2026-12-15 09:00"), delta);
+        alice.serve(&thread("1001"), list(Vec::new(), None));
+        alice.at("2026-12-15 09:00").await;
+
+        let entries = alice.entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.decision, Decision::TakeMessage, "{:?}", entry.reasons);
+        assert_eq!(entry.chat, RELEASES);
+        assert_eq!(entry.team_id.as_deref(), Some(TEAM));
+        assert_eq!(entry.root_id.as_deref(), Some("1001"));
+        assert!(alice.posts().is_empty(), "a dry run posts nothing");
+        let now = utc("2026-12-15 09:30") as u64;
+        let queue = log::queue(&alice.profile, now).unwrap();
+        assert_eq!(queue.len(), 1);
+        let shown = log::describe_queue("alice", &queue);
+        let goes = format!(
+            "  send      posts your answer in their question's thread in the Teams channel \
+             {RELEASES} (team {TEAM}, first message 1001)\n"
+        );
+        assert!(shown.contains(&goes), "{shown}");
+
+        let connect = || {
+            let audit = Audit::for_profile(&alice.profile).with_clock(alice.clock.clone());
+            let tokens = Arc::new(FixedToken("token".to_owned()));
+            let client = Client::with_transport(alice.work_iq.clone(), tokens)
+                .with_audit(Arc::new(audit))
+                .with_sleeper(Arc::new(NoWait));
+            Ok::<_, anyhow::Error>(client)
+        };
+        let words = "Yes: I'll send it on Monday.";
+        let sending = Answer {
+            text: words.to_owned(),
+            send: true,
+            save_to: None,
+        };
+        let replied = answers::answer(&alice.profile, &entry.id, &sending, connect, now)
+            .await
+            .unwrap();
+
+        let posts = alice.posts();
+        assert_eq!(
+            posts,
+            [json!({
+                "parentUrl": thread("1001"),
+                "jsonBody": { "body": { "contentType": "text", "content": words } },
+            })]
+        );
+        let tools = tools(&alice);
+        assert_eq!(tools.iter().filter(|t| *t == "create_entity").count(), 1);
+        assert!(!tools.iter().any(|t| t == ACTION), "{tools:?}");
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let calls = crate::workiq::audit::read(&audit).unwrap();
+        let posted = calls.last().unwrap();
+        assert_eq!(
+            (posted.tool.as_str(), posted.purpose.as_str()),
+            ("create_entity", "command")
+        );
+        let sent = Posting::Posted {
+            at: now,
+            id: "reply-1".to_owned(),
+        };
+        assert_eq!(replied.answers[0].sent, Some(sent));
+        assert_eq!(replied.done, Some(now));
+        assert!(log::queue(&alice.profile, now).unwrap().is_empty());
+        assert!(answers::describe_answered(&replied).starts_with(&format!(
+            "Sent your answer to Guest in their question's thread in the Teams channel \
+             {RELEASES} (team {TEAM}, first message 1001) (message reply-1).\n"
+        )));
+
+        // It was sent once: answering again is refused, and nothing more is posted.
+        let again = answers::answer(&alice.profile, &entry.id, &sending, connect, now);
+        assert!(again.await.is_err());
+        assert_eq!(alice.posts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unwatched_channels_are_never_read_and_the_dry_run_posts_nothing() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        let ask = format!("<p><at id=\"0\">Alice</at> {QUESTION} Is the release on track?</p>");
+        let mention = root(
+            "1001",
+            megan(),
+            "2026-12-15 09:00:30",
+            "2026-12-15 09:00:30",
+            &ask,
+            &[OWNER],
+        );
+        // The delta's next link names another channel: it isn't followed.
+        let mut data = json!({ "value": [mention] });
+        data["@odata.nextLink"] = json!(delta_link(RANDOM, "next"));
+        alice.serve(&first_delta("2026-12-15 09:00"), ok(data));
+        alice.serve(&thread("1001"), list(Vec::new(), None));
+        let elsewhere = message("9001", megan(), "2026-12-15 09:00", &ask, &[OWNER]);
+        let random = format!("/teams/{TEAM}/channels/{RANDOM}/messages/delta?$deltatoken=next");
+        alice.serve(&random, ok(json!({ "value": [elsewhere] })));
+        alice.at("2026-12-15 09:00").await;
+
+        // Only Releases is read: never the channel Alice doesn't watch, nor General, which
+        // wasn't looked up.
+        assert_eq!(alice.functions(), [first_delta("2026-12-15 09:00")]);
+        let read = alice.batches().concat();
+        assert!(read.iter().all(|url| !url.contains(RANDOM)), "{read:?}");
+        assert!(read.contains(&thread("1001")), "{read:?}");
+        let ids: Vec<String> = alice.found().concat().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["1001"]);
+
+        // A dry run: the reply is decided and logged, and nothing is posted.
+        let entries = alice.entries();
+        assert_eq!(decisions(&entries), [("1001", Decision::Answer, 8, true)]);
+        assert_eq!(
+            alice.decided(),
+            [format!(
+                "stand-in: decided on a question to you in a watched Teams channel: answer (rule \
+                 8); dry run: would reply, nothing was posted (log entry {})",
+                entries[0].id
+            )]
+        );
+        assert!(alice.posts().is_empty());
+        let tools = tools(&alice);
+        assert!(
+            tools.iter().all(|t| t == "fetch" || t == "call_function"),
+            "{tools:?}"
+        );
+        assert_eq!(
+            alice.logged().last().unwrap(),
+            "stand-in: found 1 new question to you in your Teams chats and watched channels \
+             (a dry run: nothing is posted)"
+        );
+
+        // Without a delta link, the next poll reads the changes after the newest it read.
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "at": ms("2026-12-15 09:00:30") })
+        );
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(
+            alice.functions().last(),
+            Some(&first_delta("2026-12-15 09:00:30"))
+        );
+
+        // Once Alice stops watching it, Releases isn't read, and its checkpoint goes.
+        alice.change(|standin| {
+            standin.channels.clear();
+            Ok(())
+        });
+        let calls = alice.functions().len();
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.functions().len(), calls);
+        assert_eq!(alice.kept().unwrap().get("channels"), None);
+        assert_eq!(alice.entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_channel_work_iq_does_not_give_keeps_its_checkpoint_and_the_chats_go_on() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        // Work IQ doesn't give the channel: the chats are read all the same.
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.found().concat().len(), 4);
+        assert_eq!(
+            alice.logged().last().unwrap(),
+            "stand-in: found 3 new questions to you in your Teams chats and watched channels; \
+             skipped 1 question you have read; Work IQ didn't give all the messages of 1 \
+             watched channel; they are read again at the next poll (a dry run: nothing is \
+             posted)"
+        );
+        assert!(alice.kept().unwrap()["chats"].get(ONE).is_some());
+        assert_eq!(channel_kept(&alice), json!({ "at": 0 }));
+        assert_eq!(alice.functions().len(), 2);
+
+        // Once it does, the first call still reads from when Alice went away.
+        alice.serve(&first_delta("2026-12-15 09:00"), changes(Vec::new(), "t1"));
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(
+            alice.functions().last(),
+            Some(&first_delta("2026-12-15 09:00"))
+        );
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "link": delta_path("t1"), "at": since })
+        );
+
+        // When Microsoft Graph no longer takes the delta link (HTTP 410), the next poll
+        // starts over from the newest message read.
+        let gone = json!({ "statusCode": 410, "data": { "error": { "message": PRIVATE } } });
+        alice.serve(&delta_path("t1"), gone);
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(channel_kept(&alice), json!({ "at": since }));
+        alice.at("2026-12-15 09:08").await;
+        assert_eq!(
+            alice.functions().last(),
+            Some(&first_delta("2026-12-15 09:00"))
+        );
+
+        // Throttling on a channel skips the whole poll, keeping every checkpoint.
+        let kept = alice.kept();
+        alice.serve(&delta_path("t1"), json!({ "statusCode": 429 }));
+        alice.logged();
+        alice.at("2026-12-15 09:10").await;
+        assert_eq!(alice.kept(), kept);
+        let logged = alice.logged();
+        assert!(
+            logged[0].starts_with(
+                "stand-in: skipped polling your Teams chats: Work IQ is throttling calls"
+            ),
+            "{logged:?}"
+        );
+        let lines = logged.join("\n");
+        assert!(!lines.contains(PRIVATE), "{lines}");
+    }
+}
