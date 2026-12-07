@@ -3980,7 +3980,7 @@ ship after ok pr @alice:shop
   its owner's own peers, as their proven GitHub accounts tell them apart: the step tells the
   peer that runs it to ask, and the peer asks with its own GitHub sign-in. A peer's own
   setting still covers the plans it runs for itself. Another person's peer follows only its
-  own setting, since its account would pay for the review. A peer on a release before 0.56.0
+  own setting, since its account would pay for the review. A peer on a release before 0.55.2
   can't take the boss's request: it still opens the pull request, and the step's card says
   Copilot wasn't asked there because of the peer's version. An already-requested review is
   fine. If
