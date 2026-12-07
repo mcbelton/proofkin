@@ -7,26 +7,16 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const start = app.indexOf("const peerUpgradePending =");
-const end = app.indexOf("function resolvedRefusal(", start);
-assert.ok(start >= 0 && end > start, "app.js draws the connected peer cards");
-const take = (name) => {
-  const found = new RegExp(`^function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-  assert.ok(found, `app.js defines ${name}`);
-  return found[0];
-};
-const dollar = /^const \$ = .*$/m.exec(app);
-assert.ok(dollar, "app.js defines $");
 
 mount(index, "section", 'class="card" aria-labelledby="peers-h"');
 mount(index, "section", 'class="card" aria-labelledby="trust-h"');
 
 const state = { me: { name: "release-boss" }, peers: [], trusted: [] };
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document, Node, state,
   avatar: () => null,
   loadBadge: (p) => sandbox.el("span", { class: "badge load", text: p.load }),
@@ -37,9 +27,8 @@ const sandbox = {
   hideResolvedRefusals() {},
   renderTaskOptions() {},
   syncEditorModels() {},
-};
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${dollar[0]}\n${take("el")}\n${app.slice(start, end)}`, sandbox, { filename: "app.js" });
+});
+vm.runInContext(`"use strict";\n${slice("const peerUpgradePending =", "function resolvedRefusal(")}`, sandbox, { filename: "app.js" });
 
 const hex = (c) => c.repeat(64);
 state.peers = [

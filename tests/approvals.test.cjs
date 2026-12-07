@@ -2,24 +2,7 @@
 // whom (#1126): "Approvals: 1 of 2 · src/: needs @alice or @bob (asked 12 minutes ago) ·
 // docs/: ✓ @carol", with when each was asked as a time whose title is its stamp.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-
-const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
-const eol = String.fromCharCode(10);
-const declaration = (name) => {
-  const start = app.includes(`async function ${name}(`) ? `async function ${name}(` : `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-};
-const constant = (name) => {
-  const start = `const ${name} = `;
-  assert.ok(app.includes(start), `app.js defines ${name}`);
-  return start + app.split(start)[1].split(eol + "};")[0] + eol + "};";
-};
+const { loadApp, statement } = require("./app-loader.cjs");
 
 class Node {
   constructor(tag, text = "") {
@@ -36,27 +19,25 @@ class Node {
   addEventListener() {}
 }
 
-const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "taskActivityNode", "shownStatus", "waitKind", "taskWait",
-  "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode", "approvalsNode", "stepRetryChoice", "stepRetryNode",
-  "taskNode"];
 const fromNowAsked = [];
-const card = vm.runInNewContext(
-  [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();",
-    ...cardFunctions.map(declaration), "taskNode"].join(eol), {
-    Node,
-    state: { tasks: [], runs: [] }, openPlans: new Map(),
-    document: {
-      createElement: (tag) => new Node(tag),
-      createTextNode: (text) => new Node(null, text),
-    },
-    stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
-    fromNow: (unix) => { fromNowAsked.push(unix); return "12 minutes ago"; },
-    promptNode: () => null, reviewText: () => "",
-    resumeOffer: () => ({}), resumeCardLine: () => null, ICONS: {}, icon: () => null,
-    planResumeParts: () => ({ actions: [], line: null }),
-    externalLink: (href, text) => new Node("a", text),
-    renderMarkdown: (text) => new Node("markdown", text),
-  });
+const page = loadApp({
+  Node,
+  state: { tasks: [], runs: [] }, openPlans: new Map(),
+  document: {
+    createElement: (tag) => new Node(tag),
+    createTextNode: (text) => new Node(null, text),
+  },
+  resumeOffer: () => ({}), resumeCardLine: () => null, ICONS: {},
+  planResumeParts: () => ({ actions: [], line: null }),
+  renderMarkdown: (text) => new Node("markdown", text),
+}, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("const openRounds"));
+Object.assign(page, {
+  stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
+  fromNow: (unix) => { fromNowAsked.push(unix); return "12 minutes ago"; },
+  promptNode: () => null, reviewText: () => "", icon: () => null,
+  externalLink: (href, text) => new Node("a", text),
+});
+const card = page.taskNode;
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
 const byClass = (node, name) => find(node, (n) => n.className?.split(" ").includes(name));

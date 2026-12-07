@@ -9,20 +9,14 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
-const app = read("app.js");
 const index = read("index.html");
 
 mount(index, "section", 'class="card setting" aria-labelledby="setting-tunnel-h"');
 mount(index, "dialog", 'id="confirm-dialog"');
-
-const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^function confirmDialog[\s\S]*?^}/m].map((re) => {
-  const found = re.exec(app);
-  assert.ok(found, `app.js has ${re}`);
-  return found[0];
-});
 
 // ---------- the API ----------
 const requests = [];
@@ -41,14 +35,12 @@ async function api(p, options = {}) {
 
 const toasts = [];
 const copied = [];
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document, Node, HTMLElement: Element, console, api,
   toast: (text, kind) => toasts.push({ text, kind }),
   copy: async (text, what) => copied.push({ text, what }),
   stamp: (ms) => `at ${ms}`,
-};
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+});
 vm.runInContext(read("tunnel.js"), sandbox, { filename: "tunnel.js" });
 const T = vm.runInContext("({ loadTunnel, onTunnelEvent, tunnelSummary, tunnelState })", sandbox);
 

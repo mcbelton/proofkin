@@ -1,9 +1,8 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { app, loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const liveUpdates = app.split("// ---------- live updates ----------")[1].split("// ---------- wiring ----------")[0];
+const liveUpdates = slice("// ---------- live updates ----------", "// ---------- wiring ----------");
 const eol = String.fromCharCode(10);
 const bindReload = app.split(eol).find((line) => line.includes('$("#update-reload").addEventListener('));
 const loaded = "0.43.0";
@@ -34,7 +33,7 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     ".topbar": { before(node) { node.parent = "page"; } },
   };
   const noop = () => {};
-  const context = {
+  const context = Object.assign(loadApp({}), {
     $: (selector) => nodes[selector],
     document: {
       activeElement: { closest: () => dialogOpen ? dialog : null },
@@ -67,8 +66,8 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     loadChecksSetting: noop, loadUpgradeSettings: noop,
     loadKeepAwake: noop, loadAgentLimits: noop, loadPeerReviews: noop, loadTools: noop, loadWorkers: noop, loadConnect: noop, loadFactory: noop,
     loadInvites: noop, toast: assert.fail,
-  };
-  vm.runInNewContext([liveUpdates, bindReload, "connectEvents();"].join(eol), context);
+  });
+  vm.runInContext([liveUpdates, bindReload, "connectEvents();"].join(eol), context);
   const reopen = async (version) => {
     running = version;
     source.onopen();

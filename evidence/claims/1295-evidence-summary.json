@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CI-EVIDENCE-SUMMARY-1295",
+      "area": "ci",
+      "claim": "Besides the full report (report.md, kept as it was), scripts/evidence.py writes target/evidence/summary.md for CI's run summary page, which GitHub refuses over 1024 KB (issue #1295): the result and its meta, the gates, the claims counted by status with only the claims that aren't proven in full with their evidence, the failed tests with the first 30 lines of their output as report.md has them, the 10 slowest tests, how many tests and live checks prove no claim, and a line saying the full report is `report.md` in the run's `evidence-report` artifact (`evidence-report-windows` on Windows). With 500 long claims the full report passes 1024 KB and the summary stays under 64 KB. ci.yml and windows.yml put summary.md on the summary page, cut at 1000 KB with a note saying so.",
+      "tests": [
+        "evidence::the_summary_for_ci_has_the_gates_counts_and_only_unproven_claims_and_stays_small"
+      ]
+    }
+  ]
+}

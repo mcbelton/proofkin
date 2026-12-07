@@ -2,15 +2,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const branches = fs.readFileSync(path.join(ui, "branches.js"), "utf8");
 const lf = String.fromCharCode(10);
-const helpers = ["el", "guardDialog", "approvalChanges", "openApprovalPatch", "delegationErrorText", "renderApprovals"].map((name) => {
-  const start = `function ${name}(`;
-  return start + app.split(start)[1].split(lf + "}")[0] + lf + "}";
-});
 
 class Node {
   constructor(tag, text = "") {
@@ -54,13 +50,13 @@ const steps = [
   { step: "big", peer: "worker", files: [], verified: true, patch: null, reason: "too large to send: see the branch" },
 ];
 const calls = [];
-const render = vm.runInNewContext([branches, ...helpers, "renderApprovals"].join(lf), {
+const render = vm.runInContext([branches, "renderApprovals"].join(lf), Object.assign(loadApp({}), {
   Node, state: { approvals }, $: (id) => elements[id],
   document: { body, createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
   renderMarkdown: (text) => new Node(null, text),
   mdPreview: { attach: (input) => ({ box: input }) },
   api: async (target) => { calls.push(target); return { steps }; },
-});
+}));
 
 async function cases() {
   render();

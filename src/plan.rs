@@ -3929,39 +3929,58 @@ fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> {
     Some(made)
 }
 
-/// The Rust toolchain `peer` measured for the folder `step` runs in, if it told one.
-fn step_toolchain<'a>(
-    step: &Step,
-    peer: &'a PeerInfo,
-) -> Option<&'a crate::protocol::ShareToolchain> {
+/// The folder `step` runs in, as `peer` shares it, if it does.
+fn step_share<'a>(step: &Step, peer: &'a PeerInfo) -> Option<&'a crate::shares::ShareInfo> {
     let share = step.share.as_deref()?;
-    peer.shares
-        .iter()
-        .find(|s| s.name == share)?
-        .toolchain
-        .as_ref()
+    peer.shares.iter().find(|s| s.name == share)
 }
 
-/// The plan check's warning for a step whose `verify=` names a Cargo check that will fail
-/// wherever it can run (`able`): the Rust toolchain of the folder on each of those peers is
-/// too old, doesn't answer or lacks a component the check uses.
+/// Why `peer` can't pass `step`'s checks in its folder, as it told: its Rust toolchain's
+/// warning when that holds work back (see [`crate::protocol::ShareToolchain::holds_back`]),
+/// then each missing or too old tool's (issue #1154). Empty when nothing holds it back.
+fn checks_held_back(step: &Step, peer: &PeerInfo) -> Vec<String> {
+    let Some(folder) = step_share(step, peer) else {
+        return Vec::new();
+    };
+    let rust = folder
+        .toolchain
+        .iter()
+        .filter(|t| t.holds_back(&step.checks))
+        .filter_map(crate::protocol::ShareToolchain::warning);
+    let tools = folder
+        .tools
+        .iter()
+        .filter(|t| t.holds_back(&step.checks))
+        .filter_map(crate::protocol::ShareTool::warning);
+    rust.chain(tools).collect()
+}
+
+/// The plan check's warning for a step whose `verify=` names a check that will fail wherever
+/// it can run (`able`): on each of those peers, the folder's Rust toolchain is too old,
+/// doesn't answer or lacks a component the check uses, or a tool the check needs is missing
+/// or too old (issue #1154).
 fn toolchain_warning(step: &Step, able: &[&PeerInfo]) -> Option<String> {
     let share = step.share.as_deref()?;
     if step.checks.is_empty() || able.is_empty() {
         return None;
     }
+    let fails = |failing: &[String]| failing.iter().any(|c| step.checks.contains(c));
     let failing = able
         .iter()
         .map(|peer| {
-            let toolchain = step_toolchain(step, peer)?;
-            if !toolchain.failing.iter().any(|c| step.checks.contains(c)) {
-                return None;
-            }
-            Some(format!(
-                "{}'s '{share}': {}",
-                peer.name,
-                toolchain.warning()?
-            ))
+            let folder = step_share(step, peer)?;
+            let rust = folder
+                .toolchain
+                .iter()
+                .filter(|t| fails(&t.failing))
+                .filter_map(crate::protocol::ShareToolchain::warning);
+            let tools = folder
+                .tools
+                .iter()
+                .filter(|t| fails(&t.failing))
+                .filter_map(crate::protocol::ShareTool::warning);
+            let why: Vec<String> = rust.chain(tools).collect();
+            (!why.is_empty()).then(|| format!("{}'s '{share}': {}", peer.name, why.join("; ")))
         })
         .collect::<Option<Vec<String>>>()?;
     let (on, machines) = if failing.len() == 1 {
@@ -4335,15 +4354,13 @@ fn choose_peer_with(
                         .map(|(name, why)| format!("{name} skipped: {why}")),
                 );
             }
-            // Not where the folder's Rust fails its checks, if another member's can pass them.
+            // Not where the folder's Rust or another tool fails the step's checks, if another
+            // member's can pass them.
             let behind: Vec<(String, String)> = pool
                 .iter()
                 .filter_map(|p| {
-                    let toolchain = step_toolchain(step, p)?;
-                    if !toolchain.holds_back(&step.checks) {
-                        return None;
-                    }
-                    Some((p.name.clone(), toolchain.warning()?))
+                    let why = checks_held_back(step, p);
+                    (!why.is_empty()).then(|| (p.name.clone(), why.join("; ")))
                 })
                 .collect();
             if !behind.is_empty() && behind.len() < pool.len() {
@@ -11257,6 +11274,7 @@ ok approve @me Approve it",
             pull_request_takeover: false,
             pull_request_approval: false,
             toolchain: None,
+            tools: Vec::new(),
             ci_checks: Vec::new(),
             github_check: None,
             task_limit: None,
@@ -13483,6 +13501,133 @@ p after a pr @bob:app {option}"
         );
     }
 
+    /// What a peer reports of a folder's pnpm when it isn't installed and the test check
+    /// needs it.
+    fn missing_pnpm() -> crate::protocol::ShareTool {
+        crate::protocol::ShareTool {
+            tool: "pnpm".into(),
+            fix: Some("corepack enable pnpm".into()),
+            failing: vec!["test".into()],
+            ..Default::default()
+        }
+    }
+
+    /// A squad or `#any` step skips a member where a tool the step's checks need is missing
+    /// or too old while another member can pass them, and its progress says why (#1154): a
+    /// tool holds a member back only from steps whose checks need it, a member held back by
+    /// both its Rust and a tool gives both reasons, and when no member can pass, one still
+    /// runs it.
+    #[test]
+    fn squad_steps_skip_members_whose_tools_cant_pass_the_steps_checks() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].tools = vec![missing_pnpm()];
+        peers[1].shares[0].tools = vec![crate::protocol::ShareTool {
+            tool: "pnpm".into(),
+            version: Some("9.1.0".into()),
+            ..Default::default()
+        }];
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let pick =
+            |peers: &[PeerInfo], text: &str| learned(&parse(text), peers, &squads, &history, &[]);
+
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': pnpm isn't installed: its test check will fail"
+                        .into()
+                )
+            )
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint check it"),
+            ("w1".into(), None),
+            "lint doesn't need pnpm"
+        );
+        assert_eq!(
+            pick(&peers, "work #any:web verify=test check it"),
+            ("w1".into(), None),
+            "web's tools are fine"
+        );
+
+        // Its Rust and a tool both hold w1 back: its progress gives both reasons.
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1, needs 1.94: its lint and test \
+                     checks will fail; pnpm isn't installed: its test check will fail"
+                        .into()
+                )
+            )
+        );
+
+        // With no member that can pass, the usual order decides (the plan check warned).
+        peers[0].shares[0].toolchain = None;
+        peers[1].shares[0].tools = vec![missing_pnpm()];
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            ("w1".into(), None)
+        );
+    }
+
+    /// The plan check warns on a step whose `verify=` names a check that needs a tool missing
+    /// or too old on every peer that can run it, with what each reports (#1154); not when a
+    /// member can pass it or the step's checks don't need the tool.
+    #[test]
+    fn the_plan_check_warns_when_a_steps_checks_need_a_tool_missing_wherever_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |peers: &[PeerInfo], text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("will fail"))
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].tools = vec![missing_pnpm()];
+        assert_eq!(
+            warned(&peers, "work @w1:app verify=test check it"),
+            [
+                "W work: verify=test will fail on w1's 'app': pnpm isn't installed: its test \
+                 check will fail; on its machine, proofkin doctor --profile <its profile> names \
+                 the fix"
+            ]
+        );
+        let any = "work #any:app verify=test check it";
+        assert!(warned(&peers, any).is_empty(), "w2 can pass it");
+        assert!(warned(&peers, "work @w1:app verify=lint check it").is_empty());
+
+        peers[1].shares[0].tools = vec![crate::protocol::ShareTool {
+            tool: "Node".into(),
+            version: Some("18.17.0".into()),
+            needs: Some("engines.node >=20".into()),
+            fix: Some("install Node 20 or later (nvm install 20, or https://nodejs.org)".into()),
+            failing: vec!["lint".into(), "test".into()],
+        }];
+        assert_eq!(
+            warned(&peers, any),
+            [
+                "W work: verify=test will fail on every peer that can run it: w1's 'app': pnpm \
+                 isn't installed: its test check will fail; w2's 'app': Node 18.17.0, needs \
+                 engines.node >=20: its lint and test checks will fail; on their machines, \
+                 proofkin doctor --profile <its profile> names the fix"
+            ]
+        );
+    }
+
     /// A squad or `#any` step never goes to an agent on the boss's own machine while a member
     /// elsewhere can run it, though that machine is less busy; it does when none can.
     #[test]
@@ -15396,6 +15541,7 @@ p after a pr @bob:app {option}"
                 pull_request_takeover: false,
                 pull_request_approval: false,
                 toolchain: None,
+                tools: Vec::new(),
                 ci_checks: Vec::new(),
                 github_check: None,
                 task_limit: None,
@@ -15642,6 +15788,7 @@ p after a pr @bob:app {option}"
                 pull_request_takeover: false,
                 pull_request_approval: false,
                 toolchain: None,
+                tools: Vec::new(),
                 ci_checks: Vec::new(),
                 github_check: None,
                 task_limit: None,
@@ -15787,6 +15934,7 @@ p after a pr @bob:app {option}"
                 pull_request_takeover: false,
                 pull_request_approval: false,
                 toolchain: None,
+                tools: Vec::new(),
                 ci_checks: Vec::new(),
                 github_check: None,
                 task_limit: None,
