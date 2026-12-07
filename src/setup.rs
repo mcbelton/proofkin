@@ -890,6 +890,28 @@ fn rust_toolchains_ready(profile: &Profile, tools: &dyn RustTools) -> Result<boo
     Ok(ready)
 }
 
+/// Prints the checks of the tools besides Rust's that `profile`'s shared folders' checks
+/// need (Node and its package managers, Python, Go, the .NET SDK, Java, make), as `path` (a
+/// PATH) finds them, each problem with its fix (#1154); returns whether all passed.
+fn check_tools_ready(profile: &Profile, path: &std::ffi::OsStr) -> Result<bool> {
+    let shares = profile.shares()?;
+    let (mut ready, mut checked) = (true, false);
+    for share in &shares.shares {
+        let found = crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
+        for check in found {
+            checked = true;
+            ready &= report(check.ok(), &check.what, check.detail());
+        }
+    }
+    if !checked {
+        println!(
+            "  tools   {:<14} no shared folder's checks run Node, Python, Go, .NET, Java or make",
+            profile.name
+        );
+    }
+    Ok(ready)
+}
+
 /// Where Playwright keeps its browsers, with `var` reading the environment:
 /// PLAYWRIGHT_BROWSERS_PATH, else its cache folder for this system. `None`: inside each
 /// project's node_modules (PLAYWRIGHT_BROWSERS_PATH=0), or no home folder.
@@ -1135,6 +1157,12 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             profile.name
         );
         ready &= rust_toolchains_ready(profile, &SystemRust)?;
+        println!(
+            "  Tools of profile {}'s folders' checks, as this shell's PATH finds them:",
+            profile.name
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        ready &= check_tools_ready(profile, &path)?;
         println!(
             "  GitHub's answers about profile {}'s linked repositories:",
             profile.name
