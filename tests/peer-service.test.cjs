@@ -1,14 +1,7 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(`function ${start}(`);
-  const last = app.indexOf(`function ${end}(`, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
 const element = () => ({
   children: [], dataset: {},
   append(...children) { this.children.push(...children); },
@@ -26,9 +19,9 @@ const state = {
   trusted: [],
   me: { profile: "boss", name: "boss", providers: [] },
 };
-const { renderPeers, renderMe } = vm.runInNewContext(
-  `${section("renderPeers", "resolvedRefusal")}${section("renderMe", "availabilityNotice")};({ renderPeers, renderMe })`,
-  {
+const { renderPeers, renderMe } = vm.runInContext(
+  `${slice("function renderPeers(", "function resolvedRefusal(")}${slice("function renderMe(", "function availabilityNotice(")};({ renderPeers, renderMe })`,
+  Object.assign(loadApp({}), {
     $, state, document: {},
     el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
     avatar() {}, loadBadge() {}, machineLine() {}, peerAvailabilityMenu() {},
@@ -36,7 +29,7 @@ const { renderPeers, renderMe } = vm.runInNewContext(
     hideResolvedRefusals() {}, renderTaskOptions() {}, syncEditorModels() {},
     peerUpgradeErrors: new Map(), savingPause: false, changeAgentPause() {},
     peerUpgradeWaitText: () => null,
-  },
+  }),
 );
 const text = (node) => typeof node === "string" ? node
   : [node.attrs?.text, ...(node.children ?? []).map(text)].filter(Boolean).join(" ");

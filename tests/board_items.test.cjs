@@ -11,25 +11,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount, newEvent } = require("./fake-page.cjs");
+const { loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const take = (name) => {
-  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-  assert.ok(found, `app.js defines ${name}`);
-  return found[0];
-};
-const line = (re, what) => {
-  const found = re.exec(app);
-  assert.ok(found, `app.js defines ${what}`);
-  return found[0];
-};
-const helpers = [line(/^const \$ = .*$/m, "$"), line(/^const nOf = .*$/m, "nOf"), line(/^let draftTree = .*$/m, "draftTree"),
-  ...["trackerBoard", "trackerTreeOpen", "trackerDoneOpen", "TRACKER_CLOSED_KEY", "TRACKER_TREE_OPEN"]
-    .map((name) => line(new RegExp(`^(?:const|let) ${name} = .*$`, "m"), name)),
-  ...["el", "api", "externalLink", "openTrackerItems", "wireTrackerItems", "renderTrackerItems", "trackerItemNode",
-    "trackerTreeNode", "kindOfLabels", "planFromItem", "draftFromItem"].map(take)];
 
 // ---------- the page ----------
 const toasts = [];
@@ -47,21 +32,23 @@ const sandbox = {
   },
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
-  showAuthError: () => assert.fail("the agent refused the page's token"),
   fetch: async (p, options = {}) => {
     const { status = 200, body } = answer({ method: options.method ?? "GET", path: p });
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
-  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
   state: { peers: [{ capabilities: ["copilot"], shares: [{ name: "data" }, { name: "app" }] }], playbook: "x" },
   planText: { KINDS: [{ label: "bug", value: "bug" }] },
-  openPlanDraft: () => { drafting += 1; },
-  showPlanDraftIssueHint: () => {},
   console,
 };
-vm.createContext(sandbox);
+loadApp(sandbox, ...["let draftTree", "let trackerBoard", "const trackerTreeOpen", "let trackerDoneOpen",
+  "const TRACKER_CLOSED_KEY", "const TRACKER_TREE_OPEN"].map(statement));
+Object.assign(sandbox, {
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+  openPlanDraft: () => { drafting += 1; },
+  showPlanDraftIssueHint: () => {},
+});
 vm.runInContext(fs.readFileSync(path.join(ui, "plan-tree.js"), "utf8"), sandbox, { filename: "plan-tree.js" });
-vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
 const page = vm.runInContext("({ openTrackerItems, wireTrackerItems })", sandbox);
 
 mount(index, "dialog", 'id="tracker-items-dialog"');

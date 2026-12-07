@@ -16,17 +16,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { app, loadApp, statement, take } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
-const app = read("app.js");
 const eol = String.fromCharCode(10);
-const fn = (source, name) => {
-  const start = `function ${name}(`;
-  const parts = source.split(start);
-  assert.ok(parts.length > 1, `${name} is defined`);
-  return start + parts[1].split(eol + "}")[0] + eol + "}";
-};
 const slice = (source, from, to) => {
   const at = source.indexOf(from);
   assert.ok(at >= 0 && source.indexOf(to, at) > at, `has ${from}`);
@@ -235,8 +229,8 @@ function page({ editing = true, tracker = linked } = {}) {
   const $ = (selector) => find(document.body, (n) => n instanceof Element && `#${n.id}` === selector) ?? null;
   const sent = [];
   const warned = [];
-  const context = vm.createContext({
-    document, $, console: { ...console, warn: (...args) => warned.push(args.join(" ")) },
+  const context = loadApp({
+    document, console: { ...console, warn: (...args) => warned.push(args.join(" ")) },
     getComputedStyle: () => ({ lineHeight: "20px", fontSize: "13px", paddingRight: "12px", borderLeftWidth: "1px", borderRightWidth: "1px" }),
     Event: class {
       constructor(type, init = {}) { Object.assign(this, { type, ...init }); }
@@ -244,6 +238,9 @@ function page({ editing = true, tracker = linked } = {}) {
     innerHeight: 800,
     state: { me: { id: ids.me, name: "me-agent" }, feed: [], mode: "chat", ...structuredClone(KNOWN) },
     workerState: { owner: null, list: [{ id: ids.scribe, name: "scribe" }] },
+  });
+  Object.assign(context, {
+    $,
     // What sending does is the page's (tests/chat_markdown.test.cjs); here, that it happened.
     submitComposer: (e) => {
       e.preventDefault();
@@ -253,13 +250,11 @@ function page({ editing = true, tracker = linked } = {}) {
   for (const file of ["markdown.js", "md-preview.js", "avatars.js", "plan-text.js", "models.js", "plan-suggest.js"]) {
     vm.runInContext(read(file), context, { filename: file });
   }
-  const init = fn(app, "init");
+  const init = take("init");
   vm.runInContext([
     `let tracker = ${JSON.stringify(tracker)};`, "const trackLookups = new Map();",
-    line(app, /^const ACCESS_SHORT = .*;$/m),
-    fn(app, "el"), fn(app, "agentKind"), fn(app, "chatName"), fn(app, "chatRefs"), fn(app, "availabilityNotice"),
-    fn(app, "folderChoiceLabel"), fn(app, "planSuggestions"), slice(app, "const PLAN_SUGGEST_SOURCES = {", eol + "};"),
-    fn(app, "lookedUpIssues"), slice(app, "const CHAT_SUGGEST_SOURCES = {", eol + "};"), fn(app, "markdownBoxes"),
+    statement("const ACCESS_SHORT ="), statement("const PLAN_SUGGEST_SOURCES ="),
+    statement("const CHAT_SUGGEST_SOURCES ="),
     // As init does: the switches, then the chat's suggestions, then the chat's Enter.
     "markdownBoxes();",
     line(init, /planSuggestions\(\)\?\.on\(\$\("#chat-input"\), true, CHAT_SUGGEST_SOURCES, \{ prose: true \}\);/),

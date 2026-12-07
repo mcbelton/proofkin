@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const css = fs.readFileSync(process.argv[2], "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 const section = process.argv[3];
@@ -122,18 +123,8 @@ function columns(s, width) {
 
 function gridCases() {
   const ui = path.join(__dirname, "..", "ui");
-  const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
   const layoutJs = fs.readFileSync(path.join(ui, "layout.js"), "utf8");
   const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-  const take = (name) => {
-    const found = new RegExp(`^function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-    assert.ok(found, `app.js defines ${name}`);
-    return found[0];
-  };
-  const dollar = /^const \$ = .*$/m.exec(app);
-  const start = app.indexOf("const peerUpgradePending =");
-  const end = app.indexOf("function resolvedRefusal(", start);
-  assert.ok(dollar && start >= 0 && end > start, "app.js draws the connected peers");
 
   mount(index, "div", 'class="layout"');
   mount(index, "section", 'class="card" aria-labelledby="trust-h"');
@@ -160,7 +151,7 @@ function gridCases() {
     }))])),
     machineHistoryNow: now,
   };
-  const sandbox = {
+  const sandbox = Object.assign(loadApp({}), {
     document, Node, state, JSON, Number, Math, Array, Set, Object, String,
     avatar: () => null,
     loadBadge: () => null,
@@ -172,10 +163,9 @@ function gridCases() {
     renderTaskOptions() {},
     syncEditorModels() {},
     toast() {},
-  };
-  vm.createContext(sandbox);
+  });
   vm.runInContext(
-    `"use strict";\n${dollar[0]}\n${take("el")}\n${take("icon")}\n${take("machineGib")}\n${app.slice(start, end)}`,
+    `"use strict";\n${slice("const peerUpgradePending =", "function resolvedRefusal(")}`,
     sandbox, { filename: "app.js" },
   );
   vm.runInContext(layoutJs, sandbox, { filename: "layout.js" });

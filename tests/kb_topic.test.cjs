@@ -11,24 +11,20 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { app, loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const [base, token] = process.argv.slice(2);
 assert.ok(base && token, "usage: kb_topic.test.cjs BASE_URL TOKEN");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 const found = (re) => {
   const match = re.exec(app);
   assert.ok(match, `app.js has ${re}`);
   return match[0];
 };
-const code = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^const nOf = .*$/m,
-  /^const andList = .*$/m, /^let shownTopic = null;$/m].map(found);
-const named = ["api", "guardDialog", "confirmDialog", "loadOps", "runDialogFor", "showPlanLessons", "openTopic",
-  "hideTopicDelete", "topicDeleteText", "deleteTopic"];
-for (const name of named) code.push(found(new RegExp(`^(async )?function ${name}\\([\\s\\S]*?^}`, "m")));
+const code = [statement("const andList ="), statement("let shownTopic")];
 // The buttons app.js wires up when the page starts: Close in the run dialog, Cancel in the
 // confirmation.
 for (const button of ["#run-close", "#confirm-cancel"]) {
@@ -36,7 +32,7 @@ for (const button of ["#run-close", "#confirm-cancel"]) {
 }
 
 const toasts = [];
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document,
   Node,
   HTMLElement: Element,
@@ -54,12 +50,11 @@ const sandbox = {
   stamp: (ms) => new Date(ms).toISOString(),
   console,
   Intl,
-};
+});
 mount(index, "section", 'class="runs-panel" aria-labelledby="health-h"');
 mount(index, "section", 'class="runs-panel" aria-labelledby="kb-h"');
 for (const id of ["run-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${code.join("\n")}\nglobalThis.el = el;`, sandbox, { filename: "app.js" });
+vm.runInContext(`"use strict";\n${code.join("\n")}`, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "m365.js"), "utf8"), sandbox, { filename: "m365.js" });
 const page = vm.runInContext("({ loadOps, openTopic })", sandbox);
 

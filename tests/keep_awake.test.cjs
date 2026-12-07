@@ -1,16 +1,11 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
 const eol = String.fromCharCode(10);
-const functions = ["el"].map((name) => {
-  const start = `function ${name}(`;
-  return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
-});
 // A notice's row, its words and their links, as the feed draws them.
-const feedCode = app.slice(app.indexOf("function feedNode("), app.indexOf("// What the conversation shows:"));
-const controls = app.split("let keepAwake;")[1].split("// ---------- schedules ----------")[0];
+const feedCode = slice("function feedNode(", "// What the conversation shows:");
+const controls = slice("let keepAwake;", "// ---------- schedules ----------");
 
 class Node {
   constructor(text = "") {
@@ -28,9 +23,9 @@ const fields = new Map();
 const buttons = [];
 const calls = [];
 let response;
-const { feedNode, showKeepAwake } = vm.runInNewContext(
-  [...functions, feedCode, "let keepAwake;" + controls, "({ feedNode, showKeepAwake })"].join(eol),
-  {
+const { feedNode, showKeepAwake } = vm.runInContext(
+  [feedCode, controls, "({ feedNode, showKeepAwake })"].join(eol),
+  Object.assign(loadApp({}), {
     $: (selector) => {
       if (!fields.has(selector)) fields.set(selector, new Node());
       return fields.get(selector);
@@ -46,7 +41,7 @@ const { feedNode, showKeepAwake } = vm.runInNewContext(
       calls.push({ url, method: request.method, body: JSON.parse(request.body) });
       return new Promise((resolve, reject) => { response = { resolve, reject }; });
     },
-  },
+  }),
 );
 
 async function run() {

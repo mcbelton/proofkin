@@ -1,10 +1,7 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
-const section = (start, end) => app.slice(app.indexOf(start), app.indexOf(end));
 const feed = {
   children: [],
   append(node) { this.children.push(node); },
@@ -32,7 +29,7 @@ const state = {
   ],
 };
 let events;
-const page = {
+const page = Object.assign(loadApp({}), {
   state, authLost: false, token: "test", el, stamp: () => "now",
   localStorage: { getItem: () => null, setItem() {} },
   $: (sel) => { assert.equal(sel, "#feed"); return feed; },
@@ -43,12 +40,13 @@ const page = {
     assert.equal(options.method, "POST");
   },
   renderPeers: () => page.hideResolvedRefusals(), renderSquads() {}, renderWorkers() {}, redrawChats() {},
+  renderProjects() {},
   EventSource: class { constructor() { events = this; } addEventListener() {} close() {} },
   setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
-};
-vm.runInNewContext([
-  section("function resolvedRefusal(", "// ---------- chat conversations ----------"),
-  section("let events = null;", "// ---------- wiring ----------"),
+});
+vm.runInContext([
+  slice("function resolvedRefusal(", "// ---------- chat conversations ----------"),
+  slice("let events = null;", "// ---------- wiring ----------"),
 ].join(";"), page);
 
 async function check() {

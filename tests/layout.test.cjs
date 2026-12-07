@@ -8,10 +8,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const layoutJs = fs.readFileSync(path.join(ui, "layout.js"), "utf8");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 
 /** A browser's localStorage: what was kept, by key. */
@@ -123,13 +123,7 @@ function styleOf(node) {
 }
 
 async function pageCases() {
-  const take = (name) => {
-    const found = new RegExp(`^function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-    assert.ok(found, `app.js defines ${name}`);
-    return found[0];
-  };
-  const dollar = /^const \$ = .*$/m.exec(app);
-  assert.ok(dollar, "app.js defines $");
+  const appPage = loadApp({ document, Node });
 
   mount(index, "a", 'class="skip-link"');
   mount(index, "button", 'type="button" class="btn small" id="layout-reset"');
@@ -148,7 +142,7 @@ async function pageCases() {
     document, Node, JSON, Number, Math, Array, Set, Object, String,
     toast: (text) => toasts.push(text),
     state: { peers: [{ id: "a" }, { id: "b" }], tasks: [{ status: "running" }, { status: "done" }] },
-    ...vm.runInContext(`${dollar[0]}\n${take("el")}\n${take("icon")}\n({ $, el, icon })`, vm.createContext({ document, Node })),
+    $: appPage.$, el: appPage.el, icon: appPage.icon,
   });
   const layout = () => JSON.parse(JSON.stringify(vm.runInContext("paneLayout", sandbox)));
   const kept = (store) => JSON.parse(store.getItem("proofkin-layout"));

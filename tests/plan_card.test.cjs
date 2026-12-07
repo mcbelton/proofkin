@@ -3,18 +3,10 @@
 // card names the plan's own issue and its plan record apart; `project` (#1158) checks that a
 // project plan's card groups its pull requests by repository in the order they merge.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declaration = (name) => {
-  const start = `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-};
 
 class Node {
   constructor(tag, text = "") {
@@ -31,17 +23,16 @@ class Node {
   addEventListener(type, handler) { this.on[type] = handler; }
 }
 
-const context = {
+const context = Object.assign(loadApp({}), {
   Node,
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
   state: { projects: [] },
   taskStatusText: (s) => ({ running: "Running", waiting: "Waiting", done: "Done" })[s.status],
   showStep: (id) => context.shown.push(id),
   shown: [],
-};
-const card = vm.runInNewContext(
+});
+const card = vm.runInContext(
   ["const waitRequests = new Map();", "const openOverlaps = new Set();",
-    ...["el", "externalLink", "planIssueLinks", "planWaitParts", "overlapWho", "planOverlaps", "waitButton", "planPullGroups"].map(declaration),
     "({ parts: planWaitParts, issues: planIssueLinks, pulls: planPullGroups, openOverlaps })"].join(eol), context);
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);

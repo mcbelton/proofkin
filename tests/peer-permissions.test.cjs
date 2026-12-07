@@ -3,16 +3,14 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const ui = process.argv[2];
 const html = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 const dialogStart = html.indexOf('<dialog id="add-dialog"');
 assert(dialogStart >= 0, "the allowlist dialog exists");
 const dialog = html.slice(dialogStart).split("</dialog>")[0];
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
-const start = app.indexOf("// ---------- allowlist ----------");
-const end = app.indexOf("async function removePeer", start);
-assert(start >= 0 && end > start, "read the web UI's allowlist dialog");
+const allowlist = slice("// ---------- allowlist ----------", "async function removePeer");
 
 const fields = Object.fromEntries([...dialog.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
   value: "", checked: false,
@@ -32,8 +30,8 @@ fields["add-form"].reset = () => {
 fields["add-dialog"].showModal = () => { fields["add-dialog"].open = true; };
 fields["add-dialog"].close = () => { fields["add-dialog"].open = false; };
 const requests = [];
-const { openAddDialog, openGrantDialog, submitAdd } = vm.runInNewContext(
-  `${app.slice(start, end)};({ openAddDialog, openGrantDialog, submitAdd })`, {
+const { openAddDialog, openGrantDialog, submitAdd } = vm.runInContext(
+  `${allowlist};({ openAddDialog, openGrantDialog, submitAdd })`, Object.assign(loadApp({}), {
     $: (sel) => {
       assert(fields[sel.slice(1)], `${sel} exists in the dialog`);
       return fields[sel.slice(1)];
@@ -44,7 +42,7 @@ const { openAddDialog, openGrantDialog, submitAdd } = vm.runInNewContext(
       return { name: "new peer" };
     },
     toast() {},
-  });
+  }));
 
 const peer = { name: "release-boss", id: "boss-id", connected: true };
 const upgrade = fields["add-upgrade"];
