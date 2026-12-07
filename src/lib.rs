@@ -7,6 +7,7 @@
 pub mod add_ci;
 pub mod agent;
 pub mod audit;
+pub mod audit_export;
 pub mod auth;
 pub mod awake;
 pub mod boundary;

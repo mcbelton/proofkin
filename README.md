@@ -858,7 +858,10 @@ Machine 01234567: w1, w2
 ```
 
 Like the machine report, telemetry carries numbers only: never paths, process names or
-host names.
+host names. Only your own peers get these readings. Processor use over an hour can show when
+someone is at the machine, so a peer that is [another person's](#another-persons-peers) gets
+only what scheduling needs: its free task slots and whether there's room for a task now. It
+gets the readings once you opt it in.
 
 <a id="capacity"></a>**Capacity for the boss's AI, and limit proposals.** The boss's AI
 sees each peer's capacity. Its MCP `list_peers` tool (and Develop's leads' `list_peers`)
@@ -1287,6 +1290,7 @@ with `/ticket`.
 | `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
+| `proofkin peers machine-readings <name> on\|off --profile P` | Share this machine's processor, memory and disk readings and their last hour with another person's peer, or stop (off by default; your own peers always get them). Without them it gets only free task slots and whether there's room ([Another person's peers](#another-persons-peers)). A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers usage --profile P` | Show what each peer's tasks used of P's model accounts today, this month and in the last 7 days (tasks, tokens, premium requests, cost and time), with its caps ([usage and caps](#peer-usage)) |
@@ -1476,6 +1480,7 @@ they always had:
 | Tasks an hour (`--tasks-per-hour`) | 20 | 5 |
 | Upgrades (`peers upgrades`) | off | off |
 | Availability and limits (`peers control`) | off | off |
+| This machine's readings (`peers machine-readings`) | sent | not sent: only free task slots and whether there's room |
 
 Change any of them as for other peers. `full` access lets a peer's tasks run shell commands
 on your machine (in [the shell sandbox](#the-shell-sandbox-full), with no network), so for
@@ -1490,6 +1495,35 @@ columns' defaults, and
 `ui::another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice` that
 the web UI refuses full access for another person's peer without the choice (claim
 SEC-PEERS-1).
+
+**Machine readings by choice.** An agent sends its [machine's readings](#machine-telemetry)
+to your own peers: processor use, memory, disks and the work running there, with their last
+hour. Processor use over time can show when someone is at the machine, so another person's
+peer gets only what scheduling needs: this agent's free task slots and whether there's room
+for a task now. Room means a slot is free past the tasks waiting, and by its last reading the
+machine is neither short of memory or disk nor at its task budget. Its boss places work by
+that room. On the boss, the peer's card under **Connected peers** says whether it has room
+now, and the machines' notes, like `proofkin machines`, say *machine readings not shared with
+this agent: it sends only its free slots and whether it has room*. To share them with one
+such peer, tick **Share this machine's readings with it** when you add or change it in the
+Allowlist (it applies at once). Or run
+`proofkin peers machine-readings carol on --profile P`, which a running agent uses after it
+restarts; `off` stops. `peers list` says *gets this machine's readings* on such a peer, and
+the Allowlist shows **gets machine readings**. Allowing the peer again, or a key rotation,
+keeps the choice; removing the peer forgets it. Your machine limits go with the readings:
+another person's boss that may change them (`peers control`) shows them, and the ranges you
+allow, in **Machine limits…** only once you share the readings with it.
+
+`agents::another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in`
+connects a worker to another person's boss. The boss gets slots and room but no machine or
+history, and `proofkin machines` says why, until the worker's owner opts it in; then it gets
+both. `lib::agent::a_load_without_the_machine_says_its_slots_and_whether_there_is_room`,
+`lib::capacity::a_peer_withholding_its_machine_has_room_by_what_it_says` and
+`lib::plan::a_member_withholding_its_machine_readings_is_placed_by_its_room` check what such a
+peer sends and how the boss places work by it.
+`lib::trust::machine_readings_go_to_own_peers_and_to_another_persons_only_once_opted_in` and
+`lib::trust::a_rotated_key_keeps_the_machine_readings_choice` check the default and that the
+choice is kept (claim MACHINE-READINGS-1).
 
 ### Unusual delegation
 
@@ -1717,6 +1751,87 @@ usage by peer and provider, as providers reported it:
 ```
 
 `--limit N` shows more entries and `--json` prints the raw lines.
+
+#### Sending the audit log to one place
+
+Each agent keeps its audit log on its own machine. For incident response, it can also send
+each record, as it's written, to one place: a file share, a syslog server, or an HTTPS
+endpoint such as a log ingestion API.
+
+```text
+proofkin audit --export https://logs.example.com/ingest --header "Authorization=Bearer KEY" --profile worker
+proofkin audit --export syslog://logs.example.com --profile worker
+proofkin audit --export \\fileserver\audit\ --profile worker
+proofkin audit --export off --profile worker
+```
+
+- **HTTPS**: each send is a POST of a JSON array of events, and any 2xx answer means the
+  sink has them. `http://` works only to this machine (`127.0.0.1`, `[::1]` or `localhost`).
+  The URL can't hold a user name or password: give the header the endpoint needs with
+  `--header NAME=VALUE`. Its value is kept in the profile's secret store, and setting another
+  sink deletes it. `proofkin audit` shows the URL without its query, which may hold a key,
+  and errors never name the URL.
+- **Syslog**: RFC 5424 messages over TCP (RFC 6587 octet counting) in the log audit facility
+  (priority 110), with app name `proofkin`, message ID `audit` and the event as JSON. Port 514
+  unless the URL names one.
+- **A file or folder**, by its absolute path: a file gets one JSON line per event. A folder
+  (one that exists, or a path ending in a separator) gets a file per agent, named by its key
+  (`<key>.jsonl`), so many agents can share it. A write counts once the file is flushed to
+  disk.
+
+The owner's choice wins. Where the owner sets none, the enterprise default applies: set
+`PROOFKIN_AUDIT_SINK` in the agents' environment to a sink in the same forms, and
+`PROOFKIN_AUDIT_SINK_HEADER` to `NAME=VALUE` when an HTTPS sink needs a header.
+`--export off` stops the owner's sink, and the enterprise default applies again.
+
+Each event carries the record as `audit.jsonl` has it, the agent's proven account and the
+requester's (#1204):
+
+```json
+{"seq": 18234,
+ "agent": {"name": "worker", "key": "9f3c…", "github": {"login": "ada", "host": "github.com"}},
+ "requester": {"name": "boss", "key": "5be1…", "github": {"login": "bob", "host": "github.com"}},
+ "record": {"ts_ms": 1763318395000, "peer": "boss", "peer_id": "5be1…", "task_id": 7, "outcome": "done", …}}
+```
+
+- `agent`: the agent's profile name, its key (endpoint ID, which every connection to it
+  proves) and the GitHub account the profile signed in with (a digital worker's owner's).
+- `requester`: who asked for what the record records. For a peer, the key its connection
+  proved, its name in the allowlist and the GitHub account it proved it signs in with, as
+  your allowlist holds them when the event is sent. A GitHub account an allowlist entry only
+  names (`peers github`) isn't proven, so it isn't sent: a peer that proved none has no
+  `github`. An old key a [key rotation](#rotating-and-revoking-keys) replaced goes as its
+  successor while it still works. For what the owner did on this machine (a pause, a merge
+  hold, their own limits, a merge the boss made for them), the owner, with `"owner": true` and
+  the profile's GitHub account. A stand-in decision has `null`: who asked stays in the
+  stand-in's own log.
+- `seq`: where the record starts in the agent's `audit.jsonl`. With the agent's key it names
+  the record.
+
+A sink gets the records written from when it's set; `proofkin audit --json` prints the
+earlier ones. A running agent reads the setting before each send and sends each record as
+it's written. When the sink fails, nothing is lost: the records wait in `audit.jsonl`, and
+`audit-export.json` in the profile keeps how far the sink got. The agent tries again after 5
+seconds, then twice as long each time up to 5 minutes, and then sends what waited, in order,
+with what was written meanwhile. Its log notes the first failure of a run of them. A sink may
+get a record twice (from a file share that failed partway through a write, say) but never
+misses one: drop the copy by its `seq` and the agent's key. `proofkin audit` ends with how
+the export is going:
+
+```text
+export: https://logs.example.com/ingest (set by its owner): all sent, the last at 2026-11-16 08:12:40 UTC
+export: syslog://logs.example.com:514 (the enterprise default, PROOFKIN_AUDIT_SINK): 3 records wait in the audit log; the last try, at 2026-11-16 08:12:40 UTC, failed: …
+```
+
+`lib::audit_export::audit_records_reach_the_sink_with_the_agents_account_and_the_requesters`
+sends a peer's tasks, the owner's merge hold and the peer's change to the limits to a folder
+and to a syslog server, each once, with the agent's proven account and the requester's: the
+account the peer proved, not the one its allowlist entry names.
+`lib::audit_export::a_failing_sink_keeps_the_records_and_sends_them_once_it_works` has an
+HTTP sink answer 503: the records wait in the log, and once it answers 200 they arrive, in
+order, with the one written meanwhile.
+`lib::audit_export::sinks_are_https_syslog_or_an_absolute_path` checks which sinks are taken
+(claim AUDIT-EXPORT-1).
 
 #### Work IQ audit file and budgets
 
@@ -9210,6 +9325,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
 - [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider
+- [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
 - [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch

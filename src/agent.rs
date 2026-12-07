@@ -1256,6 +1256,14 @@ pub struct PeerLoad {
     /// The most tasks that may wait for its slots; older peers don't say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_limit: Option<u32>,
+    /// Whether it can take a task now, when it withholds its machine's readings from this
+    /// agent (#1214).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<bool>,
+    /// Its owner shares its machine's readings only with chosen peers, and not this agent:
+    /// it sends its slots and `room` instead (#1214).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub machine_withheld: bool,
 }
 
 impl PeerLoad {
@@ -1505,6 +1513,9 @@ struct PeerHandle {
     availability: Option<crate::protocol::PeerAvailability>,
     legacy_control: Option<crate::protocol::ControlState>,
     sent_availability: Option<crate::protocol::PeerAvailability>,
+    /// The last load sent it in place of this machine's readings (#1214): a change in the
+    /// readings alone sends it nothing.
+    sent_withheld_load: Option<Message>,
     standby_goodbye: bool,
     addr: EndpointAddr,
     capabilities: Vec<Provider>,
@@ -2097,7 +2108,42 @@ impl Slots {
             paused,
             machine: self.machine.clone(),
             queue_limit: serves.then(|| self.queue_limit() as u32),
+            room: None,
+            machine_withheld: false,
         }
+    }
+
+    /// Whether a new task would start now: it serves and isn't paused, a slot is free past
+    /// the tasks waiting, and by its last reading the machine is neither short of memory or
+    /// disk space nor running as many tasks as its budget allows.
+    fn has_room(&self, serves: bool, paused: bool) -> bool {
+        let machine_full = self.machine.as_ref().is_some_and(|machine| {
+            machine
+                .task_budget
+                .is_some_and(|budget| machine.tasks_running >= budget)
+                || machine.under_floor().is_some()
+        });
+        let held = self.held.is_some() && !self.queue.is_empty();
+        let free = self.task_slots().saturating_sub(self.holding.len());
+        serves && !paused && !machine_full && !held && free > self.queue.len()
+    }
+
+    /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
+    /// withheld from it (#1214): its slots and whether there's room, without the machine.
+    fn load_without_machine(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
+        let mut load = self.load_for(peer, serves, paused);
+        if let Message::Load {
+            machine,
+            room,
+            machine_withheld,
+            ..
+        } = &mut load
+        {
+            *machine = None;
+            *room = Some(self.has_room(serves, paused));
+            *machine_withheld = true;
+        }
+        load
     }
 }
 
@@ -2783,6 +2829,7 @@ impl Agent {
                     machine: peer.machine,
                     running: peer.load.map_or(0, |load| load.running),
                     slots: peer.load.map_or(0, |load| load.slots),
+                    withheld: peer.load.is_some_and(|load| load.machine_withheld),
                     costs: Vec::new(),
                 })
                 .collect(),
@@ -3157,13 +3204,32 @@ impl Agent {
     }
 
     /// Marks the peer `id` live as another person's peer, or as its owner's own (see
-    /// [`TrustStore::set_other_person`]). Persisting it is up to the caller.
+    /// [`TrustStore::set_other_person`]), and sends the load that goes with it. Persisting it
+    /// is up to the caller.
     pub fn set_other_person(&self, id: EndpointId, other_person: bool) {
         self.inner
             .trust
             .lock()
             .unwrap()
             .set_other_person(id, other_person);
+        self.announce_load();
+    }
+
+    /// Shares this machine's readings live with another person's peer `id`, or stops (see
+    /// [`TrustStore::set_machine_readings`]), and sends the load that goes with it.
+    /// Persisting it is up to the caller.
+    pub fn set_machine_readings(&self, id: EndpointId, share: bool) {
+        self.inner
+            .trust
+            .lock()
+            .unwrap()
+            .set_machine_readings(id, share);
+        self.announce_load();
+    }
+
+    fn announce_load(&self) {
+        let slots = self.inner.slots.lock().unwrap();
+        self.inner.announce_load(&slots);
     }
 
     /// The warnings of the last day that a requester delegated unusually, newest first
@@ -10391,26 +10457,67 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     }
 
     fn announce_load(&self, slots: &Slots) {
+        let withheld = self.trust.lock().unwrap().readings_withheld();
+        for (peer, handle) in self.peers.lock().unwrap().iter_mut() {
+            self.send_load(slots, peer, handle, withheld.contains(peer));
+        }
+    }
+
+    /// Sends this agent's load to the connected peer `peer` alone.
+    fn announce_load_to(&self, slots: &Slots, peer: &EndpointId) {
+        let withheld = !self.trust.lock().unwrap().shares_machine_readings(peer);
+        if let Some(handle) = self.peers.lock().unwrap().get_mut(peer) {
+            self.send_load(slots, peer, handle, withheld);
+        }
+    }
+
+    /// Sends `peer` this agent's load with its machine's readings or, to a peer they're
+    /// `withheld` from (#1214), its slots and whether there's room, only when those change.
+    fn send_load(&self, slots: &Slots, peer: &EndpointId, handle: &mut PeerHandle, withheld: bool) {
         let serves = self.executor.is_some();
         let paused = self.paused.load(Ordering::Relaxed);
-        for (peer, handle) in self.peers.lock().unwrap().iter() {
+        if !withheld {
+            handle.sent_withheld_load = None;
             let _ = handle.tx.send(slots.load_for(peer, serves, paused));
+            return;
+        }
+        let load = slots.load_without_machine(peer, serves, paused);
+        if handle.sent_withheld_load.as_ref() != Some(&load) {
+            handle.sent_withheld_load = Some(load.clone());
+            let _ = handle.tx.send(load);
         }
     }
 
     /// Samples the machine when `reporter` says it's time and, when it says to report, sends
-    /// the samples to every connected peer: only an agent that serves reports its machine.
+    /// the samples to the connected peers that get this machine's readings (#1214): only an
+    /// agent that serves reports its machine.
     fn report_telemetry(&self, reporter: &mut crate::telemetry::Reporter) {
         let Some(machine) = self.executor.as_ref().and(self.machine.as_ref()) else {
             return;
         };
+        let withheld = self.trust.lock().unwrap().readings_withheld();
+        if self
+            .peers
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|peer| withheld.contains(peer))
+        {
+            // No peer gets the readings: none are taken, and the first that does gets them
+            // from its first tick.
+            reporter.reset();
+            return;
+        }
         let load = self.slots.lock().unwrap().machine.clone();
         let sample = || machine.sample(load.as_ref());
         let now = tokio::time::Instant::now();
         let Some(samples) = reporter.tick(now, &machine.limits(), sample) else {
             return;
         };
-        for handle in self.peers.lock().unwrap().values() {
+        for (peer, handle) in self.peers.lock().unwrap().iter() {
+            if withheld.contains(peer) {
+                continue;
+            }
             let _ = handle.tx.send(Message::Telemetry {
                 machine: machine.id().to_owned(),
                 samples: samples.clone(),
@@ -12008,6 +12115,7 @@ async fn run_connection(
         availability: None,
         legacy_control: None,
         sent_availability: None,
+        sent_withheld_load: None,
         standby_goodbye: false,
         addr,
         offers: crate::models::clean_offers(offers, &capabilities),
@@ -12072,8 +12180,7 @@ async fn run_connection(
         if slots.refresh_machine(inner.machine.as_ref()) {
             inner.announce_load(&slots);
         } else {
-            let paused = inner.paused.load(Ordering::Relaxed);
-            let _ = tx.send(slots.load_for(&peer_id, inner.executor.is_some(), paused));
+            inner.announce_load_to(&slots, &peer_id);
         }
     }
     // Requests still waiting for this peer may have been queued on a connection that
@@ -12438,6 +12545,8 @@ async fn run_connection(
                     paused,
                     machine,
                     queue_limit,
+                    room,
+                    machine_withheld,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -12450,6 +12559,8 @@ async fn run_connection(
                             waiting,
                             paused,
                             queue_limit,
+                            room,
+                            machine_withheld,
                         });
                         let machine = machine.and_then(|mut report| {
                             report.id = machine_id(&report.id)?;
@@ -13127,6 +13238,65 @@ mod tests {
         assert_eq!(slots.queue_reports(&shares, "worker").len(), 1);
     }
 
+    /// Issue #1214: a peer this machine's readings are withheld from gets the slots and queue
+    /// limit the owner's own peers get, and whether there's room, without the machine. There's
+    /// none while paused, with its slots taken or with the machine short of memory.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_without_the_machine_says_its_slots_and_whether_there_is_room() {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let home = tempfile::tempdir().unwrap();
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.memory = (16 * GIB, 8 * GIB));
+        let machine = Machine::open(home.path()).unwrap().with_gauge(gauge);
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        slots.refresh_machine(Some(&machine));
+        assert!(slots.machine.is_some());
+        let Message::Load {
+            slots: reported,
+            queue_limit,
+            machine: sent,
+            room,
+            machine_withheld,
+            ..
+        } = slots.load_without_machine(&peer, true, false)
+        else {
+            panic!("a load report");
+        };
+        assert_eq!(
+            (reported, queue_limit, sent, room, machine_withheld),
+            (2, Some(10), None, Some(true), true)
+        );
+        let room = |slots: &Slots, paused| match slots.load_without_machine(&peer, true, paused) {
+            Message::Load { room, .. } => room,
+            _ => None,
+        };
+        assert_eq!(room(&slots, true), Some(false), "paused");
+        let _started: Vec<_> = (1..=2).map(|n| queued(&mut slots, (peer, n))).collect();
+        slots.fill(&shares, Some(&machine));
+        assert_eq!(slots.holding.len(), 2);
+        assert_eq!(room(&slots, false), Some(false), "its slots are taken");
+        slots.holding.clear();
+        assert_eq!(room(&slots, false), Some(true));
+        fake.set(|r| r.memory.1 = tenths(14));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        slots.refresh_machine(Some(&machine));
+        assert_eq!(room(&slots, false), Some(false), "short of memory");
+        // The owner's own peers get the machine itself.
+        let Message::Load {
+            machine: sent,
+            room,
+            machine_withheld,
+            ..
+        } = slots.load_for(&peer, true, false)
+        else {
+            panic!("a load report");
+        };
+        assert!(sent.is_some_and(|m| m.under_floor().is_some()));
+        assert_eq!((room, machine_withheld), (None, false));
+    }
+
     #[test]
     fn a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent() {
         let home = tempfile::tempdir().unwrap();
@@ -13391,6 +13561,8 @@ mod tests {
                     paused: false,
                     machine: None,
                     queue_limit: None,
+                    room: None,
+                    machine_withheld: false,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {
@@ -13519,6 +13691,7 @@ mod tests {
                 availability: None,
                 legacy_control: None,
                 sent_availability: None,
+                sent_withheld_load: None,
                 standby_goodbye: false,
                 addr: EndpointAddr::new(peer),
                 capabilities: vec![Provider::Copilot],
