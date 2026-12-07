@@ -852,6 +852,18 @@ impl Profile {
         profile.write_config()
     }
 
+    /// Uses GitHub CLI account `user@host` for this profile's repositories, as saved now
+    /// (unlike [`Profile::github_login`], without asking GitHub about its token).
+    pub fn set_github(&self, user: &str, host: &str) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.github = Some(GithubAuth::Gh {
+            user: user.to_owned(),
+            host: host.to_owned(),
+        });
+        profile.write_config()
+    }
+
     pub fn set_auto_resume(&self, enabled: bool) -> Result<()> {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
@@ -1757,6 +1769,12 @@ impl Profile {
     /// Allowlist of peers this profile's agents talk to.
     pub fn trust_path(&self) -> PathBuf {
         self.dir.join("peers.json")
+    }
+
+    /// What GitHub said other people's peers may do in the linked repositories shared with
+    /// them (see [`crate::repo_access`]).
+    pub fn repo_access_path(&self) -> PathBuf {
+        self.dir.join("repo-access.json")
     }
 
     /// Live owner-pause reports for `proofkin peers list`, not part of the allowlist.

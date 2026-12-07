@@ -92,6 +92,8 @@ struct Reviewer {
     job: Mutex<String>,
     /// Whether each CI fix's workspace had the base's `from-main.txt`.
     saw_main: Mutex<Vec<bool>>,
+    /// The log each CI fix was given.
+    ci_logs: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -134,6 +136,7 @@ impl Executor for Reviewer {
                 .skip_while(|line| *line != "Log (last 200 lines):")
                 .skip(1)
                 .collect();
+            self.ci_logs.lock().unwrap().push(log.join("\n"));
             if log
                 .first()
                 .is_some_and(|line| line.starts_with("The job's log wasn't available"))
@@ -805,6 +808,7 @@ impl Fixture {
             checks: Mutex::new(vec![signed_check.to_owned()]),
             job: Mutex::new(JOB.to_owned()),
             saw_main: Mutex::default(),
+            ci_logs: Mutex::default(),
         });
         let mut worker = AgentConfig::new("worker", worker_key);
         if let Some(version) = worker_version {
@@ -5181,6 +5185,184 @@ fn a_ci_fix_needs_a_person_only_after_the_log_and_evidence_report_are_unavailabl
                 progress
                     .iter()
                     .any(|p| p.last_round.as_deref().is_some_and(|r| r.contains(why))),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A failed job's log as GitHub gives it when the GitHub API failed before the job's code ran
+/// (issue #1267).
+const GITHUB_SERVER_ERROR_LOG: &str = concat!(
+    "changes\tRun dorny/paths-filter@v3\t2026-12-06T22:49:01Z ",
+    "Fetching list of changed files for PR#7 from Github API\n",
+    "changes\tRun dorny/paths-filter@v3\t2026-12-06T22:49:02Z ##[error]Server Error\n",
+);
+
+/// The failed job's log [`Fixture::fail_ci_named`] gives, with its lines from the 100th on
+/// ending in `lines`.
+fn job_log_with(f: &Fixture, lines: &[&str]) -> Value {
+    let log = f.state["jobLog"].as_str().unwrap();
+    let mut all: Vec<String> = log.lines().map(str::to_owned).collect();
+    for (i, line) in lines.iter().enumerate() {
+        all[99 + i] = format!("CI log line {}: {line}", 100 + i);
+    }
+    json!(all.join("\n"))
+}
+
+#[test]
+fn a_job_that_failed_for_githubs_reasons_is_rerun_once_without_a_model_and_then_merges() {
+    with_fake_gh(
+        "a_job_that_failed_for_githubs_reasons_is_rerun_once_without_a_model_and_then_merges",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            f.fail_ci_here();
+            f.state["jobLog"] = json!(GITHUB_SERVER_ERROR_LOG);
+            // The re-run passes.
+            f.state["rerun"] = json!({
+                "checks": [{
+                    "name": JOB, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+                }],
+                "ciRollup": "SUCCESS",
+                "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("RunAttempt"), [json!({"id": 42, "attempt": 1})]);
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            let said = format!("re-ran `{JOB}`: it failed for GitHub's reasons (Server Error)");
+            {
+                let updates = updates.lock().unwrap();
+                assert!(
+                    updates.iter().any(|p| p.text.contains(&said)),
+                    "{said}: {updates:?}"
+                );
+                assert!(
+                    updates
+                        .iter()
+                        .all(|p| !p.text.contains("the model is fixing"))
+                );
+            }
+            let statuses = f.calls("CommitStatus");
+            assert_eq!(
+                statuses.last().unwrap()["description"],
+                format!("Re-ran CI: {JOB}")
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_rerun_that_fails_again_goes_to_the_model_with_its_new_log_and_is_not_rerun_again() {
+    with_fake_gh(
+        "a_rerun_that_fails_again_goes_to_the_model_with_its_new_log_and_is_not_rerun_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            // The re-run is job 714, which fails for GitHub's reasons again.
+            let again = job_log_with(&f, &["##[error]Internal Server Error on the re-run"]);
+            let mut checks = f.state["checks"].clone();
+            let url = checks[0]["detailsUrl"]
+                .as_str()
+                .unwrap()
+                .replace("713", "714");
+            checks[0]["detailsUrl"] = json!(url);
+            f.state["jobLog"] = json!(GITHUB_SERVER_ERROR_LOG);
+            f.state["rerun"] = json!({ "checks": checks, "failedJob": "714", "jobLog": again });
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                "{comments:?}"
+            );
+            let tried = format!(
+                "Re-ran `{JOB}` once first: it failed for GitHub's reasons (Server Error), and \
+                 its re-run failed too."
+            );
+            assert!(comments[0].contains(&tried), "{comments:?}");
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert_eq!(f.calls("RunAttempt").len(), 1);
+            assert_eq!(
+                f.calls("FailedJobLog"),
+                [
+                    json!({"head": f.signed}),
+                    json!({"head": f.signed, "job": "714"})
+                ]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            assert_eq!(logs.len(), 1);
+            assert!(
+                logs[0].contains("Internal Server Error on the re-run"),
+                "{logs:?}"
+            );
+            let progress = f.finish(run, true).await;
+            let said = format!("re-ran `{JOB}`: it failed for GitHub's reasons (Server Error)");
+            assert!(
+                progress.iter().any(|p| p.text.contains(&said)),
+                "{progress:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.last_round.as_deref().is_some_and(|r| r.contains(&tried))),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_failed_test_goes_to_the_model_at_once_without_a_rerun() {
+    with_fake_gh(
+        "a_failed_test_goes_to_the_model_at_once_without_a_rerun",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            // Its output names a server error, but GitHub marked only the test step's exit.
+            f.state["jobLog"] = job_log_with(
+                &f,
+                &[
+                    "test serves_pages ... FAILED",
+                    "expected 200 OK, got 500 Internal Server Error",
+                    "##[error]Process completed with exit code 101.",
+                ],
+            );
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                "{comments:?}"
+            );
+            assert!(!comments[0].contains("Re-ran"), "{comments:?}");
+            assert!(f.calls("RunAttempt").is_empty());
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            assert!(logs[0].contains("exit code 101"), "{logs:?}");
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress.iter().all(|p| !p.text.contains("re-ran")),
                 "{progress:?}"
             );
             f.shutdown().await;

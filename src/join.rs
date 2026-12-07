@@ -214,6 +214,9 @@ impl JoinArgs {
                 github: None,
                 agents: Vec::new(),
             });
+            // Join adds a machine of the boss's owner: its repositories' folders are the
+            // owner's own, without a GitHub check (see `crate::repo_access`).
+            trust.own.insert(invite.boss.addr.id);
             Ok(())
         })?;
         PendingJoin::remove(&pending_path)?;

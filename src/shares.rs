@@ -233,6 +233,21 @@ pub fn parse_checks(defs: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(checks)
 }
 
+/// `checks` with their names and commands trimmed, if each is named as `--check` names one
+/// and has a command.
+pub fn valid_checks(checks: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut valid = BTreeMap::new();
+    for (name, command) in &checks {
+        let (name, command) = (name.trim(), command.trim());
+        validate_name(name).with_context(|| format!("invalid check name {name:?}"))?;
+        if command.is_empty() {
+            bail!("check '{name}' has no command");
+        }
+        valid.insert(name.to_owned(), command.to_owned());
+    }
+    Ok(valid)
+}
+
 /// Parses the editing task limit set by a folder's owner.
 pub fn parse_task_limit(value: &str) -> Result<Option<NonZeroU32>> {
     let value = value.trim();
@@ -537,6 +552,27 @@ impl ShareStore {
             bail!("'{}' doesn't take pull request steps", share.name);
         }
         share.ci_checks = offered_checks(share, checks)?;
+        Ok(())
+    }
+
+    /// Replaces the checks of share `share` with `checks`, as its owner kept, edited or
+    /// dropped them (#1152); each named as `--check` names one, with a command. Its pull
+    /// request rounds and its CI keep only the checks it still offers.
+    pub fn set_checks(&mut self, share: &str, checks: BTreeMap<String, String>) -> Result<()> {
+        if share == DATA_SHARE {
+            bail!("the built-in '{DATA_SHARE}' share runs no checks; share a folder");
+        }
+        let checks = valid_checks(checks)?;
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        share
+            .pull_request_checks
+            .retain(|name| offers_check(&checks, name));
+        share.ci_checks.retain(|name| offers_check(&checks, name));
+        share.checks = checks;
         Ok(())
     }
 

@@ -2,6 +2,10 @@
 
 **Peer-to-peer agents that prove their work.** (Code name: *Murmuration*.)
 
+**New here? [Use Proofkin on your repository in 10 minutes](docs/get-started.md).** It
+takes you from installing to the first plan on your own repository: **Get started** in the
+web UI, or `proofkin start` in a terminal.
+
 Peer-to-peer agents in Rust that run and delegate LLM coding tasks **over the internet**.
 Agents connect with [iroh](https://iroh.computer) (encrypted QUIC, NAT hole punching, relay
 fallback), are addressed by public key instead of IP, only talk to peers on their
@@ -230,6 +234,7 @@ repository are built in the tests with test keys.
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
 proofkin auth login copilot --profile me --gh-user <github-login>
+proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
 proofkin --name me --providers copilot --serve
@@ -251,7 +256,13 @@ is described in the rest of this README.
 > still start with `p2pa1`), so peers on either version work together. Remove the old
 > `p2pagents` executable when you like (`%LOCALAPPDATA%\p2pagents\bin` on Windows).
 
-## Quick start (Windows, after setup)
+## Develop Proofkin itself
+
+To use Proofkin on your own repository, follow
+[Use Proofkin on your repository in 10 minutes](docs/get-started.md) instead. This part builds,
+tests and demonstrates Proofkin from its source.
+
+### Quick start (Windows, after setup)
 
 Get the source once, then run these from its folder in any PowerShell window. The script
 reloads `PATH` itself, so it also works in terminals opened before Rust was installed:
@@ -1264,8 +1275,8 @@ with `/ticket`.
 | Peers command | Description |
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
-| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is only shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); without it a login set before is kept |
-| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), and the checks their pull requests' CI also runs |
+| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask the proven account to review. Without it a login set before is kept |
+| `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share checks <name> --detect [--try] [--yes]`, `share checks <name> --try`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), the checks their pull requests' CI also runs, the checks their files propose, and trying checks once on the default branch ([Proposed checks](#proposed-checks-and-try-checks)) |
 | `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
 | `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), the GitHub account each proved and when (a typed login that disagrees is flagged), why one is paused until it proves its account again, explicit another-person marks, and ignored peer IDs |
@@ -3607,7 +3618,20 @@ ship after ok pr @alice:shop
   artifact CI uploads (scripts/evidence.py's report.json); only if that names none does it
   ask for a person, saying why. The progress note and comment say which source it read, e.g.
   "read the failed job's log on the 2nd try" or "used the evidence report: the job's log
-  wasn't available". It tries a failed head only once automatically
+  wasn't available".
+  No change fixes a failure of GitHub's, so before the model sees the log, the step checks
+  whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
+  marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
+  Server Error"), a runner that lost contact with GitHub or shut down, or an action or tool
+  download that failed. A failed build or test step's marked error is its exit code, so such a
+  failure goes to the model at once, even if its output names a server error. For GitHub's
+  reasons, the step re-runs the run's failed jobs instead (GitHub's "re-run failed jobs"),
+  without a model and without counting a CI round, and its card says so, e.g. "re-ran
+  `changes`: it failed for GitHub's reasons (Server Error)". It waits for the re-run like for
+  any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
+  once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
+  re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
+  say the re-run was tried. It tries a failed head only once automatically
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
@@ -3918,6 +3942,12 @@ proofkin share add app D:\src\app --access full --worktrees `
   --check test="cargo test --locked" --check lint="cargo clippy --all-targets -- -D warnings" --profile alice
 proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,app
 ```
+
+Not sure which commands build and test the folder? Proofkin proposes checks from its files
+(package.json, pyproject.toml, go.mod, a .NET solution, Maven or Gradle, Cargo.toml, a
+Makefile, and the steps of its CI workflows), and you pick which to keep, after trying them
+once on the default branch: `proofkin share checks app --detect --try --profile alice`, or
+**Checks…** in the web UI. See [Proposed checks and Try checks](#proposed-checks-and-try-checks).
 
 Checks in worktrees can reuse their build caches. See **Worktrees** below for where the
 caches live and which settings to use.
@@ -4252,6 +4282,74 @@ request them. Their environment has no inherited credential variables (`GH_TOKEN
 priority (Below Normal on Windows, niceness 10 or lower priority on Unix), so builds and
 tests leave CPU time for the agent's connections. Each check may run for up to 30 minutes,
 and on a timeout or cancellation everything it started is killed.
+
+#### Proposed checks and Try checks
+
+When you share a folder or link a repository, Proofkin reads its files and proposes checks,
+each saying where it came from:
+
+| Files | Proposed checks |
+| --- | --- |
+| package.json | Its `test`, `lint`, `build` and `typecheck` scripts, run with the package manager its lockfile names (pnpm-lock.yaml, yarn.lock, bun.lock or package-lock.json; else its `packageManager`; else npm), after installing what the lockfile pins: `pnpm install --frozen-lockfile && pnpm test`. npm's placeholder test (*no test specified*) is left out. |
+| pyproject.toml, pytest.ini, tox.ini, requirements*.txt | pytest, ruff and mypy as pyproject.toml names them (`python3 -m pytest`, `python3 -m ruff check .`, `python3 -m mypy .`, with `python` on Windows; `uv run pytest` or `poetry run pytest` and so on when uv.lock or poetry.lock locks the project); else pytest for a pytest.ini, else `tox` for a tox.ini, else pytest when a requirements file lists it. |
+| go.mod | `go vet ./...` (`lint`) and `go test ./...` (`test`). |
+| .sln, .slnx, .csproj, .fsproj, .vbproj | `dotnet build` and `dotnet test` of the only solution or project at the top; else of the only solution within three levels; else of the only app project, and of each test project. |
+| pom.xml, build.gradle(.kts) | `mvn -B test` or `gradle test`, with the project's wrapper (mvnw, gradlew) when it has one. |
+| Cargo.toml | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` (`--locked` when it has a Cargo.lock). |
+| Makefile | Its `test` and `lint` targets: `make test`. |
+| .github/workflows/*.yml | Each step's `run:` commands, as the closest match to what CI runs, named `ci-<step name>` (`ci-unit-tests`), after the job's earlier steps that install its dependencies. Not a step in another shell than bash or sh, one that uses the workflow's `${{ }}` expressions or GitHub's variables, or one that publishes, deploys or pushes; lines that set up the machine (`sudo`, `apt-get`, `rustup`, `curl`, …) are left out. |
+
+A proposal that runs a command the folder's checks already run isn't shown, and a name the
+folder already uses gets a prefix or a number (`node-test`, `test-2`). **You decide:**
+nothing runs and nothing is added before you keep it.
+
+```powershell
+proofkin share checks app --detect --profile alice        # list them and ask about each one
+proofkin share checks app --detect --try --profile alice  # ... and try the kept ones first
+proofkin repo link acme/shop --access full --detect-checks --try --profile alice
+proofkin share checks app --try --profile alice           # try the folder's own checks
+```
+
+- `share add` and `repo link` say when the folder's files propose checks
+  (*its files propose the checks lint, test: see them and pick which to keep with proofkin
+  share checks app --detect --try --profile alice*).
+- `--detect` (`--detect-checks` for `repo link`) prints each proposed check with its
+  command and where it came from (*from .github/workflows/ci.yml, job "test", step "Unit
+  tests"*), then asks about each one: `y` keeps it, `e` keeps it with a command you type,
+  anything else drops it. Without a terminal to ask on, it only prints them; `--yes` keeps
+  them all.
+- `--try` then runs the kept checks once on the default branch, in a clean checkout of the
+  folder's commit (without its uncommitted changes), and prints each one's result and how
+  long it took (*passed ci-version: exit 0 in 0.1s*, or *FAILED* with the end of its
+  output). A check that fails there would fail every plan step that runs it, so it isn't
+  added unless you answer that you keep it anyway (never with `--yes`). The command says
+  which it left out.
+- `share checks <name> --try` without `--detect` tries the folder's own checks that way and
+  changes nothing; it exits 1 if one fails.
+
+In the web UI, each shared folder under **Settings › Shared folders and checks** has
+**Checks…**, and after **Link repo** the dialog opens by itself when the repository's files
+propose checks (the offer to [learn the repository](#learn-this-repository) follows once it
+closes). It lists the folder's checks and the proposed ones, each with where it came
+from: untick a check to drop it, or edit its name or command.
+
+- **Try checks** runs the ticked checks once on the default branch, on the agent chosen
+  in **Try on**: this agent, in a clean checkout of the folder's commit, or a connected
+  peer that runs checks on demand (see [Running checks on demand](#running-checks-on-demand))
+  and shares a folder of that name with you with full access. A peer runs its own commands
+  for the checks it has there under those names; the others show *Not tried*. Each row
+  shows **Passed** or **Failed** with its exit code and how long it took, and a failure's
+  output. A failed check is unticked: it is left out unless you tick it again.
+- A peer's try is kept as a signed evidence run, as on-demand runs are, so its times seed
+  the check history squads use to pick who finishes soonest (see
+  [Squads and plans](#squads-and-plans)). A try on this agent keeps no run.
+- **Save checks** makes the ticked checks the folder's checks: one of its own you unticked
+  is removed (and from its pull request checks). Nothing is saved before.
+
+The API: `GET /api/shares/{name}/checks/proposed` (the folder's checks, the proposals
+and where they can be tried), `POST /api/shares/{name}/checks/try` with `{"checks":
+{"test": "go test ./..."}, "worker": null}` (`null` or `"here"`: this agent; else a peer's
+name or id), and `PUT /api/shares/{name}/checks` with `{"checks": {...}}`.
 
 ### The lifecycle: from a fresh project to operations
 
@@ -4736,6 +4834,7 @@ older boss ignores it. The boss uses it three ways:
 gh auth login                                           # once, if you haven't (or github login --new, below)
 proofkin github login --gh-user alice --profile alice  # github status / logout
 proofkin repo link acme/shop --access full --check test="npm test" --check lint="npm run lint" --profile alice
+proofkin repo link acme/shop --access full --detect-checks --try --profile alice  # or: checks from its files
 proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,shop
 proofkin repo sync shop --profile alice                # fetch + fast-forward
 proofkin repo branches shop --profile alice            # p2p/... branches agents' tasks committed
@@ -4764,8 +4863,10 @@ is checked and committed on its current base. Progress and the result say why.
 `repo pr` pushes the task branch (only `p2p/...` branches) and opens a pull request into
 the repository's default branch with the profile's account. In the web UI the **GitHub**
 card does the same: **Sign in to GitHub** (pick a GitHub CLI account), **Link repo**
-(with checks, and which peers to share it with), **Sync**, and **Open PR** on each task
-branch. Digital workers use their owner's GitHub account. A plan can also open pull
+(with checks, and which peers to share it with; then the **Checks** dialog opens with the
+checks the repository's files propose, to keep and try:
+[Proposed checks and Try checks](#proposed-checks-and-try-checks)), **Sync**, and
+**Open PR** on each task branch. Digital workers use their owner's GitHub account. A plan can also open pull
 requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
@@ -4809,7 +4910,10 @@ proofkin repo create wishlist --starter python --worker builder --yes --profile 
 `--as` names the folder (default: the repository's name), `--access` the access peers get
 (default `workspace-write`), and `--yes` confirms without asking. The web UI's
 `POST /api/new-repo` takes the same fields: without `"confirm": true` it answers what it
-would make (`plan`) and makes nothing.
+would make (`plan`) and makes nothing. With `grant` (allowlisted peers' names), it also shares
+the folder with them, but another person's peer only if the GitHub account it proved can read
+the new repository (see
+[Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)).
 
 #### Learn this repository
 
@@ -6121,6 +6225,36 @@ proofkin open --profile me --print   # prints the private link instead
 
 If the agent isn't running with `--ui`, `proofkin open` tells you how to start it.
 
+**Get started.** While the agent has no linked repository or shared folder, the web UI opens
+**Get started** (`#start`): one page of steps from a model sign-in to the first plan on your
+repository. Each step says in one line why it matters and shows whether it's done or what's
+missing, with its action in place:
+
+1. **Sign in a model provider**: Copilot, Claude or Codex, checked as `proofkin doctor` does.
+   Copilot signs in here with an account of the GitHub CLI; Claude and Codex from a terminal.
+2. **Sign in to GitHub**: an account of the GitHub CLI, with the `repo` and `workflow`
+   scopes. **Grant** (such as **Grant workflow**) asks GitHub for the scopes it lacks.
+3. **Link a repository**: type `owner/repo` or search among your 100 most recently pushed
+   repositories, or share a folder on this machine, with its checks (`NAME=COMMAND` lines).
+   **A new GitHub repository** opens [New repository](#new-repository-starting-an-app)
+   instead: its starter brings its checks and CI, and nothing is created until you confirm.
+4. **Choose where work runs**: this machine, with its limits, or **Invite a worker…** (the
+   machine invite of Settings).
+5. **What do you want to build?**: **Open in Develop** opens Develop on the repository with
+   your text in the message box. Send it, and the lead drafts the first plan.
+
+Nothing is signed in, linked or chosen until you click. Leave the page whenever you like:
+**Get started** at the top brings it back until its steps are done. Its API is
+`GET /api/start` (the steps), `PUT /api/start/machine` (`{"here": true}`),
+`GET /api/start/repos?q=` and `POST /api/start/folder` (`{"name", "path", "checks"}`).
+
+In a terminal, `proofkin start --profile me` shows the same steps and asks for what's
+missing. `proofkin start --profile me --repo owner/repo [--as NAME] [--check NAME=COMMAND …]`
+asks nothing, for scripts. If the profile has no GitHub account, it uses the GitHub CLI's
+active account on the repository's host. It links the repository with its checks, leaving
+one linked already as it is, and runs the work on this machine unless the profile has a
+worker. Then it prints each step. The [guide](docs/get-started.md) walks through it all.
+
 Each start makes a new link. A tab that opens it keeps its own sign-in across agent
 restarts, until the tab goes unused for 7 days or the profile forgets that sign-in.
 The agent reuses the profile's UI port after the first start unless you choose a
@@ -6685,7 +6819,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   their last hour's charts are as wide as their column. Drag the border between
   two panes to resize them, or focus it (Tab) and use the arrow keys (Shift for bigger
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
-  heading with the chevron beside it. Under the feed, **Message box** hides the message box
+  heading with the chevron beside it. In a narrow pane a card's buttons, notes and count
+  move onto a line under its heading, aligned to the right, instead of running over it; a
+  button's label never breaks. Under the feed, **Message box** hides the message box
   so the feed grows, and the border above it resizes the split between the feed and the
   message box the same way. The layout is kept in this browser; **Reset layout** in the
   header returns every pane, card and the message box to the default. On phones the panes
@@ -8342,6 +8478,59 @@ A worker decides exactly what each peer can see:
 | Most a task can do | read-only | what you set with `share add --access` |
 | Who can use it | peers granted `data` (the default for `peers allow`) | peers you list in `--share` |
 
+#### Linked repositories follow GitHub's permissions
+
+A linked repository's folder (`proofkin repo link`) holds a clone made with your GitHub
+account, so another person's peer gets it only as far as the GitHub account that peer proved
+(#1204) may read and write the repository. Your agent asks GitHub with your account
+(`GET /repos/<owner>/<repo>/collaborators/<login>/permission`, which counts access through a
+team or the organization's base permission too):
+
+- **Sharing checks GitHub.** `proofkin peers allow --share`, the web UI (**Add peer**,
+  **Change…**, and linking a repository for peers) and its API (`POST /api/trust`,
+  `PUT /api/trust/<id>`, and `grant` in `POST /api/repos`) refuse to share such a folder with
+  a peer whose account can't read the repository, or that proved no account, and say why:
+  `bob's GitHub account bob-gh can't read acme/app, so it can't have folder app`. The
+  allowlist stays as it was. A repository made for peers (`grant` in `POST /api/new-repo`) is
+  still made and linked, but its folder goes only to the peers whose account can read it, and
+  the answer names the others with why. Your own peers aren't checked: your digital workers,
+  the agent a digital worker works for, the boss a machine invite (`proofkin join`) set this
+  profile up for, and peers that proved your own GitHub account. A peer you mark as
+  [another person's](#another-persons-peers) (`--other-person`) is checked whoever it is.
+- **Read but not write.** A peer whose account can read but not write gets the folder at most
+  read-only, whatever its grant, and no pull request steps there. `peers allow` and the
+  activity feed say so when you share it.
+- **Checked again before work.** Before a task or pull request step from another person's
+  peer runs in such a folder, your agent asks GitHub again if the last check is more than an
+  hour old. A peer that lost access gets `bob's GitHub account can no longer read acme/app`,
+  and the task doesn't run. The folder is suspended for that peer, with a feed item that says
+  why, and the peer no longer sees it.
+- **Existing shares.** After the upgrade that brought these checks, your agent checks once,
+  when it starts, the folders already shared with other people's peers. It suspends those
+  that fail, with a feed item each:
+  `Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app`. A check
+  GitHub doesn't answer waits for the peer's next task. A worker that joined its boss before
+  this upgrade doesn't know the boss as yours, so the boss's folders are checked like another
+  person's peer's.
+
+The checks are kept in the profile's `repo-access.json`. To give a suspended folder back once
+the peer's account can read the repository, share it with the peer again: that checks again.
+A peer that [rotates its key](#rotating-and-revoking-keys) keeps the account it proved: its old
+key is checked as the new one while it still works.
+
+Tests against a fake GitHub prove it (claims in
+`evidence/claims/1207-linked-repo-github-access.json`): sharing in
+`ui::the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it`,
+`new_repo::a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it` and
+`lib::repo_access::the_owners_own_peers_are_not_checked` (LINKED-REPO-SHARE-GITHUB-1207);
+the check before work in
+`agents::a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_it_runs`
+(LINKED-REPO-RECHECK-1207); read-only access in
+`agents::a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps`
+(LINKED-REPO-READ-ONLY-1207); and the check after the upgrade in
+`agents::an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item`
+(LINKED-REPO-UPGRADE-CHECK-1207).
+
 ### What tasks may do
 
 | Level | Allows | Grant with |
@@ -8996,9 +9185,11 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
+- [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
+- [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
@@ -9027,6 +9218,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
+- [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)

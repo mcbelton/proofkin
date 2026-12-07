@@ -16,7 +16,9 @@ use iroh::{Endpoint, endpoint::presets};
 use proofkin::audit::{AuditEntry, AuditLog};
 use proofkin::invite::{self, Invite};
 use proofkin::models::Offered;
+use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::shares::ShareStore;
+use proofkin::trust::ProvenGithub;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -13679,6 +13681,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/docs.js",
         "/idea.js",
         "/repo-skill.js",
+        "/start.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -16033,6 +16036,12 @@ fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
     action_rows_cases("narrow");
 }
 
+/// In a narrow pane the Tasks head's actions wrap below its title, buttons whole (#1262).
+#[test]
+fn in_a_narrow_pane_the_tasks_heads_actions_wrap_below_its_title_with_one_line_labels() {
+    action_rows_cases("head");
+}
+
 /// The icons' outline never reaches text in an inline SVG; the plan graph's text has none (#1168).
 #[test]
 fn text_in_an_inline_svg_never_inherits_the_icon_outline() {
@@ -17298,6 +17307,115 @@ async fn a_plan_saved_as_a_playbook_is_offered_with_its_variables() {
         builder
             .body
             .contains(r#"api("/api/playbooks", { method: "POST""#)
+    );
+    agent.shutdown().await;
+}
+
+/// #1151: Get started shows for an agent without folders, with its five steps (the repository
+/// one missing), and hides once a repository is linked, whose step then names it with its
+/// checks; choosing this machine marks where work runs as done. The page has it, opened from
+/// the header.
+#[tokio::test]
+async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked() {
+    let home = tempfile::tempdir().unwrap();
+    // Profiles one level down, so the linked clone stays in `home` (beside the profiles).
+    let root = home.path().join("profiles");
+    std::fs::create_dir_all(&root).unwrap();
+    let (agent, port, token) = ui_of(&root, "solo").await;
+    let host = format!("127.0.0.1:{port}");
+    let start = async || {
+        let res = request(port, "GET", "/api/start", &host, Some(&token), None).await;
+        assert_eq!(res.status, 200, "{}", res.body);
+        res.json()
+    };
+    let step = |state: &Value, id: &str| {
+        state["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {state}"))
+            .clone()
+    };
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    assert!(page.contains(
+        r#"<section class="start-page" id="start" aria-labelledby="start-title" hidden>"#
+    ));
+    assert!(page.contains(r##"id="start-open" href="#start""##));
+
+    let new = start().await;
+    assert_eq!(new["show"], true, "{new}");
+    let ids: Vec<&str> = new["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["provider", "github", "repository", "machines", "build"]
+    );
+    let repository = step(&new, "repository");
+    assert_eq!(repository["done"], false);
+    assert!(
+        repository["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("No repository linked and no folder shared"),
+        "{repository}"
+    );
+
+    let origin = git_repo();
+    let profile = Profile::open_in(&root, "solo").unwrap();
+    let creds = proofkin::github::GithubCredentials {
+        user: "solo".into(),
+        host: "github.com".into(),
+        token: "t0k3n".into(),
+    };
+    proofkin::github::link_url(
+        &profile,
+        &creds,
+        &origin.path().to_string_lossy(),
+        "github.com",
+        "acme/app",
+        None,
+        Access::WorkspaceWrite,
+        [("test".to_owned(), "git status".to_owned())].into(),
+    )
+    .await
+    .unwrap();
+    let linked = start().await;
+    assert_eq!(linked["show"], false, "{linked}");
+    let repository = step(&linked, "repository");
+    assert_eq!(repository["done"], true);
+    assert_eq!(
+        repository["detail"],
+        "acme/app as folder app, checked with test"
+    );
+    assert_eq!(
+        step(&linked, "build")["detail"],
+        "Say what you want to build: Develop opens on app with your text"
+    );
+    assert_eq!(step(&linked, "machines")["done"], false);
+
+    let chosen = request(
+        port,
+        "PUT",
+        "/api/start/machine",
+        &host,
+        Some(&token),
+        Some(r#"{"here":true}"#),
+    )
+    .await;
+    assert_eq!(chosen.status, 200, "{}", chosen.body);
+    let machines = step(&chosen.json(), "machines");
+    assert_eq!(machines["done"], true);
+    assert!(
+        machines["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("This machine ("),
+        "{machines}"
     );
     agent.shutdown().await;
 }
@@ -19700,6 +19818,159 @@ async fn microsoft_365_grants_with_unknown_or_without_labels_are_refused() {
     assert_eq!(state["trusted"][0]["m365"], grant);
     let after = std::fs::read_to_string(profile.trust_path()).unwrap();
     assert_eq!(after, before);
+    agent.shutdown().await;
+}
+
+/// A fake GitHub that says every account may do the same in every repository.
+struct FixedGithub(Mutex<RepoPermission>);
+
+#[async_trait]
+impl Permissions for FixedGithub {
+    async fn permission(&self, _: &str, _: &str, _: &str) -> anyhow::Result<RepoPermission> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+/// Allowlisting a peer with a linked repository's folder through the web UI's API, or
+/// changing a peer's folders to include one, needs the GitHub account the peer proved to
+/// read the repository, as a fake GitHub says: otherwise it is refused with why and the
+/// allowlist stays as it was. The owner's own peers aren't checked, and a peer whose
+/// account can only read gets the folder read-only, as the activity says.
+#[tokio::test]
+async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    std::fs::create_dir(home.path().join("app")).unwrap();
+    let path = shares
+        .add("app", &home.path().join("app"), Access::Full)
+        .unwrap()
+        .path
+        .clone();
+    let repo = proofkin::github::Repo {
+        name: "app".into(),
+        slug: "acme/app".into(),
+        host: "github.com".into(),
+        path,
+        branch: "main".into(),
+    };
+    proofkin::github::RepoStore { repos: vec![repo] }
+        .save(&profile.repos_path())
+        .unwrap();
+    let [bob, carol, laptop] = [(); 3].map(|_| SecretKey::generate().public().to_string());
+    profile
+        .update_trust(|trust| {
+            let bob_gh = ProvenGithub {
+                login: "bob-gh".into(),
+                host: "github.com".into(),
+            };
+            trust.set_proven_github(&bob.parse::<proofkin::EndpointId>()?, Some(bob_gh));
+            // A machine of the owner's own, as `proofkin join` records it.
+            trust.own.insert(laptop.parse::<proofkin::EndpointId>()?);
+            Ok(())
+        })
+        .unwrap();
+    let github = Arc::new(FixedGithub(Mutex::new(RepoPermission::None)));
+    let mut config = AgentConfig::new("alice", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    config.repos_path = Some(profile.repos_path());
+    config.repo_access = Some(Arc::new(RepoAccess::new(
+        profile.repo_access_path(),
+        github.clone(),
+        Own::default(),
+    )));
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        workspace: home.path().to_path_buf(),
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        providers: vec![Provider::Copilot],
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let call = |method: &'static str, path: String, body: Value| {
+        let token = token.to_owned();
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let grant = |names: &[&str]| json!({ "delegate": true, "access": "full", "shares": names });
+    let allow = |id: &str, name: &str, folders: &[&str]| {
+        let mut body = grant(folders);
+        body["ticket"] = json!(id);
+        body["name"] = json!(name);
+        call("POST", "/api/trust".to_owned(), body)
+    };
+
+    // Bob's account can't read acme/app; Carol proved no account.
+    let refused = allow(&bob, "bob", &["app"]).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "bob's GitHub account bob-gh can't read acme/app, so it can't have folder app"
+    );
+    let no_account = "carol has proven no GitHub account to read acme/app with, so it can't \
+                      have folder app";
+    let refused = allow(&carol, "carol", &["data", "app"]).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"], no_account);
+    assert!(profile.trust().unwrap().peers.is_empty());
+
+    // A folder that holds no linked repository isn't checked; changing Carol's folders to
+    // add one is refused the same way.
+    let added = allow(&carol, "carol", &["data"]).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let change = call(
+        "PUT",
+        format!("/api/trust/{carol}"),
+        grant(&["data", "app"]),
+    )
+    .await;
+    assert_eq!(change.status, 400, "{}", change.body);
+    assert_eq!(change.json()["error"], no_account);
+    let trust = profile.trust().unwrap();
+    assert_eq!(trust.get_by_name("carol").unwrap().shares, ["data"]);
+
+    // The owner's own machine isn't checked.
+    let own = allow(&laptop, "laptop", &["app"]).await;
+    assert_eq!(own.status, 200, "{}", own.body);
+
+    // An account that can only read gets the folder read-only, as the activity says.
+    *github.0.lock().unwrap() = RepoPermission::Read;
+    let added = allow(&bob, "bob", &["app"]).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let state = call("GET", "/api/state".to_owned(), Value::Null)
+        .await
+        .json();
+    let said = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .find(|text| text.starts_with("Allowlisted bob ("))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        said.ends_with(
+            "; bob's GitHub account bob-gh can only read acme/app, so it gets folder app \
+             read-only, without pull request steps)"
+        ),
+        "{said}"
+    );
     agent.shutdown().await;
 }
 
@@ -23711,4 +23982,319 @@ async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
     assert!(!output.contains("**Skill**"), "{output}");
     boss.shutdown().await;
     owner.shutdown().await;
+}
+
+/// Issue #1152: a shared folder's Checks… dialog proposes the checks its files suggest, each
+/// saying where it came from, less what its checks already run. Try checks runs the checks
+/// as the owner kept or edited them once, here, in a clean checkout of the folder's commit,
+/// and answers each one's result and time, saving nothing: a failing one shows as failed.
+/// Save checks saves just the checks the owner kept, and the page shows them.
+#[tokio::test]
+async fn the_checks_dialog_proposes_tries_and_saves_only_the_checks_the_owner_keeps() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(repo.path().join("go.mod"), "module example.com/shop\n").unwrap();
+    let (agent, port, token) = ui_of(home.path(), "detector").await;
+    let profile = Profile::open_in(home.path(), "detector").unwrap();
+    let only_vet: std::collections::BTreeMap<String, String> =
+        [("vet".to_owned(), "go vet ./...".to_owned())].into();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add_with("shop", repo.path(), Access::Full, only_vet.clone(), false)?;
+            Ok(())
+        })
+        .unwrap();
+    agent.set_shares(shares);
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+    let saved = || {
+        profile
+            .shares()
+            .unwrap()
+            .get("shop")
+            .unwrap()
+            .checks
+            .clone()
+    };
+
+    let proposed = page
+        .call("GET", "/api/shares/shop/checks/proposed", None)
+        .await;
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let proposed = proposed.json();
+    assert_eq!(proposed["checks"], json!({ "vet": "go vet ./..." }));
+    // `vet` runs go vet already: only go test is proposed.
+    assert_eq!(
+        proposed["proposals"],
+        json!([{ "name": "test", "command": "go test ./...", "source": "go.mod (go test)" }])
+    );
+    assert_eq!(proposed["workers"][0]["here"], true, "{proposed}");
+
+    let ask = json!({ "checks": { "build": "git --version", "test": "exit 3" } });
+    let tried = page
+        .call("POST", "/api/shares/shop/checks/try", Some(ask))
+        .await;
+    assert_eq!(tried.status, 200, "{}", tried.body);
+    let tried = tried.json();
+    assert_eq!(tried["here"], true, "{tried}");
+    let on = tried["on"].as_str().unwrap();
+    assert!(
+        on.contains(" at ") && on.ends_with(", in a clean checkout"),
+        "{on}"
+    );
+    let result = |name: &str| {
+        let results = tried["results"].as_array().unwrap();
+        let found = results.iter().find(|r| r["name"] == name).unwrap();
+        (
+            found["passed"].as_bool().unwrap(),
+            found["outcome"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (passed, outcome) = result("build");
+    assert!(passed && outcome.starts_with("exit 0 in "), "{tried}");
+    let (passed, outcome) = result("test");
+    assert!(!passed && outcome.starts_with("exit 3 in "), "{tried}");
+    assert_eq!(saved(), only_vet, "trying checks adds none");
+    let none = page
+        .call(
+            "POST",
+            "/api/shares/shop/checks/try",
+            Some(json!({ "checks": {} })),
+        )
+        .await;
+    assert_eq!(none.status, 400, "{}", none.body);
+    assert_eq!(none.json()["error"], "pick at least one check to try");
+
+    // The owner keeps vet and build, and drops test, which failed.
+    let both = json!({ "build": "git --version", "vet": "go vet ./..." });
+    let keep = page
+        .call(
+            "PUT",
+            "/api/shares/shop/checks",
+            Some(json!({ "checks": both })),
+        )
+        .await;
+    assert_eq!(keep.status, 200, "{}", keep.body);
+    assert_eq!(keep.json(), json!({ "name": "shop", "checks": both }));
+    assert_eq!(serde_json::to_value(saved()).unwrap(), both);
+    let state = page.call("GET", "/api/state", None).await.json();
+    let shown = state["me"]["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "shop")
+        .map(|s| s["checks"].clone());
+    assert_eq!(shown, Some(both.clone()), "{state}");
+
+    let bad = page
+        .call(
+            "PUT",
+            "/api/shares/shop/checks",
+            Some(json!({ "checks": { "no good": "true" } })),
+        )
+        .await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    assert!(
+        bad.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid check name")
+    );
+    assert_eq!(serde_json::to_value(saved()).unwrap(), both);
+    let unknown = page
+        .call(
+            "PUT",
+            "/api/shares/nope/checks",
+            Some(json!({ "checks": {} })),
+        )
+        .await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    page.agent.shutdown().await;
+}
+
+/// Issue #1152: Try checks on a connected worker runs, once, the checks of those names its
+/// folder of that name has, with the worker's own commands, and reports each one's result
+/// and time: a check failing there shows as failed, and the names it hasn't are skipped. Its
+/// signed run is kept, so the time of the check that passed seeds the check history (#1109);
+/// none is added to the folder's checks.
+#[tokio::test]
+async fn try_checks_on_a_worker_reports_a_failing_check_and_seeds_the_check_history() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let checks = [
+        ("lint".to_owned(), "echo linted".to_owned()),
+        ("test".to_owned(), "exit 3".to_owned()),
+    ]
+    .into();
+    let (page, _worker, _events) = check_run_page(home.path(), folder.path(), checks).await;
+    let mine = git_repo();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add("app", mine.path(), Access::Full)?;
+            Ok(())
+        })
+        .unwrap();
+    page.agent.set_shares(shares);
+
+    let proposed = page
+        .call("GET", "/api/shares/app/checks/proposed", None)
+        .await;
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let workers = proposed.json()["workers"].clone();
+    assert_eq!(workers[0]["here"], true, "{workers}");
+    assert_eq!(workers[1]["name"], "worker", "{workers}");
+    assert_eq!(workers[1]["here"], false, "{workers}");
+    assert_eq!(workers[1]["checks"], json!(["lint", "test"]), "{workers}");
+
+    let ask = json!({
+        "worker": "worker",
+        "checks": { "lint": "npm run lint", "test": "npm test", "typecheck": "tsc --noEmit" },
+    });
+    let tried = page
+        .call("POST", "/api/shares/app/checks/try", Some(ask))
+        .await;
+    assert_eq!(tried.status, 200, "{}", tried.body);
+    let tried = tried.json();
+    assert_eq!(tried["here"], false, "{tried}");
+    assert_eq!(tried["skipped"], json!(["typecheck"]), "{tried}");
+    let results = tried["results"].as_array().unwrap();
+    let lint = results.iter().find(|r| r["name"] == "lint").unwrap();
+    assert_eq!(lint["command"], "echo linted", "the worker's own: {tried}");
+    assert_eq!(lint["passed"], true, "{tried}");
+    assert!(lint["outcome"].as_str().unwrap().starts_with("exit 0 in "));
+    let test = results.iter().find(|r| r["name"] == "test").unwrap();
+    assert_eq!(test["passed"], false, "{tried}");
+    assert!(test["outcome"].as_str().unwrap().starts_with("exit 3 in "));
+
+    let run = tried["run"].as_str().unwrap();
+    let details = page.call("GET", &format!("/api/runs/{run}"), None).await;
+    assert_eq!(details.status, 200, "{}", details.body);
+    let details = details.json();
+    assert_eq!(details["signatures"][0]["ok"], true, "{details}");
+    let history = proofkin::check_history::CheckHistory::load(
+        &profile.runs_dir(),
+        proofkin::runs::unix_now(),
+    );
+    assert!(history.check_typical("worker", "app", "lint").is_some());
+    assert_eq!(history.check_typical("worker", "app", "test"), None);
+    assert!(
+        profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .checks
+            .is_empty()
+    );
+    page.agent.shutdown().await;
+}
+
+/// Issue #1152: `proofkin share add` says which checks a folder's files propose (here the
+/// run: steps of its CI workflow), and `share checks --detect` prints each with where it
+/// came from; with no terminal to ask on it adds none. With --try, the kept checks run once
+/// on the folder's default branch first: the one failing there is reported and left out, not
+/// added silently, and the one that passed is added. `share checks --try` tries the folder's
+/// checks again and changes nothing.
+#[test]
+fn share_checks_detect_try_reports_a_check_failing_on_the_default_branch_and_leaves_it_out() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let workflows = repo.path().join(".github").join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("ci.yml"),
+        "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      \
+         - uses: actions/checkout@v4\n      - name: Version\n        run: git --version\n      \
+         - name: Unit tests\n        run: git ls-files --error-unmatch tests/missing.txt\n",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "ci",
+        ],
+    );
+    let proofkin = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args)
+            .args(["--profile", "alice"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (out.status.success(), said(&out.stdout) + &said(&out.stderr))
+    };
+    let checks = || {
+        Profile::open_in(&home.path().join("profiles"), "alice")
+            .unwrap()
+            .shares()
+            .unwrap()
+            .get("shop")
+            .map(|s| s.checks.clone())
+            .unwrap_or_default()
+    };
+
+    let path = repo.path().to_str().unwrap();
+    let (ok, said) = proofkin(&["share", "add", "shop", path, "--access", "full"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(
+            "its files propose the checks ci-version, ci-unit-tests: see them and pick which to \
+             keep with proofkin share checks shop --detect --try --profile alice"
+        ),
+        "{said}"
+    );
+    assert!(
+        checks().is_empty(),
+        "none is added before the owner keeps it"
+    );
+
+    let (ok, said) = proofkin(&["share", "checks", "shop", "--detect"]);
+    assert!(ok, "{said}");
+    for text in [
+        "  ci-version: git --version\n      from .github/workflows/ci.yml, job \"test\", step \
+         \"Version\"",
+        "  ci-unit-tests: git ls-files --error-unmatch tests/missing.txt\n      from \
+         .github/workflows/ci.yml, job \"test\", step \"Unit tests\"",
+        "No checks were added: there is no terminal to ask on; add --yes to keep them all",
+    ] {
+        assert!(said.contains(text), "missing {text:?} in {said}");
+    }
+    assert!(checks().is_empty());
+
+    let (ok, said) = proofkin(&["share", "checks", "shop", "--detect", "--try", "--yes"]);
+    assert!(ok, "{said}");
+    for text in [
+        ", in a clean checkout:\n",
+        "  passed ci-version: exit 0 in ",
+        "  FAILED ci-unit-tests: exit 1 in ",
+        "left out, as it failed on the default branch: ci-unit-tests",
+        "'shop' adds the checks ci-version; its checks: ci-version",
+    ] {
+        assert!(said.contains(text), "missing {text:?} in {said}");
+    }
+    let only_version: std::collections::BTreeMap<String, String> =
+        [("ci-version".to_owned(), "git --version".to_owned())].into();
+    assert_eq!(checks(), only_version);
+
+    let (ok, said) = proofkin(&["share", "checks", "shop", "--try"]);
+    assert!(
+        ok && said.contains("  passed ci-version: exit 0 in "),
+        "{said}"
+    );
+    assert_eq!(checks(), only_version);
 }

@@ -59,6 +59,7 @@ mod retro;
 mod sessions;
 mod sharing;
 mod standin;
+mod start;
 mod tools;
 mod tunnel;
 mod workers;
@@ -95,6 +96,7 @@ const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
@@ -2262,6 +2264,7 @@ async fn start_inner(
                     pump.system(if warn { "warn" } else { "info" }, text);
                     pump.broadcast_peers();
                 }
+                Event::ShareSuspended { text } => pump.system("warn", text),
             }
         }
     });
@@ -2421,6 +2424,10 @@ async fn start_inner(
         )
         .route("/api/repos", post(link_repo))
         .route("/api/new-repo", post(new_repo))
+        .route("/api/start", get(start::state))
+        .route("/api/start/machine", put(start::machine))
+        .route("/api/start/repos", get(start::repos))
+        .route("/api/start/folder", post(start::share_folder))
         .route("/api/repos/{name}", delete(unlink_repo))
         .route("/api/repos/{name}/sync", post(sync_repo))
         .route("/api/repos/{name}/pr", post(open_pr))
@@ -2480,6 +2487,12 @@ async fn start_inner(
             put(tools::set_team).delete(tools::remove_team),
         )
         .route("/api/shares/{name}/tasks", put(tools::set_task_limit))
+        .route("/api/shares/{name}/checks", put(checks::save_checks))
+        .route(
+            "/api/shares/{name}/checks/proposed",
+            get(checks::proposed_checks),
+        )
+        .route("/api/shares/{name}/checks/try", post(checks::try_checks))
         .route(
             "/api/shares/{name}/pull-requests",
             put(tools::set_pull_requests),
@@ -2731,6 +2744,10 @@ async fn start_inner(
         .route(
             "/settings.js",
             get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_JS) }),
+        )
+        .route(
+            "/start.js",
+            get(|| async { asset("text/javascript; charset=utf-8", START_JS) }),
         )
         .route(
             "/plan-family.js",
@@ -8682,6 +8699,8 @@ async fn link_repo(
         .collect();
     let checks = crate::shares::parse_checks(&checks).map_err(|e| bad_request(format!("{e:#}")))?;
     let name = body.name.filter(|n| !n.trim().is_empty());
+    let repo_notes =
+        check_link_grant(&s, &profile, &body.repo, name.as_deref(), &body.grant).await?;
     let (repo, shares) =
         crate::github::link(&profile, &body.repo, name.as_deref(), body.access, checks)
             .await
@@ -8691,8 +8710,13 @@ async fn link_repo(
     s.system(
         "info",
         format!(
-            "Linked {} as folder {} (a worktree per task)",
-            repo.slug, repo.name
+            "Linked {} as folder {} (a worktree per task){}",
+            repo.slug,
+            repo.name,
+            repo_notes
+                .iter()
+                .map(|note| format!("; {note}"))
+                .collect::<String>()
         ),
     );
     s.broadcast_peers();
@@ -8798,9 +8822,11 @@ async fn new_repo(
                 .await
                 .map_err(refused)?;
             s.agent.set_shares(me.shares().map_err(internal)?);
-            grant_folder(&s, &made.folder, &body.grant)?;
+            let (granted, said) = new_repo_grant(&s, &me, &made.folder, &body.grant).await?;
+            grant_folder(&s, &made.folder, &granted)?;
             s.broadcast_peers();
-            (made, "this agent".to_owned(), String::new())
+            let note: String = said.iter().map(|words| format!(" {words}.")).collect();
+            (made, "this agent".to_owned(), note)
         }
     };
     let message = format!("{}{note}", crate::repo_new::made_text(&made, &on));
@@ -8808,6 +8834,95 @@ async fn new_repo(
     Ok(Json(
         json!({ "made": made, "peer": peer, "message": message }),
     ))
+}
+
+/// Of the allowlisted peers named `grant`, those that may have folder `folder`, which holds
+/// a repository just made on GitHub: when this agent checks other people's peers' GitHub
+/// access (see [`crate::repo_access`]), each one that may delegate tasks only if the GitHub
+/// account it proved may read the repository. Returns their names, and what to say about
+/// those that don't get it and those that get it read-only.
+async fn new_repo_grant(
+    s: &AppState,
+    profile: &crate::Profile,
+    folder: &str,
+    grant: &[String],
+) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let Some(access) = s.agent.repo_access().filter(|_| !grant.is_empty()) else {
+        return Ok((grant.to_vec(), Vec::new()));
+    };
+    let trust = profile.trust().map_err(internal)?;
+    let repos = crate::github::RepoStore::load(&profile.repos_path()).map_err(internal)?;
+    let shares = s.agent.shares();
+    let folders = [folder.to_owned()];
+    let (mut granted, mut said) = (Vec::new(), Vec::new());
+    for name in grant {
+        // Folders only matter to peers that may delegate tasks (see `check_repo_grant`).
+        let Some(peer) = trust.get_by_name(name).filter(|p| p.can_delegate) else {
+            granted.push(name.clone());
+            continue;
+        };
+        match access
+            .check_grant(&trust, &peer.id, name, &[], &folders, &shares, &repos.repos)
+            .await
+        {
+            Ok(notes) => {
+                granted.push(name.clone());
+                said.extend(notes);
+            }
+            Err(why) => said.push(why),
+        }
+    }
+    Ok((granted, said))
+}
+
+/// Before linking repository `input` as folder `name` and sharing it with the peers named
+/// `grant`: when this agent checks other people's peers' GitHub access (see
+/// [`crate::repo_access`]), that the GitHub account each of them that may delegate tasks
+/// proved may read it. Ok: notes on those that get it read-only; Err: why one can't have it.
+async fn check_link_grant(
+    s: &AppState,
+    profile: &crate::Profile,
+    input: &str,
+    name: Option<&str>,
+    grant: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let Some(access) = s.agent.repo_access().filter(|_| !grant.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let trust = profile.trust().map_err(internal)?;
+    let peers: Vec<&TrustedPeer> = trust
+        .peers
+        .iter()
+        .filter(|p| p.can_delegate && grant.contains(&p.name) && !access.owns(&trust, &p.id))
+        .collect();
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let creds = profile
+        .github()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let (host, slug) =
+        crate::github::parse_repo(input, &creds.host).map_err(|e| bad_request(format!("{e:#}")))?;
+    let folder = match name {
+        Some(name) => name.to_owned(),
+        None => crate::github::default_name(&slug).map_err(|e| bad_request(format!("{e:#}")))?,
+    };
+    let repo = crate::github::Repo {
+        name: folder.clone(),
+        slug,
+        host,
+        path: std::path::PathBuf::new(),
+        branch: String::new(),
+    };
+    let mut notes = Vec::new();
+    for peer in peers {
+        let note = access
+            .check_folder(&trust, &peer.id, &peer.name, &folder, &repo)
+            .await
+            .map_err(bad_request)?;
+        notes.extend(note);
+    }
+    Ok(notes)
 }
 
 async fn unlink_repo(
@@ -10028,6 +10143,15 @@ async fn allow_peer(
         return Err(bad_request("that is this agent's own ticket"));
     }
     let shares = granted_shares(&s, body.delegate, body.shares)?;
+    let repo_notes = check_repo_grant(
+        &s,
+        &ticket.addr.id,
+        Some(name.as_str()),
+        body.other_person,
+        body.delegate,
+        &shares,
+    )
+    .await?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
     let (peer, other) = s
@@ -10075,6 +10199,7 @@ async fn allow_peer(
     if other {
         words.insert(0, "another person's peer".to_owned());
     }
+    words.extend(repo_notes);
     s.system(
         "info",
         if words.is_empty() {
@@ -10124,6 +10249,46 @@ fn granted_shares(
         )));
     }
     Ok(shares)
+}
+
+/// Before peer `peer` (named `name`, or as the allowlist names it) may delegate tasks in
+/// `folders`: when this agent checks other people's peers' GitHub access (see
+/// [`crate::repo_access`]), that the GitHub account it proved may read each linked
+/// repository they hold. `other_person` is whether the change marks it as another person's
+/// peer (absent: as marked now), which is checked whoever it is. Ok: notes on the folders it
+/// gets read-only; Err: why it can't have one.
+async fn check_repo_grant(
+    s: &AppState,
+    peer: &iroh::EndpointId,
+    name: Option<&str>,
+    other_person: Option<bool>,
+    delegate: bool,
+    folders: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let Some(access) = s.agent.repo_access().filter(|_| delegate) else {
+        return Ok(Vec::new());
+    };
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let mut trust = profile.trust().map_err(internal)?;
+    let known = trust.get(peer);
+    let Some(name) = name
+        .map(str::to_owned)
+        .or_else(|| known.map(|p| p.name.clone()))
+    else {
+        return Ok(Vec::new());
+    };
+    let before = known
+        .filter(|p| p.can_delegate)
+        .map(|p| p.shares.clone())
+        .unwrap_or_default();
+    let other = other_person.unwrap_or_else(|| trust.other_person_of(peer, &name));
+    trust.set_other_person(*peer, other);
+    let repos = crate::github::RepoStore::load(&profile.repos_path()).map_err(internal)?;
+    let shares = s.agent.shares();
+    access
+        .check_grant(&trust, peer, &name, &before, folders, &shares, &repos.repos)
+        .await
+        .map_err(bad_request)
 }
 
 /// What a peer's grant lets it do, for the activity feed: "may delegate tasks, full access,
@@ -10204,6 +10369,13 @@ async fn change_peer(
     }
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
+    // Unknown peers are refused below, as not on the allowlist.
+    let repo_notes = match id.parse::<iroh::EndpointId>() {
+        Ok(peer) => {
+            check_repo_grant(&s, &peer, None, body.other_person, body.delegate, &shares).await?
+        }
+        Err(_) => Vec::new(),
+    };
     let (peer, scope, other) = s
         .edit_trust(
             |trust| {
@@ -10293,6 +10465,7 @@ async fn change_peer(
     if other {
         words.insert(0, "another person's peer".to_owned());
     }
+    words.extend(repo_notes);
     s.system(
         "info",
         format!("Changed what {name} may do: {}", words.join("; ")),

@@ -30,6 +30,7 @@ use crate::protocol::{
     ALPN, MachineInfo, Message, Origin, Phase, Progress, ResourceLimits, WaitCounts, Waiting,
     write_message,
 };
+use crate::pulls::ci::CiRerun;
 use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait, failed_checks};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
@@ -71,6 +72,21 @@ enum PullTask<'a> {
 struct UnverifiedMerge {
     checks: Vec<CheckResult>,
     outside: Vec<String>,
+}
+
+/// What a CI-fix round did.
+enum CiRound {
+    /// The model's round ran, and pushed its fix if it has one.
+    Fixed(Option<String>),
+    /// The job failed for GitHub's reasons, so its run's failed jobs run again instead.
+    Reran(CiRerun),
+}
+
+/// What a CI-fix round's work ended with, before its report.
+enum CiWork {
+    /// The pushed fix and the round's summary.
+    Fixed(String, String),
+    Reran(CiRerun),
 }
 
 /// What a pull request task's model changed, staged for its commit.
@@ -879,6 +895,10 @@ pub struct AgentConfig {
     pub recovery: Option<EndpointId>,
     /// Warn its owner when a requester delegates unusually (see [`crate::unusual`]).
     pub watch_delegation: bool,
+    /// Gives other people's peers its linked repositories' folders only as far as their
+    /// GitHub accounts may read and write the repositories (see [`crate::repo_access`]).
+    /// None: it doesn't check.
+    pub repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
 }
 
 impl AgentConfig {
@@ -933,6 +953,7 @@ impl AgentConfig {
             key_successors: Vec::new(),
             recovery: None,
             watch_delegation: false,
+            repo_access: None,
         }
     }
 }
@@ -1126,6 +1147,11 @@ pub enum Event {
     /// (see [`crate::keys`]); `warn` when its owner should look.
     PeerKey {
         warn: bool,
+        text: String,
+    },
+    /// A linked repository's folder was suspended for another person's peer, because its
+    /// GitHub account can't read the repository (see [`crate::repo_access`]): why.
+    ShareSuspended {
         text: String,
     },
 }
@@ -2203,6 +2229,9 @@ struct Inner {
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
     repos_path: Option<PathBuf>,
+    /// What other people's peers may do in its linked repositories (see
+    /// [`AgentConfig::repo_access`]).
+    repo_access: Option<Arc<crate::repo_access::RepoAccess>>,
     /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
     rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
     toolchains: Mutex<crate::setup::Toolchains>,
@@ -2428,6 +2457,7 @@ impl Agent {
             audit: config.audit,
             shares: Mutex::new(config.shares),
             repos_path: config.repos_path,
+            repo_access: config.repo_access,
             rust_tools: config.rust_tools,
             toolchains: Mutex::default(),
             github_policy: config.github_policy,
@@ -2503,6 +2533,9 @@ impl Agent {
         if inner.accounts.as_ref().is_some_and(|a| a.lookup.is_some()) {
             tokio::spawn(inner.clone().watch_accounts());
         }
+        if inner.repo_access.is_some() {
+            tokio::spawn(inner.clone().check_shares_after_upgrade());
+        }
         if inner.peer_usage.is_some() {
             tokio::spawn(inner.clone().watch_usage_summary());
         }
@@ -2550,6 +2583,12 @@ impl Agent {
     /// A digital worker's boss, identified by configuration, not a peer's claimed name.
     pub fn owner_id(&self) -> Option<EndpointId> {
         self.inner.owner_id
+    }
+
+    /// What other people's peers may do in its linked repositories, if it checks (see
+    /// [`AgentConfig::repo_access`]).
+    pub fn repo_access(&self) -> Option<Arc<crate::repo_access::RepoAccess>> {
+        self.inner.repo_access.clone()
     }
 
     /// Current addresses (relay URL and/or IPs) other agents can dial.
@@ -4501,6 +4540,28 @@ impl Inner {
             let saved = context::authorized_roots(&trust, &shares, source, requester, responder);
             roots.retain(|name, path| saved.get(name) == Some(path));
         }
+        // A linked repository's folder only for those whose GitHub accounts may read it.
+        if !roots.is_empty()
+            && let Some(access) = &self.repo_access
+        {
+            let Ok(repos) = self.read_linked_repos() else {
+                return use_roots(context::Roots::new());
+            };
+            let trust = access.trust_now(&trust);
+            let checks = access.checks();
+            let readers: Vec<EndpointId> = std::iter::once(requester)
+                .chain(responder.filter(|id| *id != source && *id != requester))
+                .collect();
+            roots.retain(|name, _| {
+                shares.get(name).is_some_and(|share| {
+                    readers.iter().all(|reader| {
+                        access
+                            .standing(&checks, &trust, reader, share, &repos)
+                            .readable()
+                    })
+                })
+            });
+        }
         use_roots(roots)
     }
 
@@ -4714,6 +4775,37 @@ impl Inner {
                 .lock()
                 .unwrap()
                 .visible_with_repos(&p.shares, p.access, &repos.repos);
+        // Another person's peer gets a linked repository's folder only as far as its GitHub
+        // account may read and write the repository.
+        if let Some(access) = &self.repo_access {
+            let trust = access.trust_now(&trust);
+            let checks = access.checks();
+            let folders = self.shares.lock().unwrap();
+            shares.retain_mut(|info| {
+                let Some(share) = folders.get(&info.name) else {
+                    return true;
+                };
+                match access.standing(&checks, &trust, peer, share, &repos.repos) {
+                    crate::repo_access::Standing::Suspended(_) => false,
+                    crate::repo_access::Standing::ReadOnly => {
+                        let read = p.access.min(Access::ReadOnly);
+                        let name = std::slice::from_ref(&info.name);
+                        if let Some(capped) =
+                            folders.visible_with_repos(name, read, &repos.repos).pop()
+                        {
+                            *info = capped;
+                        }
+                        info.pull_requests = false;
+                        info.pull_request_approval = false;
+                        info.pull_request_takeover = false;
+                        info.ci_checks.clear();
+                        true
+                    }
+                    crate::repo_access::Standing::Granted
+                    | crate::repo_access::Standing::Unchecked => true,
+                }
+            });
+        }
         drop(trust);
         let toolchains = self.toolchains.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
@@ -4742,6 +4834,83 @@ impl Inner {
                 let _ = handle.tx.send(Message::Shares { shares });
                 let _ = handle.tx.send(Message::Reviews { reviews });
             }
+        }
+    }
+
+    /// The linked repositories (none when this agent keeps no list of them). Unlike
+    /// [`Inner::linked_repos`], a list it can't read is an error.
+    fn read_linked_repos(&self) -> Result<Vec<crate::github::Repo>> {
+        Ok(self
+            .repos_path
+            .as_deref()
+            .map(crate::github::RepoStore::load)
+            .transpose()?
+            .unwrap_or_default()
+            .repos)
+    }
+
+    /// Before a task or pull request step from `id` runs in a folder shared with it that
+    /// holds a linked repository: unless `id` is the owner's own, checks again that its
+    /// GitHub account may still read the repository (and write it, for a pull request step)
+    /// when the last check is more than an hour old (see
+    /// [`crate::repo_access::RepoAccess::gate`]). A folder the check suspends leaves the
+    /// peer's shares, with a feed item that says why.
+    async fn check_repo_access(&self, id: &EndpointId, task: &LlmTask) -> Result<()> {
+        let Some(access) = &self.repo_access else {
+            return Ok(());
+        };
+        let trust = access.trust_now(&self.trust.lock().unwrap());
+        let share_name = task.share.as_deref().unwrap_or(DATA_SHARE);
+        // A folder not shared with it is refused when the task is admitted.
+        let granted = trust
+            .get(id)
+            .is_some_and(|p| p.can_delegate && p.shares.iter().any(|s| s == share_name));
+        if !granted || access.owns(&trust, id) {
+            return Ok(());
+        }
+        let Some(share) = self.shares.lock().unwrap().get(share_name).cloned() else {
+            return Ok(());
+        };
+        let repos = self
+            .read_linked_repos()
+            .map_err(|e| anyhow!("{} couldn't read its linked repositories: {e:#}", self.name))?;
+        let pull_request = task.pull_request.is_some();
+        if let Err(refused) = access.gate(&trust, id, &share, &repos, pull_request).await {
+            if let Some(text) = refused.suspended {
+                let _ = self.events.send(Event::ShareSuspended { text });
+                self.send_shares();
+            }
+            bail!("{}", refused.reason);
+        }
+        Ok(())
+    }
+
+    /// Once, after the upgrade that brought GitHub access checks: checks the folders already
+    /// shared with other people's peers that hold a linked repository, and suspends those
+    /// that fail with a feed item each (see [`crate::repo_access::RepoAccess::upgrade`]).
+    async fn check_shares_after_upgrade(self: Arc<Self>) {
+        let Some(access) = self.repo_access.clone() else {
+            return;
+        };
+        let repos = match self.read_linked_repos() {
+            Ok(repos) => repos,
+            Err(e) => {
+                eprintln!("could not read the linked repositories to check their shares: {e:#}");
+                return;
+            }
+        };
+        let trust = access.trust_now(&self.trust.lock().unwrap());
+        let shares = self.shares.lock().unwrap().clone();
+        match access.upgrade(&trust, &shares, &repos).await {
+            Ok(suspended) => {
+                // Peers that connected meanwhile learn what the checks left them: a folder
+                // suspended, or read-only.
+                self.send_shares();
+                for text in suspended {
+                    let _ = self.events.send(Event::ShareSuspended { text });
+                }
+            }
+            Err(e) => eprintln!("could not check the shared linked repositories: {e:#}"),
         }
     }
 
@@ -6033,7 +6202,35 @@ impl Inner {
                     self.name
                 )
             })?;
-        let access = effective_access(grant, share.max_access);
+        let mut access = effective_access(grant, share.max_access);
+        // Another person's peer: only as far as its GitHub account may read and write the
+        // linked repositories the folder holds (checked before work by `check_repo_access`).
+        if let Some(repo_access) = &self.repo_access {
+            let trust = repo_access.trust_now(&self.trust.lock().unwrap());
+            if !repo_access.owns(&trust, &entry) {
+                let repos = self.read_linked_repos().map_err(|e| {
+                    anyhow!("{} couldn't read its linked repositories: {e:#}", self.name)
+                })?;
+                let checks = repo_access.checks();
+                match repo_access.standing(&checks, &trust, &entry, &share, &repos) {
+                    crate::repo_access::Standing::Granted => {}
+                    crate::repo_access::Standing::ReadOnly if task.pull_request.is_some() => {
+                        bail!(
+                            "{name}'s GitHub account can only read the repository in folder \
+                             '{share_name}', so it gets no pull request steps there"
+                        );
+                    }
+                    crate::repo_access::Standing::ReadOnly => {
+                        access = access.min(Access::ReadOnly);
+                    }
+                    crate::repo_access::Standing::Suspended(why) => bail!("{why}"),
+                    crate::repo_access::Standing::Unchecked => bail!(
+                        "{name}'s GitHub access to folder '{share_name}' on {} isn't checked yet",
+                        self.name
+                    ),
+                }
+            }
+        }
         // Unlike the read-only built-ins, deps invokes Cargo and writes to the worktree.
         if task
             .checks
@@ -6411,6 +6608,7 @@ impl Inner {
         if task.lead.is_some() {
             lead::check(task)?;
         }
+        self.check_repo_access(id, task).await?;
         if task.check_run.is_some() {
             if !self.serve_checks {
                 bail!("{} does not serve checks on demand", self.name);
@@ -7390,9 +7588,18 @@ impl Inner {
                 match pulls.failed_check(&share.name, opened.number, &head).await {
                     // A particular failed check can need a person even while other checks run.
                     Ok(Some(_)) if ci_stalled && !retry_requested => ci_needs_person = true,
+                    // GitHub hasn't reported the re-run yet: the wait for checks names it.
+                    Ok(Some(check))
+                        if rounds
+                            .ci_rerun(&head, &check.name)
+                            .is_some_and(|rerun| check.rerun_pending(rerun)) =>
+                    {
+                        ci_note.clear();
+                    }
                     Ok(Some(check)) => {
                         // Named before its retry record is borrowed from the rounds.
                         let round = rounds.ci_round();
+                        let rerun = rounds.ci_rerun(&head, &check.name).cloned();
                         let retry = rounds.ci_retries.entry(head.clone()).or_default();
                         if ci_stalled {
                             *retry = RetryRound::requested();
@@ -7402,7 +7609,7 @@ impl Inner {
                             report_retry(wait, &mut last_wait, &mut poll_after);
                             continue;
                         }
-                        pushed = self
+                        pushed = match self
                             .fix_pull_ci(
                                 pulls,
                                 id,
@@ -7414,12 +7621,22 @@ impl Inner {
                                 &ask.commit,
                                 signed,
                                 &check,
+                                rerun.as_ref(),
                                 &round,
                                 merger,
                                 retry,
                                 &mut statuses,
                             )
-                            .await;
+                            .await
+                        {
+                            CiRound::Fixed(pushed) => pushed,
+                            CiRound::Reran(rerun) => {
+                                pushed_round = Some((head.clone(), rerun.note(&check.name)));
+                                rounds.record_ci_rerun(&head, &check.name, rerun);
+                                last_wait.clear();
+                                continue;
+                            }
+                        };
                         if let Some(commit) = &pushed {
                             pushed_round =
                                 Some((commit.clone(), format!("Fix CI: `{}`", check.name)));
@@ -8138,11 +8355,12 @@ impl Inner {
         original: &str,
         signed: &Evidence,
         check: &FailedCheck,
+        rerun: Option<&CiRerun>,
         round: &str,
         merger: Option<&str>,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Option<String> {
+    ) -> CiRound {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
         let redact = |text: &str| crate::redact::redact(text).0;
         let job = &check.name;
@@ -8154,6 +8372,8 @@ impl Inner {
                 &format!("Fixing CI: {job}"),
             )
             .await;
+        // What the round's report says of a re-run, when the job failed for GitHub's reasons.
+        let mut reran = rerun.map(|rerun| rerun.tried(job));
         let result = async {
             self.pull_update_access(id, share)?;
             let (repo, creds) = pulls.merge_repository(&share.name).await?;
@@ -8163,6 +8383,20 @@ impl Inner {
             // Read the log before taking a model slot: it can wait up to 10 minutes for it.
             let log = check.log(&repo, &creds).await?;
             report(&format!("{round}: {} for failed check `{job}`", log.source));
+            // No change fixes a failure of GitHub's: its jobs run again once instead.
+            if rerun.is_none()
+                && let Some(why) = crate::pulls::ci::github_failure(&log.text)
+            {
+                match check.rerun(&repo, &creds, why.clone()).await? {
+                    Some(rerun) => return Ok(CiWork::Reran(rerun)),
+                    None => {
+                        reran = Some(format!(
+                            "It failed for GitHub's reasons ({why}), but its run was re-run \
+                             before, so it wasn't re-run again."
+                        ));
+                    }
+                }
+            }
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
@@ -8222,7 +8456,11 @@ impl Inner {
             );
             let mut source = log.source;
             source[..1].make_ascii_uppercase();
-            let mut details = format!("{source}. {}", fixed.details);
+            let mut details = format!("{source}. ");
+            if let Some(reran) = &reran {
+                details += &format!("{reran} ");
+            }
+            details += &fixed.details;
             if let Some(merge) = &merged {
                 details += &merged_base_note(base, merge);
             }
@@ -8240,14 +8478,30 @@ impl Inner {
                 redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
                 redact(&details),
             );
-            Ok::<_, anyhow::Error>((commit, summary))
+            Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary))
         }
         .await;
+        let result = match result {
+            Ok(CiWork::Reran(rerun)) => {
+                let note = rerun.note(job);
+                statuses
+                    .set(
+                        &tip.commit,
+                        CommitStatus::Success,
+                        &format!("Re-ran CI: {job}"),
+                    )
+                    .await;
+                self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
+                return CiRound::Reran(rerun);
+            }
+            Ok(CiWork::Fixed(commit, summary)) => Ok((commit, summary)),
+            Err(error) => Err(error),
+        };
         if result
             .as_ref()
             .is_err_and(|error| retry.defer(error, pulls))
         {
-            return None;
+            return CiRound::Fixed(None);
         }
         retry.done = true;
         let (head, summary) = match result {
@@ -8258,7 +8512,10 @@ impl Inner {
                 (Some(commit), summary)
             }
             Err(error) => {
-                let summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                let mut summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                if let Some(reran) = &reran {
+                    summary += &format!("\n\n{}", redact(reran));
+                }
                 // Keep the baseline note in the round report, not the commit status.
                 let description = summary.lines().next().unwrap_or(&summary);
                 statuses
@@ -8294,7 +8551,7 @@ impl Inner {
         };
         let round = crate::retro::PullRound::ci(job, head.is_some());
         self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round);
-        head
+        CiRound::Fixed(head)
     }
 
     async fn record_pull_update(

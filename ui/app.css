@@ -208,9 +208,10 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
   box-shadow: var(--shadow);
 }
 .card { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-/* A card's heading with the button that collapses the card to it (ui/layout.js). */
-.card-title { display: inline-flex; align-items: center; gap: 4px; min-width: 0; margin-right: auto; }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; }
+/* A card's heading with the button that collapses the card to it (ui/layout.js). It never
+   shrinks below its text: actions that don't fit beside it wrap onto a line below (#1262). */
+.card-title { display: inline-flex; align-items: center; gap: 4px; margin-right: auto; }
 .card-toggle {
   display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; flex: none;
   border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted); cursor: pointer;
@@ -230,6 +231,10 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .list li.empty { display: block; }
 .empty strong { color: var(--text); font-weight: 600; }
 .head-actions { display: inline-flex; align-items: center; gap: 6px; }
+/* A card head's actions sit beside its title while they fit, else on lines below it, aligned
+   to the end and wrapping between items; buttons keep one-line labels, the count stays last. */
+.card-head > .head-actions { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+.card-head > .head-actions > .btn { flex: none; white-space: nowrap; }
 
 /* Avatars (ui/avatars.js): a key's pattern on its gradient. Agents are circles, digital
    workers and factory agents hexagons (bots), squads rounded squares (teams). */
@@ -1459,6 +1464,16 @@ dialog h2 { font-size: 16px; }
 .dialog-actions .btn.danger:first-child { margin-right: auto; }
 .share-team { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 .share-team > span { flex: 1 1 12ch; min-width: 0; }
+/* The Checks dialog (#1152): a row per check, kept or not, its name and command editable, where it
+   came from under them, then how its try went. */
+#checks-detect-dialog { width: min(720px, calc(100vw - 32px)); }
+.checks-detect-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.checks-detect-row { display: flex; flex-direction: column; gap: 4px; }
+.checks-detect-line { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 2.4fr); gap: 6px; align-items: center; }
+.checks-detect-line input[type=checkbox] { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
+.checks-detect-row > .muted.small, .checks-detect-result { margin-left: 30px; overflow-wrap: anywhere; }
+.checks-detect-result[hidden] { display: none; }
+.checks-detect-output { max-height: 160px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; white-space: pre-wrap; background: var(--surface-2); border-radius: var(--radius-sm); }
 /* Who writes a team plan: the options read as text, and what goes with the model's sits under it. */
 .team-by .check { font-weight: 400; }
 .team-sub { margin-left: 28px; }
@@ -1647,6 +1662,41 @@ a.btn { text-decoration: none; }
 .settings-section .card-head h3 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .02em; }
 .setting-about { display: flex; flex-direction: column; gap: 2px; }
 .setting-about:empty { display: none; }
+/* Get started (#start): the steps from a model sign-in to the first plan. */
+#start-open[aria-current="page"] { background: var(--accent-soft); border-color: var(--accent); }
+.start-page { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 40px; }
+.start-page > * { max-width: 760px; margin-inline: auto; }
+.start-page > p { margin-block: 0 8px; }
+#start-summary:empty, #start-error:empty { display: none; }
+.start-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.start-top .btn { flex: none; }
+.start-top h1 { font-size: 20px; font-weight: 700; }
+.start-steps { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.start-step {
+  display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; align-items: start;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.start-step .step-mark {
+  width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 13px; font-weight: 700; background: var(--surface-3); color: var(--muted);
+}
+.start-step[data-done="true"] .step-mark { background: var(--success-soft); color: var(--success); }
+.start-step-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.start-step-body h2 { font-size: 15px; font-weight: 600; }
+.start-step-body p { margin: 0; overflow-wrap: anywhere; }
+.start-status { font-size: 13.5px; }
+.start-action { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.start-action label:not(.check), .start-action legend { font-size: 13px; font-weight: 600; }
+.start-action label:not(.check):not(:first-child) { margin-top: 6px; }
+.start-action input[type="search"] {
+  font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 7px 10px;
+}
+.start-kind { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.start-fields { display: flex; flex-direction: column; gap: 4px; }
+.start-results { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; }
+.start-results li { padding: 2px 0; overflow-wrap: anywhere; }
+.start-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .setting-about p, .setting > p { margin: 0; }
 .setting-now { color: var(--muted); }
 .setting-now-value { font-weight: 600; overflow-wrap: anywhere; }

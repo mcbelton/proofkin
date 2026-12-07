@@ -393,6 +393,82 @@ fn log_retry_wait() -> Duration {
         .map_or(LOG_RETRY_WAIT, Duration::from_millis)
 }
 
+/// Signs, in the first error GitHub Actions marked in a failed job's log, that the job failed
+/// for GitHub's reasons: a GitHub server error, a runner that lost contact or shut down, or an
+/// action or tool download that failed.
+const GITHUB_FAILURES: [&str; 10] = [
+    "server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "lost communication with the server",
+    "received a shutdown signal",
+    "not acquired by runner",
+    "failed to download",
+    "unable to download",
+    "could not download",
+];
+
+/// Why a failed job's `log` shows it failed for GitHub's reasons rather than its code's: the
+/// first error GitHub Actions marked in it (`##[error]`), when that is one of
+/// [`GITHUB_FAILURES`] or an HTTP 5xx status. A failed build or test step's first marked error
+/// is its exit code, so its output (even one naming a server error) doesn't count.
+pub(crate) fn github_failure(log: &str) -> Option<String> {
+    let error = log
+        .lines()
+        .find_map(|line| line.split_once("##[error]"))?
+        .1
+        .trim();
+    let lower = error.to_ascii_lowercase();
+    let server_status = ["http", "status code", "response"]
+        .iter()
+        .any(|word| lower.contains(word))
+        && lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.len() == 3 && word.starts_with('5') && word.parse::<u16>().is_ok());
+    if !server_status && !GITHUB_FAILURES.iter().any(|sign| lower.contains(sign)) {
+        return None;
+    }
+    let mut why: String = error
+        .replace(char::is_control, " ")
+        .replace('`', "'")
+        .chars()
+        .take(100)
+        .collect();
+    if error.chars().nth(100).is_some() {
+        why.push('…');
+    }
+    Some(why)
+}
+
+/// A run's failed jobs a CI-fix round re-ran because one failed for GitHub's reasons.
+#[derive(Clone, Debug)]
+pub(crate) struct CiRerun {
+    /// The failed job's run and job IDs: its re-run is another job.
+    job: Option<(NonZeroU64, NonZeroU64)>,
+    /// Why it failed for GitHub's reasons, as [`github_failure`] says.
+    pub(crate) why: String,
+}
+
+impl CiRerun {
+    /// The step's card note: "re-ran `changes`: it failed for GitHub's reasons (Server Error)".
+    pub(crate) fn note(&self, job: &str) -> String {
+        format!(
+            "re-ran `{job}`: it failed for GitHub's reasons ({})",
+            self.why
+        )
+    }
+
+    /// What a CI-fix round's report says when the re-run failed again.
+    pub(crate) fn tried(&self, job: &str) -> String {
+        format!(
+            "Re-ran `{job}` once first: it failed for GitHub's reasons ({}), and its re-run \
+             failed too.",
+            self.why
+        )
+    }
+}
+
 /// What a CI-fix round read about a failed check, and which source it came from.
 #[derive(Debug)]
 pub(crate) struct CiLog {
@@ -547,6 +623,42 @@ impl FailedCheck {
         );
     }
 
+    /// Re-runs the failed jobs of this check's run (GitHub's "re-run failed jobs") because it
+    /// failed for GitHub's reasons (`why`), unless the run was re-run before: then it answers
+    /// `None`, so a job is re-run at most once.
+    pub(crate) async fn rerun(
+        &self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        why: String,
+    ) -> Result<Option<CiRerun>> {
+        let (run, _) = self.job.context("this check has no GitHub Actions run")?;
+        let api = GhApi::new(creds.clone());
+        let slug = &repo.slug;
+        let attempt = api
+            .rest("GET", &format!("repos/{slug}/actions/runs/{run}"), None)
+            .await
+            .context("reading the failed job's run")?["run_attempt"]
+            .as_u64()
+            .context("GitHub didn't say which attempt the failed job's run is")?;
+        if attempt > 1 {
+            return Ok(None);
+        }
+        api.rest(
+            "POST",
+            &format!("repos/{slug}/actions/runs/{run}/rerun-failed-jobs"),
+            None,
+        )
+        .await
+        .context("re-running the failed jobs")?;
+        Ok(Some(CiRerun { job: self.job, why }))
+    }
+
+    /// Whether GitHub still reports the failed job `rerun` re-ran, not its re-run.
+    pub(crate) fn rerun_pending(&self, rerun: &CiRerun) -> bool {
+        self.job == rerun.job
+    }
+
     /// The failed tests in the `evidence-report` artifact of `run`, if it has any.
     async fn evidence_report(
         &self,
@@ -629,5 +741,51 @@ End your answer with one line: Reason: <what failed and what you changed, in one
         }
         let reason = reason.replace(char::is_control, " ");
         Some(crate::redact::redact(&reason).0.chars().take(300).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::github_failure;
+
+    #[test]
+    fn only_a_first_marked_error_of_github_or_its_runner_is_a_failure_for_githubs_reasons() {
+        let line =
+            |text: &str| format!("changes\tRun dorny/paths-filter@v3\t2026-12-06T22:49Z {text}");
+        for (log, why) in [
+            (line("##[error]Server Error"), "Server Error"),
+            (
+                line("##[error]Request failed with status code 502"),
+                "Request failed with status code 502",
+            ),
+            (
+                line("##[error]The runner has received a shutdown signal."),
+                "The runner has received a shutdown signal.",
+            ),
+            (
+                line("##[error]The hosted runner lost communication with the server."),
+                "The hosted runner lost communication with the server.",
+            ),
+            (
+                line("##[error]Failed to download action `actions/checkout@v4`."),
+                "Failed to download action 'actions/checkout@v4'.",
+            ),
+        ] {
+            assert_eq!(github_failure(&log).as_deref(), Some(why), "{log}");
+        }
+        // A failed test's output can name a server error: its step's marked error is its exit.
+        let failed_test = [
+            "test serves_pages ... FAILED",
+            "expected 200 OK, got 500 Internal Server Error",
+            "##[error]Process completed with exit code 101.",
+            "##[error]Server Error",
+        ]
+        .join("\n");
+        assert_eq!(github_failure(&failed_test), None);
+        assert_eq!(github_failure("Server Error, but no marked error"), None);
+        assert_eq!(
+            github_failure("##[error]Process exited with status 500"),
+            None
+        );
     }
 }

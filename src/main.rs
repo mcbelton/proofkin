@@ -301,6 +301,22 @@ examples:
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Get started: from a model sign-in to the first plan on your repository. Shows each
+    /// step, done or what's missing, and asks for what's missing in a terminal; with --repo,
+    /// links the repository with its checks without questions (for scripts).
+    Start {
+        #[command(flatten)]
+        profile: ProfileArg,
+        /// Repository to link without questions: owner/repo, host/owner/repo or an https URL.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// Folder name peers use (default: the repository name).
+        #[arg(long = "as", value_name = "NAME", requires = "repo")]
+        name: Option<String>,
+        /// A check that proves the work in the repository (repeatable).
+        #[arg(long = "check", value_name = "NAME=COMMAND", requires = "repo")]
+        checks: Vec<String>,
+    },
     /// Show the tasks peers ran on a profile's agents (who, provider, access, outcome).
     /// Prompts are not stored, only their SHA-256 and length.
     Audit {
@@ -1949,9 +1965,17 @@ enum RepoCommand {
 examples:
   proofkin github login --gh-user alice --profile alice
   proofkin repo link acme/shop --access full --check test=\"npm test\" --check lint=\"npm run lint\" --profile alice
+  proofkin repo link acme/shop --access full --detect-checks --try --profile alice
   proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,shop
 Agents' tasks commit on p2p/... branches; review them with repo branches and open a
-pull request with repo pr.")]
+pull request with repo pr.
+--detect-checks proposes checks from the repository's files (package.json scripts, run with
+the package manager its lockfile names; pyproject.toml, tox.ini or requirements with pytest;
+go.mod; a .NET solution or project; pom.xml or build.gradle; Cargo.toml; a Makefile's test
+and lint targets; the run: steps of .github/workflows/*.yml). It prints each with where it
+came from and asks whether to keep it, edit it or drop it: nothing runs before you keep it.
+--try then runs the kept ones once on the default branch, in a clean checkout, and leaves
+out each that fails unless you keep it anyway.")]
     Link {
         /// owner/repo, host/owner/repo or an https URL.
         repo: String,
@@ -1962,6 +1986,15 @@ pull request with repo pr.")]
         access: Access,
         #[arg(long = "check", value_name = "NAME=COMMAND")]
         checks: Vec<String>,
+        /// Propose checks from the repository's files and ask which to keep.
+        #[arg(long)]
+        detect_checks: bool,
+        /// Run the checks you keep once on the default branch before adding them.
+        #[arg(long = "try", requires = "detect_checks")]
+        try_checks: bool,
+        /// Keep every proposed check without asking (with --try, but for those that fail).
+        #[arg(long, requires = "detect_checks")]
+        yes: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3185,25 +3218,44 @@ examples:
         profile: ProfileArg,
     },
     /// Name the folder's checks its pull requests' CI also runs, so the boss may leave them
-    /// to that CI (see `proofkin plan checks`).
+    /// to that CI (see `proofkin plan checks`); add the checks its files propose; or try its
+    /// checks once.
     #[command(after_help = "\
-A step whose work goes to a pull request of this folder then runs those checks on the
+--ci: a step whose work goes to a pull request of this folder then runs those checks on the
 worker, or leaves them to the pull request's CI, as the boss's plan says (`checks:
 local|ci|auto`, or `proofkin plan checks`). A check left to CI shows in the step's
 evidence as left to the pull request's CI, not as passed: the pull request's CI is its
 gate. A CI fix round runs the folder's other checks, and just the tests CI's log names
 as failing, not those checks whole. Peers see the setting with the folder's checks.
 --ci \"\" clears it. The folder must take pull request steps (share pull-requests).
+--detect proposes checks from the folder's files, as `repo link --detect-checks` does: it
+prints each with where it came from and asks whether to keep it, edit it or drop it
+(without a terminal, and without --yes, it only prints them). With --detect, --try runs
+the ones you keep once on the default branch, in a clean checkout, and leaves out each
+that fails unless you keep it anyway. Without --detect, --try runs the folder's checks
+once that way and changes nothing.
 examples:
   proofkin share checks app --ci claims,test --profile alice
-  proofkin share checks app --ci \"\" --profile alice")]
+  proofkin share checks app --ci \"\" --profile alice
+  proofkin share checks app --detect --try --profile alice
+  proofkin share checks app --try --profile alice")]
     Checks {
         /// The shared folder.
         name: String,
         /// The folder's checks its pull requests' CI also runs, comma-separated ("" clears
         /// them).
-        #[arg(long, value_name = "NAMES")]
-        ci: String,
+        #[arg(long, value_name = "NAMES", required_unless_present_any = ["detect", "try_checks"])]
+        ci: Option<String>,
+        /// Propose checks from the folder's files and ask which to keep.
+        #[arg(long)]
+        detect: bool,
+        /// Run checks once on the default branch: those you keep with --detect before adding
+        /// them, else the folder's checks.
+        #[arg(long = "try")]
+        try_checks: bool,
+        /// Keep every proposed check without asking (with --try, but for those that fail).
+        #[arg(long, requires = "detect")]
+        yes: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -4339,7 +4391,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Service(command)) => run_service(command).await,
         Some(Command::Invite(args)) => args.run(),
         Some(Command::Join(args)) => run_join(args).await,
-        Some(Command::Share(command)) => run_share(command),
+        Some(Command::Share(command)) => run_share(command).await,
         Some(Command::Mcp(command)) => run_mcp(command),
         Some(Command::Plugin(command)) => run_plugin(command).await,
         Some(Command::Worker(command)) => run_worker(command),
@@ -4423,6 +4475,15 @@ async fn main() -> Result<ExitCode> {
                 std::process::exit(1);
             }
             Ok(())
+        }
+        Some(Command::Start {
+            profile,
+            repo,
+            name,
+            checks,
+        }) => {
+            let args = proofkin::start::StartArgs { repo, name, checks };
+            proofkin::start::run(&profile.name, args).await
         }
         Some(Command::Audit {
             profile,
@@ -6546,6 +6607,191 @@ fn confirmed(yes: bool, question: &str) -> Result<bool> {
     ))
 }
 
+/// Asks `question` on the terminal and returns the answer, trimmed.
+fn answer_to(question: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{question} ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_owned())
+}
+
+/// Shared folder `name` of `profile`, for its checks.
+fn shared_folder(profile: &Profile, name: &str) -> Result<proofkin::shares::Share> {
+    profile
+        .shares()?
+        .get(name)
+        .cloned()
+        .ok_or_else(|| anyhow!("profile '{}' shares no folder named '{name}'", profile.name))
+}
+
+/// After a folder is shared without `--detect`: the checks its files propose, if any, and how
+/// to add them.
+fn hint_detected_checks(profile: &Profile, name: &str) -> Result<()> {
+    let share = shared_folder(profile, name)?;
+    let proposals =
+        proofkin::check_detect::new_to(&share.checks, proofkin::check_detect::detect(&share.path));
+    if !proposals.is_empty() {
+        let names: Vec<&str> = proposals.iter().map(|p| p.name.as_str()).collect();
+        println!(
+            "its files propose the checks {}: see them and pick which to keep with \
+             proofkin share checks {name} --detect --try --profile {}",
+            names.join(", "),
+            profile.name
+        );
+    }
+    Ok(())
+}
+
+/// What Try checks did, a line for each check, with the end of a failing one's output.
+fn print_tried(tried: &proofkin::check_detect::Tried) {
+    println!("tried on {}:", tried.on);
+    for r in &tried.results {
+        let result = if r.passed { "passed" } else { "FAILED" };
+        println!("  {result} {}: {} ({})", r.name, r.outcome(), r.command);
+        if !r.passed {
+            let lines: Vec<&str> = r.output.lines().collect();
+            for line in &lines[lines.len().saturating_sub(8)..] {
+                println!("      {line}");
+            }
+        }
+    }
+}
+
+/// Proposes checks for shared folder `name` from its files (#1152) and adds those its owner
+/// keeps: each printed with where it came from, then asked about on the terminal, to keep,
+/// edit or drop (`yes` keeps them all; without a terminal, it only prints them). With
+/// `try_them`, the kept ones run once on the default branch first, and each that fails is
+/// left out unless the owner keeps it anyway (never with `yes`).
+async fn add_detected_checks(
+    profile: &Profile,
+    name: &str,
+    try_them: bool,
+    yes: bool,
+) -> Result<()> {
+    use proofkin::check_detect::{detect, kept_after_try, new_to, try_checks};
+    let share = shared_folder(profile, name)?;
+    let proposals = new_to(&share.checks, detect(&share.path));
+    if proposals.is_empty() {
+        println!("'{name}': its files propose no checks it doesn't have");
+        return Ok(());
+    }
+    println!("'{name}': its files propose these checks:");
+    for p in &proposals {
+        println!("  {}: {}\n      from {}", p.name, p.command, p.source);
+    }
+    if !yes && !std::io::stdin().is_terminal() {
+        println!(
+            "No checks were added: there is no terminal to ask on; add --yes to keep them all"
+        );
+        return Ok(());
+    }
+    let mut accepted = std::collections::BTreeMap::new();
+    for p in proposals {
+        let answer = if yes {
+            "y".to_owned()
+        } else {
+            answer_to(&format!("keep {}: {}? [y/N, e to edit]", p.name, p.command))?
+        };
+        match answer.to_ascii_lowercase().as_str() {
+            "y" | "yes" => {
+                accepted.insert(p.name, p.command);
+            }
+            "e" | "edit" => {
+                let command = answer_to(&format!("command for {} [{}]:", p.name, p.command))?;
+                let command = if command.is_empty() {
+                    p.command
+                } else {
+                    command
+                };
+                accepted.insert(p.name, command);
+            }
+            _ => {}
+        }
+    }
+    if try_them && !accepted.is_empty() {
+        let root = profile.worktrees_dir().join(name);
+        let timeout = proofkin::evidence::CHECK_TIMEOUT;
+        let tried = try_checks(&share.path, &root, &accepted, timeout).await?;
+        print_tried(&tried);
+        let mut keep_failing = Vec::new();
+        for r in tried.results.iter().filter(|r| !r.passed) {
+            let question = format!("{} failed on the default branch. Keep it anyway?", r.name);
+            if !yes && confirmed(false, &question)? {
+                keep_failing.push(r.name.clone());
+            }
+        }
+        let (kept, left_out) = kept_after_try(&accepted, &tried.results, &keep_failing);
+        if !left_out.is_empty() {
+            println!(
+                "left out, as it failed on the default branch: {} (fix it, or keep it anyway \
+                 with proofkin share checks {name} --detect)",
+                left_out.join(", ")
+            );
+        }
+        accepted = kept;
+    }
+    if accepted.is_empty() {
+        println!("'{name}': no checks were added");
+        return Ok(());
+    }
+    let added: Vec<String> = accepted.keys().cloned().collect();
+    let (checks, _) = profile.update_shares(|shares| {
+        let mut checks = shares
+            .get(name)
+            .map(|s| s.checks.clone())
+            .unwrap_or_default();
+        checks.extend(accepted);
+        shares.set_checks(name, checks)?;
+        Ok(shares
+            .get(name)
+            .map(|s| s.checks.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default())
+    })?;
+    println!(
+        "profile '{}': '{name}' adds the checks {}; its checks: {}",
+        profile.name,
+        added.join(", "),
+        checks.join(", ")
+    );
+    Ok(())
+}
+
+/// Try checks for a shared folder's own checks: runs each once on the default branch and
+/// says how each did, changing nothing. Fails if one of them did.
+async fn try_folder_checks(profile: &Profile, name: &str) -> Result<()> {
+    let share = shared_folder(profile, name)?;
+    if share.checks.is_empty() {
+        bail!(
+            "'{name}' has no checks to try; propose some from its files with: proofkin share \
+             checks {name} --detect"
+        );
+    }
+    let root = profile.worktrees_dir().join(name);
+    let tried = proofkin::check_detect::try_checks(
+        &share.path,
+        &root,
+        &share.checks,
+        proofkin::evidence::CHECK_TIMEOUT,
+    )
+    .await?;
+    print_tried(&tried);
+    let failed: Vec<&str> = tried
+        .results
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| r.name.as_str())
+        .collect();
+    if !failed.is_empty() {
+        bail!(
+            "'{name}': {} failed on the default branch, so a plan step that runs it fails too",
+            failed.join(", ")
+        );
+    }
+    Ok(())
+}
+
 async fn run_repo(command: RepoCommand) -> Result<()> {
     use proofkin::github::{RepoStore, link, task_branches, unlink};
     match command {
@@ -6554,6 +6800,9 @@ async fn run_repo(command: RepoCommand) -> Result<()> {
             name,
             access,
             checks,
+            detect_checks,
+            try_checks,
+            yes,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -6567,6 +6816,11 @@ async fn run_repo(command: RepoCommand) -> Result<()> {
                 repo.name,
                 repo.path.display()
             );
+            if detect_checks {
+                add_detected_checks(&profile, &repo.name, try_checks, yes).await?;
+            } else {
+                hint_detected_checks(&profile, &repo.name)?;
+            }
             println!(
                 "grant it to a peer: proofkin peers allow <peer> --profile {} --delegate --access {access} --share data,{}",
                 profile.name, repo.name
@@ -8774,7 +9028,7 @@ fn run_project(command: ProjectCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_share(command: ShareCommand) -> Result<()> {
+async fn run_share(command: ShareCommand) -> Result<()> {
     use proofkin::shares::{parse_checks, parse_task_limit};
     match command {
         ShareCommand::Add {
@@ -8804,6 +9058,7 @@ fn run_share(command: ShareCommand) -> Result<()> {
                 share_extras(share),
                 profile.name
             );
+            hint_detected_checks(&profile, &name)?;
         }
         ShareCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -8964,8 +9219,23 @@ fn run_share(command: ShareCommand) -> Result<()> {
                 }
             }
         }
-        ShareCommand::Checks { name, ci, profile } => {
+        ShareCommand::Checks {
+            name,
+            ci,
+            detect,
+            try_checks,
+            yes,
+            profile,
+        } => {
             let profile = Profile::open(&profile.name)?;
+            if detect {
+                add_detected_checks(&profile, &name, try_checks, yes).await?;
+            } else if try_checks {
+                try_folder_checks(&profile, &name).await?;
+            }
+            let Some(ci) = ci else {
+                return Ok(());
+            };
             let data = profile.data_folder();
             let names: Vec<String> = ci
                 .split(',')
@@ -9827,6 +10097,38 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 );
             }
+            // Another person's peer gets a linked repository's folder only if the GitHub
+            // account it proved may read the repository (#1207).
+            let repo_notes = if delegate {
+                let mut trust = profile.trust()?;
+                // A peer this marks as another person's is checked like one.
+                let other = if other_person || no_other_person {
+                    other_person
+                } else {
+                    trust.other_person_of(&ticket.addr.id, &name)
+                };
+                trust.set_other_person(ticket.addr.id, other);
+                let before = trust
+                    .get(&ticket.addr.id)
+                    .filter(|p| p.can_delegate)
+                    .map(|p| p.shares.clone())
+                    .unwrap_or_default();
+                let repos = proofkin::github::RepoStore::load(&profile.repos_path())?;
+                proofkin::repo_access::RepoAccess::for_profile(&profile)
+                    .check_grant(
+                        &trust,
+                        &ticket.addr.id,
+                        &name,
+                        &before,
+                        &share,
+                        &shared,
+                        &repos.repos,
+                    )
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                Vec::new()
+            };
             let ((m365_note, github_note, agents_note, chosen), _) =
                 profile.update_trust(|trust| {
                     let other = if other_person || no_other_person {
@@ -9918,6 +10220,9 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 profile.name,
                 ticket.addr.id.fmt_short()
             );
+            for note in repo_notes {
+                println!("  {note}");
+            }
         }
         PeersCommand::Ignore { id, profile } => {
             let id = id
@@ -10795,6 +11100,11 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             audit: Some(Arc::new(AuditLog::new(profile.audit_path()))),
             profile: Some(profile.clone()),
         });
+        // Other people's peers get its linked repositories' folders only as far as their
+        // GitHub accounts may read and write the repositories (#1207).
+        config.repo_access = Some(Arc::new(proofkin::repo_access::RepoAccess::for_profile(
+            &profile,
+        )));
         if args.serve {
             let data = profile.data_folder();
             std::fs::create_dir_all(&data)
@@ -11260,6 +11570,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PeerKey { warn, text } => {
                     println!("{}{text}", if warn { "! " } else { "" })
                 }
+                Event::ShareSuspended { text } => println!("! {text}"),
             }
         }
     });

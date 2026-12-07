@@ -2,6 +2,7 @@
 // the action keeps its size while the text takes the rest. `stylesheet` checks ui/app.css's
 // rules; `narrow` lays out the allowed host row of Settings › Remote access in a fake page: a
 // small flex-row model fed by the stylesheet's own declarations, at a 317 px sidebar's width.
+// `head` lays out the Tasks card's head (#1262) with the same model at narrow and wide widths.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 
@@ -55,14 +56,39 @@ const inherited = (n, prop) => {
   return "normal";
 };
 
-// Text: every character 7 px wide; 1ch is 7 px.
-const CH = 7;
+// Text: every character CH px wide; 1ch is CH px. A section may set CH to its text's size.
+let CH = 7;
 const px = (v) => v.endsWith("ch") ? parseFloat(v) * CH : parseFloat(v) || 0;
+const lengthOf = (v) => /^[\d.]+(px|ch)$/.test(v ?? "") ? px(v) : null;
 const words = (text) => text.split(" ");
 const anywhere = (n) => inherited(n, "overflow-wrap") === "anywhere";
-const minContent = (n) => anywhere(n) ? CH : Math.max(...words(n.text).map((w) => w.length * CH));
-const maxContent = (n) => n.text.length * CH;
+const nowrap = (n) => inherited(n, "white-space") === "nowrap";
+const wraps = (n) => style(n)["flex-wrap"] === "wrap";
+const sum = (values) => values.reduce((t, v) => t + v, 0);
+// The gap between a row's items: a two-value gap is "row column".
+const columnGap = (n) => {
+  const g = (style(n).gap ?? "0").split(/\s+/);
+  return px(g[1] ?? g[0]);
+};
+// A node with `kids` is a flex row itself: its items side by side, or (if it wraps) its widest.
+const minContent = (n) => {
+  if (lengthOf(style(n).width) !== null) return lengthOf(style(n).width);
+  if (n.kids) {
+    const mins = n.kids.map(outerMin);
+    return wraps(n) ? Math.max(...mins) : sum(mins) + columnGap(n) * (n.kids.length - 1);
+  }
+  if (anywhere(n)) return CH;
+  if (nowrap(n)) return maxContent(n);
+  return Math.max(...words(n.text).map((w) => w.length * CH));
+};
+const maxContent = (n) => {
+  if (lengthOf(style(n).width) !== null) return lengthOf(style(n).width);
+  if (n.kids) return sum(n.kids.map(outerMax)) + columnGap(n) * (n.kids.length - 1);
+  return n.text.length * CH;
+};
 const lines = (n, width) => {
+  if (n.kids) return undefined;
+  if (nowrap(n)) return 1;
   if (anywhere(n)) return Math.max(1, Math.ceil(maxContent(n) / Math.max(width, CH)));
   let count = 1, used = 0;
   for (const w of words(n.text)) {
@@ -73,9 +99,20 @@ const lines = (n, width) => {
 };
 const padding = (n) => {
   const p = (style(n).padding ?? "0").split(/\s+/).map(px);
-  const border = style(n).border ? 2 : 0;
+  const b = style(n).border;
+  const border = b && b !== "0" && b !== "none" ? 2 : 0;
   return 2 * (p[1] ?? p[0]) + border;
 };
+// An item's smallest and largest width: its content's with padding and border, at least its
+// min-width; `min-width: 0` lets it shrink to nothing.
+function outerMin(n) {
+  const minWidth = style(n)["min-width"];
+  if (minWidth === "0") return 0;
+  return Math.max(minContent(n) + padding(n), lengthOf(minWidth) ?? 0);
+}
+function outerMax(n) {
+  return Math.max(maxContent(n) + padding(n), outerMin(n));
+}
 const flexOf = (n) => {
   const f = style(n).flex;
   if (f === "none") return [0, 0, "auto"];
@@ -87,11 +124,11 @@ const flexOf = (n) => {
 /** Lays the row's children out; returns each child's width and line of the row. */
 function layoutRow(row, children, width) {
   const s = style(row);
-  const gap = px(s.gap ?? "0");
+  const gap = columnGap(row);
   const items = children.map((n) => {
     const [grow, shrink, basis] = flexOf(n);
     const pad = padding(n);
-    const min = style(n)["min-width"] === "0" ? 0 : minContent(n) + pad;
+    const min = outerMin(n);
     const base = basis === "auto" ? maxContent(n) + pad : px(basis);
     return { n, grow, shrink, base, min, pad, size: Math.max(base, min) };
   });
@@ -137,6 +174,20 @@ if (section === "stylesheet") {
     assert.equal(declsOf(selector)["min-width"], "0", selector);
     assert.match(declsOf(selector).flex, /^1 /, selector);
   }
+  // #1262: a card's title never shrinks below its text; its head's actions wrap below it,
+  // aligned to the end, and its buttons keep one-line labels.
+  const head = node("div", ["card-head", "panel-head"], null);
+  const title = style(node("span", ["card-title"], head));
+  assert.notEqual(title["min-width"], "0", "a card's title shrinks below its text");
+  assert.notEqual(title.overflow, "hidden", "a card's title clips its text");
+  assert.equal(declsOf(".card-head")["flex-wrap"], "wrap");
+  const actions = node("span", ["head-actions"], head);
+  assert.equal(style(actions)["flex-wrap"], "wrap");
+  assert.equal(style(actions)["justify-content"], "flex-end");
+  assert.equal(style(actions)["margin-left"], "auto");
+  const button = style(node("button", ["btn", "small"], actions));
+  assert.equal(button["white-space"], "nowrap", "a head button's label wraps");
+  assert.equal(button.flex, "none", "a head button shrinks");
   console.log("ok: buttons keep their words whole and list actions don't shrink");
 } else if (section === "narrow") {
   // The facts list's value column in a 317 px sidebar is about 200 px wide.
@@ -156,6 +207,52 @@ if (section === "stylesheet") {
   const wide = layoutRow(li, [host, how, remove], 900);
   assert.deepEqual(wide.map((r) => [r.line, r.lines]), [[0, 1], [0, 1], [0, 1]]);
   console.log("ok: in a narrow pane Remove keeps its one-line label and the host name wraps");
+} else if (section === "head") {
+  // #1262: the Tasks head of ui/index.html, its heading beside the button ui/layout.js adds to
+  // collapse the card, with the note and Select failed shown (the visually hidden reason is out
+  // of the flow). Its labels are 12.5 px text: a character is about 6.25 px wide.
+  CH = 6.25;
+  const head = node("div", ["card-head", "panel-head"], node("section", [], null));
+  const title = node("span", ["card-title"], head);
+  title.kids = [node("button", ["card-toggle"], title, ""), node("h2", [], title, "Tasks")];
+  const actions = node("span", ["head-actions"], head);
+  actions.kids = [
+    node("span", ["muted", "small"], actions, "2 failed, kept until you clear them"),
+    node("button", ["btn", "small"], actions, "Select failed"),
+    node("button", ["btn", "small"], actions, "Clear finished"),
+    node("span", ["count"], actions, "9"),
+  ];
+  const buttons = [1, 2];
+  // No line of a row is wider than the row.
+  const fits = (row, laid, width) => {
+    const perLine = new Map();
+    for (const r of laid) perLine.set(r.line, [...(perLine.get(r.line) ?? []), r.width]);
+    for (const [line, widths] of perLine) {
+      const used = sum(widths) + columnGap(row) * (widths.length - 1);
+      assert(used <= width + 0.01, `line ${line} is ${used} px wide in ${width} px`);
+    }
+  };
+  for (const width of [340, 410, 460, 560]) {
+    const [t, a] = layoutRow(head, [title, actions], width);
+    assert(t.width >= maxContent(title) - 0.01, `at ${width} px the title is squeezed to ${t.width} px`);
+    fits(head, [t, a], width);
+    const laid = layoutRow(actions, actions.kids, a.width);
+    fits(actions, laid, a.width);
+    for (const i of buttons) {
+      const label = actions.kids[i].text;
+      assert.equal(laid[i].lines, 1, `at ${width} px ${label} breaks over ${laid[i].lines} lines`);
+      assert(laid[i].width >= outerMax(actions.kids[i]) - 0.01, `at ${width} px ${label} is squeezed`);
+    }
+    // The items keep their order: each on the line of the one before or a later one.
+    laid.forEach((r, i) => assert(i === 0 || r.line >= laid[i - 1].line, `item ${i} moves up`));
+    if (width < 560) {
+      assert(a.line > t.line, `at ${width} px the actions stay beside the title`);
+    } else {
+      assert.equal(a.line, t.line, "a wide head's actions wrap");
+      assert(laid.every((r) => r.line === 0), "a wide head's actions wrap");
+    }
+  }
+  console.log("ok: in a narrow pane the Tasks head's actions wrap below its title, labels whole");
 } else if (section === "svgtext") {
   // #1168: the icons' outline (the bare `svg` rule's stroke) never reaches text in an SVG.
   assert.equal(declsOf(".pg-svg text").stroke, "none");
