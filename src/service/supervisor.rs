@@ -39,11 +39,7 @@ pub async fn run(name: &str) -> Result<()> {
     // Keep the installed path, not a handle to the old image: an upgrade replaces
     // this file while the supervisor keeps running.
     let exe = std::env::current_exe().context("finding the installed Proofkin executable")?;
-    let home = std::path::absolute(&profile.dir)?;
-    let home = home
-        .parent()
-        .and_then(Path::parent)
-        .context("finding the Proofkin home")?;
+    let home = super::agent_home(&profile)?;
     #[cfg(windows)]
     super::windows::configure_console()?;
 
@@ -57,7 +53,7 @@ pub async fn run(name: &str) -> Result<()> {
             .args(profile_args(name))
             .args(&settings.args)
             .current_dir(&settings.working_dir);
-        Command::env(&mut child, "PROOFKIN_HOME", home);
+        Command::env(&mut child, "PROOFKIN_HOME", &home);
         Command::env(&mut child, SERVICE_ENV, "1");
         child
     };

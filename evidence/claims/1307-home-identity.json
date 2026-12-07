@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "HOME-KEYRING-SERVICE-1307",
+      "area": "identity",
+      "claim": "A profile's keyring service depends on which Proofkin home its agent uses, not on how that home is named: an agent started with PROOFKIN_HOME naming the default home (as the sign-in service starts it), with or without a separator at its end, starts under the same endpoint id as without PROOFKIN_HOME and makes no second key. A key kept under the default home's home-qualified service (proofkin:<home>) is still found and copied to its service, and another home keeps the keys stored under its own name (issue #1307).",
+      "tests": [
+        "home_identity::an_agent_started_with_its_default_home_named_keeps_the_endpoint_id_it_has_without_one"
+      ]
+    },
+    {
+      "id": "NO-NEW-IDENTITY-IN-USE-1307",
+      "area": "identity",
+      "claim": "An agent, or a digital worker, whose profile is in use (it has peers, tasks.json or an invite) and has no identity key in the OS credential store refuses to start, naming every keyring target it looked under, both the default home's and the home-qualified one, and makes no new key; only a new profile gets a new key (issue #1307).",
+      "tests": [
+        "home_identity::an_agent_with_peers_but_no_key_refuses_to_start_naming_both_keyring_targets"
+      ]
+    },
+    {
+      "id": "SERVICE-INSTALL-IDENTITY-1307",
+      "area": "service",
+      "claim": "proofkin service install first resolves, without making a key, the endpoint id the service's agent would find with the PROOFKIN_HOME the service gives it, and refuses to install, giving both ids, when it would start under a new identity or another endpoint id than proofkin peers id --profile gives (issue #1307).",
+      "tests": [
+        "home_identity::service_install_refuses_a_service_that_would_start_the_profile_under_another_endpoint_id"
+      ]
+    }
+  ]
+}
