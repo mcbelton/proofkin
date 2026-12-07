@@ -1014,15 +1014,15 @@ What the unit tests prove:
   `evidence/claims.json` names the tests of the fixed rules, the label and the take-a-message
   reply: `the_first_rule_that_stops_a_question_decides_it`, a test for each rule
   (`rule_1_…` to `rule_8_…`), `every_reply_starts_with_the_label` and
-  `the_take_a_message_reply_has_the_date_and_the_contact_only_when_known` in `src/standin.rs`,
-  and the `ask_…` tests in `tests/standin.rs`: what `standin ask` prints, its JSON, that it
-  keeps nothing and counts toward no limit, and what it refuses;
+  `the_take_a_message_reply_has_the_date_and_the_contact_only_when_known` in
+  `src/standin/judging.rs`, and the `ask_…` tests in `tests/standin.rs`: what `standin ask`
+  prints, its JSON, that it keeps nothing and counts toward no limit, and what it refuses;
 - that the label limit fails closed: `topic add` refuses knowledge that can't be read (a
   directory in its place, or a file that isn't UTF-8) and such knowledge counts as not allowed,
   while knowledge that was removed holds nothing. The claim STAND-2 in `evidence/claims.json`
   names these tests: `a_topic_refuses_knowledge_that_cannot_be_read`,
   `a_topic_whose_knowledge_cannot_be_read_only_takes_messages` and
-  `a_topic_whose_knowledge_was_removed_holds_nothing` in `src/standin.rs`, and
+  `a_topic_whose_knowledge_was_removed_holds_nothing` in `src/standin/topics.rs`, and
   `topic_add_refuses_knowledge_it_cannot_read` and
   `a_topic_only_takes_messages_while_its_knowledge_cannot_be_read` in `tests/standin.rs`
   ([#860](https://github.com/mcbelton/proofkin/issues/860));
@@ -1040,9 +1040,9 @@ What the unit tests prove:
   `instructions_in_a_question_change_nothing`,
   `only_the_chosen_topics_knowledge_and_named_tools_reach_the_model`,
   `a_take_message_topic_or_one_not_allowed_takes_a_message_after_routing`,
-  `answers_are_plain_text_with_html_and_mentions_escaped`,
-  `the_model_is_the_profiles_default_unless_set` and
-  `ask_shows_the_topic_the_answer_the_sources_and_the_reasons` in `src/standin.rs`, and
+  `answers_are_plain_text_with_html_and_mentions_escaped` and
+  `ask_shows_the_topic_the_answer_the_sources_and_the_reasons` in `src/standin/responding.rs`,
+  `the_model_is_the_profiles_default_unless_set` in `src/standin.rs`, and
   `model_sets_the_model_and_default_goes_back_to_the_profiles` and the `ask_…` tests in
   `tests/standin.rs`;
 - what is logged and queued (skipped questions aren't queued), the owner-only permissions, that
@@ -1186,8 +1186,9 @@ instructions are the ones the stand-in's model answers by: the model answer's pr
 with them, so the stand-in and the agents drafted from the template work by the same ones.
 The tests `the_stand_in_template_has_a_case_for_every_requirement_and_every_attack` in
 `src/factory/templates.rs`, `the_model_answers_by_the_stand_in_templates_instructions` in
-`src/standin.rs` and `the_stand_in_template_is_listed_and_a_draft_from_it_passes_check` in
-`tests/factory.rs` prove it.
+`src/standin/responding.rs` and
+`the_stand_in_template_is_listed_and_a_draft_from_it_passes_check` in `tests/factory.rs` prove
+it.
 
 Teams replies can be turned on only with a stand-in agent release that passed these evals
 (`proofkin standin agent <name>`). `proofkin standin ask`, the try-it box and peers don't need
@@ -1209,7 +1210,7 @@ saying why, rather than answering by other instructions. `proofkin standin show`
 agent and the release it uses (or why it can't), and the log's model names the release. The
 tests `the_stand_in_answers_by_its_agents_release_or_the_built_in_instructions` and
 `a_stand_in_agent_must_have_an_active_release_that_passed_the_stand_ins_evals` in
-`src/standin.rs` and
+`src/standin/responding.rs` and
 `agent_refuses_an_agent_without_a_release_and_default_keeps_the_built_in_instructions` in
 `tests/standin.rs` prove it; the claim STAND-7 in `evidence/claims.json` names them with the
 template's tests.

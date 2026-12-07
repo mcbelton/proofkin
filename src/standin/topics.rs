@@ -1,0 +1,1018 @@
+//! The topics the stand-in answers from: what each covers, its knowledge, skills and MCP
+//! tools, how they are checked against the profile, and whether the sensitivity labels
+//! allow their knowledge.
+
+use super::*;
+
+/// A topic the stand-in answers from: what it covers, the topics of the profile's knowledge
+/// base it answers from, the skills and the MCP tools it may use, and whether it answers or
+/// only takes messages. [`StandIn::add_topic`] adds one after checking it against the profile
+/// (see [`Topic::check`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Topic {
+    /// Its name.
+    pub name: String,
+    /// What it covers, in the owner's words (`--about`): topic routing reads it.
+    pub description: String,
+    /// The topics of the profile's knowledge base it answers from, named one by one.
+    pub knowledge: Vec<String>,
+    /// The skills it may use.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// The MCP tools it may use: servers the profile configured, each with the tools named
+    /// one by one. It offers nothing else from these servers (see [`Topic::mcp_servers`]).
+    #[serde(default)]
+    pub mcp: BTreeMap<String, Vec<String>>,
+    /// Whether it answers or only takes messages.
+    #[serde(default)]
+    pub mode: TopicMode,
+    /// Fields this version doesn't know, kept as they are.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+/// Whether a topic answers or only takes messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum TopicMode {
+    /// It answers from the topic.
+    #[default]
+    Answer,
+    /// It only takes messages for you.
+    TakeMessage,
+}
+
+impl TopicMode {
+    /// The mode in words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Answer => "answer: it answers from the topic",
+            Self::TakeMessage => "take-message: it only takes messages for you",
+        }
+    }
+}
+
+impl Topic {
+    /// A topic called `name` that covers `about`, answering from the knowledge base topics
+    /// `knowledge`, with the skills `skills`, the MCP tools `mcp` names (each
+    /// `server=tool1,tool2`, see [`parse_mcp`]) and the mode `mode`. Names are trimmed, and
+    /// empty ones left out; nothing is checked against the profile yet (see
+    /// [`Topic::check`]).
+    pub fn new(
+        name: &str,
+        about: &str,
+        knowledge: &[String],
+        skills: &[String],
+        mcp: &[String],
+        mode: TopicMode,
+    ) -> Result<Self> {
+        Ok(Self::of(
+            name,
+            about,
+            knowledge,
+            skills,
+            parse_mcp(mcp)?,
+            mode,
+        ))
+    }
+
+    /// [`Topic::new`] with the MCP tools given as a map from each server to its tools, as the
+    /// web UI sends them: servers and tools are trimmed, each tool kept once, and the tools
+    /// of servers that are the same once trimmed put together.
+    pub fn of(
+        name: &str,
+        about: &str,
+        knowledge: &[String],
+        skills: &[String],
+        mcp: BTreeMap<String, Vec<String>>,
+        mode: TopicMode,
+    ) -> Self {
+        let mut servers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (server, tools) in mcp {
+            let named = servers.entry(server.trim().to_owned()).or_default();
+            for tool in names(&tools) {
+                if !named.contains(&tool) {
+                    named.push(tool);
+                }
+            }
+        }
+        Self {
+            name: name.trim().to_owned(),
+            description: about.trim().to_owned(),
+            knowledge: names(knowledge),
+            skills: names(skills),
+            mcp: servers,
+            mode,
+            other: Map::new(),
+        }
+    }
+
+    /// Fails, saying what is wrong, unless the topic can work with `profile`: its name is one
+    /// a profile could have, but not `never` or `none` (see [`RESERVED_TOPIC_NAMES`]); it
+    /// says what it covers in a line; it answers from topics of the profile's knowledge base,
+    /// named one by one; its skills exist; and each of its MCP servers is one the profile
+    /// configured, but not `workiq` (which reads the owner's Microsoft 365), with the tools
+    /// named one by one, each one the server lets tasks call.
+    pub fn check(&self, profile: &Profile) -> Result<()> {
+        self.check_fields(profile).map_err(|(_, e)| e)
+    }
+
+    /// [`Topic::check`], saying which of the topic's fields fails with the error: `name`,
+    /// `about`, `knowledge`, `skills` or `mcp`.
+    pub fn check_fields(
+        &self,
+        profile: &Profile,
+    ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
+        self.check_name().map_err(|e| ("name", e))?;
+        self.check_about().map_err(|e| ("about", e))?;
+        self.check_knowledge(profile)
+            .map_err(|e| ("knowledge", e))?;
+        let skills = profile.skills();
+        for skill in &self.skills {
+            skills.text(skill).map_err(|e| ("skills", e))?;
+        }
+        self.check_mcp(profile).map_err(|e| ("mcp", e))
+    }
+
+    /// Fails unless the topic's name can be a file's and isn't one topic routing keeps.
+    fn check_name(&self) -> Result<()> {
+        let name = &self.name;
+        ensure!(
+            crate::profile::name_ok(name),
+            "a topic's name is letters, digits, '-', '_' and '.', at most 64 characters and not \
+             starting with '.', not {name:?}"
+        );
+        ensure!(
+            !RESERVED_TOPIC_NAMES
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved)),
+            "a topic can't be called '{name}': topic routing sends the questions no topic takes \
+             to 'never' or 'none'"
+        );
+        Ok(())
+    }
+
+    /// Fails unless the topic says what it covers, in one line.
+    fn check_about(&self) -> Result<()> {
+        ensure!(
+            !self.description.is_empty(),
+            "say what the topic covers with --about: topic routing reads it"
+        );
+        ensure!(
+            !self.description.chars().any(char::is_control),
+            "what a topic covers (--about) is one line of text"
+        );
+        Ok(())
+    }
+
+    /// Fails unless the topic answers from topics of `profile`'s knowledge base, named one by
+    /// one (`all` would give it every topic, also those added later). A topic that exists but
+    /// can't be read passes here, so that the label check refuses it, saying why.
+    fn check_knowledge(&self, profile: &Profile) -> Result<()> {
+        ensure!(
+            !self.knowledge.is_empty(),
+            "name the knowledge base topics it answers from with --knowledge (see proofkin kb \
+             list --profile {})",
+            profile.name
+        );
+        let known = profile.knowledge().names();
+        for topic in &self.knowledge {
+            ensure!(
+                topic != "all",
+                "name the knowledge base topics it answers from one by one: 'all' would give it \
+                 every topic"
+            );
+            ensure!(
+                known.contains(topic),
+                "the knowledge base has no topic '{topic}' (see proofkin kb list --profile {})",
+                profile.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless each of the topic's MCP servers is one `profile` configured, but not
+    /// `workiq`, with the tools named one by one, each one the server lets tasks call.
+    fn check_mcp(&self, profile: &Profile) -> Result<()> {
+        if self.mcp.is_empty() {
+            return Ok(());
+        }
+        let shares = profile.shares()?;
+        for (server, tools) in &self.mcp {
+            let definition = configured(&shares, server);
+            ensure!(
+                !is_workiq(server, definition),
+                "a topic can't use the MCP server '{server}': it is Work IQ, which reads your \
+                 Microsoft 365, and what you can read isn't what askers may"
+            );
+            let Some(definition) = definition else {
+                bail!(
+                    "the profile has no MCP server '{server}' (see proofkin mcp list \
+                     --profile {})",
+                    profile.name
+                );
+            };
+            let all = |tool: &String| tool == "*" || tool.eq_ignore_ascii_case("all");
+            ensure!(
+                !tools.is_empty() && !tools.iter().any(all),
+                "name the tools the topic may use from the MCP server '{server}' one by one, like \
+                 --mcp {server}=search_pages,get_page, and pick ones that only read"
+            );
+            for tool in tools {
+                ensure!(
+                    valid_tool(tool),
+                    "{tool:?} can't be a tool of the MCP server '{server}': a tool's name is \
+                     letters, digits, '_', '-' and '.'"
+                );
+                ensure!(
+                    definition.allows_tool(tool),
+                    "the MCP server '{server}' doesn't let tasks call '{tool}' (it allows: {})",
+                    definition.tools.join(", ")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The MCP servers the topic offers, as `shares` configure them: each server it names,
+    /// with only the tools it names that the server lets tasks call, and nothing else from
+    /// that server. Work IQ is never offered, nor a server no longer configured, paused by
+    /// its owner or with its plugin off, or left with no tools.
+    pub fn mcp_servers(&self, shares: &ShareStore) -> BTreeMap<String, McpServer> {
+        let mut servers = BTreeMap::new();
+        for (name, tools) in &self.mcp {
+            let Some(definition) = configured(shares, name) else {
+                continue;
+            };
+            if is_workiq(name, Some(definition)) || definition.paused || definition.plugin_off {
+                continue;
+            }
+            let tools: Vec<String> = tools
+                .iter()
+                .filter(|tool| valid_tool(tool) && definition.allows_tool(tool))
+                .cloned()
+                .collect();
+            if tools.is_empty() {
+                continue;
+            }
+            let server = McpServer {
+                tools,
+                ..definition.clone()
+            };
+            servers.insert(name.clone(), server);
+        }
+        servers
+    }
+
+    /// Why the topic's knowledge holds Microsoft 365 content that askers who may only get
+    /// content with `labels` may not get, if it does: the first of its knowledge base topics
+    /// in `kb` that holds content without label information, or with other labels, or that
+    /// can't be read, which might hold anything. Knowledge that isn't Microsoft 365 content,
+    /// or that `kb` no longer has, holds none.
+    pub fn not_allowed(&self, kb: &KnowledgeBase, labels: &[String]) -> Option<NotAllowed> {
+        self.knowledge
+            .iter()
+            .find_map(|knowledge| match kb.read_if_exists(knowledge) {
+                Ok(Some(text)) => mark_not_allowed(knowledge, &parse_mark(&text)?, labels),
+                Ok(None) => None,
+                Err(error) => Some(NotAllowed::Unreadable {
+                    knowledge: knowledge.clone(),
+                    error: format!("{error:#}"),
+                }),
+            })
+    }
+
+    /// The topic as `proofkin standin topic list` prints it: its name and what it covers,
+    /// then its mode, knowledge, skills and MCP tools.
+    pub fn describe(&self) -> String {
+        let tools = if self.mcp.is_empty() {
+            "none".to_owned()
+        } else {
+            let servers: Vec<String> = self
+                .mcp
+                .iter()
+                .map(|(server, tools)| format!("{server}: {}", or_none(tools)))
+                .collect();
+            servers.join("; ")
+        };
+        let mut text = format!("{}: {}\n", self.name, self.description);
+        for (field, value) in [
+            ("mode", self.mode.describe().to_owned()),
+            ("knowledge", or_none(&self.knowledge)),
+            ("skills", or_none(&self.skills)),
+            ("tools", tools),
+        ] {
+            text.push_str(&format!("  {field:<10} {value}\n"));
+        }
+        text
+    }
+}
+
+/// The MCP tools `specs` name, each `server=tool1,tool2`: each server with its tools, trimmed
+/// and each one once. A server given twice gets the tools of both; one given without tools
+/// gets none, which [`Topic::check`] refuses.
+pub fn parse_mcp(specs: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut mcp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for spec in specs {
+        let (server, tools) = spec.split_once('=').unwrap_or((spec.as_str(), ""));
+        let server = server.trim();
+        ensure!(
+            !server.is_empty(),
+            "--mcp takes an MCP server and the tools the topic may use from it, like \
+             team-wiki=search_pages,get_page, not {spec:?}"
+        );
+        let named = mcp.entry(server.to_owned()).or_default();
+        for tool in tools.split(',').map(str::trim) {
+            if !tool.is_empty() && !named.iter().any(|known| known == tool) {
+                named.push(tool.to_owned());
+            }
+        }
+    }
+    Ok(mcp)
+}
+
+/// `list` trimmed, without empty entries, and each entry once, in the order given.
+fn names(list: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in list {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// `names` separated by commas, or "none".
+pub(super) fn or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The definition of the MCP server called `name` in `shares`: the first shared folder's that
+/// configures one.
+fn configured<'a>(shares: &'a ShareStore, name: &str) -> Option<&'a McpServer> {
+    shares.shares.iter().find_map(|share| share.mcp.get(name))
+}
+
+/// Whether the MCP server called `name`, configured as `definition`, is Work IQ.
+fn is_workiq(name: &str, definition: Option<&McpServer>) -> bool {
+    name.eq_ignore_ascii_case(crate::workiq::gateway::SERVER)
+        || definition.is_some_and(|server| server.workiq)
+}
+
+/// The command that adds a topic to the stand-in of the profile called `profile`.
+pub(super) fn add_topic_command(profile: &str) -> String {
+    format!(
+        "proofkin standin topic add <name> --about \"<what it covers>\" --knowledge <topics> \
+         --profile {profile}"
+    )
+}
+
+/// What `show` and the web UI say while the agent should poll (see [`StandIn::should_poll`])
+/// when `profile`'s agent isn't running as its sign-in service, since the stand-in answers
+/// only while an agent runs (see docs/stand-in.md, "Hosting an always-on stand-in"): how to
+/// install it, or to check it once it is installed. Nothing when it runs.
+pub fn hosting_warning(profile: &Profile) -> Option<String> {
+    let name = &profile.name;
+    let fix = match crate::service::supervised(profile) {
+        Ok(true) => return None,
+        Ok(false) if crate::service::configured(profile) => format!(
+            "its sign-in service is installed but isn't running; to check it: proofkin service \
+             status --profile {name}"
+        ),
+        Ok(false) => format!(
+            "to run it as a sign-in service, on a machine that stays on: proofkin service \
+             install --profile {name} -- --ui"
+        ),
+        Err(e) => format!("whether it runs as a sign-in service couldn't be checked: {e:#}"),
+    };
+    Some(format!(
+        "the stand-in is on and you are away, but the agent isn't running as a sign-in service, \
+         so it answers only while an agent you started yourself runs, and stops when you sign \
+         out or the machine sleeps, restarts or turns off; {fix} (see Hosting an always-on \
+         stand-in in docs/stand-in.md)"
+    ))
+}
+
+/// Why a topic's knowledge holds, or might hold, Microsoft 365 content the stand-in's askers
+/// may not get (see [`Topic::not_allowed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotAllowed {
+    /// A knowledge base topic holds content without label information (`unknown`): its
+    /// sensitivity isn't known, so no labels allow it.
+    NoLabelInformation {
+        /// The knowledge base topic.
+        knowledge: String,
+    },
+    /// A knowledge base topic holds content with labels the stand-in doesn't allow.
+    Labels {
+        /// The knowledge base topic.
+        knowledge: String,
+        /// Those labels (`unlabeled` for content without a label).
+        labels: Vec<String>,
+    },
+    /// A knowledge base topic exists but couldn't be read (it isn't a file or isn't UTF-8,
+    /// say): it might hold any content, so no labels allow it.
+    Unreadable {
+        /// The knowledge base topic.
+        knowledge: String,
+        /// Why it couldn't be read.
+        error: String,
+    },
+}
+
+impl NotAllowed {
+    /// What the knowledge holds, or why it counts as holding content askers may not get, in
+    /// words.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::NoLabelInformation { knowledge } => format!(
+                "the knowledge base topic '{knowledge}' holds Microsoft 365 content without label \
+                 information (its sensitivity isn't known) that the stand-in's askers may not get"
+            ),
+            Self::Labels { knowledge, labels } => format!(
+                "the knowledge base topic '{knowledge}' holds Microsoft 365 content (labels: {}) \
+                 that the stand-in's askers may not get",
+                labels.join(", ")
+            ),
+            Self::Unreadable { knowledge, error } => format!(
+                "the knowledge base topic '{knowledge}' couldn't be read ({error}), so it counts \
+                 as holding content the stand-in's askers may not get"
+            ),
+        }
+    }
+}
+
+/// Why the Microsoft 365 content of the knowledge base topic `knowledge`, marked with the
+/// labels `mark`, may not go to askers who may only get content with `labels`, if it may not.
+/// Content without label information (`unknown`) never may; names compare without case.
+fn mark_not_allowed(knowledge: &str, mark: &[String], labels: &[String]) -> Option<NotAllowed> {
+    if mark
+        .iter()
+        .any(|label| label.trim().eq_ignore_ascii_case(UNKNOWN))
+    {
+        return Some(NotAllowed::NoLabelInformation {
+            knowledge: knowledge.to_owned(),
+        });
+    }
+    let allowed = |label: &String| {
+        labels
+            .iter()
+            .any(|name| name.trim().eq_ignore_ascii_case(label))
+    };
+    let outside: Vec<String> = labels_of_mark(mark)
+        .into_iter()
+        .filter(|label| !allowed(label))
+        .collect();
+    if outside.is_empty() {
+        None
+    } else {
+        Some(NotAllowed::Labels {
+            knowledge: knowledge.to_owned(),
+            labels: outside,
+        })
+    }
+}
+
+/// `topic` as `topic list` and `show` print it (see [`Topic::describe`]), with a warning when
+/// its knowledge in `kb` holds Microsoft 365 content without label information or with labels
+/// other than `labels`, or can't be read: it only takes messages.
+pub(super) fn describe_topic(topic: &Topic, kb: &KnowledgeBase, labels: &[String]) -> String {
+    let mut text = topic.describe();
+    if let Some(why) = topic.not_allowed(kb, labels) {
+        let (field, why) = ("warning", why.describe());
+        text.push_str(&format!("  {field:<10} it only takes messages: {why}\n"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::tests::{marked, mcp, profile_with_topics, strings, topic};
+    use super::*;
+
+    /// Adding a topic is refused, saying what is wrong, and changes nothing: knowledge that
+    /// isn't a topic of the profile's knowledge base (named exactly), `all` or none; a skill
+    /// that doesn't exist; an MCP server the profile doesn't have, or Work IQ; an MCP server
+    /// without its tools named one by one (none, `*` or `all`); a tool the server doesn't let
+    /// tasks call, or one that can't be a tool's name; a name a profile couldn't have, or
+    /// `never` or `none`, which topic routing keeps for itself; and no description, or one of
+    /// more than one line.
+    #[test]
+    fn a_topic_refuses_what_the_profile_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut standin = StandIn::default();
+        standin.add_topic(&profile, topic("questions")).unwrap();
+        // Each refused topic would replace that one, and has one field changed.
+        let refused = |field: &str, value: &str| -> String {
+            let mut wrong = topic("Questions");
+            match field {
+                "name" => wrong.name = value.to_owned(),
+                "about" => wrong.description = value.to_owned(),
+                "knowledge" => wrong.knowledge = names(&strings(&[value])),
+                "skills" => wrong.skills = names(&strings(&[value])),
+                _ => wrong.mcp = mcp(&[value]),
+            }
+            let mut changed = standin.clone();
+            let error = changed.add_topic(&profile, wrong).unwrap_err();
+            assert_eq!(changed, standin, "{field} {value:?}");
+            error.to_string()
+        };
+
+        let kb = "(see proofkin kb list --profile alice)";
+        assert_eq!(
+            refused("knowledge", "payroll"),
+            format!("the knowledge base has no topic 'payroll' {kb}")
+        );
+        assert_eq!(
+            refused("knowledge", "Payments-Release"),
+            format!("the knowledge base has no topic 'Payments-Release' {kb}")
+        );
+        assert_eq!(
+            refused("knowledge", "all"),
+            "name the knowledge base topics it answers from one by one: 'all' would give it \
+             every topic"
+        );
+        assert_eq!(
+            refused("knowledge", " "),
+            format!("name the knowledge base topics it answers from with --knowledge {kb}")
+        );
+        assert_eq!(
+            refused("skills", "release-notez"),
+            "there is no skill 'release-notez' (see proofkin skill list)"
+        );
+
+        assert_eq!(
+            refused("mcp", "wiki=search_pages"),
+            "the profile has no MCP server 'wiki' (see proofkin mcp list --profile alice)"
+        );
+        for server in ["workiq", "WorkIQ"] {
+            assert_eq!(
+                refused("mcp", &format!("{server}=search")),
+                format!(
+                    "a topic can't use the MCP server '{server}': it is Work IQ, which reads \
+                     your Microsoft 365, and what you can read isn't what askers may"
+                )
+            );
+        }
+        let one_by_one = "name the tools the topic may use from the MCP server 'team-wiki' one \
+                          by one, like --mcp team-wiki=search_pages,get_page, and pick ones \
+                          that only read";
+        for tools in ["team-wiki", "team-wiki=", "team-wiki=*", "team-wiki=All"] {
+            assert_eq!(refused("mcp", tools), one_by_one, "{tools}");
+        }
+        assert_eq!(
+            refused("mcp", "tickets=get_ticket,close_ticket"),
+            "the MCP server 'tickets' doesn't let tasks call 'close_ticket' (it allows: \
+             get_ticket, search_tickets)"
+        );
+        assert_eq!(
+            refused("mcp", "team-wiki=get page"),
+            "\"get page\" can't be a tool of the MCP server 'team-wiki': a tool's name is \
+             letters, digits, '_', '-' and '.'"
+        );
+
+        for name in ["never", "None"] {
+            assert_eq!(
+                refused("name", name),
+                format!(
+                    "a topic can't be called '{name}': topic routing sends the questions no \
+                     topic takes to 'never' or 'none'"
+                )
+            );
+        }
+        for name in ["pay roll", "", ".hidden"] {
+            assert_eq!(
+                refused("name", name),
+                format!(
+                    "a topic's name is letters, digits, '-', '_' and '.', at most 64 \
+                     characters and not starting with '.', not {name:?}"
+                )
+            );
+        }
+        assert_eq!(
+            refused("about", ""),
+            "say what the topic covers with --about: topic routing reads it"
+        );
+        assert_eq!(
+            refused("about", "two\nlines"),
+            "what a topic covers (--about) is one line of text"
+        );
+        assert_eq!(standin.topics, [topic("questions")]);
+    }
+
+    /// A topic offers each MCP server it names with only the tools it names that the server
+    /// lets tasks call, and nothing else from that server, also when the server lets tasks
+    /// call all of its tools. It never offers Work IQ (by name or by its definition), nor a
+    /// server the profile no longer has, has paused or whose plugin is off, or that is left
+    /// with no tools.
+    #[test]
+    fn a_topic_offers_only_the_tools_named_for_each_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut shares = profile.shares().unwrap();
+        let app = shares
+            .shares
+            .iter_mut()
+            .find(|share| share.name == "app")
+            .unwrap();
+        app.mcp.insert("m365".into(), McpServer::workiq(Vec::new()));
+        let questions = Topic {
+            mcp: mcp(&[
+                "team-wiki=search_pages,get_page",
+                "tickets=get_ticket,close_ticket",
+                "workiq=search",
+                "m365=search",
+                "gone=search",
+            ]),
+            ..topic("questions")
+        };
+        let offered = |shares: &ShareStore| -> Vec<String> {
+            questions.mcp_servers(shares).into_keys().collect()
+        };
+
+        let servers = questions.mcp_servers(&shares);
+        assert_eq!(offered(&shares), ["team-wiki", "tickets"]);
+        let mut wiki = McpServer::remote("https://wiki.contoso.com/mcp", false);
+        wiki.tools = strings(&["search_pages", "get_page"]);
+        assert_eq!(servers["team-wiki"], wiki);
+        let mut tickets = McpServer::local("tickets-mcp", Vec::new());
+        tickets.tools = strings(&["get_ticket"]);
+        assert_eq!(servers["tickets"], tickets);
+
+        shares
+            .edit_mcp("app", "team-wiki", |server| {
+                server.paused = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(offered(&shares), ["tickets"]);
+        shares
+            .edit_mcp("app", "tickets", |server| {
+                server.plugin_off = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(offered(&shares).is_empty());
+        shares
+            .edit_mcp("app", "tickets", |server| {
+                server.plugin_off = false;
+                server.tools = strings(&["search_tickets"]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(offered(&shares).is_empty());
+    }
+
+    /// `--mcp` takes an MCP server and the tools the topic may use from it,
+    /// `server=tool1,tool2`: names are trimmed, each tool is kept once, a server given twice
+    /// gets the tools of both, and one given without tools gets none (which adding the topic
+    /// refuses). One without a server is refused.
+    #[test]
+    fn the_mcp_option_names_a_server_and_its_tools() {
+        let specs = strings(&[
+            " team-wiki = search_pages, get_page ",
+            "tickets=get_ticket",
+            "team-wiki=get_page,list_spaces,",
+            "notes",
+        ]);
+        assert_eq!(
+            serde_json::to_value(parse_mcp(&specs).unwrap()).unwrap(),
+            json!({
+                "team-wiki": ["search_pages", "get_page", "list_spaces"],
+                "tickets": ["get_ticket"],
+                "notes": []
+            })
+        );
+        for wrong in ["=search_pages", " = get_page", ""] {
+            let error = parse_mcp(&strings(&[wrong])).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "--mcp takes an MCP server and the tools the topic may use from it, like \
+                     team-wiki=search_pages,get_page, not {wrong:?}"
+                )
+            );
+        }
+    }
+
+    /// Adding a topic whose knowledge holds Microsoft 365 content with labels the stand-in
+    /// doesn't allow is refused, whatever the topic's mode, naming the knowledge base topic
+    /// and those labels and saying how to allow them; content without a label counts as
+    /// `unlabeled`. Content without label information is refused whatever the labels. Labels
+    /// compare without case, and knowledge that isn't Microsoft 365 content has none. A
+    /// refusal changes nothing.
+    #[test]
+    fn a_topic_refuses_knowledge_with_labels_its_askers_may_not_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let launch = ["Confidential", "General", "Highly Confidential"];
+        marked(&profile, "launch", &launch);
+        marked(&profile, "notes", &[]);
+        marked(&profile, "standup", &["General", "unknown"]);
+        marked(&profile, "handbook", &["general", "PUBLIC"]);
+        let from = |name: &str, knowledge: &[&str]| Topic {
+            knowledge: strings(knowledge),
+            ..topic(name)
+        };
+        let refused = |standin: &StandIn, wrong: Topic| -> String {
+            let mut changed = standin.clone();
+            let error = changed.add_topic(&profile, wrong).unwrap_err();
+            assert_eq!(&changed, standin);
+            error.to_string()
+        };
+        let mut standin = StandIn::default();
+        standin.add_topic(&profile, topic("questions")).unwrap();
+
+        let launch = from("launch", &["onboarding", "launch"]);
+        let message = Topic {
+            mode: TopicMode::TakeMessage,
+            ..launch.clone()
+        };
+        for wrong in [launch, message] {
+            assert_eq!(
+                refused(&standin, wrong),
+                "the knowledge base topic 'launch' holds Microsoft 365 content (labels: \
+                 Confidential, Highly Confidential) that the stand-in's askers may not get: the \
+                 stand-in allows General, Public. Give the topic other knowledge, or allow those \
+                 labels with: proofkin standin labels \"General,Public,Confidential,Highly \
+                 Confidential\" --profile alice"
+            );
+        }
+        assert_eq!(
+            refused(&standin, from("notes", &["notes"])),
+            "the knowledge base topic 'notes' holds Microsoft 365 content (labels: unlabeled) \
+             that the stand-in's askers may not get: the stand-in allows General, Public. Give \
+             the topic other knowledge, or allow those labels with: proofkin standin labels \
+             General,Public,unlabeled --profile alice"
+        );
+        let standup = "the knowledge base topic 'standup' holds Microsoft 365 content without \
+                       label information (its sensitivity isn't known) that the stand-in's \
+                       askers may not get. Give the topic other knowledge";
+        assert_eq!(refused(&standin, from("standup", &["standup"])), standup);
+        let handbook = from("handbook", &["handbook", "onboarding"]);
+        standin.add_topic(&profile, handbook).unwrap();
+
+        let wide = [
+            "General",
+            "Public",
+            "Confidential",
+            "Highly Confidential",
+            "unlabeled",
+        ];
+        standin.set_labels(&strings(&wide)).unwrap();
+        let launch = from("launch", &["launch", "notes"]);
+        assert!(!standin.add_topic(&profile, launch).unwrap());
+        let message = Topic {
+            mode: TopicMode::TakeMessage,
+            ..from("standup", &["standup"])
+        };
+        assert_eq!(refused(&standin, message), standup);
+        let added: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(added, ["questions", "handbook", "launch"]);
+    }
+
+    /// Narrowing the labels keeps the topics, also those whose knowledge holds labels no
+    /// longer allowed: they only take messages, and `topic list` and `show` say so and why.
+    /// So does a topic whose knowledge has come to hold content without label information;
+    /// widening the labels again lets the others answer.
+    #[test]
+    fn a_topic_whose_knowledge_the_labels_no_longer_allow_only_takes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        marked(&profile, "launch", &["Confidential", "General"]);
+        let mut standin = StandIn::default();
+        let wide = strings(&["General", "Public", "Confidential"]);
+        standin.set_labels(&wide).unwrap();
+        let launch = Topic {
+            knowledge: strings(&["launch"]),
+            ..topic("launch")
+        };
+        standin.add_topic(&profile, launch).unwrap();
+        standin.add_topic(&profile, topic("payments")).unwrap();
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+        let listed = standin.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+
+        let narrow = strings(&["General", "Public"]);
+        standin.set_labels(&narrow).unwrap();
+        assert_eq!(standin.topics.len(), 2);
+        let confidential = NotAllowed::Labels {
+            knowledge: "launch".into(),
+            labels: strings(&["Confidential"]),
+        };
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [(&standin.topics[0], confidential.clone())]
+        );
+        let warning = "  warning    it only takes messages: the knowledge base topic 'launch' \
+                       holds Microsoft 365 content (labels: Confidential) that the stand-in's \
+                       askers may not get\n";
+        let launch = standin.topics[0].describe();
+        let payments = standin.topics[1].describe();
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has 2 topics\n{launch}{warning}{payments}")
+        );
+        let shown = standin.describe(&profile);
+        let indented: String = format!("{launch}{warning}{payments}")
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect();
+        assert!(shown.contains(&indented), "{shown}");
+
+        marked(&profile, "payments-release", &["unknown"]);
+        let unknown = NotAllowed::NoLabelInformation {
+            knowledge: "payments-release".into(),
+        };
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [
+                (&standin.topics[0], confidential),
+                (&standin.topics[1], unknown.clone()),
+            ]
+        );
+        let no_information = "  warning    it only takes messages: the knowledge base topic \
+                              'payments-release' holds Microsoft 365 content without label \
+                              information (its sensitivity isn't known) that the stand-in's \
+                              askers may not get\n";
+        let listed = standin.describe_topics(&profile);
+        let tail = format!("{payments}{no_information}");
+        assert!(listed.ends_with(&tail), "{listed}");
+
+        standin.set_labels(&wide).unwrap();
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [(&standin.topics[1], unknown)]
+        );
+    }
+
+    /// A topic can't answer from, or take messages about, a knowledge base topic that exists
+    /// but can't be read (a directory in its place, or a file that isn't UTF-8), whatever the
+    /// labels allow: it might hold any content. The refusal says that it couldn't be read and
+    /// why, and changes nothing; once it can be read, the topic is added.
+    #[test]
+    fn a_topic_refuses_knowledge_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        std::fs::create_dir(kb.dir().join("launch.md")).unwrap();
+        std::fs::write(kb.dir().join("notes.md"), b"\xff\xfe\x80").unwrap();
+        let mut standin = StandIn::default();
+        let wide = strings(&["General", "Public", "Confidential", "unlabeled"]);
+        standin.set_labels(&wide).unwrap();
+        standin.add_topic(&profile, topic("payments")).unwrap();
+        let from = |name: &str| Topic {
+            knowledge: strings(&["onboarding", name]),
+            ..topic(name)
+        };
+
+        for name in ["launch", "notes"] {
+            let error = format!("{:#}", kb.read_if_exists(name).unwrap_err());
+            assert!(!error.is_empty(), "{name}");
+            let refusal = format!(
+                "the knowledge base topic '{name}' couldn't be read ({error}), so it counts as \
+                 holding content the stand-in's askers may not get. Try again once it can be \
+                 read, or give the topic other knowledge"
+            );
+            let message = Topic {
+                mode: TopicMode::TakeMessage,
+                ..from(name)
+            };
+            for wrong in [from(name), message] {
+                let mut changed = standin.clone();
+                let refused = changed.add_topic(&profile, wrong).unwrap_err();
+                assert_eq!(refused.to_string(), refusal);
+                assert_eq!(changed, standin);
+            }
+        }
+
+        std::fs::remove_dir(kb.dir().join("launch.md")).unwrap();
+        marked(&profile, "launch", &["Confidential"]);
+        kb.write("notes", "Meeting notes.", "").unwrap();
+        for name in ["launch", "notes"] {
+            assert!(!standin.add_topic(&profile, from(name)).unwrap());
+        }
+        let added: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(added, ["payments", "launch", "notes"]);
+    }
+
+    /// A topic whose knowledge base topic can no longer be read (a directory in its place, or
+    /// a file that isn't UTF-8) counts as not allowed whatever the labels allow, since it
+    /// might hold any content: it only takes messages, and `topic list` and `show` say so and
+    /// why, until it can be read again.
+    #[test]
+    fn a_topic_whose_knowledge_cannot_be_read_only_takes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        let mut standin = StandIn::default();
+        standin.add_topic(&profile, topic("payments")).unwrap();
+        let practices = Topic {
+            knowledge: strings(&["onboarding", "team-practices"]),
+            ..topic("practices")
+        };
+        standin.add_topic(&profile, practices).unwrap();
+        let wide = strings(&["General", "Public", "Confidential", "unlabeled"]);
+        standin.set_labels(&wide).unwrap();
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+
+        let release = kb.dir().join("payments-release.md");
+        std::fs::remove_file(&release).unwrap();
+        std::fs::create_dir(&release).unwrap();
+        std::fs::write(kb.dir().join("team-practices.md"), b"\xff\xfe\x80").unwrap();
+        let why_unreadable = |knowledge: &str| {
+            let error = format!("{:#}", kb.read_if_exists(knowledge).unwrap_err());
+            assert!(!error.is_empty(), "{knowledge}");
+            error
+        };
+        let directory = why_unreadable("payments-release");
+        let not_utf8 = why_unreadable("team-practices");
+        let unreadable = |knowledge: &str, error: &str| NotAllowed::Unreadable {
+            knowledge: knowledge.to_owned(),
+            error: error.to_owned(),
+        };
+        let release_knowledge = unreadable("payments-release", &directory);
+        let practices_knowledge = unreadable("team-practices", &not_utf8);
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [
+                (&standin.topics[0], release_knowledge),
+                (&standin.topics[1], practices_knowledge),
+            ]
+        );
+        let warning = |knowledge: &str, error: &str| {
+            format!(
+                "  warning    it only takes messages: the knowledge base topic '{knowledge}' \
+                 couldn't be read ({error}), so it counts as holding content the stand-in's \
+                 askers may not get\n"
+            )
+        };
+        let payments = standin.topics[0].describe();
+        let practices = standin.topics[1].describe();
+        let topics = format!(
+            "{payments}{}{practices}{}",
+            warning("payments-release", &directory),
+            warning("team-practices", &not_utf8)
+        );
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has 2 topics\n{topics}")
+        );
+        let shown = standin.describe(&profile);
+        let indented: String = topics.lines().map(|line| format!("    {line}\n")).collect();
+        assert!(shown.contains(&indented), "{shown}");
+
+        std::fs::remove_dir(&release).unwrap();
+        for name in ["payments-release", "team-practices"] {
+            kb.write(name, "It can be read again.", "").unwrap();
+        }
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+        let listed = standin.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+    }
+
+    /// A topic whose knowledge base topic was removed holds nothing from it: once the
+    /// knowledge base topic with labels the stand-in no longer allows is removed, the topic
+    /// doesn't count as not allowed, and `topic list` and `show` give no warning.
+    #[test]
+    fn a_topic_whose_knowledge_was_removed_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        marked(&profile, "launch", &["Confidential"]);
+        let mut standin = StandIn::default();
+        let wide = strings(&["General", "Public", "Confidential"]);
+        standin.set_labels(&wide).unwrap();
+        let launch = Topic {
+            knowledge: strings(&["onboarding", "launch"]),
+            ..topic("launch")
+        };
+        standin.add_topic(&profile, launch).unwrap();
+        let narrow = strings(&["General", "Public"]);
+        standin.set_labels(&narrow).unwrap();
+        let confidential = NotAllowed::Labels {
+            knowledge: "launch".into(),
+            labels: strings(&["Confidential"]),
+        };
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [(&standin.topics[0], confidential)]
+        );
+
+        assert!(kb.remove("launch").unwrap());
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+        let listed = standin.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+        let shown = standin.describe(&profile);
+        assert!(!shown.contains("warning"), "{shown}");
+    }
+}
