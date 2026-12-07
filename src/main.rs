@@ -11300,6 +11300,8 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.workiq_gateway = Some(proofkin::workiq::gateway::Gateway::new(profile.clone()));
             // Peers learn the Rust toolchain of its folders whose checks run Cargo.
             config.rust_tools = Some(Arc::new(proofkin::setup::SystemRust));
+            // And the other tools its folders' checks need, on the PATH they run with (#1154).
+            config.tool_path = Some(std::env::var_os("PATH").unwrap_or_default());
             // And what GitHub answers about its linked repositories: access, single sign-on,
             // IP allow list and enterprise boundary (#1205).
             config.github_policy = Some(Arc::new(proofkin::github_policy::ProfilePolicy(

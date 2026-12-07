@@ -1007,6 +1007,10 @@ pub struct AgentConfig {
     /// Measures the Rust toolchain of shared folders whose checks run Cargo, told to peers
     /// in their share info (see [`crate::setup::share_toolchain`]). None: it tells none.
     pub rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
+    /// The PATH shared folders' checks get: the tools besides Rust's that they need (Node,
+    /// Python, Go, the .NET SDK...) are looked up there and told to peers in their share info
+    /// (see [`crate::check_tools::share_tools`]). None: it tells none.
+    pub tool_path: Option<std::ffi::OsString>,
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
@@ -1082,6 +1086,7 @@ impl AgentConfig {
             publisher: None,
             standin: None,
             rust_tools: None,
+            tool_path: None,
             reviewer: None,
             accounts: None,
             peer_usage: None,
@@ -2420,6 +2425,10 @@ struct Inner {
     /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
     rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
     toolchains: Mutex<crate::setup::Toolchains>,
+    /// Where the other tools its folders' checks need are looked up (see
+    /// [`Inner::watch_toolchains`]), and what was last found of them, by folder.
+    tool_path: Option<std::ffi::OsString>,
+    share_tools: Mutex<BTreeMap<String, Vec<crate::protocol::ShareTool>>>,
     /// Asks GitHub about its linked repositories (see [`Inner::watch_github_policy`]).
     github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
     /// What GitHub last answered, by folder: the repository checked, when, and the answer.
@@ -2646,6 +2655,8 @@ impl Agent {
             commit_author: config.commit_author,
             rust_tools: config.rust_tools,
             toolchains: Mutex::default(),
+            tool_path: config.tool_path,
+            share_tools: Mutex::default(),
             github_policy: config.github_policy,
             repo_checks: Mutex::default(),
             shares_changed: Notify::new(),
@@ -2710,7 +2721,7 @@ impl Agent {
         if inner.upgrades.managed() {
             tokio::spawn(inner.clone().watch_peer_upgrades());
         }
-        if inner.rust_tools.is_some() {
+        if inner.rust_tools.is_some() || inner.tool_path.is_some() {
             tokio::spawn(inner.clone().watch_toolchains());
         }
         if inner.github_policy.is_some() && inner.repos_path.is_some() {
@@ -5014,9 +5025,11 @@ impl Inner {
         }
         drop(trust);
         let toolchains = self.toolchains.lock().unwrap();
+        let share_tools = self.share_tools.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
         for share in &mut shares {
             share.toolchain = toolchains.get(&share.name).cloned();
+            share.tools = share_tools.get(&share.name).cloned().unwrap_or_default();
             share.github_check = repo_checks
                 .get(&share.name)
                 .filter(|(slug, _, _)| {
@@ -5120,24 +5133,32 @@ impl Inner {
         }
     }
 
-    /// Measures the Rust toolchain of each shared folder whose checks run Cargo: at start,
-    /// when the folder's path, checks or worktrees change, and at most every
+    /// Measures the Rust toolchain of each shared folder whose checks run Cargo, and the other
+    /// tools its checks need as [`AgentConfig::tool_path`] finds them (#1154): at start, when
+    /// the folder's path, checks or worktrees change, and at most every
     /// [`crate::setup::TOOLCHAIN_EVERY`]. Peers learn what changed with their shares.
     async fn watch_toolchains(self: Arc<Self>) {
-        let Some(tools) = self.rust_tools.clone() else {
+        if self.rust_tools.is_none() && self.tool_path.is_none() {
             return;
-        };
+        }
         let mut shutdown = self.shutdown.subscribe();
         loop {
             let shares = self.shares.lock().unwrap().shares.clone();
             let due = self.toolchains.lock().unwrap().due(&shares, Instant::now());
             if !due.is_empty() {
-                let (tools, root) = (tools.clone(), self.worktrees_dir.clone());
+                let (rust, path) = (self.rust_tools.clone(), self.tool_path.clone());
+                let root = self.worktrees_dir.clone();
                 let measured = tokio::task::spawn_blocking(move || {
                     due.into_iter()
                         .map(|share| {
-                            let toolchain = crate::setup::share_toolchain(&*tools, &share, &root);
-                            (share, toolchain)
+                            let toolchain = rust.as_ref().and_then(|rust| {
+                                crate::setup::share_toolchain(&**rust, &share, &root)
+                            });
+                            let tools = path
+                                .as_deref()
+                                .map(|path| crate::check_tools::share_tools(&share, path))
+                                .unwrap_or_default();
+                            (share, toolchain, tools)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -5146,10 +5167,14 @@ impl Inner {
                 let now = Instant::now();
                 let changed = {
                     let mut toolchains = self.toolchains.lock().unwrap();
+                    let mut share_tools = self.share_tools.lock().unwrap();
+                    share_tools.retain(|name, _| shares.iter().any(|s| &s.name == name));
                     measured
                         .into_iter()
-                        .fold(false, |changed, (share, toolchain)| {
-                            toolchains.record(&share, now, toolchain) || changed
+                        .fold(false, |changed, (share, toolchain, tools)| {
+                            let rust_changed = toolchains.record(&share, now, toolchain);
+                            let told = share_tools.insert(share.name.clone(), tools.clone());
+                            rust_changed || told.unwrap_or_default() != tools || changed
                         })
                 };
                 if changed {

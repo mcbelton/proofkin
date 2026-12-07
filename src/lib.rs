@@ -21,6 +21,7 @@ pub mod check_detect;
 pub mod check_history;
 pub mod check_run;
 mod check_slots;
+pub mod check_tools;
 pub mod checks_mcp;
 pub mod design;
 pub mod develop;
