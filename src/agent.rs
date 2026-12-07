@@ -58,9 +58,10 @@ pub use peer_upgrade::{UpgradeActivity, UpgradeWait};
 
 #[derive(Clone, Copy)]
 enum PullTask<'a> {
-    /// The failed check it fixes, its job's log, and why its failing tests plainly fail
-    /// because of the pull request's change, if they do (see [`plainly_caused`]).
-    Ci(&'a FailedCheck, &'a str, Option<&'a str>),
+    /// The failed check it fixes, its job's log, why its failing tests plainly fail
+    /// because of the pull request's change, if they do (see [`plainly_caused`]), and the
+    /// pull request's head that CI ran on.
+    Ci(&'a FailedCheck, &'a str, Option<&'a str>, &'a str),
     Conflicts(&'a PendingMerge),
     /// A fix commit after the merge of the named base, whose resolution failed its checks.
     Fix(&'a str, &'a UnverifiedMerge),
@@ -580,13 +581,6 @@ fn failing_tests(log: &str) -> FailingTests {
             list.push(name.to_owned());
         }
     }
-    let rust_name = |name: &str| {
-        !name.is_empty()
-            && !name.starts_with(':')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-    };
     let node_file = |file: &str| {
         [".js", ".cjs", ".mjs", ".ts"]
             .iter()
@@ -604,11 +598,11 @@ fn failing_tests(log: &str) -> FailingTests {
         for (i, word) in words.iter().enumerate() {
             let next = |n: usize| words.get(i + n).copied().unwrap_or("");
             match *word {
-                "test" if next(2) == "..." && next(3) == "FAILED" && rust_name(next(1)) => {
+                "test" if next(2) == "..." && next(3) == "FAILED" && rust_test_name(next(1)) => {
                     add(&mut found.cargo, next(1));
                 }
                 // The claims check names a test by its target, then its path.
-                "TEST" if next(1) == "FAILED" && rust_name(next(2)) => {
+                "TEST" if next(1) == "FAILED" && rust_test_name(next(2)) => {
                     let id = next(2);
                     add(&mut found.cargo, id.rsplit("::").next().unwrap_or(id));
                 }
@@ -638,6 +632,142 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `name` is a plain Rust test path, such as `shares::tests::keeps_ci_checks`.
+fn rust_test_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(':')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+
+/// A Rust test path's function: `keeps_ci_checks` of `shares::tests::keeps_ci_checks`.
+fn test_function(test: &str) -> &str {
+    test.rsplit("::").next().unwrap_or(test)
+}
+
+/// The tests a `cargo test` check's `output` (its end, as a check keeps it) says failed, when
+/// it accounts for every failure it reports: the `failures:` lists name as many tests as its
+/// `test result: FAILED. … N failed` lines count, and cargo's closing error (`test failed, to
+/// rerun pass …` or `N targets failed:`) counts as many failed targets as those lines. None
+/// for any other output, such as a build error or one cut before a target's failures.
+fn cargo_test_failures(output: &str) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    let mut counted = 0;
+    let mut failed_results = 0;
+    let mut rerun_errors = 0;
+    let mut targets_failed = None;
+    let mut listing = false;
+    for line in output.lines().map(strip_ansi) {
+        let trimmed = line.trim();
+        if listing {
+            if line.starts_with(char::is_whitespace) && rust_test_name(trimmed) {
+                if !names.iter().any(|name| name == trimmed) {
+                    names.push(trimmed.to_owned());
+                }
+                continue;
+            }
+            listing = false;
+        }
+        if trimmed == "failures:" {
+            listing = true;
+        } else if let Some(counts) = trimmed.strip_prefix("test result: FAILED.") {
+            failed_results += 1;
+            counted += counts
+                .split(';')
+                .find_map(|part| part.trim().strip_suffix(" failed")?.parse::<usize>().ok())?;
+        } else if trimmed.starts_with("error: test failed, to rerun pass") {
+            rerun_errors += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("error: ") {
+            let count = rest
+                .strip_suffix(" targets failed:")
+                .or_else(|| rest.strip_suffix(" target failed:"));
+            if let Some(count) = count {
+                targets_failed = Some(count.parse::<usize>().ok()?);
+            }
+        }
+    }
+    let targets = targets_failed.unwrap_or(rerun_errors);
+    (failed_results > 0 && failed_results == targets && counted == names.len()).then_some(names)
+}
+
+/// Whether CI's `log` shows that its run went through all of its Rust tests instead of
+/// stopping at the first target that failed: the claims gate's closing `N/M tests passed`,
+/// nextest's `Summary … M tests run:` (not `N/M tests run:`, a run it cut short), or cargo's
+/// `--no-fail-fast` closing `error: N targets failed:`.
+fn ci_ran_every_test(log: &str) -> bool {
+    let count = |word: &str| word.parse::<u64>().is_ok_and(|n| n > 0);
+    log.lines().map(strip_ansi).any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(3)
+            .any(|w| match (w[1], w[2].trim_end_matches(['.', ','])) {
+                ("tests" | "test", "passed") => w[0]
+                    .split_once('/')
+                    .is_some_and(|(passed, all)| passed.parse::<u64>().is_ok() && count(all)),
+                ("tests" | "test", "run:") | ("targets" | "target", "failed:") => count(w[0]),
+                _ => false,
+            })
+    })
+}
+
+/// At most this many tests are named in a CI fix's warning about a check that fails only on
+/// this worker.
+const MAX_WARNED_TESTS: usize = 10;
+
+/// What a CI fix's report says of a check that failed on this worker only in tests CI's own
+/// run passed (see [`passed_in_ci`]), as a warning.
+fn passed_in_ci_warning(check: &str, tests: &[String]) -> String {
+    let listed = tests.len().min(MAX_WARNED_TESTS);
+    let mut named = conflicts_named(&tests[..listed]);
+    if tests.len() > listed {
+        named += &format!(", and {} more", tests.len() - listed);
+    }
+    format!(
+        "Warning: {} fails on this worker, passed in CI: {named}. CI verifies the fix on the \
+         new head.",
+        conflicts_named(&[check.to_owned()])
+    )
+}
+
+/// The checks of a CI fix's round that failed only in tests CI's own run passed, with those
+/// tests (issue #1301). A CI fix is judged by the tests CI's `log` names: once they pass here
+/// (its `failing tests` check passed), a check whose `cargo test` output names every failure
+/// it reports (see [`cargo_test_failures`]) doesn't stop the round when none of those tests is
+/// one CI's log names, the log shows CI ran all its tests (see [`ci_ran_every_test`]), and
+/// the pull request's `head`, which CI ran on, has each test's function. Empty unless every
+/// failed check is such a check: a round with any other failure stops as before.
+async fn passed_in_ci(
+    wt: &Worktree,
+    head: &str,
+    log: &str,
+    results: &[CheckResult],
+) -> Vec<(String, Vec<String>)> {
+    let failing_passed = results.iter().any(|r| r.name == FAILING_TESTS && r.passed);
+    if !failing_passed || !ci_ran_every_test(log) {
+        return Vec::new();
+    }
+    let ci_failing = failing_tests(log).cargo;
+    let mut waived = Vec::new();
+    for result in results.iter().filter(|r| !r.passed) {
+        if result.name == FAILING_TESTS || result.stop_reason().is_some() {
+            return Vec::new();
+        }
+        let Some(tests) = cargo_test_failures(&result.output) else {
+            return Vec::new();
+        };
+        for test in &tests {
+            let function = test_function(test);
+            let ci_failed = ci_failing.iter().any(|t| test_function(t) == function);
+            if ci_failed || !wt.declares_rust_fn(head, function).await {
+                return Vec::new();
+            }
+        }
+        waived.push((result.name.clone(), tests));
+    }
+    waived
 }
 
 /// The command a CI fix's round runs first, for the tests CI's log says failed, when it
@@ -8617,7 +8747,7 @@ impl Inner {
                     access,
                     &active,
                     &wt,
-                    PullTask::Ci(check, &log.text, caused.as_deref()),
+                    PullTask::Ci(check, &log.text, caused.as_deref(), &tip.commit),
                     round,
                     signed,
                     retry,
@@ -9651,7 +9781,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .filter(|name| names.iter().any(|n| n == name));
         // A CI fix runs the tests CI's log names first, before any check that runs them too.
         let failing_command = match work {
-            PullTask::Ci(_, log, _) if access >= Access::Full => {
+            PullTask::Ci(_, log, ..) if access >= Access::Full => {
                 failing_tests_check(log, share, !left_to_ci.is_empty() || broad.is_some())
             }
             _ => None,
@@ -9681,7 +9811,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // The round doesn't check whether the tests CI names fail without its fix when they
         // plainly fail because of the pull request's change.
         let caused = match work {
-            PullTask::Ci(_, _, Some(why)) => {
+            PullTask::Ci(_, _, Some(why), _) => {
                 let mut names = vec![failing_name.clone()];
                 names.extend(broad.map(str::to_owned));
                 Some((names, why.to_owned()))
@@ -9722,7 +9852,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 "fixing what the merge broke",
                 "merge fix",
             ),
-            PullTask::Ci(check, log, _) => {
+            PullTask::Ci(check, log, ..) => {
                 failed_check = format!("fixing failed check `{}`", check.name);
                 (
                     check.prompt(log, &guidance),
@@ -9997,7 +10127,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 {
                     return Err(MachineStop(why).into());
                 }
-                if results.iter().any(|r| r.blocks(defer_to_ci)) {
+                // A CI fix is judged by CI's failing tests: a check that fails here only in
+                // tests CI's own run passed is left to CI, as a warning (issue #1301).
+                let waived = match work {
+                    PullTask::Ci(_, log, _, head) => passed_in_ci(wt, head, log, &results).await,
+                    _ => Vec::new(),
+                };
+                let blocks = |r: &CheckResult| {
+                    r.blocks(defer_to_ci) && !waived.iter().any(|(name, _)| *name == r.name)
+                };
+                if results.iter().any(blocks) {
                     let why = with_task_notes(failed_checks(&results, defer_to_ci), &notes);
                     retry.failures.push(why.clone());
                     // Retrying the resolution can't fix a file outside the conflicts that the
@@ -10061,6 +10200,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 if let Some(note) = &ci_verifies {
                     details += &format!(" {note}");
+                }
+                for (check, tests) in &waived {
+                    details += &format!(" {}", passed_in_ci_warning(check, tests));
                 }
                 let ci_reason = match work {
                     PullTask::Ci(..) | PullTask::Fix(..) => FailedCheck::fix_reason(&ran.output),
@@ -13082,6 +13224,63 @@ mod tests {
         assert_eq!(baseline_limit(Some(1_000), timeout), BASELINE_MIN);
         assert_eq!(baseline_limit(Some(40 * 60_000), timeout), timeout);
         assert_eq!(baseline_limit(None, timeout), timeout);
+    }
+
+    /// Issue #1301: a CI fix reads which tests a `cargo test` check failed only from output
+    /// that accounts for every failure it reports, and counts a test CI didn't name as passed
+    /// in CI only when CI's log shows its run went through all its tests.
+    #[test]
+    fn a_ci_fix_reads_local_test_failures_and_whether_ci_ran_every_test() {
+        let lib = concat!(
+            "test tests::steady ... ok\n",
+            "test tests::flaky ... FAILED\n\n",
+            "failures:\n\n---- tests::flaky stdout ----\nassertion failed\n\n",
+            "failures:\n    tests::flaky\n\n",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; ",
+            "finished in 0.04s\n\n",
+        );
+        let api = concat!(
+            "failures:\n    calls_back\n    times_out\n\n",
+            "test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; ",
+            "finished in 1.20s\n\n",
+        );
+        let stopped = format!("{lib}error: test failed, to rerun pass `--lib`\n");
+        assert_eq!(
+            cargo_test_failures(&stopped),
+            Some(vec!["tests::flaky".to_owned()])
+        );
+        let all = format!("{lib}{api}error: 2 targets failed:\n    `--lib`\n    `--test api`\n");
+        assert_eq!(
+            cargo_test_failures(&all),
+            Some(vec![
+                "tests::flaky".to_owned(),
+                "calls_back".to_owned(),
+                "times_out".to_owned(),
+            ])
+        );
+        // Cut before the first target's failures, or before part of a list: unknown.
+        let cut = format!("{api}error: 2 targets failed:\n    `--lib`\n    `--test api`\n");
+        assert_eq!(cargo_test_failures(&cut), None);
+        let short = stopped.replace("1 failed", "2 failed");
+        assert_eq!(cargo_test_failures(&short), None);
+        let build = "error[E0425]: cannot find value `x` in this scope\nerror: could not compile";
+        assert_eq!(cargo_test_failures(build), None);
+
+        for log in [
+            "FAIL: 40/41 claims proven, 998/1000 tests passed. Report: target/evidence/report.md",
+            "     Summary [  12.000s] 1000 tests run: 998 passed, 2 failed, 0 skipped",
+            "error: 2 targets failed:",
+        ] {
+            assert!(ci_ran_every_test(log), "{log}");
+        }
+        for log in [
+            "     Summary [  12.000s] 10/1000 tests run: 9 passed, 1 failed, 0 skipped",
+            "error: test failed, to rerun pass `--test api`",
+            "FAIL: 0/41 claims proven, 0/0 tests passed.",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored",
+        ] {
+            assert!(!ci_ran_every_test(log), "{log}");
+        }
     }
 
     /// Issue #1049: the worker leaves to the pull request's CI only the checks the boss

@@ -3818,6 +3818,19 @@ ship after ok pr @alice:shop
   the round's note says why. Otherwise it runs once, stopped at twice the check's recorded
   time on the worker (at least 5 minutes, at most the check timeout); a run stopped there
   counts as unknown.
+- **A CI fix is judged by CI's failing tests** (issue #1301): a test that fails only on a
+  busy worker or on one devbox doesn't stop a fix CI would pass. Once the `failing tests`
+  check passes, a check whose `cargo test` output fails only in tests CI's own run passed
+  doesn't stop the round: it pushes the fix, lets CI verify it, and its comment warns
+  "Warning: `test` fails on this worker, passed in CI: `tests::x`. CI verifies the fix on
+  the new head." (up to 10 tests, then how many more). That holds only when the check's
+  output accounts for every failure it reports (each target's `failures:` list and
+  `test result: FAILED` counts, and cargo's closing error), CI's log shows its run went
+  through all its tests (the claims gate's `N/M tests passed`, nextest's `M tests run:` or
+  cargo's `N targets failed:`), and the head CI ran declares each of those tests. A local
+  failure in one of CI's failing tests or in a test CI didn't run (such as one the fix adds),
+  or any other failed check (`fmt`, `clippy`, a build error, a timeout), still stops the
+  round with `CI needs a person: <job>`. Review and conflict rounds are unchanged.
 - GitHub's CI builds a pull request's head merged into its current base. So when the base
   has commits the head lacks, a review round or CI fix first merges the fetched base into
   its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
