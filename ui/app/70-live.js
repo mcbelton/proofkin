@@ -1,0 +1,724 @@
+// ---------- live updates ----------
+function hasUnsavedText() {
+  if ($("#chat-input").value || $("#composer-input").value || $("#develop-input")?.value) return true;
+  // The text box, not the copy stored when switching away, owns the active draft.
+  for (const [conversation, text] of chat.drafts) if (conversation !== chat.active && text) return true;
+  return Array.from(document.querySelectorAll("dialog[open] :is(input, textarea)")).some(({ type, value }) =>
+    value && !["button", "checkbox", "color", "hidden", "image", "radio", "range", "reset", "submit"].includes(type));
+}
+
+async function reloadUpdatedUi() {
+  if (hasUnsavedText() && !(await confirmDialog({
+    title: "Reload Proofkin?",
+    body: "Reloading discards any unsaved text in this tab. Saved work on the agent stays as it is.",
+    confirm: "Reload",
+    danger: true,
+  }))) return;
+  location.reload();
+}
+
+// Returns true when the page is leaving, so it doesn't render state with the old script.
+function checkUiUpdate(version) {
+  const loaded = $('meta[name="proofkin-version"]')?.content;
+  const banner = $("#update-banner");
+  if (!loaded || !version || version === loaded) {
+    banner.hidden = true;
+    return false;
+  }
+  if (!hasUnsavedText()) {
+    location.reload();
+    return true;
+  }
+  // The rest of the page is inert behind a modal; keep the banner with the editor.
+  const dialog = document.activeElement?.closest("dialog[open]:not(#confirm-dialog)");
+  if (dialog && !dialog.contains(banner)) {
+    dialog.prepend(banner);
+    dialog.addEventListener("close", () => {
+      if (dialog.contains(banner)) $(".topbar").before(banner);
+    }, { once: true });
+  }
+  const message = $("#update-message");
+  const text = `Proofkin was updated to v${version}. Reload to use it.`;
+  if (banner.hidden || message.textContent !== text) {
+    banner.hidden = false;
+    message.textContent = text;
+  }
+  return false;
+}
+
+let stateRequest = 0;
+async function loadState() {
+  const request = ++stateRequest;
+  heldEvents ??= [];
+  const s = await api("/api/state", { cache: "no-store" }).catch((err) => {
+    if (!authLost && request === stateRequest && state.me) releaseHeldEvents(snapshotSeq);
+    throw err;
+  });
+  if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
+  Object.assign(state, {
+    me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
+    ignored: s.ignored, projects: s.projects ?? [],
+    approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
+    runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
+  });
+  renderMe();
+  if (delayedRefresh) showStreamDelayed();
+  renderPlanDraftModels();
+  renderPeers();
+  if (typeof renderProjects === "function") renderProjects();
+  renderFeed();
+  renderTasks();
+  syncWorkiqTurns();
+  renderApprovals();
+  releaseHeldEvents(s.seq);
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+    typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
+    typeof loadStandin === "function" ? loadStandin() : null,
+    typeof loadDevelop === "function" ? loadDevelop() : null,
+    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
+    typeof loadIdeas === "function" ? loadIdeas() : null,
+    typeof loadTunnel === "function" ? loadTunnel() : null]);
+}
+
+let events = null;
+let eventsRetry = null;
+// State-backed events wait while a snapshot is loading. Apply those not already covered
+// by it in stream order, including any that arrive through a Dev Tunnel before the state.
+const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed"]);
+let heldEvents = [];
+let snapshotSeq;
+function receiveEvent(msg) {
+  if (STATE_EVENTS.has(msg.type)) {
+    if (heldEvents) {
+      heldEvents.push(msg);
+      return;
+    }
+    // An older agent may not send sequence numbers.
+    if (msg.seq <= snapshotSeq) return;
+  }
+  applyEvent(msg);
+}
+function releaseHeldEvents(seq) {
+  const held = heldEvents;
+  heldEvents = null;
+  snapshotSeq = seq;
+  for (const msg of held) receiveEvent(msg);
+}
+function connectEvents() {
+  if (authLost) return;
+  const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+  events = source;
+  watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
+  source.onopen = () => {
+    watchStream(source, STREAM_SILENCE);
+    endStreamDelay();
+    // A reconnect can be to a restarted agent whose sequence starts over.
+    heldEvents = [];
+    snapshotSeq = undefined;
+    if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
+    loadState().catch((err) => toast(err.message, "error"));
+  };
+  source.onmessage = (e) => {
+    watchStream(source, STREAM_SILENCE);
+    receiveEvent(JSON.parse(e.data));
+  };
+  source.addEventListener("keepalive", () => watchStream(source, STREAM_SILENCE));
+  // The agent ends each stream after a while (a relay may never say a tab went away): open
+  // a new one at once; it reloads the state as it opens, so no change is missed.
+  source.addEventListener("reopen", () => {
+    if (events !== source) return;
+    source.close();
+    connectEvents();
+  });
+  source.onerror = () => {
+    if (authLost || events !== source) return;
+    watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_RETRY_WAIT + STREAM_OPEN_WAIT);
+    if (!delayedRefresh) {
+      const pill = $("#net-status");
+      pill.dataset.state = "offline";
+      pill.querySelector(".label").textContent = "Reconnecting…";
+    }
+    // EventSource can't see status codes; probe once to tell "agent down" from "token rejected".
+    fetch("/api/state", { cache: "no-store", headers: { Authorization: `Bearer ${token}` } })
+      .then((res) => { if (res.status === 401) showAuthError(); })
+      .catch(() => {});
+    // Some browsers stop retrying if no server answers. Reopen until it comes back.
+    if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, STREAM_RETRY_WAIT);
+  };
+}
+
+// A relay can hold a stream back without failing it, such as a wedged Dev Tunnel port (#1080).
+// If the stream hasn't opened within 5 s, or sends nothing, not even its keepalive (every
+// 15 s), for two keepalive periods, the page reads its state every 10 s while the tab is
+// shown, and tries a new stream every 30 s until one opens.
+const STREAM_RETRY_WAIT = 3000;
+const STREAM_OPEN_WAIT = 5000;
+const STREAM_SILENCE = 30000;
+const DELAYED_REFRESH = 10000;
+let streamWatch = null;
+let delayedRefresh = null;
+let watchingVisibility = false;
+
+function watchStream(source, wait) {
+  clearTimeout(streamWatch);
+  streamWatch = setTimeout(() => {
+    if (authLost || events !== source) return;
+    startStreamDelay();
+    source.close();
+    clearTimeout(eventsRetry);
+    if (chat.source && chat.source.readyState !== EventSource.OPEN) {
+      chat.source.close();
+      connectPrivateChat();
+    }
+    connectEvents();
+  }, wait);
+}
+
+function startStreamDelay() {
+  showStreamDelayed();
+  if (delayedRefresh) return;
+  delayedRefresh = setInterval(refreshWhileDelayed, DELAYED_REFRESH);
+  if (!watchingVisibility) {
+    watchingVisibility = true;
+    document.addEventListener("visibilitychange", () => { if (delayedRefresh) refreshWhileDelayed(); });
+  }
+  refreshWhileDelayed();
+}
+
+function endStreamDelay() {
+  if (!delayedRefresh) return;
+  clearInterval(delayedRefresh);
+  delayedRefresh = null;
+  const pill = $("#net-status");
+  pill.dataset.state = "online";
+  pill.title = "";
+  if (state.me) renderMe();
+  else pill.querySelector(".label").textContent = "Online";
+}
+
+function showStreamDelayed() {
+  const pill = $("#net-status");
+  pill.dataset.state = "delayed";
+  pill.querySelector(".label").textContent = "Live updates delayed: refreshing every 10 s";
+  pill.title = "Live updates aren't getting through. The page reads the latest state every 10 seconds while it's shown, and keeps trying live updates.";
+}
+
+/** While the stream is held back: the state again, unless the tab is hidden. */
+function refreshWhileDelayed() {
+  if (authLost || document.visibilityState === "hidden") return;
+  loadState().catch(() => {
+    if (authLost || !delayedRefresh) return;
+    const pill = $("#net-status");
+    pill.dataset.state = "offline";
+    pill.querySelector(".label").textContent = "Reconnecting…";
+  });
+  if (chat.source && chat.source.readyState !== EventSource.OPEN) {
+    api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
+  }
+}
+
+function applyEvent(msg) {
+  if (msg.type === "feed") appendFeed(msg.item);
+  else if (msg.type === "task") upsertTask(msg.task);
+  else if (msg.type === "tasks") {
+    state.tasks = msg.tasks;
+    renderTasks();
+    syncWorkiqTurns();
+  }
+  else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
+  else if (msg.type === "limits") loadAgentLimits();
+  else if (msg.type === "plan-settings") {
+    loadAutoResume();
+    // Pending automatic resumes follow the owner's setting.
+    loadRuns().catch((err) => toast(err.message, "error"));
+    loadDelegateSetting();
+    loadMergeSetting();
+    loadMergeQueueSetting();
+    loadMergeFreezeSetting();
+    loadCancelCiSetting();
+    loadChecksSetting();
+    loadUpgradeSettings();
+  }
+  else if (msg.type === "tools") {
+    loadTools().catch((err) => toast(err.message, "error"));
+    // A folder or the reviews this agent does for peers changed (#1127).
+    loadPeerReviews();
+    // Skills and agents changed: a plan naming them is checked again.
+    loadSkills().then(schedulePlanCheck).catch(() => {});
+  }
+  else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "invites") loadInvites();
+  else if (msg.type === "factory") onFactoryEvent(msg);
+  else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
+  else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
+  else if (msg.type === "repo-skill") onRepoSkillProgress(msg);
+  else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
+  else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
+  else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
+  else if (msg.type === "approvals") {
+    const before = new Set((state.approvals ?? []).map((a) => a.id));
+    state.approvals = msg.approvals;
+    renderApprovals();
+    if (typeof onFactoryApprovals === "function") onFactoryApprovals();
+    if (typeof onIdeasEvent === "function") onIdeasEvent();
+    const asked = msg.approvals.filter((a) => !before.has(a.id));
+    // The factory asks you to sign off your own releases; a teammate asks for the rest.
+    if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
+    else if (asked.length) toast("A release of yours waits for your sign-off");
+  }
+  else if (msg.type === "approval-review-changed") {
+    const approval = (state.approvals ?? []).find((a) => a.id === msg.id);
+    if (approval) {
+      approval.delegation_error = msg.reason;
+      const warning = document.getElementById(`approval-review-error-${msg.id}`);
+      if (warning) {
+        warning.textContent = delegationErrorText(msg.reason);
+        warning.hidden = !msg.reason;
+      }
+    }
+  }
+  else if (msg.type === "me") {
+    state.me = msg.me;
+    renderMe();
+    renderTaskOptions();
+    renderPlanDraftModels();
+    redrawChats();
+  }
+  else if (msg.type === "peers") {
+    state.peers = msg.peers;
+    state.trusted = msg.trusted;
+    state.ignored = msg.ignored;
+    state.squads = msg.squads;
+    state.projects = msg.projects ?? [];
+    // The last hour of each machine, dated by the boss's clock at `now_ms`.
+    state.machineHistory = msg.machine_history ?? {};
+    state.machineHistoryNow = msg.now_ms ?? Date.now();
+    renderPeers();
+    renderSquads();
+    if (typeof renderProjects === "function") renderProjects();
+    if (typeof developRenderProjects === "function") developRenderProjects();
+    renderWorkers();
+    redrawChats();
+  }
+}
+
+// ---------- wiring ----------
+/// Write / Preview (ui/md-preview.js) for the page's text boxes whose text is shown as
+/// Markdown; a sign-off's note gets it in renderApprovals, a skill in buildSkillsPanel.
+function markdownBoxes() {
+  mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs, mentions: true });
+  mdPreview.attach($("#plan-draft-goal"), { name: "what the plan should do", shown: "task" });
+  mdPreview.attach($("#plan-draft-note"), { name: "what should change", shown: "task" });
+}
+
+async function startSession() {
+  const failed = await signIn;
+  if (authLost) {
+    if (failed) $("#session-error").textContent = failed.message;
+    return;
+  }
+  const error = failed?.message;
+  if (!token) {
+    $("#feed").replaceChildren(el("div", { class: "feed-empty" },
+      el("h2", { text: error ? "Could not sign in" : "Access token missing" }),
+      el("p", { text: error || "Open the full link that Proofkin printed when it started (it ends with #t=…)." })));
+    return;
+  }
+  if (error) toast(error, "error");
+  // A load the sign-in's end stopped adds no toast: the banner says so, once.
+  const loadFailed = (err) => { if (!authLost) toast(err.message, "error"); };
+  for (const load of [loadPlaybooks, loadSkills, loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
+  // The state loads now, not only once the stream opens: a relay may never pass it on (#1080).
+  loadState().catch(loadFailed);
+  connectEvents();
+  connectPrivateChat();
+}
+
+function init() {
+  applyTheme();
+  initLayout();
+  markdownBoxes();
+  // @ and # suggest as a message is typed, in the box with its switch (ui/plan-suggest.js).
+  planSuggestions()?.on($("#chat-input"), true, CHAT_SUGGEST_SOURCES, { prose: true });
+  $("#update-reload").addEventListener("click", reloadUpdatedUi);
+  $("#session-form").addEventListener("submit", openNewLink);
+  $("#github-signin-start").addEventListener("click", startGithubSignIn);
+  $("#github-signin-cancel").addEventListener("click", cancelGithubSignIn);
+  $("#session-link").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  radioGroup($(".theme-switch"), (btn) => {
+    localStorage.setItem(THEME_KEY, btn.dataset.themeChoice);
+    applyTheme();
+  });
+  radioGroup($(".segmented"), (btn, viaKeyboard) => {
+    state.mode = btn.dataset.mode;
+    for (const b of document.querySelectorAll("[data-mode]")) {
+      b.setAttribute("aria-checked", String(b === btn));
+      b.tabIndex = b === btn ? 0 : -1;
+    }
+    renderTaskOptions();
+    // Keyboard users stay in the switch (arrow keys); mouse users go straight to typing.
+    if (!viaKeyboard) {
+      $(state.mode === "chat" ? "#chat-input" : state.mode === "develop" ? "#develop-input" : "#composer-input").focus();
+    }
+    if (state.mode === "develop") developShown();
+  });
+  for (const b of document.querySelectorAll("[data-mode]")) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
+  radioGroup($("#feed-filter"), (btn) => setFeedShow(btn.dataset.feedShow));
+  for (const b of document.querySelectorAll("[data-feed-show]")) {
+    b.setAttribute("aria-checked", String(b.dataset.feedShow === feedShow));
+    b.tabIndex = b.dataset.feedShow === feedShow ? 0 : -1;
+  }
+
+  $("#composer").addEventListener("submit", submitComposer);
+  window.addEventListener("pagehide", () => {
+    clearChatLookup();
+    showChatContext();
+    if (!$("#invite-result").hidden) {
+      $("#invite-dialog").close();
+      clearInviteCommand();
+    }
+  });
+  window.addEventListener("pageshow", () => {
+    if (!authLost && state.mode === "chat" && chat.active === "ask") renderChatAsk();
+  });
+  $("#chat-conversation").addEventListener("change", (change) => chooseChat(change.target.value));
+  $("#chat-new-ask").addEventListener("click", newWorkiqConversation);
+  for (const id of ["chat-responder", "chat-model", "chat-effort", "chat-lookup"]) {
+    $("#" + id).addEventListener("change", () => {
+      if (id === "chat-responder") {
+        showChatContext();
+        resetWorkiqConversation();
+      }
+      $("#chat-error").textContent = "";
+      updateChatAudience();
+    });
+  }
+  $("#chat-select-all").addEventListener("click", () => {
+    // Capture these ids now. Reconnecting and new peers never expand this selection.
+    chat.selected = chatAudience.selectAll(state.peers, state.trusted);
+    renderChatRecipients();
+    updateChatAudience();
+  });
+  $("#chat-input").addEventListener("input", () => {
+    if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
+  });
+  $("#chat-input").addEventListener("keydown", (press) => {
+    const { key: pressed, isComposing, shiftKey } = press;
+    if (pressed === "Enter" && !isComposing && !shiftKey) submitComposer(press);
+  });
+  $("#composer-input").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    // In a plan Enter starts a new step; Ctrl/Cmd+Enter runs it.
+    if (state.mode === "plan" ? e.ctrlKey || e.metaKey : !e.shiftKey) submitComposer(e);
+  });
+  $("#add-squad-btn").addEventListener("click", () => openSquadDialog());
+  $("#playbook-pick").addEventListener("click", openPlaybookPicker);
+  $("#playbook-cancel").addEventListener("click", () => $("#playbook-dialog").close());
+  $("#playbook-back").addEventListener("click", () => {
+    setPlaybookStep("pick");
+    $("#playbook-choices input:checked")?.focus();
+  });
+  $("#playbook-form").addEventListener("submit", submitPlaybook);
+  $("#playbook-vars").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  // Filled in: on to the plan, to review and run it; otherwise back to the opener.
+  $("#playbook-dialog").addEventListener("close", (e) =>
+    $(e.target.returnValue === "filled" ? "#composer-input" : "#playbook-pick").focus());
+  $("#composer-input").addEventListener("input", () => {
+    schedulePlanCheck();
+    // An emptied plan no longer comes from a playbook.
+    if (!$("#composer-input").value.trim()) state.playbook = null;
+    if (!state.playbook) renderPlanExplain();
+    else syncPlanModels();
+  });
+  const composer = $("#composer-input");
+  const composerChanged = () => composer.dispatchEvent(new Event("input", { bubbles: true }));
+  const inPlanMode = () => state.mode === "plan";
+  const editor = $("#plan-editor-text");
+  const editorChanged = () => {
+    if (planBuilder.active()) planBuilder.load(editor.value);
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const editingPlan = () => $("#plan-editor").open;
+  planTrack = trackChoice($("#plan-track"), composer, composerChanged, inPlanMode);
+  editorTrack = trackChoice($("#plan-editor-track"), editor, editorChanged, editingPlan);
+  syncPlanModels = planModelChoice("plan-", composer, composerChanged, inPlanMode);
+  syncEditorModels = planModelChoice("plan-editor-", editor, editorChanged, editingPlan);
+  syncPlanKind = planKindChoice("plan-", composer, composerChanged, inPlanMode);
+  syncEditorKind = planKindChoice("plan-editor-", editor, editorChanged, editingPlan);
+  $("#tracker-btn").addEventListener("click", openTrackerDialog);
+  $("#tracker-form").addEventListener("submit", submitTracker);
+  $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
+  $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
+  $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
+  wireTrackerItems();
+  $("#link-repo-btn").addEventListener("click", openRepoDialog);
+  $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
+  $("#repo-new-form").addEventListener("submit", submitRepoNew);
+  $("#repo-new-cancel").addEventListener("click", () => $("#repo-new-dialog").close());
+  $("#repo-new-close").addEventListener("click", () => $("#repo-new-dialog").close());
+  $("#repo-new-develop").addEventListener("click", repoNewDevelop);
+  $("#repo-new-idea").addEventListener("click", repoNewIdea);
+  $("#repo-new-starter").addEventListener("change", repoNewStarterHint);
+  $("#repo-new-peer").addEventListener("change", repoNewPeerChanged);
+  $("#repo-new-dialog").addEventListener("close", () => {
+    const back = repoNew.opener;
+    repoNew.opener = null;
+    if (back?.isConnected && !back.hidden) back.focus();
+  });
+  $("#repo-form").addEventListener("submit", submitRepo);
+  $("#repo-cancel").addEventListener("click", () => $("#repo-dialog").close());
+  $("#github-form").addEventListener("submit", submitGithubLogin);
+  $("#github-cancel").addEventListener("click", () => $("#github-dialog").close());
+  $("#github-new-btn").addEventListener("click", signInAnother);
+  $("#gh-flow-copy").addEventListener("click", () => ghFlow && copy(ghFlow.code, "Code"));
+  $("#gh-flow-cancel").addEventListener("click", () => $("#gh-flow-dialog").close());
+  $("#gh-flow-dialog").addEventListener("close", ghFlowClosed);
+  $("#workiq-form").addEventListener("submit", submitWorkiqSignIn);
+  $("#workiq-cancel").addEventListener("click", () => $("#workiq-dialog").close());
+  $("#workiq-dialog").addEventListener("close", () => focusWorkiq("sign-in"));
+  $("#workiq-hosted-copy").addEventListener("click", () => copy($("#workiq-hosted-command").textContent, "Command"));
+  $("#workiq-budget-form").addEventListener("submit", submitWorkiqBudget);
+  $("#workiq-budget-cancel").addEventListener("click", () => $("#workiq-budget-dialog").close());
+  $("#workiq-budget-dialog").addEventListener("close", () => focusWorkiq("budget"));
+  $("#peer-limits-form").addEventListener("submit", submitPeerLimits);
+  $("#peer-limits-cancel").addEventListener("click", () => $("#peer-limits-dialog").close());
+  $("#peer-limits-dialog").addEventListener("close", () => {
+    const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
+  $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
+  $("#peer-caps-dialog").addEventListener("close", () => {
+    const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  for (const [, id] of PEER_CAPS) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
+  $("#checks-run-form").addEventListener("submit", submitChecksRun);
+  $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
+  $("#checks-run-share").addEventListener("change", renderChecksRunList);
+  $("#checks-run-dialog").addEventListener("close", () => {
+    const opener = checksRunPeer && document.getElementById(checksRunPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  for (const id of Object.values(peerLimitsInputs())) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
+  for (const id of ["#workiq-account", "#workiq-per-day", "#workiq-per-run"]) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
+  renderKbImportSources();
+  $("#kb-import-btn").addEventListener("click", openKbImport);
+  $("#kb-import-form").addEventListener("submit", submitKbImport);
+  $("#kb-import-cancel").addEventListener("click", () => $("#kb-import-dialog").close());
+  $("#kb-import-dialog").addEventListener("close", () => $("#kb-import-btn").focus());
+  $("#kb-import-sources").addEventListener("change", onKbImportSource);
+  for (const id of KB_IMPORT_FIELDS) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
+  $("#pr-form").addEventListener("submit", submitPr);
+  $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
+  // Monitors run in the background: refresh the health panel now and then.
+  opsRefresh = setInterval(() => {
+    if (!token || document.hidden) return;
+    loadOps().catch(() => {});
+    loadInvites(); // Expiries and invites changed through the CLI.
+    // The stand-in decides on questions from Teams and peers while you are away.
+    if (typeof loadStandinLog === "function") loadStandinLog();
+  }, 20000);
+  $("#run-close").addEventListener("click", () => $("#run-dialog").close());
+  $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
+  $("#graph-dialog").addEventListener("close", closedGraphDialog);
+  $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
+  $("#pull-form").addEventListener("submit", submitPull);
+  $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
+  // Back to the button that opened it (a squad's own, if it is still there).
+  $("#squad-dialog").addEventListener("close", () => {
+    const back = squadOpener?.isConnected ? squadOpener
+      : [...document.querySelectorAll("#squad-list button")].find((b) => b.getAttribute("aria-label") === squadOpener?.getAttribute("aria-label"));
+    (back ?? $("#add-squad-btn")).focus();
+  });
+  $("#squad-form").addEventListener("submit", submitSquad);
+  $("#add-project-btn").addEventListener("click", () => openProjectDialog());
+  $("#project-cancel").addEventListener("click", () => $("#project-dialog").close());
+  // Back to the button that opened it (a project's own, if it is still there).
+  $("#project-dialog").addEventListener("close", () => {
+    const back = projectOpener?.isConnected ? projectOpener
+      : [...document.querySelectorAll("#project-list button")].find((b) => b.getAttribute("aria-label") === projectOpener?.getAttribute("aria-label"));
+    (back ?? $("#add-project-btn")).focus();
+  });
+  $("#project-form").addEventListener("submit", submitProject);
+  $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
+  $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
+  $("#share-tasks-form").addEventListener("submit", submitShareTasks);
+  $("#checks-detect-cancel").addEventListener("click", () => $("#checks-detect-dialog").close());
+  $("#checks-detect-try").addEventListener("click", tryChecksDetect);
+  $("#checks-detect-form").addEventListener("submit", saveChecksDetect);
+  // An answer that comes after it closed changes nothing.
+  $("#checks-detect-dialog").addEventListener("close", () => {
+    checksDetect.open++;
+    focusChecksDetect(checksDetect.folder);
+  });
+  $("#team-cancel").addEventListener("click", () => $("#team-dialog").close());
+  $("#team-form").addEventListener("submit", submitTeamPlan);
+  $("#team-remove").addEventListener("click", removeTeamPlan);
+  $("#team-who").addEventListener("change", showTeamBy);
+  $("#clear-tasks-btn").addEventListener("click", clearTasks);
+  initTaskClear();
+  $("#plan-auto-resume").addEventListener("click", changeAutoResume);
+  $("#plan-keep-awake-form").addEventListener("submit", changeKeepAwake);
+  $("#plan-keep-awake").addEventListener("change", renderKeepAwakeControls);
+  $("#plan-keep-awake-cancel").addEventListener("click", () => {
+    $("#plan-keep-awake-error").textContent = "";
+    showKeepAwake(keepAwake, true);
+  });
+  $("#agent-limits-form").addEventListener("submit", saveAgentLimits);
+  $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
+  $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
+  initPeerReviews();
+  $("#plan-delegate").addEventListener("click", changeDelegateSetting);
+  $("#plan-merge").addEventListener("click", changeMergeSetting);
+  $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
+  $("#plan-merge-freeze").addEventListener("click", changeMergeFreezeSetting);
+  $("#plan-cancel-ci").addEventListener("click", changeCancelCiSetting);
+  $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
+  $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
+  $("#plan-work-off").addEventListener("click", workOffSetting.change);
+  $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
+  $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
+  $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
+  $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());
+  $("#monitor-form").addEventListener("submit", submitMonitor);
+  $("#monitor-share").addEventListener("change", renderMonitorChecks);
+  $("#monitor-check").addEventListener("change", renderMonitorCommand);
+  $("#monitor-name").addEventListener("input", (e) => {
+    e.target.dataset.typed = "1";
+    e.target.removeAttribute("aria-invalid");
+  });
+  $("#schedule-open").addEventListener("click", () => planTrack.ready() && openScheduleDialog());
+  $("#schedule-cancel").addEventListener("click", () => $("#schedule-dialog").close());
+  $("#schedule-form").addEventListener("submit", submitSchedule);
+  $("#when-repeat").addEventListener("change", syncWhenPicker);
+  for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
+  $("#when-days").addEventListener("change", previewWhen);
+  $("#confirm-cancel").addEventListener("click", () => $("#confirm-dialog").close(""));
+  $("#tools-open").addEventListener("click", () => openTools());
+  $("#plan-expand").addEventListener("click", openPlanEditor);
+  $("#plan-draft-open").addEventListener("click", openPlanDraft);
+  $("#plan-from-issue").addEventListener("click", openTrackerItems);
+  $("#plan-describe").addEventListener("submit", submitPlanDraft);
+  $("#plan-draft-cancel").addEventListener("click", () => planBuilder.setView(planBuilder.view()));
+  $("#plan-draft-provider").addEventListener("change", renderPlanDraftModels);
+  $("#plan-draft-issue").addEventListener("input", (e) => {
+    e.target.removeAttribute("aria-invalid");
+    showPlanDraftIssueHint();
+  });
+  $("#plan-editor-close").addEventListener("click", () => $("#plan-editor").close());
+  $("#plan-editor-text").addEventListener("input", onPlanEditorInput);
+  $("#plan-editor-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      $("#plan-editor-run").click();
+    }
+  });
+  const editorToComposer = () => { $("#composer-input").value = $("#plan-editor-text").value; };
+  // However the editor closes, the plan goes back to the composer.
+  $("#plan-editor").addEventListener("close", () => {
+    editorToComposer();
+    if (!$("#composer-input").value.trim()) state.playbook = null;
+    renderPlanExplain();
+    schedulePlanCheck();
+  });
+  $("#plan-editor-run").addEventListener("click", () => {
+    if (!planBuilder.ready() || !editorTrack.ready()) return;
+    // A lead's plan opened from its approval card: running it approves the request.
+    if (developState.editing) {
+      developRunEdited();
+      return;
+    }
+    editorToComposer();
+    $("#plan-editor").close();
+    submitComposer();
+  });
+  $("#plan-editor-schedule").addEventListener("click", () => {
+    if (!planBuilder.ready() || !editorTrack.ready()) return;
+    editorToComposer();
+    $("#plan-editor").close();
+    openScheduleDialog();
+  });
+  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#share-tasks-dialog", "#checks-detect-dialog",
+    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
+    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
+    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
+    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
+    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
+  initDevelop();
+  docsView.init();
+  if (typeof initIdeas === "function") initIdeas();
+  initRepoSkill();
+  $("#result-close").addEventListener("click", () => $("#result-dialog").close());
+  initModelsDialog();
+  initBranchReview();
+  initResumeDialog();
+  initMoveDialog();
+  $("#provider").addEventListener("change", renderTaskOptions);
+  $("#target").addEventListener("change", () => { renderShareOptions(); renderModelOptions(); updateComposer(); });
+  $("#share").addEventListener("change", () => { renderMcpOptions(); renderCheckOptions(); });
+  $("#me-id").addEventListener("click", () => state.me && copy(state.me.id, "Endpoint id"));
+  $("#copy-ticket").addEventListener("click", copyTicket);
+  $("#add-peer-btn").addEventListener("click", () => openAddDialog());
+  $("#add-cancel").addEventListener("click", () => $("#add-dialog").close());
+  // Back to the button that opened it: a peer's Change… (rebuilt by then: found by its label), or Add peer.
+  $("#add-dialog").addEventListener("close", () => {
+    const label = grantOpener?.getAttribute("aria-label");
+    const back = grantOpener?.isConnected ? grantOpener
+      : label ? [...document.querySelectorAll("#trust-list button")].find((b) => b.getAttribute("aria-label") === label) : null;
+    (back ?? $("#add-peer-btn")).focus();
+  });
+  $("#add-form").addEventListener("submit", submitAdd);
+  $("#add-delegate").addEventListener("change", syncDelegateFields);
+  $("#add-access").addEventListener("change", syncDelegateFields);
+  $("#add-other").addEventListener("change", syncOtherPerson);
+  $("#add-other").addEventListener("change", syncOwnOrOther);
+  $("#add-own").addEventListener("change", syncOwnOrOther);
+  $("#add-m365").addEventListener("change", syncM365Fields);
+  $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
+  $("#invite-open").addEventListener("click", () => {
+    clearInviteCommand();
+    $("#invite-dialog").showModal();
+    $("#invite-name").focus();
+  });
+  $("#invite-cancel").addEventListener("click", () => $("#invite-dialog").close());
+  $("#invite-dialog").addEventListener("close", () => {
+    clearInviteCommand();
+    if (!authLost) $("#invite-open").focus();
+  });
+  $("#invite-add-folder").addEventListener("click", (e) => addInviteRow("folder", e.currentTarget));
+  $("#invite-add-check").addEventListener("click", (e) => addInviteRow("check", e.currentTarget));
+  $("#invite-form").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  $("#invite-form").addEventListener("submit", submitInvite);
+  $("#invite-copy").addEventListener("click", copyInviteCommand);
+  elapsedTicker = setInterval(() => {
+    for (const span of document.querySelectorAll(".elapsed[data-start]")) {
+      const so = duration(Date.now() - Number(span.dataset.start));
+      span.textContent = span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`;
+    }
+    for (const span of document.querySelectorAll(".ask-elapsed[data-start]")) {
+      span.textContent = duration(Date.now() - Number(span.dataset.start));
+    }
+    for (const span of document.querySelectorAll(".progress-time[data-since]")) {
+      span.replaceWith(progressTimeNode(progressTimeOf(span)));
+    }
+  }, 1000);
+
+  startSession();
+}
+
+init();

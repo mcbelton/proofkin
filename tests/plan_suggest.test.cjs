@@ -923,7 +923,7 @@ function pageCases() {
     const tag = new RegExp(`<textarea id="${id}"[^>]*>`).exec(html)[0];
     assert.ok(!/role=|aria-expanded/.test(tag), `${tag}: the script makes it a combobox`);
   }
-  const app = read("app.js");
+  const { app } = require("./app-loader.cjs");
   assert.ok(app.includes('return typeof planSuggest === "undefined" ? null : planSuggest;'));
   for (const call of app.match(/(?<!function )planSuggestions\(\)\S*/g)) assert.match(call, /^planSuggestions\(\)\?\./, call);
   // Both plan text boxes suggest; the composer only in Plan mode; from the peers, folders

@@ -9795,12 +9795,16 @@ Workflow for a change:
 5. Keep the report (`target\evidence\report.md`) with the PR or release as its evidence.
 
 The web UI's node tests (`tests/*.test.cjs`, each run by a test in `tests/ui.rs`) load
-`ui/app.js` through one loader, [tests/app-loader.cjs](tests/app-loader.cjs), never by
-picking out its functions themselves: `loadApp(sandbox, ...code)` gives the sandbox every
-top-level `function` of app.js (declared, none of the page's own code run), then runs `code`,
-the parts the test needs: a section (`slice(start, end)`) or a statement
-(`statement("let draftTree")`). A function the test runs can then call any helper app.js
-declares, so a new helper needs no change in the tests. Define fakes after it
+the page's script through one loader, [tests/app-loader.cjs](tests/app-loader.cjs), never by
+reading it or picking out its functions themselves. The script is in parts, `ui/app/*.js`, one
+per panel or section, which the page gets as one classic script, `/app.js`: `src/ui.rs` joins
+them with `concat!` in their names' order (a new part goes in that list too), and the first
+part's `"use strict"` covers them all. `loadApp(sandbox, ...code)` gives the sandbox every
+top-level `function` of every part (declared in strict mode, none of the page's own code run;
+a stack names the part's file and line), then runs `code`, the pieces the test needs: a
+section (`slice(start, end)`) or a statement (`statement("let draftTree")`), found in
+whichever part holds it. A function the test runs can then call any helper app.js declares,
+so a new helper needs no change in the tests. Define fakes after it
 (`Object.assign(loadApp({}), { api })`), and write app.js's top-level helpers as `function`
 declarations, not `const` arrows, which the loader doesn't see.
 

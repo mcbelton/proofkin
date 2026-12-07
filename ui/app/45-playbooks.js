@@ -1,0 +1,1024 @@
+// ---------- playbooks ----------
+let playbooks = [];
+/** The playbook picker: the playbook picked, and its step (pick, then fill in). */
+const playbookPicker = { name: null, step: "pick" };
+
+async function loadPlaybooks() {
+  playbooks = (await api("/api/playbooks")).playbooks;
+  renderPlanExplain();
+}
+
+function nOf(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+const PLAN_INTRO = [
+  "**A plan runs several agent tasks on your peers, in order, and keeps evidence of what was proven.**",
+  "",
+  "Press **Start from a playbook…** for a ready-made one, or write your own, one step per line:",
+  "",
+  "- `claim: C-1 The parser handles empty input`: what must be true at the end",
+  "- `fix @alice:app skill=implement-change verify=test claims=C-1 Make the parser accept empty input`: step `fix` runs on peer alice in her `app` folder; afterwards alice's runtime runs her `test` check, and the step only passes if it does",
+  "- `review after fix approve @me claims=C-1 Approve the fix`: after `fix`, you sign off",
+  "",
+  "Other options: `attempts=3` (retry with the failures), `apply=fix` (another peer checks the commit independently), `context=` / `save=` (knowledge), `#squad` (any member of a squad). A claim is proven only by passing checks or a sign-off; the run is saved under **Evidence runs**.",
+].join("\n");
+
+/// What a playbook does, proves and needs, as Markdown.
+function playbookText(p) {
+  const o = p.outline;
+  return [
+    `**${p.name}: ${p.description}**`,
+    "",
+    "What it does, step by step:",
+    ...o.steps.map((s, i) => `${i + 1}. ${s}`),
+    "",
+    "What it proves (only with passing checks or a sign-off):",
+    ...o.claims.map(([id, claim]) => `- ${id}: ${claim}`),
+    "",
+    "What you need:",
+    ...o.needs.map((n) => `- ${n}`),
+  ].join("\n");
+}
+
+/// Explains the playbook the plan came from (or what a plan is) above the plan box.
+function renderPlanExplain() {
+  syncPlanModels();
+  syncPlanKind();
+  const box = $("#plan-explain");
+  if (state.mode !== "plan") {
+    box.hidden = true;
+    return;
+  }
+  const p = playbooks.find((x) => x.name === state.playbook);
+  const text = p?.outline ? playbookText(p) : !$("#composer-input").value.trim() ? PLAN_INTRO : null;
+  box.hidden = !text;
+  if (text) {
+    // Collapsed unless its owner opened it (remembered): the plan box stays in view.
+    const details = el("details", { open: localStorage.getItem(EXPLAIN_KEY) === "open" },
+      el("summary", { text: p?.outline ? `From the ${p.name} playbook: what it does` : "What is a plan?" }), renderMarkdown(text));
+    details.addEventListener("toggle", () => localStorage.setItem(EXPLAIN_KEY, details.open ? "open" : "closed"));
+    box.replaceChildren(details);
+  }
+}
+const EXPLAIN_KEY = "p2pagents-plan-explain";
+
+const CHECK_VARS = new Set(["build", "test", "lint", "secscan", "licenses", "secrets"]);
+const APPROVER_VARS = new Set(["approver", "privacy_approver", "product_owner", "tech_lead", "security_champion", "leader"]);
+const VAR_HELP = {
+  peer: "The peer that does the work (connected peers that run tasks)",
+  folder: "A folder that peer shares with you",
+  reviewers: "A squad whose members review independently",
+  approver: "Who signs off",
+  privacy_approver: "Who accepts the privacy review (data dictionary and data flows)",
+  product_owner: "Who accepts the spec, the prototype and the product review",
+  tech_lead: "Who accepts the API contract and the technical review",
+  security_champion: "Who accepts the threat model",
+  leader: "Who accepts the plan in the leadership review",
+  change: "What to change, in a sentence",
+  change_id: "A short id for this change (letters, digits, -)",
+  project: "The project's name",
+  spec: "The feature's folder on this computer: specs/NNN-name in a Spec Kit project, or openspec/changes/<id> (a project folder with one feature works too). Or the https:// link of a Word, Markdown or text document on SharePoint or OneDrive, read through Work IQ with this profile's sign-in",
+};
+/// Help that differs in one playbook.
+const PLAYBOOK_VAR_HELP = {
+  "agent-factory": {
+    change: "What the agent does, in a sentence",
+    change_id: "The agent's name (letters, digits, -), as in proofkin factory",
+    folder: "The folder (a git repository, shared with worktrees) the agent is kept in as code",
+    reviewers: "The red-team squad: its members review the agent independently",
+    security_champion: "Who accepts the agent's capabilities and threats",
+    approver: "Who evaluates and releases the agent: its owner",
+  },
+  release: {
+    folder: "The peer's clone of the repository to release: shared with worktrees and taking pull request steps",
+    list: "The knowledge topic holding the list proofkin release notes printed (save it with proofkin kb add)",
+    approver: "Who accepts the release notes and the version",
+  },
+  "review-docs": {
+    folder: "The peer's folder with the documents, the code and the spec",
+    docs: "What to review: all, or the documents' paths (for example design/architecture.md)",
+  },
+  "improve-docs": {
+    folder: "The peer's folder (shared with worktrees) with the documents: the pull request comes from it",
+    findings: "The findings to apply, as the Documents view filled them in",
+    checks: "The checks that must pass after the change (design:arch, spec:spec…)",
+    approver: "Who approves applying the findings: nothing changes before",
+  },
+  readiness: {
+    folder: "The peer's folder (shared with worktrees) with spec/, design/ and the code: ready/ is written there",
+    change: "The feature to judge for production, in a sentence",
+    approver: "Who accepts the readiness package: then each gap is filed as an issue",
+  },
+};
+
+/// The playbook picker's step: "pick" (the list and what each does) or "fill" (who and where).
+function setPlaybookStep(step) {
+  playbookPicker.step = step;
+  const p = playbooks.find((x) => x.name === playbookPicker.name);
+  $("#playbook-step-pick").hidden = step !== "pick";
+  $("#playbook-step-fill").hidden = step !== "fill";
+  $("#playbook-back").hidden = step !== "fill";
+  $("#playbook-submit").textContent = step === "pick" ? "Next: who and where" : "Fill in the plan";
+  $("#playbook-h").textContent = step === "pick" ? "Start from a playbook" : `${p?.name ?? "Playbook"}: who and where`;
+  $("#playbook-desc").textContent = step === "pick"
+    ? "A playbook is a ready-made plan for one stage of the lifecycle. Pick one to see what it does, then say who does the work and where."
+    : `${p?.description ?? ""}. The plan is checked before it runs.`;
+  $("#playbook-error").textContent = "";
+}
+
+/// Shows what playbook `name` does, proves and needs, beside the list.
+function showPlaybookDetail(name) {
+  const p = playbooks.find((x) => x.name === name);
+  if (!p) return;
+  playbookPicker.name = name;
+  const o = p.outline;
+  const remove = p.saved ? el("button", { type: "button", class: "btn small danger", text: "Remove playbook", "aria-label": `Remove the saved playbook ${p.name}` }) : null;
+  remove?.addEventListener("click", () => removePlaybook(p.name));
+  $("#playbook-detail").replaceChildren(
+    el("h3", { text: p.name }),
+    p.saved ? el("p", { class: "muted small", text: "Saved from a plan in this profile (Graph view › Save as a playbook…)." }) : null,
+    el("p", { class: "muted", text: p.description }),
+    ...(o ? [
+      el("h4", { text: "What it does" }),
+      el("ol", {}, ...o.steps.map((s) => el("li", {}, inlineMd(s)))),
+      el("h4", { text: "What it proves" }),
+      el("ul", {}, ...o.claims.map(([id, claim]) => el("li", {}, el("strong", { text: `${id} ` }), inlineMd(claim)))),
+      el("h4", { text: "What you need" }),
+      el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
+    ] : [el("p", { class: "form-error", text: "Its plan no longer reads as a plan: save it again from the plan editor, or remove it." })]),
+    p.text || remove ? el("p", { class: "pb-detail-actions" }, p.text ? el("button", {
+      type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
+      onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
+    }, "View graph") : null, remove) : null);
+}
+
+/// Removes saved playbook `name`, once its owner confirms; the built-in ones stay.
+async function removePlaybook(name) {
+  const ok = await confirmDialog({
+    title: `Remove the playbook ${name}?`,
+    body: "It is no longer offered when you start a plan. Plans you started from it, and their runs, stay.",
+    confirm: "Remove playbook",
+    danger: true,
+    focusFallback: () => $("#playbook-choices input:checked"),
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/playbooks/${encodeURIComponent(name)}`, { method: "DELETE" });
+    await loadPlaybooks();
+    if ($("#playbook-dialog").open) {
+      if (playbooks.length) openPlaybookPicker();
+      else $("#playbook-dialog").close();
+    }
+    toast(`Removed the playbook ${name}`);
+  } catch (err) {
+    $("#playbook-error").textContent = err.message;
+  }
+}
+
+/// Playbook `p`'s plan with each {{var}} as its default, else its name: who and where are
+/// asked next.
+function playbookPlanText(p) {
+  const value = (name) => p.vars?.find((v) => v.name === name)?.default || name;
+  return p.text.replace(/\{\{([A-Za-z0-9_-]+)\}\}/g, (_, name) => value(name));
+}
+
+/// Opens the playbook picker: every playbook with what it is for, and the details of
+/// the one picked; next, who does the work and where.
+function openPlaybookPicker() {
+  if (!playbooks.length) {
+    toast("The playbooks are still loading; try again in a moment", "error");
+    return;
+  }
+  const want = playbooks.some((x) => x.name === state.playbook) ? state.playbook
+    : playbooks.some((x) => x.name === playbookPicker.name) ? playbookPicker.name : playbooks[0].name;
+  $("#playbook-choices").replaceChildren(...playbooks.map((p) => {
+    const radio = el("input", { type: "radio", name: "playbook", value: p.name, checked: p.name === want });
+    radio.addEventListener("change", () => showPlaybookDetail(p.name));
+    return el("label", { class: "pick-card" }, radio,
+      el("span", { class: "pick-body" },
+        el("span", { class: "pick-name" }, p.name, p.saved ? el("span", { class: "badge neutral pick-saved", text: "Saved" }) : null),
+        el("span", { class: "pick-desc", text: p.description }),
+        el("span", { class: "pick-meta", text: p.outline ? `${nOf(p.outline.steps.length, "step")} · proves ${nOf(p.outline.claims.length, "claim")}` : "Its plan no longer reads as a plan" })));
+  }));
+  showPlaybookDetail(want);
+  setPlaybookStep("pick");
+  $("#playbook-dialog").returnValue = "";
+  $("#playbook-dialog").showModal();
+  $("#playbook-choices input:checked")?.focus();
+}
+
+/// Opens playbook `name`'s fill step with `preset` values (a select keeps its own when it
+/// has no such option), in plan mode; `before` runs first (it closes the opener's dialog).
+/// Answers what stopped it, or null.
+function openPlaybookFill(name, preset = {}, { before } = {}) {
+  if (!playbooks.some((x) => x.name === name)) {
+    return playbooks.length ? `There is no playbook ${name} here.` : "The playbooks are still loading; try again in a moment.";
+  }
+  before?.();
+  if (state.mode !== "plan") document.querySelector('[data-mode="plan"]')?.click();
+  playbookPicker.name = name;
+  renderPlaybookVars(name);
+  for (const [key, value] of Object.entries(preset)) {
+    const field = $(`#pb-var-${key}`);
+    if (!field || value == null) continue;
+    if (field instanceof HTMLSelectElement && ![...field.querySelectorAll("option")].some((o) => o.value === value)) continue;
+    field.value = value;
+    field.dispatchEvent(new Event("change"));
+  }
+  setPlaybookStep("fill");
+  $("#playbook-dialog").returnValue = "";
+  $("#playbook-dialog").showModal();
+  $("#playbook-vars").querySelector("select, input")?.focus();
+  return null;
+}
+
+/// The values playbook `name` needs: peers, their folders and checks, approvers, squads.
+function renderPlaybookVars(name) {
+  const p = playbooks.find((x) => x.name === name);
+  playbookPicker.name = name;
+  $("#playbook-replaces").hidden = !$("#composer-input").value.trim();
+  const workers = state.peers.filter((x) => x.capabilities.length);
+  const select = (name, options, value) => {
+    const s = el("select", { name }, ...options.map(([v, label]) => el("option", { value: v, text: label })));
+    if (options.some(([v]) => v === value)) s.value = value;
+    return s;
+  };
+  const fields = {};
+  const box = $("#playbook-vars");
+  box.replaceChildren();
+  const peerShares = () => workers.find((w) => w.name === fields.peer?.value)?.shares ?? [];
+  const folderChecks = () => peerShares().find((s) => s.name === fields.folder?.value)?.checks ?? [];
+  const refreshFolder = () => {
+    if (!(fields.folder instanceof HTMLSelectElement)) return;
+    const shares = peerShares();
+    const want = fields.folder.value || p.vars.find((v) => v.name === "folder")?.default;
+    fields.folder.replaceChildren(...(shares.length
+      ? shares.map((s) => el("option", { value: s.name, text: folderChoiceLabel(s, { details: true }) }))
+      : [el("option", { value: "", text: "(this peer shares no folder with you)" })]));
+    if (shares.some((s) => s.name === want)) fields.folder.value = want;
+    refreshChecks();
+  };
+  const refreshChecks = () => {
+    const checks = folderChecks();
+    for (const [name, field] of Object.entries(fields)) {
+      if (!CHECK_VARS.has(name)) continue;
+      const want = checks.includes(name) ? name : field.value;
+      field.replaceChildren(...(checks.length
+        ? checks.map((c) => el("option", { value: c, text: c }))
+        : [el("option", { value: name, text: `${name} (the folder has no checks yet)` })]));
+      field.value = checks.includes(want) ? want : checks[0] ?? name;
+    }
+  };
+  for (const v of p.vars) {
+    let field;
+    if (v.name === "peer") {
+      field = select("peer", workers.length ? workers.map((w) => [w.name, `${w.name} (${w.capabilities.map(providerLabel).join(", ")})`]) : [["", "(no connected peer runs tasks)"]], v.default);
+      field.addEventListener("change", refreshFolder);
+    } else if (v.name === "folder") {
+      field = el("select", { name: "folder" });
+      field.addEventListener("change", refreshChecks);
+    } else if (CHECK_VARS.has(v.name)) {
+      field = el("select", { name: v.name }, el("option", { value: v.default, text: v.default }));
+    } else if (APPROVER_VARS.has(v.name)) {
+      field = select(v.name, [["me", "me (you, in this UI)"], ...state.trusted.map((t) => [t.name, t.name])], v.default);
+    } else if (v.name === "reviewers" && (state.squads ?? []).length) {
+      field = select("reviewers", state.squads.map((s) => [s.name, s.built_in
+        ? `#${s.name} (every peer on your allowlist)` : `#${s.name} (${s.members.map((m) => m.name).join(", ")})`]), v.default);
+    } else {
+      field = el("input", { type: "text", name: v.name, value: v.default ?? "", spellcheck: "false", autocomplete: "off" });
+      if (v.name === "spec") field.placeholder = "e.g. D:\\src\\shop\\specs\\001-photo-albums";
+    }
+    fields[v.name] = field;
+    field.id = `pb-var-${v.name}`;
+    field.required = v.default == null;
+    const noWorker = v.name === "peer" && !workers.length;
+    const help = noWorker ? NO_WORKER
+      : CHECK_VARS.has(v.name) ? `The folder's check that runs as "${v.name}"`
+      : PLAYBOOK_VAR_HELP[p.name]?.[v.name] ?? VAR_HELP[v.name];
+    if (help) field.setAttribute("aria-describedby", `${field.id}-hint`);
+    box.append(el("div", { class: "field" },
+      el("label", { for: field.id, text: field.required ? `${v.name} (required)` : v.name }),
+      field,
+      help ? el("span", { class: `small hint-text ${noWorker ? "warn-text" : "muted"}`, id: `${field.id}-hint`, text: help }) : null));
+  }
+  refreshFolder();
+}
+
+const NO_WORKER = "None of your connected peers runs tasks yet. Add one under Settings › Peers and allowlist (Add peer); its agent needs Copilot, Claude or Codex signed in.";
+
+/// Flags the fill step's empty required values; shows what to do and focuses the
+/// first. True if every required value is there.
+function checkPlaybookVars() {
+  const fields = [...document.querySelectorAll("#playbook-vars [name]")];
+  const missing = fields.filter((f) => f.required && !f.value.trim());
+  for (const f of fields) {
+    if (missing.includes(f)) f.setAttribute("aria-invalid", "true");
+    else f.removeAttribute("aria-invalid");
+  }
+  if (!missing.length) return true;
+  $("#playbook-error").textContent = missing[0].name === "peer" && !missing[0].value
+    && !state.peers.some((x) => x.capabilities.length)
+    ? "No peer can do this work yet: see the note under peer."
+    : `Fill in ${missing.map((f) => f.name).join(", ")}.`;
+  missing[0].focus();
+  return false;
+}
+
+async function submitPlaybook(e) {
+  e.preventDefault();
+  const error = $("#playbook-error");
+  if (playbookPicker.step === "pick") {
+    const picked = $("#playbook-choices input:checked")?.value;
+    if (!picked) {
+      error.textContent = "Pick a playbook.";
+      return;
+    }
+    renderPlaybookVars(picked);
+    setPlaybookStep("fill");
+    $("#playbook-vars").querySelector("select, input")?.focus();
+    return;
+  }
+  const name = playbookPicker.name;
+  if (!checkPlaybookVars()) return;
+  const vars = Object.fromEntries([...document.querySelectorAll("#playbook-vars [name]")].map((i) => [i.name, i.value]));
+  const button = $("#playbook-submit");
+  button.disabled = true;
+  button.textContent = "Filling in…";
+  try {
+    const res = await api(`/api/playbooks/${encodeURIComponent(name)}`, { method: "POST", body: JSON.stringify({ vars }) });
+    $("#composer-input").value = res.text;
+    state.playbook = name;
+    $("#playbook-dialog").close("filled");
+    renderPlanExplain();
+    const ok = await checkPlan(res.text);
+    // An imported spec: what was found (its warnings are at the top of the plan).
+    const imported = res.notes?.length ? `${res.notes[0]} ` : "";
+    toast(ok ? `${imported}Playbook filled in and checked: review it, then Ctrl+Enter to run` : `${imported}Playbook filled in, but it has problems (see under the plan)`, ok ? "" : "error");
+  } catch (err) {
+    const candidates = err.body?.candidates ?? [];
+    const spec = $("#pb-var-spec");
+    if (candidates.length && spec) {
+      error.replaceChildren(`That folder has ${candidates.length} specs. Pick one:`,
+        el("span", { class: "spec-picks" }, ...candidates.map((c) => el("button", {
+          type: "button", class: "btn small", title: c.path,
+          onclick: () => {
+            spec.value = c.path;
+            error.textContent = "";
+            $("#playbook-submit").focus();
+          },
+        }, `${c.id}: ${c.title}`))));
+    } else {
+      error.textContent = err.message;
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = playbookPicker.step === "pick" ? "Next: who and where" : "Fill in the plan";
+  }
+}
+
+/// The colors behind a plan's text box (ui/plan-colors.js), if its script loaded: without
+/// it the box is the plain text box.
+function planLayer() {
+  return typeof planColors === "undefined" ? null : planColors;
+}
+
+/// The suggestions as a plan is typed (ui/plan-suggest.js), if its script loaded: without
+/// it the box is the plain text box.
+function planSuggestions() {
+  return typeof planSuggest === "undefined" ? null : planSuggest;
+}
+
+/// The hint under a plan's text box (in Plan mode, and the plan editor's Text view) that
+/// says what the box does as you type: shown, and describing the box, while it holds a
+/// plan (`on`); a task prompt is plain text, so it has no such hint.
+function showPlanHint(input, hint, on) {
+  hint.hidden = !on;
+  mdPreview.describe(input, hint.id, on);
+}
+
+/// What the plan's text boxes suggest, by what is typed at the caret, from what the page
+/// knows when asked: who runs a step, after @ or #, from the peers, their folders and the
+/// squads; an issue, after # in issue= or track:, from the plans in Tasks (titled as GitHub
+/// said when Track on GitHub looked one up); an option's values, from the folder the step
+/// runs in (as the plan builder finds it), your skills and its peers' models; the plan's
+/// steps in after and apply=.
+const PLAN_SUGGEST_SOURCES = {
+  target: () => planSuggestions()?.targetChoices(state, {
+    squadTargets, notice: availabilityNotice, folderLabel: (s) => folderChoiceLabel(s, { lowerAccess: true }),
+  }) ?? [],
+  issue: (typing, text) => planSuggestions()?.issueChoices(state, {
+    repo: planText.trackerForPlan(text, tracker)?.repo ?? null, titles: lookedUpIssues(),
+  }) ?? [],
+  value: (typing, text) => planSuggestions()?.valueChoices(typing, text, state, {
+    folder: (target) => planBuilder.folderOf(target), agents: stepAgents,
+  }) ?? [],
+  step: (typing, text) => planSuggestions()?.stepChoices(typing, text) ?? [],
+};
+
+/// The issues Track on GitHub looked up, as GitHub said them, by URL.
+function lookedUpIssues() {
+  const issues = [...trackLookups.values()].map((l) => l.data?.issue).filter((i) => i?.url);
+  return new Map(issues.map((i) => [i.url, i]));
+}
+
+/// What the chat composer suggests as a message is typed (plan-text.js mentionAt says where
+/// @ or # is typed), from the plan's text boxes' sources: after @ the peers (online first)
+/// and this agent, the names a message shows as chips; after # the squads and the issues of
+/// the plans in Tasks, #N in the linked tracker's repository, where #N links. Shown only:
+/// who gets a message is its conversation's, whoever it mentions.
+const CHAT_SUGGEST_SOURCES = {
+  mention: (typing, text) => planSuggestions()?.messageChoices(
+    PLAN_SUGGEST_SOURCES.target(typing, text),
+    planSuggestions()?.issueChoices(state, { repo: chatRefs().issues, titles: lookedUpIssues() }),
+    {
+      me: state.me?.name ?? null,
+      worker: (name) => {
+        const known = [...(state.peers ?? []), ...(state.trusted ?? [])].find((p) => p.name === name);
+        return Boolean(known?.id) && agentKind(known.id) === "worker";
+      },
+    },
+  ) ?? [],
+};
+
+/// A button that makes one of the plan check's fixes in the plan `input` (the composer
+/// or the plan editor), then checks the plan again into `box`.
+function fixButton(f, input, box) {
+  return el("button", {
+    type: "button", class: "btn small", title: "Change the plan this way",
+    onclick: () => {
+      input.value = planText.applyFix(input.value, f.edits);
+      const building = input.id === "plan-editor-text" && planBuilder.active();
+      if (building) planBuilder.load(input.value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      if (!building) input.focus();
+      checkPlan(input.value, box, input).catch(() => {});
+    },
+  }, f.label);
+}
+
+/// Checks the plan against connected peers, folders, checks, squads, knowledge and
+/// skills; shows the problems in `box` (under the plan's `input`), with buttons for
+/// the fixes the check offers (in the plan builder, on the cards); true if it can run.
+async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
+  const building = input.id === "plan-editor-text" && planBuilder.active();
+  const graphing = input.id === "plan-editor-text";
+  if (!text.trim()) {
+    box.hidden = true;
+    planLayer()?.checked(input, text, []);
+    if (building) planBuilder.checked(null);
+    if (graphing) planBuilder.graphChecked?.(null, text);
+    return false;
+  }
+  const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
+  // Each problem is underlined on its line of the plan's text, too.
+  planLayer()?.checked(input, text, res.problems);
+  // And marked on its step in the Graph view.
+  if (graphing) planBuilder.graphChecked?.(res, text);
+  if (building) {
+    planBuilder.checked(res);
+    return res.ok;
+  }
+  box.hidden = false;
+  if (!res.problems.length) {
+    box.replaceChildren(el("p", { class: "ok", text: `✓ Ready to run: ${nOf(res.steps, "step")}, ${nOf(res.claims, "claim")}` }));
+    return true;
+  }
+  box.replaceChildren(
+    el("p", { class: res.ok ? "warn" : "bad", text: res.ok ? "Ready to run, with warnings:" : "Can't run yet:" }),
+    el("ul", {}, ...res.problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
+      el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
+      p.fixes?.length ? el("span", { class: "fixes" }, ...p.fixes.map((f) => fixButton(f, input, box))) : null))));
+  return res.ok;
+}
+
+let planCheckTimer = null;
+function schedulePlanCheck() {
+  clearTimeout(planCheckTimer);
+  if (state.mode !== "plan") return;
+  planCheckTimer = setTimeout(() => checkPlan($("#composer-input").value).catch(() => {}), 900);
+}
+
+// ---------- how a plan's run is tracked ----------
+const trackLookups = new Map();
+const trackRepoLookups = new Map();
+const TRACK_LOOKUP_KEPT_MS = 60_000;
+
+function trackLookup(cache, refresh) {
+  let pending = null;
+  let timer = null;
+  return (key, url) => {
+    if (pending !== key) {
+      clearTimeout(timer);
+      pending = null;
+    }
+    if (!key) return null;
+    const cached = cache.get(key);
+    if (cached && Date.now() - cached.at < (cached.error ? 10_000 : TRACK_LOOKUP_KEPT_MS)) return cached;
+    if (pending === key) return null;
+    pending = key;
+    timer = setTimeout(async () => {
+      try {
+        cache.set(key, { data: await api(url), at: Date.now() });
+      } catch (err) {
+        cache.set(key, { error: err.message, at: Date.now() });
+      }
+      if (pending === key) pending = null;
+      refresh();
+    }, 400);
+    return null;
+  };
+}
+
+function trackChoice(box, input, changed, shown) {
+  const noteId = `${box.id}-note`;
+  const kind = el("select", { id: `${box.id}-kind`, "aria-describedby": noteId },
+    el("option", { value: "new", text: "New issue" }),
+    el("option", { value: "issue", text: "Existing issue…" }),
+    el("option", { value: "off", text: "Don't track" }));
+  const repo = el("input", {
+    type: "text", id: `${box.id}-repo`, placeholder: "owner/repo", size: "20", spellcheck: "false", autocomplete: "off",
+    "aria-describedby": noteId,
+  });
+  const number = el("input", {
+    type: "text", id: `${box.id}-issue`, placeholder: "#12 or owner/repo#12", size: "20", spellcheck: "false", autocomplete: "off",
+    "aria-describedby": noteId,
+  });
+  const numberField = el("label", { class: "track-field small" }, "Issue", number);
+  const note = el("p", { id: noteId, class: "plan-track-note", "aria-live": "polite" });
+  box.replaceChildren(el("label", { class: "track-field small" }, "Track on GitHub", kind),
+    el("label", { class: "track-field small" }, "Repository", repo), numberField, note);
+  let picking = false;
+  let asked = false;
+  let said = "";
+  const write = (value) => {
+    input.value = value;
+    changed();
+  };
+  const writeIssue = (issue) => {
+    picking = !issue;
+    let text = planText.setTrack(input.value, issue ? planText.issueRef(issue) : null);
+    const override = planText.trackerOf(text);
+    if (issue?.repo && override != null && !planText.sameTrackerRepo(issue.repo, override)) {
+      const linked = planText.defaultTrackerForPlan(text, tracker)?.repo;
+      text = planText.setTrackingRepo(text, issue.repo, linked);
+    }
+    write(text);
+  };
+  kind.addEventListener("change", () => {
+    picking = kind.value === "issue";
+    asked = false;
+    if (picking) {
+      number.value = "";
+      writeIssue(null);
+      number.focus();
+    } else write(planText.setTrack(input.value, kind.value === "off" ? "off" : null));
+  });
+  repo.addEventListener("input", () => {
+    const linked = planText.defaultTrackerForPlan(input.value, tracker)?.repo;
+    write(planText.setTrackingRepo(input.value, repo.value.trim(), linked));
+  });
+  repo.addEventListener("blur", () => sync());
+  number.addEventListener("input", () => writeIssue(planText.namedIssue(number.value.trim())));
+  const lookupRepo = trackLookup(trackRepoLookups, () => sync());
+  const lookupIssue = trackLookup(trackLookups, () => sync());
+  const sync = () => {
+    box.hidden = !tracker?.signed_in || !shown();
+    const text = input.value;
+    const now = planText.trackOf(text);
+    const track = picking && now.kind === "new" ? { kind: "issue" } : now;
+    kind.value = track.kind;
+    numberField.hidden = track.kind !== "issue";
+    if (track.number && document.activeElement !== number) number.value = planText.issueRef(track);
+    const destination = planText.trackerForPlan(text, tracker);
+    const name = destination?.repo ?? "";
+    if (document.activeElement !== repo) repo.value = name;
+    const slot = planText.planKind(text) === "task" ? "&for=tasks" : "";
+    const active = !box.hidden && track.kind !== "off";
+    const valid = planText.validTrackerRepo(name);
+    const linked = destination && (destination === tracker?.tracker || destination === tracker?.tasks);
+    const details = active && valid && !linked;
+    const checked = lookupRepo(details ? `${name}${slot}` : null,
+      `/api/tracker/repo?name=${encodeURIComponent(name)}${slot}`);
+    const conflict = track.repo && !planText.sameTrackerRepo(track.repo, name);
+    const lookup = active && valid && !conflict && track.number ? `${name}#${track.number}${slot}` : null;
+    const found = lookupIssue(lookup,
+      `/api/tracker/issues/${track.number}?repo=${encodeURIComponent(name)}${slot}`);
+    if (box.hidden) return;
+    const needed = asked && track.kind === "issue" && (!track.number || !name);
+    const { parts, warn } = !active ? planText.trackNote(track, destination)
+      : conflict ? { parts: [`The issue is in ${track.repo}, not ${name}. Use the same repository in both fields.`], warn: true }
+        : name && !valid ? { parts: ["Enter a GitHub repository as owner/repo."], warn: true }
+          : checked?.error ? { parts: [`Couldn't look up ${name}: ${checked.error}`], warn: true }
+            : details && !checked ? { parts: [`Looking up ${name}…`] }
+              : planText.trackNote(track, checked?.data ?? destination, found?.error ? found : found?.data);
+    const next = JSON.stringify(parts);
+    if (said !== next) {
+      said = next;
+      note.replaceChildren(...parts.map((p) => (typeof p === "string" ? p : externalLink(p.href, p.text, p.label))));
+    }
+    note.classList.toggle("warn", Boolean(warn || needed));
+    repo.setAttribute("aria-invalid", String(Boolean(active && ((name && !valid) || checked?.error || (needed && !name)))));
+    number.setAttribute("aria-invalid", String(Boolean(found?.data && !found.data.issue) || needed));
+  };
+  input.addEventListener("input", sync);
+  const ready = () => {
+    const track = planText.trackOf(input.value);
+    const destination = planText.trackerForPlan(input.value, tracker);
+    if (box.hidden || !(picking && track.kind === "new" || track.kind === "issue" && !destination?.repo)) return true;
+    asked = true;
+    sync();
+    (repo.value ? number : repo).focus();
+    return false;
+  };
+  return { sync, ready };
+}
+let planTrack = { sync() {}, ready: () => true };
+let editorTrack = { sync() {}, ready: () => true };
+
+function stepAgents(target, provider) {
+  if (!target) return [];
+  const [who] = target.slice(1).split(":");
+  if (target.startsWith("#")) {
+    const squad = state.squads?.find((s) => s.name === who);
+    return squad ? squadServing(squad, provider) : [];
+  }
+  return state.peers.filter((p) => p.name === who && p.capabilities.includes(provider));
+}
+
+function planModelChoice(prefix, input, changed, shown) {
+  const box = $(`#${prefix}models`);
+  const model = $(`#${prefix}model`);
+  const effort = $(`#${prefix}effort`);
+  const name = $(`#${prefix}model-name`);
+  const mixed = $(`#${prefix}models-mixed`);
+  let naming = false;
+  let lastText = input.value;
+  const sync = () => {
+    if (input.value !== lastText) naming = false;
+    lastText = input.value;
+    const steps = shown() ? planText.modelSteps(input.value) : [];
+    box.hidden = !steps.length;
+    if (box.hidden) {
+      naming = false;
+      return;
+    }
+    const byProvider = new Map();
+    for (const step of steps) {
+      const provider = step.using ?? "copilot";
+      if (!byProvider.has(provider)) byProvider.set(provider, new Set());
+      for (const peer of stepAgents(step.target, provider)) byProvider.get(provider).add(peer);
+    }
+    const providers = [...byProvider.keys()];
+    const different = providers.length > 1;
+    const current = planText.modelsOf(input.value);
+    const pick = planModelOptions(byProvider, current);
+    model.replaceChildren(...modelOptionNodes(pick.models));
+    model.disabled = different;
+    naming = naming && !different && pick.models.some((o) => o.value === OTHER_MODEL);
+    model.value = naming ? OTHER_MODEL : pick.model;
+    name.closest("label").hidden = !naming;
+    effort.replaceChildren(...modelOptionNodes(pick.efforts));
+    effort.value = pick.effort;
+    effort.disabled = pick.fixed;
+    mixed.hidden = !different;
+    if (different) {
+      const list = `${providers.slice(0, -1).join(", ")} and ${providers.at(-1)}`;
+      mixed.textContent = `Its steps use ${list}: pick each step's model in the editor`
+        + (current.model !== null ? ". Remove the model: line in Text." : "");
+    }
+  };
+  const write = (value) => {
+    naming = false;
+    input.value = planText.setModels(input.value, value);
+    changed();
+  };
+  model.addEventListener("change", () => {
+    if (model.value === OTHER_MODEL) {
+      naming = true;
+      name.value = planText.modelsOf(input.value).model ?? "";
+      sync();
+      name.focus();
+    } else write({ model: model.value || null });
+  });
+  const nameModel = () => { if (naming) write({ model: name.value.trim() || null }); };
+  name.addEventListener("change", nameModel);
+  name.addEventListener("keydown", (event) => {
+    const { key, isComposing } = event;
+    if (key !== "Enter" || isComposing) return;
+    event.preventDefault();
+    nameModel();
+    model.focus();
+  });
+  effort.addEventListener("change", () => write({ effort: effort.value || null }));
+  return sync;
+}
+let syncPlanModels = () => {};
+let syncEditorModels = () => {};
+
+/// The Kind choice beside Track on GitHub (in the composer and the plan editor): what
+/// kind of work the plan is, read from and written to its kind: line in `input`, then
+/// `changed()`; `shown()` says when it applies. The line under it says, when the run is
+/// tracked, what the kind does to the run's issues. Returns `sync`, which brings it up
+/// to date with the text.
+function planKindChoice(prefix, input, changed, shown) {
+  const box = $(`#${prefix}kind-choice`);
+  const select = $(`#${prefix}kind`);
+  const note = $(`#${prefix}kind-note`);
+  select.replaceChildren(el("option", { value: "", text: "None" }),
+    ...planText.KINDS.map((k) => el("option", { value: k.value, text: k.name })));
+  // A kind the plan check refuses, shown as written until another is picked.
+  const other = el("option");
+  // What the note says now.
+  let said = "";
+  const sync = () => {
+    box.hidden = !shown();
+    if (box.hidden) return;
+    const value = planText.planKind(input.value) ?? "";
+    if (value && !planText.KINDS.some((k) => k.value === value)) {
+      other.value = value;
+      other.textContent = value;
+      if (!other.parentNode) select.append(other);
+    } else other.remove();
+    select.value = value;
+    const tracked = planText.trackerForPlan(input.value, tracker) && planText.trackOf(input.value).kind !== "off";
+    const parts = !tracked ? [] : value ? planText.kindNote(input.value)
+      : ["Pick a kind to label the run's issues, and set their type where the repository has issue types."];
+    note.hidden = !parts.length;
+    // Only a change is drawn: typing in the plan redraws nothing.
+    const next = JSON.stringify(parts);
+    if (said !== next) {
+      said = next;
+      note.replaceChildren(...parts.map((p) => (typeof p === "string" ? p : el("code", { text: p.code }))));
+    }
+  };
+  select.addEventListener("change", () => {
+    input.value = planText.setKind(input.value, select.value || null);
+    changed();
+  });
+  input.addEventListener("input", sync);
+  return sync;
+}
+let syncPlanKind = () => {};
+let syncEditorKind = () => {};
+
+// ---------- plan editor ----------
+/// Opens the plan in a large editor: as forms (the builder) or as text with what can go
+/// into it beside it, whichever was used last.
+function openPlanEditor() {
+  const editor = $("#plan-editor-text");
+  editor.value = $("#composer-input").value;
+  planBuilder.reset();
+  $("#plan-editor").showModal();
+  planBuilder.setView(planBuilder.view());
+  // Colored in the Text view (the layer hides with the text box in the other views).
+  planLayer()?.on(editor, true);
+  planSuggestions()?.on(editor, true, PLAN_SUGGEST_SOURCES);
+  showPlanHint(editor, $("#plan-editor-text-hint"), true);
+  editorTrack.sync();
+  syncEditorModels();
+  syncEditorKind();
+}
+
+// ---------- drafting a plan with a model ----------
+let planDrafting = false;
+const draftModelPicker = modelPicker("plan-draft-");
+let draftListState = null;
+
+function renderPlanDraftModels() {
+  const provider = $("#plan-draft-provider").value;
+  // A live update can arrive even before the options response.
+  const lists = draftListState?.me === state.me ? draftListState?.options : state.me?.model_lists;
+  const listing = lists?.listing?.includes(provider) ?? false;
+  draftModelPicker.render(state.me ? [state.me] : [], provider, true, listing);
+  const error = listing ? null : lists?.list_errors?.[provider];
+  const hint = $("#plan-draft-list-error");
+  const message = error ? `Couldn't list the models your account offers: ${error.match(/^.*/)[0]}` : "";
+  if (hint.textContent !== message) hint.textContent = message;
+}
+
+/// Opens the plan editor on Describe, where the profile's own model drafts the plan.
+function openPlanDraft() {
+  openPlanEditor();
+  planBuilder.setView("describe");
+}
+
+/// Fills in the Describe view: the providers the profile is signed in to; the tracker's
+/// repository, for the issue; and "What should change?"
+/// when the editor holds a plan.
+async function showPlanDescribe({ focus = true } = {}) {
+  const hasPlan = Boolean($("#plan-editor-text").value.trim());
+  $("#plan-draft-note-field").hidden = !hasPlan;
+  $("#plan-draft-error").textContent = "";
+  if (focus) $(hasPlan ? "#plan-draft-note" : "#plan-draft-goal").focus();
+  const submit = $("#plan-draft-submit");
+  submit.disabled = true;
+  const me = state.me;
+  let options;
+  try {
+    options = await api("/api/plans/draft");
+  } catch (err) {
+    $("#plan-draft-error").textContent = err.message;
+    return;
+  }
+  const select = $("#plan-draft-provider");
+  const chosen = select.value;
+  const providers = options.providers ?? [];
+  draftListState = { me, options };
+  select.replaceChildren(...providers.map(({ provider }) => el("option", {
+    value: provider, text: providerLabel(provider),
+  })));
+  if (providers.some((p) => p.provider === chosen)) select.value = chosen;
+  select.disabled = !providers.length;
+  renderPlanDraftModels();
+  submit.disabled = planDrafting || !providers.length;
+  if (!providers.length) {
+    $("#plan-draft-error").textContent = "Your profile isn't signed in to a provider whose model could write the plan: sign it in to Copilot, Claude or Codex first (proofkin auth login).";
+  }
+  const issue = $("#plan-draft-issue");
+  issue.disabled = !options.github_signed_in;
+  showPlanDraftIssueHint();
+}
+
+/** The hint under Describe's issue field: where #N is, and what the model gets of it. */
+function showPlanDraftIssueHint() {
+  const options = draftListState?.options;
+  if (!options) return;
+  const gets = draftTreeFor($("#plan-draft-issue").value.trim())
+    ? "The model gets the issue's text, its sub-issues and what they need."
+    : "The model gets the issue's text.";
+  $("#plan-draft-issue-hint").textContent = options.tracker
+    ? `Use #N in ${options.tracker}, or owner/repo#N for another repository. ${gets}`
+    : options.github_signed_in ? `Use owner/repo#N. ${gets}` : "Sign in to GitHub to name an issue.";
+}
+
+/// What the model says it is doing while it drafts (see `POST /api/plans/draft`).
+function onPlanDraftProgress(line) {
+  if (planDrafting && line) $("#plan-draft-status").textContent = `${line}…`;
+}
+
+/// Has the profile's model draft the plan the Describe view asks for, and puts it in the
+/// editor, checked. It never runs it: Run plan stays the owner's click.
+async function submitPlanDraft(e) {
+  e.preventDefault();
+  const button = $("#plan-draft-submit");
+  if (planDrafting || button.disabled) return;
+  const error = $("#plan-draft-error");
+  error.textContent = "";
+  const editor = $("#plan-editor-text");
+  const plan = editor.value.trim();
+  const note = $("#plan-draft-note-field").hidden ? "" : $("#plan-draft-note").value.trim();
+  const goal = $("#plan-draft-goal").value.trim();
+  const issueInput = $("#plan-draft-issue");
+  const issue = issueInput.disabled ? "" : issueInput.value.trim();
+  const reference = planText.namedIssue(issue);
+  if (issue && !reference) {
+    issueInput.setAttribute("aria-invalid", "true");
+    error.textContent = "Name the issue as #N or owner/repo#N.";
+    issueInput.focus();
+    return;
+  }
+  if (!goal && !issue && !note) {
+    error.textContent = plan
+      ? "Say what should change in the plan, or what a new plan should do."
+      : "Say what the plan should do, or name an issue.";
+    $(plan ? "#plan-draft-note" : "#plan-draft-goal").focus();
+    return;
+  }
+  // A note has the plan in the editor changed; without one, the draft replaces it.
+  if (plan && !note && !(await confirmDialog({
+    title: "Replace the plan in the editor?",
+    body: "The model writes a new plan from what you said, in place of the one in the editor. To keep it and have it changed, say what should change instead.",
+    confirm: "Replace it",
+  }))) return;
+  const { model, effort } = draftModelPicker.selected();
+  const body = {
+    goal,
+    provider: $("#plan-draft-provider").value,
+    model: model ?? undefined,
+    effort: effort ?? undefined,
+  };
+  if (reference) body.issue = planText.issueRef(reference);
+  const tree = draftTreeFor(issue);
+  if (tree) body.tree = tree;
+  if (note) Object.assign(body, { plan, note });
+  planDrafting = true;
+  button.disabled = true;
+  button.textContent = "Drafting…";
+  $("#plan-draft-status").textContent = "Your profile's model is writing the plan…";
+  try {
+    const drafted = await api("/api/plans/draft", { method: "POST", body: JSON.stringify(body) });
+    // The model wrote this plan: it no longer comes from a playbook.
+    state.playbook = null;
+    editor.value = drafted.plan;
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    $("#plan-draft-note").value = "";
+    const errors = drafted.problems.filter((p) => p.error).length;
+    const tries = `${drafted.tries} ${drafted.tries === 1 ? "try" : "tries"}`;
+    const result = errors
+      ? `The plan still has ${nOf(errors, "error")} after ${tries}: fix them before you run it`
+      : `Drafted in ${tries}: review the plan, then run it`;
+    const tracking = drafted.untracked
+      ? " The draft doesn't track the run on GitHub (track: off): no issues, and no results there. To track it, pick New issue under Track on GitHub."
+      : "";
+    toast(result + tracking, errors ? "error" : "");
+    planBuilder.setView(planBuilder.view());
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    planDrafting = false;
+    button.disabled = $("#plan-draft-provider").disabled;
+    button.textContent = "Draft plan";
+    $("#plan-draft-status").textContent = "";
+  }
+}
+
+/// Makes a palette change in the plan editor (see ui/plan-text.js) and selects what
+/// to type next.
+function applyPlanEdit(change) {
+  const editor = $("#plan-editor-text");
+  editor.focus();
+  if (change.error) {
+    toast(change.error, "error");
+    return;
+  }
+  editor.setRangeText(change.insert, change.from, change.to);
+  editor.setSelectionRange(...change.select);
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function renderPalette() {
+  const editor = $("#plan-editor-text");
+  const text = editor.value;
+  const workers = state.peers.filter((p) => p.capabilities.length);
+  const shares = workers.flatMap((p) => (p.shares ?? []).map((s) => ({ peer: p.name, ...s })));
+  const firstShare = shares.find((s) => s.name !== "data");
+  const defaults = {
+    target: firstShare ? `@${firstShare.peer}:${firstShare.name}` : workers[0] ? `@${workers[0].name}` : "@peer:folder",
+    check: firstShare?.checks?.[0],
+  };
+  // Changes are worked out on click, from the plan as it is then.
+  const chip = (label, title, edit) => el("button", {
+    type: "button", class: "insert", title, onclick: () => applyPlanEdit(edit(editor.value, editor.selectionStart)),
+  }, label);
+  const line = (label, what, title) => chip(label, title, (t, pos) => planText.addLine(t, pos, what, defaults));
+  const part = (value, title, label = value) => chip(label, title, (t, pos) => planText.addPart(t, pos, value, defaults));
+  const section = (title, hint, items) => items.length
+    ? el("section", { class: "palette-section" }, el("h4", { text: title }),
+      hint ? el("p", { class: "muted small", text: hint }) : null,
+      el("div", { class: "chips" }, ...items))
+    : null;
+  const steps = planText.stepIds(text);
+  const claims = planText.claimIds(text);
+  const about = (name) => shares.find((s) => s.mcp_about?.[name])?.mcp_about?.[name];
+  const sections = [
+    section("Add a line", null, [
+      line("Claim", "claim", "Something the run must prove (goes with the other claims)"),
+      line("Step", "step", "A new step after the cursor's line: who does what, and how it is checked"),
+      line("Sign-off", "signoff", "You sign off on the step at the cursor (or the last step); your answer is signed evidence"),
+      tracker?.linked ? line("Track on an issue", "track", "The run works on this issue of your tracker, its steps as sub-issues (type its number)") : null,
+    ].filter(Boolean)),
+    section("Who runs it", "Peers, the folders they share with you, and squads", [
+      ...workers.flatMap((p) => [
+        part(`@${p.name}`, `${p.name}, in its data folder`),
+        ...(p.shares ?? []).filter((s) => s.name !== "data").map((s) => {
+          const target = `@${p.name}:${s.name}`;
+          return part(target, `${p.name}'s folder ${folderChoiceLabel(s)}`, s.repo ? `${target} (${s.repo})` : target);
+        }),
+      ]),
+      ...squadTargets(state.squads ?? [], workers).map(([value, label]) => part(value, label)),
+      part("@workiq", "Your agent asks Microsoft 365 (Work IQ) itself: the answer is context, never proof"),
+    ]),
+    section("Checks and MCP servers", "What those folders' owners offer; workiq= searches your Microsoft 365 for the step's own words when it is sent", [
+      ...[...new Set(shares.flatMap((s) => s.checks ?? []))].map((c) =>
+        part(`verify=${c}`, `After the step, the peer's runtime runs its ${c} check`)),
+      ...[...new Set(shares.flatMap((s) => s.mcp ?? []))].map((m) =>
+        part(`mcp=${m}`, about(m) ? `${m}: ${about(m)}` : `Let the step use MCP server ${m}`)),
+      ...planText.WORKIQ_SOURCES.map(([name, what]) => part(`workiq=${name}`, `Searches ${what}`)),
+    ]),
+    section("Agents", "A role the step takes, with its instructions, skills and MCP servers", (state.agents ?? []).map((a) =>
+      part(`agent=${a.name}`, [a.description, a.skills.length ? `skills: ${a.skills.join(", ")}` : "", a.mcp.length ? `MCP servers: ${a.mcp.join(", ")}` : ""].filter(Boolean).join(" · ") || a.name))),
+    section("Skills", "Instructions the step follows; pick several to combine them", (state.skills ?? []).map((s) =>
+      part(`skill=${s.name}`, s.description || s.name))),
+    section("Knowledge", "What agents learned, given to the step", (state.knowledge ?? []).map((k) =>
+      part(`context=${k.name}`, `Give the step the topic ${k.name}`))),
+    section("Order and options", null, [
+      ...steps.map((id) => part(`after ${id}`, `Run once step ${id} is done`)),
+      ...claims.map((id) => part(`claims=${id}`, `This step proves ${id}`)),
+      part("attempts=3", "Retry a failing step with its failures, up to 3 times"),
+      part("save=topic", "Save what the step learned under a knowledge topic (type its name)"),
+    ]),
+  ].filter(Boolean);
+  $("#plan-palette").replaceChildren(...sections);
+}
+
+let editorTimer = null;
+function onPlanEditorInput() {
+  syncEditorModels();
+  clearTimeout(editorTimer);
+  editorTimer = setTimeout(() => {
+    renderPalette();
+    checkPlan($("#plan-editor-text").value, $("#plan-editor-check"), $("#plan-editor-text")).catch(() => {});
+  }, 600);
+}
+

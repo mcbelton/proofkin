@@ -158,7 +158,22 @@ use plan_start::{CreatePlanBody, create_plan};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
-const APP_JS: &str = include_str!("../ui/app.js");
+/// The page's one classic script (/app.js): the parts in ui/app/, in their names' order.
+const APP_JS: &str = concat!(
+    include_str!("../ui/app/10-core.js"),
+    include_str!("../ui/app/15-rendering.js"),
+    include_str!("../ui/app/20-chats.js"),
+    include_str!("../ui/app/25-first-steps.js"),
+    include_str!("../ui/app/30-squads.js"),
+    include_str!("../ui/app/35-plan-settings.js"),
+    include_str!("../ui/app/40-schedules.js"),
+    include_str!("../ui/app/45-playbooks.js"),
+    include_str!("../ui/app/50-health.js"),
+    include_str!("../ui/app/55-github.js"),
+    include_str!("../ui/app/60-workiq.js"),
+    include_str!("../ui/app/65-composer.js"),
+    include_str!("../ui/app/70-live.js"),
+);
 const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
 const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
