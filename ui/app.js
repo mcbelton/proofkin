@@ -2670,12 +2670,14 @@ const WAITING_ON = {
   signoff: "Waiting for a sign-off",
   retry: "Waiting to try again",
   peer: "Waiting for the peer to finish its work",
+  folder: "Waiting for a free folder: it runs as many tasks as it may",
 };
 
 /** What a task's card says it's doing. A running step that only waits for something
- * outside it (GitHub, the merge, a person, a sign-off, or a peer finishing its work before
- * an availability step changes it), or for a free task slot on its peer, is waiting: no
- * model or check runs for it. Peers that don't say what they wait for show running. */
+ * outside it (GitHub, the merge, a person, a sign-off, a peer finishing its work before
+ * an availability step changes it, or a free folder), or for a free task slot on its peer,
+ * is waiting: no model or check runs for it. Peers that don't say what they wait for show
+ * running. */
 function shownStatus(t) {
   return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
 }
@@ -2695,6 +2697,7 @@ function taskWait(t) {
     case "merge": return { kind: "external", text: "Waiting to merge" };
     case "retry": return { kind: "external", text: "Waiting to retry" };
     case "peer": return { kind: "external", text: "Waiting for its peer" };
+    case "folder": return { kind: "external", text: "Waiting for a folder" };
     case "person": return { kind: "person", text: "Waiting for a person" };
     case "signoff": return { kind: "person", text: "Waiting for a sign-off" };
     default: return !waiting && phase === "queued" ? { kind: "external", text: "Queued for a slot" } : null;

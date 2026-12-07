@@ -171,6 +171,10 @@ pub enum Message {
         /// `room`, and no `machine`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         machine_withheld: bool,
+        /// The editing tasks in each folder the receiver may use, by folder (#1286). Older
+        /// agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folders: Option<std::collections::BTreeMap<String, FolderTasks>>,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -461,6 +465,16 @@ impl WaitCounts {
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// The editing tasks in one shared folder (#1286): those running there, those waiting for
+/// it, and how many of both are the receiver's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderTasks {
+    pub running: u32,
+    pub queued: u32,
+    pub yours: u32,
 }
 
 /// A report for one Proofkin home, not just for the peer sending it.
@@ -1446,6 +1460,8 @@ pub enum Waiting {
     Retry,
     /// A peer finishing its work before an availability step changes it (offline when idle).
     Peer,
+    /// A free folder: the step's folder runs as many tasks as it may (#1286).
+    Folder,
     /// A wait from a newer version.
     Other,
 }
@@ -1459,6 +1475,7 @@ impl<'de> Deserialize<'de> for Waiting {
             "signoff" => Waiting::Signoff,
             "retry" => Waiting::Retry,
             "peer" => Waiting::Peer,
+            "folder" => Waiting::Folder,
             _ => Waiting::Other,
         })
     }
@@ -2102,6 +2119,7 @@ mod tests {
                 queue_limit: None,
                 room: None,
                 machine_withheld: false,
+                folders: None,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -2122,6 +2140,7 @@ mod tests {
             queue_limit: Some(10),
             room: None,
             machine_withheld: false,
+            folders: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(

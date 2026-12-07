@@ -4075,6 +4075,7 @@ pub fn choose_peer(
         false,
         &HashMap::new(),
         None,
+        None,
         |_| None,
     )
 }
@@ -4098,6 +4099,117 @@ pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
     }
 }
 
+/// A squad step waits at the boss: every member that could run it has its folder at its
+/// task limit (#1286). It goes to the first member whose folder frees up.
+#[derive(Debug)]
+pub(crate) struct FolderWait(String);
+
+impl std::fmt::Display for FolderWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FolderWait {}
+
+/// How busy a member's folder is for a step that edits there (#1286): the editing tasks
+/// in it, running or waiting for it, and how many it runs at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FolderUse {
+    pub folder: String,
+    pub used: u32,
+    pub limit: u32,
+    /// The boss's own tasks there, by name, e.g. "plan 402's build"; the rest are others'.
+    pub by: Vec<String>,
+}
+
+impl FolderUse {
+    /// Whether the folder runs as many tasks as it may: a step sent there would wait.
+    pub fn full(&self) -> bool {
+        self.used >= self.limit
+    }
+
+    /// Who uses it, e.g. "plan 402's build is using it".
+    pub fn users(&self) -> String {
+        folder_users(&self.by, self.used)
+    }
+}
+
+/// Who uses a folder, e.g. "plan 402's build is using it" or "plan 402's build and another
+/// agent's task are using it": the boss's own tasks there by name, `used` in all.
+fn folder_users(own: &[String], used: u32) -> String {
+    let mut parts = own.to_vec();
+    let others = used.saturating_sub(own.len() as u32);
+    match others {
+        0 if parts.is_empty() => parts.push("another task".to_owned()),
+        0 => {}
+        1 => parts.push("another agent's task".to_owned()),
+        n => parts.push(format!("{n} other agents' tasks")),
+    }
+    let verb = if own.len() as u32 + others > 1 {
+        "are"
+    } else {
+        "is"
+    };
+    let named = match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.concat(),
+    };
+    format!("{named} {verb} using it")
+}
+
+/// How the boss names a task of its own it sent: "plan 402's build", "step build" or
+/// "task #4".
+fn origin_name(origin: &Origin) -> String {
+    match (origin.plan, origin.step.as_deref(), origin.task) {
+        (Some(plan), Some(step), _) => format!("plan {plan}'s {step}"),
+        (None, Some(step), _) => format!("step {step}"),
+        (_, None, Some(task)) => format!("task #{task}"),
+        _ => "one of your tasks".to_owned(),
+    }
+}
+
+/// How busy `peer`'s folder is for `step` (#1286), with `own` the boss's tasks there by
+/// name: none unless the step edits a folder that has a task limit. An older peer reports
+/// neither its folders' limits nor their tasks: each of its folders counts as running one
+/// task at a time, the boss's own.
+pub(crate) fn folder_use(step: &Step, peer: &PeerInfo, own: &[String]) -> Option<FolderUse> {
+    if step.pr || step.team.is_some() || step.approve || step.availability.is_some() {
+        return None;
+    }
+    let folder = step.share.as_deref()?;
+    let share = peer.shares.iter().find(|share| share.name == folder)?;
+    if share.access < crate::llm::Access::WorkspaceWrite {
+        return None;
+    }
+    let limit = share.folder_limit()?;
+    let yours = share.tasks.map_or(0, |tasks| tasks.yours);
+    Some(FolderUse {
+        folder: folder.to_owned(),
+        used: share.others_tasks() + yours.max(own.len() as u32),
+        limit,
+        by: own.to_vec(),
+    })
+}
+
+/// What a step queued on `peer` for its folder says it waits for (#1286), in place of the
+/// member's "waiting for folder proofkin: another task works there (next in line)": e.g.
+/// "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)",
+/// with `own` the boss's other tasks there by name. None for any other progress.
+fn folder_queue_card(progress: &Progress, peer: &str, own: &[String]) -> Option<Progress> {
+    if progress.phase != Phase::Queued {
+        return None;
+    }
+    let rest = progress.text.strip_prefix("waiting for folder ")?;
+    let (folder, place) = rest.split_once(": another task works there")?;
+    let users = folder_users(own, own.len() as u32);
+    Some(Progress {
+        text: format!("waiting for {peer}'s {folder} folder: {users}{place}"),
+        waiting: Some(Waiting::Folder),
+        ..progress.clone()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_peer_with(
     step: &Step,
@@ -4112,6 +4224,7 @@ fn choose_peer_with(
     work_off: bool,
     draining: &HashMap<String, String>,
     holder: Option<&str>,
+    folders: Option<&HashMap<String, FolderUse>>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
@@ -4257,7 +4370,32 @@ fn choose_peer_with(
                 }));
                 pool.retain(|p| !p.load.is_some_and(|load| load.queue_full()));
             }
+            // Only where its folder can start it now (#1286): a member whose folder runs as
+            // many tasks as it may would queue it there.
+            let at_limit = |name: &str| folders?.get(name).filter(|used| used.full());
+            let busy_folders: Vec<&FolderUse> =
+                pool.iter().filter_map(|p| at_limit(&p.name)).collect();
+            skipped.extend(pool.iter().filter_map(|p| {
+                let used = at_limit(&p.name)?;
+                Some(format!(
+                    "{} skipped: {} its {} folder",
+                    p.name,
+                    used.users().trim_end_matches(" it"),
+                    used.folder
+                ))
+            }));
+            pool.retain(|p| at_limit(&p.name).is_none());
             let best = pick_member(step, &pool, busy, pending_by_machine, heavy, history);
+            if best.is_none()
+                && let Some(used) = busy_folders.first()
+            {
+                return Err(FolderWait(format!(
+                    "waiting for a free {} folder on #{name} ({} busy)",
+                    used.folder,
+                    busy_folders.len()
+                ))
+                .into());
+            }
             let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
             let paused: Vec<_> = blocked.iter().map(PeerPaused::summary).collect();
             if best.is_none()
@@ -6806,6 +6944,49 @@ struct MachineWait {
     mover: Option<tokio::sync::oneshot::Sender<String>>,
     /// Its peer said it started on it: it no longer moves (#1050).
     started: bool,
+    /// A squad step: until its model starts, it moves to a member that can start it now,
+    /// or when its member leaves the squad (#1286).
+    squad: bool,
+    /// When the boss last looked for where it could start now.
+    shift_looked: Option<std::time::Instant>,
+    /// Since when its peer says it is queued there, not for its machine.
+    queued_since: Option<std::time::Instant>,
+}
+
+/// How often a squad step queued at a member looks for one that can start it now (#1286).
+const SHIFT_LOOK: Duration = Duration::from_secs(5);
+
+/// Whether `peer` can start a step now (#1286): it says how busy it is, it isn't paused, it
+/// has room and a free task slot. Placement already left out members whose folder is busy.
+fn starts_now(peer: &PeerInfo) -> bool {
+    peer.pause().is_none()
+        && peer.load.is_some_and(|load| {
+            !load.paused && load.room != Some(false) && load.slots > load.running + load.queued
+        })
+}
+
+/// Why a squad step sent to a member of `#squad`, whose model hasn't started there, moves
+/// (#1286), given where it would go next (`next`): its member left the squad (`member` is
+/// false), or the step is queued there (`queued`, what its card says) while another member
+/// can start it now. None: it stays.
+fn shift_reason(
+    squad: &str,
+    member: bool,
+    queued: Option<&str>,
+    next: &Result<Choice>,
+) -> Option<String> {
+    match next {
+        Ok(_) if !member => Some(format!("it left #{squad}")),
+        Err(error) if !member && error.is::<FolderWait>() => Some(format!("it left #{squad}")),
+        Ok(choice) if starts_now(&choice.peer) => queued.map(|text| {
+            format!(
+                "{}; {} can start it now",
+                crate::runs::one_line(text),
+                choice.peer.name
+            )
+        }),
+        _ => None,
+    }
 }
 
 impl MachineWait {
@@ -6816,7 +6997,34 @@ impl MachineWait {
             looked: None,
             mover: Some(mover),
             started: false,
+            squad: false,
+            shift_looked: None,
+            queued_since: None,
         }
+    }
+
+    /// Whether its peer said, for at least [`SHIFT_LOOK`], that it is queued there for
+    /// something other than its machine (#1286).
+    fn queued(&self, now: std::time::Instant) -> bool {
+        self.queued_since
+            .is_some_and(|since| now.duration_since(since) >= SHIFT_LOOK)
+    }
+
+    /// Whether to look again for where this squad step could start now (#1286): until its
+    /// model starts, every [`SHIFT_LOOK`].
+    fn shift_due(&mut self, now: std::time::Instant) -> bool {
+        let looked = self
+            .shift_looked
+            .is_some_and(|looked| now.duration_since(looked) < SHIFT_LOOK);
+        if !self.may_shift() || looked {
+            return false;
+        }
+        self.shift_looked = Some(now);
+        true
+    }
+
+    fn may_shift(&self) -> bool {
+        self.squad && !self.started && self.mover.is_some()
     }
 
     /// A wait for the machine starts (or goes on) with `progress` saying so, and ends with
@@ -6828,6 +7036,11 @@ impl MachineWait {
         } else {
             self.since = None;
             self.looked = None;
+        }
+        if progress.phase == Phase::Queued && !held_by_machine(progress) {
+            self.queued_since.get_or_insert(now);
+        } else {
+            self.queued_since = None;
         }
         if !matches!(
             progress.phase,
@@ -7577,6 +7790,7 @@ fn pick_peer(
     history: &CheckHistory,
     heavy: &[HeavyWork],
     holder: Option<&str>,
+    gate_folders: bool,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let all = agent.peers();
@@ -7625,6 +7839,8 @@ fn pick_peer(
             })
         })
         .collect();
+    // A plan step goes only where its folder can start it now (#1286).
+    let folders = gate_folders.then(|| folder_uses(agent, step, ctx, &peers));
     choose_peer_with(
         step,
         &peers,
@@ -7638,8 +7854,46 @@ fn pick_peer(
         agent.work_off(),
         &agent.upgrade_drains(),
         holder,
+        folders.as_ref(),
         route_refusal,
     )
+}
+
+/// How busy each of `peers`' folder for `step` is (#1286), by peer: the boss's own tasks
+/// there besides `step`'s own count, by name.
+fn folder_uses(
+    agent: &Agent,
+    step: &Step,
+    ctx: &RunContext,
+    peers: &[PeerInfo],
+) -> HashMap<String, FolderUse> {
+    let Some(folder) = step.share.as_deref() else {
+        return HashMap::new();
+    };
+    peers
+        .iter()
+        .filter_map(|peer| {
+            let own = own_tasks_in(agent, peer.id, folder, ctx, &step.id);
+            Some((peer.name.clone(), folder_use(step, peer, &own)?))
+        })
+        .collect()
+}
+
+/// The boss's tasks in `peer`'s folder `folder` (#1286), by name, but for step `step` of
+/// this run.
+fn own_tasks_in(
+    agent: &Agent,
+    peer: EndpointId,
+    folder: &str,
+    ctx: &RunContext,
+    step: &str,
+) -> Vec<String> {
+    agent
+        .tasks_in_folder(peer, folder)
+        .iter()
+        .filter(|origin| origin.run != ctx.run_id || origin.step.as_deref() != Some(step))
+        .map(origin_name)
+        .collect()
 }
 
 fn checked_work_maker<'a>(
@@ -7706,6 +7960,7 @@ pub fn squad_choice(
         &history,
         &[],
         None,
+        false,
         |_| None,
     )
 }
@@ -7752,6 +8007,46 @@ fn wait_for_peer(
     if states[id] != waiting {
         on_update(id, &waiting, None);
         states.insert(id.to_owned(), waiting);
+    }
+}
+
+/// What a step's card says once it is sent to `peer`: `text` (why it went there), and for a
+/// squad step whose model hasn't started there (`unstarted`, #1286), that it waits for it,
+/// not that it runs.
+fn sent_progress(text: Option<String>, peer: &str, unstarted: bool) -> Option<Progress> {
+    match text {
+        Some(text) if unstarted => Some(Progress::new(Phase::Queued, text)),
+        Some(text) => Some(Progress::new(Phase::Running, text)),
+        None if unstarted => Some(Progress::new(
+            Phase::Queued,
+            format!("sent to {peer}: waiting for it to start"),
+        )),
+        None => None,
+    }
+}
+
+/// A squad step waits here for a member's folder to free up (#1286): queued, not running,
+/// its card saying for what.
+fn wait_for_folder(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let waiting = StepState::WaitingForPeer {
+        progress: folder_wait_progress(text),
+    };
+    if states[id] != waiting {
+        on_update(id, &waiting, None);
+        states.insert(id.to_owned(), waiting);
+    }
+}
+
+/// What a step waiting for a free folder says (#1286): queued for a folder.
+fn folder_wait_progress(text: String) -> Progress {
+    Progress {
+        waiting: Some(Waiting::Folder),
+        ..Progress::new(Phase::Queued, text)
     }
 }
 
@@ -7891,6 +8186,7 @@ pub(crate) async fn run_plan_reporting(
             history,
             &heavy,
             branch_holder(&pr_routes, ctx.resume.pulls.get(&step.id), step, states),
+            true,
             |peer| {
                 if let Some(pull) = ctx.resume.pulls.get(&step.id) {
                     (!pull.accepts_peer(step, peer)).then(|| {
@@ -8486,6 +8782,13 @@ pub(crate) async fn run_plan_reporting(
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;
                         }
+                        // Every member's folder is busy: it waits here for the first that
+                        // frees up (#1286).
+                        Err(error) if error.is::<FolderWait>() => {
+                            let text = error.to_string();
+                            wait_for_folder(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
                         // A pinned step whose peer isn't connected goes to its fallback.
                         Err(error)
                             if error.is::<PeerGone>()
@@ -8843,7 +9146,9 @@ pub(crate) async fn run_plan_reporting(
                     // moved by its owner or to its fallback, #1050).
                     if !step.pr && step.team.is_none() {
                         let (mover, moved) = tokio::sync::oneshot::channel();
-                        machine_waits.insert(step.id.clone(), MachineWait::new(mover));
+                        let mut wait = MachineWait::new(mover);
+                        wait.squad = matches!(step.target, Target::Squad(_));
+                        machine_waits.insert(step.id.clone(), wait);
                         let work: Work = Box::pin(unless_moved(work, moved));
                         (peer.name, work)
                     } else {
@@ -8868,9 +9173,13 @@ pub(crate) async fn run_plan_reporting(
                     Some(note) => notes.insert(step.id.clone(), note),
                     None => notes.remove(&step.id),
                 };
+                // A squad step sent to a member waits there until its model starts (#1286):
+                // its card doesn't say it runs before.
+                let squad = matches!(step.target, Target::Squad(_));
+                let unstarted = squad && machine_waits.contains_key(&step.id);
                 let state = StepState::Running {
                     peer: peer_name.clone(),
-                    progress: text.map(|text| Progress::new(Phase::Running, text)),
+                    progress: sent_progress(text, &peer_name, unstarted),
                 };
                 on_update(&step.id, &state, None);
                 states.insert(step.id.clone(), state);
@@ -8939,6 +9248,55 @@ pub(crate) async fn run_plan_reporting(
                 wait.move_away();
             }
         }
+        // A squad step queued at its member before its model starts moves (#1286): to a
+        // member that can start it now, or when its member left the squad.
+        let due: Vec<String> = machine_waits
+            .iter_mut()
+            .filter_map(|(id, wait)| {
+                (!moving.contains_key(id) && wait.shift_due(now)).then(|| id.clone())
+            })
+            .collect();
+        // Its owner's squads as saved now: a member may have left since the run started.
+        let squads_now = ctx
+            .owner_profile
+            .as_ref()
+            .map(crate::profile::Profile::squads_path)
+            .filter(|path| !due.is_empty() && path.exists())
+            .and_then(|path| SquadStore::load(&path).ok());
+        let squads_now = squads_now.as_ref().unwrap_or(squads);
+        for id in &due {
+            let (Some(step), Some(StepState::Running { peer, progress }), Some(wait)) = (
+                plan.steps.iter().find(|s| &s.id == id),
+                states.get(id),
+                machine_waits.get_mut(id),
+            ) else {
+                continue;
+            };
+            let step = routed(plan, step, &targets, &states);
+            let Target::Squad(squad) = &step.target else {
+                continue;
+            };
+            let member = squads_now.is_any(squad)
+                || squads_now
+                    .get(squad)
+                    .is_some_and(|s| s.members.contains(peer));
+            let queued = progress
+                .as_ref()
+                .filter(|_| wait.queued(now))
+                .map(|progress| progress.text.clone());
+            if member && queued.is_none() {
+                continue;
+            }
+            let mut route = StepRoute {
+                tried: routes.get(id).map(|r| r.tried.clone()).unwrap_or_default(),
+                ..StepRoute::default()
+            };
+            route.tried.insert(peer.clone());
+            let next = pick_for_step(&step, &states, Some(&route), &history);
+            if let Some(why) = shift_reason(squad, member, queued.as_deref(), &next) {
+                wait.take_back(why);
+            }
+        }
         // A pinned step that waited on its peer for its `move-after=` goes to its fallback.
         let mut fell_back = false;
         for (id, to, why) in pin_waits.due(plan, &states, &targets, now, minute) {
@@ -8965,7 +9323,8 @@ pub(crate) async fn run_plan_reporting(
         if fell_back {
             continue 'run;
         }
-        let machine_waiting = machine_waits.values().any(MachineWait::waiting);
+        let machine_waiting = machine_waits.values().any(MachineWait::waiting)
+            || machine_waits.values().any(MachineWait::may_shift);
         for id in merges.start_ready(agent, ctx, plan, &states) {
             if let Some(StepState::Running {
                 progress: Some(progress),
@@ -9060,7 +9419,8 @@ pub(crate) async fn run_plan_reporting(
                         });
                     }
                     let next = pick_for_step(step, &states, Some(route), &history);
-                    if next.is_ok() {
+                    // Every other member's folder is busy: it waits here for one (#1286).
+                    if next.is_ok() || next.as_ref().is_err_and(|e| e.is::<FolderWait>()) {
                         match movement {
                             StepMove::Unstarted(why) => route.moved = Some(format!("{peer}: {why}")),
                             StepMove::Stopped { why, .. } => {
@@ -9210,6 +9570,17 @@ pub(crate) async fn run_plan_reporting(
                     wait.saw(&progress, std::time::Instant::now());
                 }
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
+                    // Queued at its member for its folder: the card says who uses it (#1286).
+                    if progress.phase == Phase::Queued
+                        && let Some(rest) = progress.text.strip_prefix("waiting for folder ")
+                        && let Some((folder, _)) = rest.split_once(':')
+                        && let Some(info) = agent.peers().into_iter().find(|p| &p.name == peer)
+                    {
+                        let own = own_tasks_in(agent, info.id, folder, ctx, &id);
+                        if let Some(card) = folder_queue_card(&progress, peer, &own) {
+                            progress = card;
+                        }
+                    }
                     if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
                         progress.text = format!("{}; {}", handoff.note(), progress.text);
                     }
@@ -10888,6 +11259,8 @@ ok approve @me Approve it",
             toolchain: None,
             ci_checks: Vec::new(),
             github_check: None,
+            task_limit: None,
+            tasks: None,
         };
         let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
             name: name.into(),
@@ -13139,6 +13512,7 @@ p after a pr @bob:app {option}"
                 false,
                 &HashMap::new(),
                 None,
+                None,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .unwrap()
@@ -13178,6 +13552,7 @@ p after a pr @bob:app {option}"
                 Some("boss-machine"),
                 true,
                 &HashMap::new(),
+                None,
                 None,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
@@ -13223,6 +13598,7 @@ p after a pr @bob:app {option}"
                 None,
                 false,
                 draining,
+                None,
                 None,
                 |_| None,
             )
@@ -13270,6 +13646,7 @@ p after a pr @bob:app {option}"
             None,
             false,
             &draining,
+            None,
             None,
             |_| None,
         )
@@ -13340,6 +13717,7 @@ p after a pr @bob:app {option}"
             false,
             &draining,
             holder,
+            None,
             route,
         )
     }
@@ -13699,6 +14077,267 @@ p after a pr @bob:app {option}"
                 "it waited 30 minutes for its machine: waiting for a free slot on this machine: 3 of 3 in use"
             )
         );
+    }
+
+    /// A squad step of #devboxes building in folder "app" (#1286).
+    fn devboxes_build() -> Step {
+        Plan::parse("build #devboxes:app build it")
+            .unwrap()
+            .steps
+            .remove(0)
+    }
+
+    /// Issue #1286: how busy a member's folder is for a step, from what its peer reports. A
+    /// newer peer's folder runs as many tasks as its limit, counting every agent's tasks in
+    /// it, or any number without one; an older peer reports neither, so each of its folders
+    /// counts as running one task at a time: the boss's own.
+    #[test]
+    fn a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task() {
+        use crate::protocol::FolderTasks;
+        let step = devboxes_build();
+        let mut peer = checked_peers(&["worker3"]).remove(0);
+        let own = ["plan 402's build".to_owned()];
+        let older = folder_use(&step, &peer, &[]).unwrap();
+        assert_eq!((older.used, older.limit, older.full()), (0, 1, false));
+        let older = folder_use(&step, &peer, &own).unwrap();
+        assert_eq!((older.used, older.limit, older.full()), (1, 1, true));
+        assert_eq!(older.users(), "plan 402's build is using it");
+
+        let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+        app.task_limit = Some(2);
+        app.tasks = Some(FolderTasks {
+            running: 1,
+            queued: 1,
+            yours: 0,
+        });
+        let newer = folder_use(&step, &peer, &[]).unwrap();
+        assert_eq!((newer.used, newer.limit, newer.full()), (2, 2, true));
+        assert_eq!(newer.users(), "2 other agents' tasks are using it");
+        let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+        app.tasks = Some(FolderTasks {
+            running: 1,
+            queued: 0,
+            yours: 1,
+        });
+        let mine = folder_use(&step, &peer, &own).unwrap();
+        assert_eq!(
+            (mine.used, mine.full()),
+            (1, false),
+            "its own task counts once"
+        );
+        let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+        app.task_limit = None;
+        assert_eq!(folder_use(&step, &peer, &own), None, "no limit: any number");
+    }
+
+    /// Issue #1286: a squad step goes only to a member whose folder can start it now: never
+    /// to one whose folder runs as many tasks as it may while another's is free, and the
+    /// choice says why. When no member's can, it waits at the boss, saying so, and goes to
+    /// the first member that frees up.
+    #[test]
+    fn a_squad_step_goes_only_where_its_folder_can_start_it_now() {
+        use crate::protocol::FolderTasks;
+        let step = devboxes_build();
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        let mut squads = SquadStore::default();
+        let members = peers.iter().map(|p| p.name.clone()).collect();
+        squads.set("devboxes", members).unwrap();
+        let history = CheckHistory::default();
+        let busy_with = |peer: &mut PeerInfo, others: u32, own: u32| {
+            let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+            app.task_limit = Some(1);
+            app.tasks = Some(FolderTasks {
+                running: others + own,
+                queued: 0,
+                yours: own,
+            });
+        };
+        for peer in &mut peers {
+            busy_with(peer, 0, 0);
+        }
+        let place = |peers: &[PeerInfo]| {
+            let folders: HashMap<String, FolderUse> = peers
+                .iter()
+                .filter_map(|peer| {
+                    let app = peer.shares.iter().find(|s| s.name == "app")?;
+                    let own = match app.tasks {
+                        Some(tasks) if tasks.yours > 0 => vec!["plan 402's build".to_owned()],
+                        _ => Vec::new(),
+                    };
+                    Some((peer.name.clone(), folder_use(&step, peer, &own)?))
+                })
+                .collect();
+            choose_peer_with(
+                &step,
+                peers,
+                &squads,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                None,
+                &history,
+                None,
+                false,
+                &HashMap::new(),
+                None,
+                Some(&folders),
+                |_| None,
+            )
+        };
+        assert_eq!(
+            place(&peers).unwrap().peer.name,
+            "w1",
+            "every folder is free"
+        );
+
+        busy_with(&mut peers[0], 0, 1);
+        let choice = place(&peers).unwrap();
+        assert_eq!(choice.peer.name, "w2");
+        let why = choice.why.unwrap_or_default();
+        assert!(
+            why.contains("w1 skipped: plan 402's build is using its app folder"),
+            "{why}"
+        );
+
+        busy_with(&mut peers[1], 1, 0);
+        busy_with(&mut peers[2], 1, 0);
+        let error = place(&peers).unwrap_err();
+        assert!(error.is::<FolderWait>(), "{error:#}");
+        assert_eq!(pause_wait(&error), None);
+        assert_eq!(
+            error.to_string(),
+            "waiting for a free app folder on #devboxes (3 busy)"
+        );
+        let card = folder_wait_progress(error.to_string());
+        assert_eq!(
+            (card.phase, card.waiting),
+            (Phase::Queued, Some(Waiting::Folder))
+        );
+
+        busy_with(&mut peers[2], 0, 0);
+        assert_eq!(
+            place(&peers).unwrap().peer.name,
+            "w3",
+            "the first that frees up"
+        );
+    }
+
+    /// Issue #1286: a squad step queued at its member, whose model hasn't started there,
+    /// moves before it does: to a member that can start it now, or when its member left the
+    /// squad. It stays while no member can start it now, and a step whose model started
+    /// doesn't move.
+    #[tokio::test]
+    async fn a_queued_squad_step_moves_before_its_model_starts() {
+        use crate::agent::PeerLoad;
+        let start = std::time::Instant::now();
+        let (mover, moved) = tokio::sync::oneshot::channel();
+        let mut wait = MachineWait::new(mover);
+        wait.squad = true;
+        let card =
+            "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)";
+        let queued = Progress {
+            waiting: Some(Waiting::Folder),
+            ..Progress::new(Phase::Queued, card)
+        };
+        wait.saw(&queued, start);
+        assert!(wait.shift_due(start));
+        let soon = start + Duration::from_secs(1);
+        assert!(!wait.shift_due(soon), "it looks every few seconds");
+        assert!(!wait.queued(soon), "it may start in a moment");
+        let later = start + SHIFT_LOOK;
+        assert!(wait.queued(later) && wait.shift_due(later));
+
+        let mut free = checked_peers(&["w2"]).remove(0);
+        free.load = Some(PeerLoad {
+            slots: 2,
+            ..Default::default()
+        });
+        let mut full = free.clone();
+        full.load = Some(PeerLoad {
+            running: 2,
+            slots: 2,
+            ..Default::default()
+        });
+        let to = |peer: &PeerInfo| -> Result<Choice> {
+            Ok(Choice {
+                peer: peer.clone(),
+                note: None,
+                why: None,
+            })
+        };
+        let waits = FolderWait("waiting for a free proofkin folder on #devboxes (6 busy)".into());
+        let none: Result<Choice> = Err(waits.into());
+        let why = shift_reason("devboxes", true, Some(card), &to(&free)).unwrap();
+        assert_eq!(why, format!("{card}; w2 can start it now"));
+        assert_eq!(shift_reason("devboxes", true, Some(card), &to(&full)), None);
+        assert_eq!(shift_reason("devboxes", true, Some(card), &none), None);
+        assert_eq!(
+            shift_reason("devboxes", true, None, &to(&free)),
+            None,
+            "not queued there"
+        );
+        for next in [&to(&full), &none] {
+            assert_eq!(
+                shift_reason("devboxes", false, None, next).as_deref(),
+                Some("it left #devboxes")
+            );
+        }
+
+        assert!(wait.take_back(why.clone()));
+        let work: Work = Box::pin(std::future::pending::<Result<Delivered>>());
+        let result = unless_moved(work, moved).await;
+        assert_eq!(movable(&result), Some(why));
+
+        let (mover, _moved) = tokio::sync::oneshot::channel();
+        let mut started = MachineWait::new(mover);
+        started.squad = true;
+        started.saw(&queued, start);
+        started.saw(&Progress::new(Phase::Running, "working"), later);
+        let after = later + SHIFT_LOOK;
+        assert!(!started.queued(after) && !started.shift_due(after));
+        assert!(!started.take_back("it left #devboxes".into()));
+    }
+
+    /// Issue #1286: until its model starts, a squad step sent to a member doesn't count as
+    /// running: its card and `progress` say what it waits for. Queued there for its folder,
+    /// it names the member's folder and who uses it, in place of the member's words.
+    #[test]
+    fn until_its_model_starts_a_squad_steps_card_says_what_it_waits_for() {
+        let sent = sent_progress(None, "worker3", true).unwrap();
+        assert_eq!(
+            (sent.phase, sent.text.as_str()),
+            (Phase::Queued, "sent to worker3: waiting for it to start")
+        );
+        let moved = "moved here: worker3: it left #devboxes";
+        let sent = sent_progress(Some(moved.into()), "w2", true).unwrap();
+        assert_eq!((sent.phase, sent.text.as_str()), (Phase::Queued, moved));
+        assert_eq!(sent_progress(None, "worker3", false), None);
+        let pinned = sent_progress(Some(moved.into()), "w2", false).unwrap();
+        assert_eq!(pinned.phase, Phase::Running);
+
+        let member = Progress::new(
+            Phase::Queued,
+            "waiting for folder proofkin: another task works there (next in line)",
+        );
+        let own = ["plan 402's build".to_owned()];
+        let card = folder_queue_card(&member, "worker3", &own).unwrap();
+        assert_eq!(
+            card.text,
+            "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)"
+        );
+        assert_eq!(
+            (card.phase, card.waiting),
+            (Phase::Queued, Some(Waiting::Folder))
+        );
+        let unknown = folder_queue_card(&member, "worker3", &[]).unwrap();
+        assert_eq!(
+            unknown.text,
+            "waiting for worker3's proofkin folder: another task is using it (next in line)"
+        );
+        let slot = Progress::new(Phase::Queued, "waiting for a free slot on worker3");
+        assert_eq!(folder_queue_card(&slot, "worker3", &own), None);
+        let running = Progress::new(Phase::Running, "the model is working");
+        assert_eq!(folder_queue_card(&running, "worker3", &own), None);
     }
 
     /// The plan check warns when more steps can run at once on one machine's agents (named,
@@ -14065,6 +14704,7 @@ p after a pr @bob:app {option}"
                 false,
                 &HashMap::new(),
                 None,
+                None,
                 |_| None,
             )
             .unwrap();
@@ -14168,6 +14808,7 @@ p after a pr @bob:app {option}"
             Some("m1"),
             false,
             &HashMap::new(),
+            None,
             None,
             |_| None,
         )
@@ -14757,6 +15398,8 @@ p after a pr @bob:app {option}"
                 toolchain: None,
                 ci_checks: Vec::new(),
                 github_check: None,
+                task_limit: None,
+                tasks: None,
             }],
             owner: None,
             role: None,
@@ -15001,6 +15644,8 @@ p after a pr @bob:app {option}"
                 toolchain: None,
                 ci_checks: Vec::new(),
                 github_check: None,
+                task_limit: None,
+                tasks: None,
             }],
             owner: None,
             role: None,
@@ -15144,6 +15789,8 @@ p after a pr @bob:app {option}"
                 toolchain: None,
                 ci_checks: Vec::new(),
                 github_check: None,
+                task_limit: None,
+                tasks: None,
             }],
             owner: None,
             role: None,

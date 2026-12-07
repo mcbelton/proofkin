@@ -1523,6 +1523,9 @@ struct PeerHandle {
     /// The last load sent it in place of this machine's readings (#1214): a change in the
     /// readings alone sends it nothing.
     sent_withheld_load: Option<Message>,
+    /// The editing tasks in the folders it lets this agent use, as its load last said
+    /// (#1286); none from older agents.
+    folders: Option<BTreeMap<String, crate::protocol::FolderTasks>>,
     standby_goodbye: bool,
     addr: EndpointAddr,
     capabilities: Vec<Provider>,
@@ -2117,7 +2120,37 @@ impl Slots {
             queue_limit: serves.then(|| self.queue_limit() as u32),
             room: None,
             machine_withheld: false,
+            folders: None,
         }
+    }
+
+    /// The editing tasks in each of `folders` (#1286): running there and waiting for it,
+    /// with how many of them are `peer`'s.
+    fn folder_tasks(
+        &self,
+        folders: &[String],
+        peer: &EndpointId,
+    ) -> BTreeMap<String, crate::protocol::FolderTasks> {
+        folders
+            .iter()
+            .map(|folder| {
+                let here = |task: &Option<String>| task.as_deref() == Some(folder.as_str());
+                let mut tasks = crate::protocol::FolderTasks::default();
+                for (id, held) in &self.holding {
+                    if here(&held.folder) {
+                        tasks.running += 1;
+                        tasks.yours += u32::from(id.0 == *peer);
+                    }
+                }
+                for task in &self.queue {
+                    if here(&task.folder) {
+                        tasks.queued += 1;
+                        tasks.yours += u32::from(task.id.0 == *peer);
+                    }
+                }
+                (folder.clone(), tasks)
+            })
+            .collect()
     }
 
     /// Whether a new task would start now: it serves and isn't paused, a slot is free past
@@ -2778,7 +2811,7 @@ impl Agent {
                 version: p.version.clone(),
                 id: *id,
                 capabilities: p.capabilities.clone(),
-                shares: p.shares.clone(),
+                shares: crate::shares::with_tasks(&p.shares, p.folders.as_ref()),
                 owner: p.owner.clone(),
                 role: p.role.clone(),
                 agent: p.agent.clone(),
@@ -2867,6 +2900,29 @@ impl Agent {
             .values()
             .filter(|p| p.peer == peer)
             .count()
+    }
+
+    /// What the tasks this agent sent `peer` to work in its folder `folder`, still waiting
+    /// for them, are part of (#1286): its own tasks there, by what each is part of.
+    pub fn tasks_in_folder(&self, peer: EndpointId, folder: &str) -> Vec<Origin> {
+        self.inner
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.peer == peer)
+            .filter_map(|p| match &p.request {
+                Some(Message::TaskRequest { task, origin, .. })
+                    if task.share.as_deref() == Some(folder)
+                        && task.pull_request.is_none()
+                        && task.team.is_none()
+                        && !task.question_only =>
+                {
+                    Some(origin.clone().unwrap_or_default())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Closes the connection to `peer` without forgetting it: tasks in flight wait
@@ -10500,31 +10556,74 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     }
 
     fn announce_load(&self, slots: &Slots) {
-        let withheld = self.trust.lock().unwrap().readings_withheld();
+        let ids: Vec<EndpointId> = self.peers.lock().unwrap().keys().copied().collect();
+        let (withheld, granted) = {
+            let trust = self.trust.lock().unwrap();
+            let granted: HashMap<EndpointId, Vec<String>> = ids
+                .iter()
+                .filter_map(|id| Some((*id, self.folders_granted(&trust, id)?)))
+                .collect();
+            (trust.readings_withheld(), granted)
+        };
         for (peer, handle) in self.peers.lock().unwrap().iter_mut() {
-            self.send_load(slots, peer, handle, withheld.contains(peer));
+            let folders = granted.get(peer).map(Vec::as_slice);
+            self.send_load(slots, peer, handle, withheld.contains(peer), folders);
         }
     }
 
     /// Sends this agent's load to the connected peer `peer` alone.
     fn announce_load_to(&self, slots: &Slots, peer: &EndpointId) {
-        let withheld = !self.trust.lock().unwrap().shares_machine_readings(peer);
+        let (withheld, folders) = {
+            let trust = self.trust.lock().unwrap();
+            (
+                !trust.shares_machine_readings(peer),
+                self.folders_granted(&trust, peer),
+            )
+        };
         if let Some(handle) = self.peers.lock().unwrap().get_mut(peer) {
-            self.send_load(slots, peer, handle, withheld);
+            self.send_load(slots, peer, handle, withheld, folders.as_deref());
         }
+    }
+
+    /// The folders `peer` may run tasks in, by name, whose tasks its load reports (#1286):
+    /// none when it may not delegate or this agent serves no tasks.
+    fn folders_granted(&self, trust: &TrustStore, peer: &EndpointId) -> Option<Vec<String>> {
+        if !self.serve_checks {
+            return None;
+        }
+        trust
+            .get(peer)
+            .filter(|p| p.can_delegate && !p.shares.is_empty())
+            .map(|p| p.shares.clone())
     }
 
     /// Sends `peer` this agent's load with its machine's readings or, to a peer they're
     /// `withheld` from (#1214), its slots and whether there's room, only when those change.
-    fn send_load(&self, slots: &Slots, peer: &EndpointId, handle: &mut PeerHandle, withheld: bool) {
+    /// It tells the tasks in each of `folders`, the folders `peer` may use.
+    fn send_load(
+        &self,
+        slots: &Slots,
+        peer: &EndpointId,
+        handle: &mut PeerHandle,
+        withheld: bool,
+        folders: Option<&[String]>,
+    ) {
         let serves = self.executor.is_some();
         let paused = self.paused.load(Ordering::Relaxed);
+        let with_folders = |mut load: Message| {
+            if let (Message::Load { folders: told, .. }, Some(names)) = (&mut load, folders) {
+                *told = Some(slots.folder_tasks(names, peer));
+            }
+            load
+        };
         if !withheld {
             handle.sent_withheld_load = None;
-            let _ = handle.tx.send(slots.load_for(peer, serves, paused));
+            let _ = handle
+                .tx
+                .send(with_folders(slots.load_for(peer, serves, paused)));
             return;
         }
-        let load = slots.load_without_machine(peer, serves, paused);
+        let load = with_folders(slots.load_without_machine(peer, serves, paused));
         if handle.sent_withheld_load.as_ref() != Some(&load) {
             handle.sent_withheld_load = Some(load.clone());
             let _ = handle.tx.send(load);
@@ -12165,6 +12264,7 @@ async fn run_connection(
         legacy_control: None,
         sent_availability: None,
         sent_withheld_load: None,
+        folders: None,
         standby_goodbye: false,
         addr,
         offers: crate::models::clean_offers(offers, &capabilities),
@@ -12596,10 +12696,16 @@ async fn run_connection(
                     queue_limit,
                     room,
                     machine_withheld,
+                    folders,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
                     {
+                        // An agent that reports its folders' tasks always does (#1286).
+                        if folders.is_some() && handle.folders != folders {
+                            handle.folders = folders;
+                            let _ = inner.events.send(Event::PeerBusy { id: peer_id });
+                        }
                         let load = Some(PeerLoad {
                             running,
                             queued,
@@ -13226,6 +13332,40 @@ mod tests {
         assert!(started[3].try_recv().is_err());
     }
 
+    /// Issue #1286: an agent's load report tells each peer, for each folder that peer may
+    /// use, how many editing tasks run in it or wait for it, and how many are the peer's.
+    #[test]
+    fn an_agent_reports_each_folders_tasks_and_how_many_are_the_peers() {
+        use crate::protocol::FolderTasks;
+        let boss = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        let held = |folder: Option<&str>| HeldTask {
+            folder: folder.map(str::to_owned),
+            _machine: None,
+        };
+        slots.holding.insert((other, 1), held(Some("proofkin")));
+        slots.holding.insert((boss, 2), held(None));
+        let (ready, _started) = oneshot::channel();
+        slots.queue.push_back(WaitingTask {
+            id: (boss, 3),
+            folder: Some("proofkin".into()),
+            ready,
+        });
+        let folders = slots.folder_tasks(&["proofkin".into(), "docs".into()], &boss);
+        assert_eq!(
+            folders["proofkin"],
+            FolderTasks {
+                running: 1,
+                queued: 1,
+                yours: 1,
+            }
+        );
+        assert_eq!(folders["docs"], FolderTasks::default());
+        let theirs = slots.folder_tasks(&["proofkin".into()], &other);
+        assert_eq!(theirs["proofkin"].yours, 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears() {
         let home = tempfile::tempdir().unwrap();
@@ -13612,6 +13752,7 @@ mod tests {
                     queue_limit: None,
                     room: None,
                     machine_withheld: false,
+                    folders: None,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {
@@ -13741,6 +13882,7 @@ mod tests {
                 legacy_control: None,
                 sent_availability: None,
                 sent_withheld_load: None,
+                folders: None,
                 standby_goodbye: false,
                 addr: EndpointAddr::new(peer),
                 capabilities: vec![Provider::Copilot],

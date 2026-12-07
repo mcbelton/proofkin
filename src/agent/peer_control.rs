@@ -97,6 +97,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             queue_limit: _,
             room: _,
             machine_withheld: _,
+            folders: _,
         }
         | Message::Goodbye => true,
         _ => false,

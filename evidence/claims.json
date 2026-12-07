@@ -4655,6 +4655,40 @@
       ]
     },
     {
+      "id": "REPORT-1286",
+      "area": "squads",
+      "claim": "Each peer reports each folder's task limit and how many editing tasks it runs or queues there, and how many of those are the receiving agent's; a folder without a limit runs any number. An older peer that reports neither counts as one task at a time per folder, the boss's own (issue #1286).",
+      "tests": [
+        "lib::shares::peers_report_each_folders_task_limit_and_tasks_and_older_ones_count_as_one",
+        "lib::agent::an_agent_reports_each_folders_tasks_and_how_many_are_the_peers",
+        "lib::plan::a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task"
+      ]
+    },
+    {
+      "id": "PLACE-1286",
+      "area": "squads",
+      "claim": "The boss places a squad step only on a member whose folder can start it now: it never sends the step to a member whose folder is at its task limit while another member's folder is free, and the choice says why. If no member can start it, the step waits at the boss and its card says so ('waiting for a free proofkin folder on #devboxes (6 busy)'); it goes to the first member that frees up (issue #1286).",
+      "tests": [
+        "lib::plan::a_squad_step_goes_only_where_its_folder_can_start_it_now"
+      ]
+    },
+    {
+      "id": "MOVE-1286",
+      "area": "squads",
+      "claim": "A squad step queued at a member whose model hasn't started moves before its model starts: to another member that can start it now, and when its member leaves the squad; it stays while no other member can start it now. A step whose model has started doesn't move (issue #1286).",
+      "tests": [
+        "lib::plan::a_queued_squad_step_moves_before_its_model_starts"
+      ]
+    },
+    {
+      "id": "CARD-1286",
+      "area": "squads",
+      "claim": "Until its model starts, a squad step sent to a member doesn't count as running: its card and progress say what it waits for instead of Running ('sent to worker3: waiting for it to start', or 'waiting for worker3's proofkin folder: plan 402's build is using it' when queued there for its folder) (issue #1286).",
+      "tests": [
+        "lib::plan::until_its_model_starts_a_squad_steps_card_says_what_it_waits_for"
+      ]
+    },
+    {
       "id": "FASTBUILD-1",
       "area": "evidence",
       "claim": "Debug builds and tests (the dev and test profiles in Cargo.toml) build Proofkin's own code with line tables only and its dependencies with no debug information, so they link faster than with full debug information on every platform, and a backtrace in a test still names its file and line (issue #1052).",

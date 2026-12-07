@@ -2036,6 +2036,23 @@ report after api,tests @helper Write a one-paragraph status report
   If no other member can take it, it keeps waiting where it is. A step on a named `@peer`
   keeps waiting there, and its progress says why, unless it has a
   [fallback](#plan-move) or you move it.
+- <a id="squad-folders"></a>**Squad steps start where their folder can start them now.**
+  Each peer reports each folder's task limit (`share tasks`) and how many editing tasks it
+  runs or queues; an older peer that reports neither counts as one task at a time per
+  folder. A squad or `#any` step that edits a folder goes only to a member whose folder
+  can start it now: a member whose folder runs as many tasks as it may is skipped while
+  another's is free, and the card says why (*on w2: w1 skipped: plan 402's build is using
+  its proofkin folder*). If no member's folder is free, the step waits at the boss, its
+  card saying *waiting for a free proofkin folder on #devboxes (6 busy)*, and goes to the
+  first member that frees up.
+- **A step sent to a member doesn't run until its model starts.** Until then its card and
+  `progress` say what it waits for, not **Running**: *sent to worker3: waiting for it to
+  start*, or, queued there for its folder, *waiting for worker3's proofkin folder: plan
+  402's build is using it (next in line)*. While its model hasn't started, it moves to
+  another member that can start it now (its card says **moved here** and why), and it
+  moves when its member leaves the squad (*moved here: worker3: it left #devboxes*). A step
+  whose model has started stays. Steps on a named `@peer`, pull request steps and
+  **Move to…** keep working as before.
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
