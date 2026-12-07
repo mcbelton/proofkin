@@ -4212,7 +4212,7 @@ fn choose_peer_with(
             // Not on a machine its agent holds tasks back on, if another member can run it.
             let short: Vec<(String, String)> = pool
                 .iter()
-                .filter_map(|p| Some((p.name.clone(), p.machine.as_ref()?.under_floor()?)))
+                .filter_map(|p| Some((p.name.clone(), held_back(p)?)))
                 .collect();
             if !short.is_empty() && short.len() < pool.len() {
                 pool.retain(|p| !short.iter().any(|(name, _)| name == &p.name));
@@ -4731,6 +4731,20 @@ fn by_forecast<'a>(
 /// How much more room, in thousandths (see [`crate::protocol::MachineInfo::headroom`]), a
 /// machine needs to be preferred: ten points, so readings taken a moment apart don't decide.
 const ROOM_MARGIN: u64 = 100;
+
+/// Why `peer`'s agent holds tasks back: its machine is under one of its floors, by what it
+/// reported, or, withholding its machine's readings from this agent (#1214), it says it has
+/// no room for a task with a slot free.
+fn held_back(peer: &PeerInfo) -> Option<String> {
+    if let Some(machine) = &peer.machine {
+        return machine.under_floor();
+    }
+    let load = peer
+        .load
+        .filter(|load| load.room == Some(false) && !load.paused)?;
+    (load.slots.saturating_sub(load.running) > load.queued)
+        .then(|| "its machine has no room for a task now".to_owned())
+}
 
 fn headroom(peer: &PeerInfo) -> Option<u64> {
     peer.machine
@@ -12928,6 +12942,40 @@ p after a pr @bob:app {option}"
             ),
             "an older peer keeps today's unbounded queue"
         );
+    }
+
+    /// Issue #1214: a member that withholds its machine's readings from this boss says whether
+    /// it has room. Saying it has none with a slot free, its machine holds tasks back: a squad
+    /// step goes to another member that can run it, and says why.
+    #[test]
+    fn a_member_withholding_its_machine_readings_is_placed_by_its_room() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        let withheld = crate::agent::PeerLoad {
+            slots: 2,
+            queue_limit: Some(10),
+            room: Some(false),
+            machine_withheld: true,
+            ..Default::default()
+        };
+        peers[0].load = Some(withheld);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let any = Plan::parse("work #any:app check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w2".into(),
+                Some("on w2: w1 skipped: its machine has no room for a task now".into())
+            )
+        );
+        peers[0].load = Some(crate::agent::PeerLoad {
+            room: Some(true),
+            ..withheld
+        });
+        assert_eq!(learned(&any, &peers, &squads, &history, &[]).0, "w1");
     }
 
     /// The Rust toolchain a peer reports for a folder: `rustc` 1.93.1 where the folder needs

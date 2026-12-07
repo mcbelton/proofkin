@@ -1112,16 +1112,23 @@ impl Shared {
                     "connected": peers.iter().any(|p| p.id == t.id),
                     // Another person's machine, which gets least privilege by default.
                     "other_person": allowlist.is_other_person(&t.id),
+                    // Another person's peer the owner shares this machine's readings with.
+                    "machine_readings": allowlist.machine_readings.contains(&t.id),
                 })
             })
             .collect();
         let saved = self.squads.lock().unwrap();
         let mut times = self.check_times.lock().unwrap();
         let history = times.now(&self.info.profile.runs_dir());
-        // What each check typically costs each peer, by folder, and what an older peer
-        // leaves out of its machine report (issue #1112).
+        // What each check typically costs each peer, by folder, and what an older peer, or one
+        // that withholds its machine's readings (#1214), leaves out of its machine report
+        // (issue #1112).
         for (entry, peer) in peers_json.iter_mut().zip(&peers) {
-            let note = crate::telemetry::upgrade_note(peer.version.as_deref());
+            let note = if peer.load.is_some_and(|load| load.machine_withheld) {
+                Some(crate::telemetry::WITHHELD_NOTE.to_owned())
+            } else {
+                crate::telemetry::upgrade_note(peer.version.as_deref())
+            };
             entry["check_costs"] = json!(history.costs(&peer.name));
             entry["telemetry_note"] = json!(note);
             entry["capacity_proposal"] = self.capacity.shown(&peer.name);
@@ -1286,6 +1293,8 @@ impl Shared {
     /// This agent's shared folders, each with what it can preview ("prototype" or
     /// "review pack"), if anything.
     fn shares_json(&self) -> Value {
+        let linked =
+            crate::github::RepoStore::load(&self.info.profile.repos_path()).unwrap_or_default();
         let shares: Vec<Value> = self
             .agent
             .shares()
@@ -1304,6 +1313,11 @@ impl Shared {
                 } else {
                     Value::Null
                 };
+                // A linked repository without CI is offered Add CI, or merging on the
+                // worker's checks (#1153).
+                if let Ok(repo) = linked.get(&share.name) {
+                    v["no_ci"] = json!(!crate::add_ci::has_workflows(&repo.path));
+                }
                 // The owner's UI shows MCP servers without their secret values.
                 v["mcp"] = json!(
                     share
@@ -2407,6 +2421,10 @@ async fn start_inner(
         .route("/api/repos/{name}", delete(unlink_repo))
         .route("/api/repos/{name}/sync", post(sync_repo))
         .route("/api/repos/{name}/pr", post(open_pr))
+        .route(
+            "/api/repos/{name}/add-ci",
+            get(add_ci_offer).post(add_ci_open),
+        )
         .route("/api/repos/{name}/proof", get(branch_proof))
         .route("/api/repos/{name}/changes", get(branch_changes))
         .route(
@@ -8095,6 +8113,7 @@ async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError
             "name": repo.name, "slug": repo.slug, "host": repo.host, "branch": repo.branch,
             "path": repo.path.display().to_string(), "branches": branches,
             "skill": skill, "skill_draft": skill_draft,
+            "no_ci": !crate::add_ci::has_workflows(&repo.path),
         }));
     }
     Ok(Json(json!({
@@ -8990,6 +9009,39 @@ async fn open_pr(
         ),
     );
     Ok(Json(json!({ "url": url, "proof": proven })))
+}
+
+/// Add CI (#1153): what it offers linked repository `name`, as its clone has it: the
+/// workflow, its runner, toolchains and checks, and what the owner confirms (`offer` is null
+/// when the repository has a workflow).
+async fn add_ci_offer(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let offer =
+        crate::add_ci::offer_for(&profile, &name).map_err(|e| bad_request(format!("{e:#}")))?;
+    let summary = offer.as_ref().map(|offer| offer.summary(&name));
+    Ok(Json(json!({ "offer": offer, "summary": summary })))
+}
+
+/// Add CI: opens the pull request that adds the workflow to linked repository `name`.
+async fn add_ci_open(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let (offer, url) = crate::add_ci::open_pull_request(&profile, &name)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!(
+            "Opened pull request {url}: it adds CI to {name} ({})",
+            offer.path
+        ),
+    );
+    Ok(Json(json!({ "url": url, "offer": offer })))
 }
 
 #[derive(Deserialize)]
@@ -10003,6 +10055,9 @@ struct AllowBody {
     access: Option<Access>,
     /// Whether it is another person's peer; absent keeps what the entry this replaces had.
     other_person: Option<bool>,
+    /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
+    /// the entry this replaces had.
+    machine_readings: Option<bool>,
     /// The owner's explicit choice that another person's peer may run shell commands here,
     /// which its full access needs.
     #[serde(default)]
@@ -10127,12 +10182,16 @@ async fn allow_peer(
     .await?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let (peer, other) = s
+    let (peer, other, readings) = s
         .edit_trust(
             |trust| {
                 let other = body
                     .other_person
                     .unwrap_or_else(|| trust.other_person_of(&ticket.addr.id, &name));
+                let readings = other
+                    && body
+                        .machine_readings
+                        .unwrap_or_else(|| trust.machine_readings_of(&ticket.addr.id, &name));
                 // Another person's peer gets least privilege unless chosen otherwise.
                 let defaults = DefaultGrant::for_peer(other);
                 let access = body.access.unwrap_or(defaults.access);
@@ -10160,17 +10219,22 @@ async fn allow_peer(
                 };
                 trust.allow(peer.clone());
                 trust.set_other_person(peer.id, other);
-                Ok((peer, other))
+                trust.set_machine_readings(peer.id, readings);
+                Ok((peer, other, readings))
             },
-            |agent, (peer, other)| {
+            |agent, (peer, other, readings)| {
                 agent.allow(peer.clone());
                 agent.set_other_person(peer.id, *other);
+                agent.set_machine_readings(peer.id, *readings);
             },
         )
         .map_err(trust_edit_error)?;
     let mut words = grant_words(&peer);
     if other {
         words.insert(0, "another person's peer".to_owned());
+        if readings {
+            words.insert(1, "gets this machine's readings".to_owned());
+        }
     }
     words.extend(repo_notes);
     s.system(
@@ -10317,6 +10381,9 @@ struct PeerGrantBody {
     github: Option<String>,
     /// Whether it is another person's peer; absent keeps what is set.
     other_person: Option<bool>,
+    /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
+    /// is set.
+    machine_readings: Option<bool>,
     /// The owner's explicit choice that another person's peer may run shell commands here.
     #[serde(default)]
     allow_shell: bool,
@@ -10349,7 +10416,7 @@ async fn change_peer(
         }
         Err(_) => Vec::new(),
     };
-    let (peer, scope, other) = s
+    let (peer, scope, other, readings) = s
         .edit_trust(
             |trust| {
                 let found = trust
@@ -10361,6 +10428,10 @@ async fn change_peer(
                 let other = body
                     .other_person
                     .unwrap_or_else(|| trust.is_other_person(&found));
+                let readings = other
+                    && body
+                        .machine_readings
+                        .unwrap_or_else(|| trust.machine_readings.contains(&found));
                 if body.delegate && needs_shell_consent(body.access, other) && !body.allow_shell {
                     return Err(ShellConsentNeeded.into());
                 }
@@ -10368,6 +10439,7 @@ async fn change_peer(
                     trust.set_control_scope(&found, scope);
                 }
                 trust.set_other_person(found, other);
+                trust.set_machine_readings(found, readings);
                 let peer = trust
                     .peers
                     .iter_mut()
@@ -10397,11 +10469,12 @@ async fn change_peer(
                 peer.shares = shares;
                 let peer = peer.clone();
                 let scope = trust.control_scope(&peer.id);
-                Ok((peer, scope, other))
+                Ok((peer, scope, other, readings))
             },
-            |agent, (peer, _, other)| {
+            |agent, (peer, _, other, readings)| {
                 agent.allow(peer.clone());
                 agent.set_other_person(peer.id, *other);
+                agent.set_machine_readings(peer.id, *readings);
             },
         )
         .map_err(trust_edit_error)?;
@@ -10437,6 +10510,9 @@ async fn change_peer(
     }
     if other {
         words.insert(0, "another person's peer".to_owned());
+        if readings {
+            words.insert(1, "gets this machine's readings".to_owned());
+        }
     }
     words.extend(repo_notes);
     s.system(

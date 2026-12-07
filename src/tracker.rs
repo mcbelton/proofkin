@@ -1458,6 +1458,7 @@ impl Tracker {
                     repo: self.other_repo(s),
                     children: Vec::new(),
                     more_children: 0,
+                    more_closed: 0,
                 })
             })
             .collect();
@@ -2464,14 +2465,17 @@ impl Tracker {
         let roots = found
             .iter()
             .filter(|(item, _)| item.kind == "issue")
-            .filter_map(|(item, v)| Some((v.get("id")?.as_str()?.to_owned(), item.sub_issues?.1)))
+            .filter_map(|(item, v)| {
+                let (closed, total) = item.sub_issues?;
+                Some((v.get("id")?.as_str()?.to_owned(), total, closed))
+            })
             .collect();
         let fetched = self.sub_issue_levels(roots, notes).await;
         for (item, v) in &mut found {
             if let (Some(id), Some((_, total))) =
                 (v.get("id").and_then(Value::as_str), item.sub_issues)
             {
-                (item.children, item.more_children) =
+                (item.children, item.more_children, item.more_closed) =
                     self.children(id, total, 1, &fetched, &statuses);
             }
         }
@@ -2483,7 +2487,7 @@ impl Tracker {
                 known.insert(self.issue_key(item.repo.as_deref(), n), v.clone());
             }
         }
-        for v in fetched.values().flat_map(|(list, _)| list) {
+        for v in fetched.values().flat_map(|(list, _, _)| list) {
             if let Some(n) = v.get("number").and_then(Value::as_u64) {
                 known.insert(self.issue_key(self.other_repo(v).as_deref(), n), v.clone());
             }
@@ -2521,30 +2525,39 @@ impl Tracker {
         found.into_iter().map(|(item, _)| item).collect()
     }
 
-    /// The sub-issues of the issues `roots` (`(id, how many sub-issues it has)`) and of
-    /// theirs, [`TREE_DEPTH`] levels down: each issue's listed sub-issues and how many it
-    /// has, by its id. At most [`TREE_LOOKUPS`] issues are read at each level, so the rest
-    /// only say how many they have; what GitHub doesn't answer stops the reading, and
-    /// `notes` say why.
+    /// The sub-issues of the issues `roots` (`(id, how many sub-issues it has, how many of
+    /// them are closed)`) and of theirs, [`TREE_DEPTH`] levels down: each issue's listed
+    /// sub-issues, how many it has and whether every open one is listed, by its id. Each
+    /// issue's first [`TREE_SUB_ISSUES`] are read, then more until every open one is (the
+    /// closed ones past the first are only counted). At most [`TREE_LOOKUPS`] issues are
+    /// read at each level, so the rest only say how many they have; what GitHub doesn't
+    /// answer stops the reading, and `notes` say why.
     async fn sub_issue_levels(
         &self,
-        roots: Vec<(String, u64)>,
+        roots: Vec<(String, u64, u64)>,
         notes: &mut Vec<String>,
-    ) -> HashMap<String, (Vec<Value>, u64)> {
-        let mut fetched: HashMap<String, (Vec<Value>, u64)> = HashMap::new();
+    ) -> SubIssuesRead {
+        let mut fetched: SubIssuesRead = HashMap::new();
         let mut level = roots;
         for _ in 0..TREE_DEPTH {
             let mut seen = HashSet::new();
+            let mut open_of = HashMap::new();
             let ids: Vec<String> = level
                 .into_iter()
-                .filter(|(id, total)| {
+                .filter(|(id, total, _)| {
                     *total > 0 && !fetched.contains_key(id) && seen.insert(id.clone())
                 })
-                .map(|(id, _)| id)
                 .take(TREE_LOOKUPS)
+                .map(|(id, total, closed)| {
+                    open_of.insert(id.clone(), total.saturating_sub(closed));
+                    id
+                })
                 .collect();
             let query = sub_issues_query();
             let mut next = Vec::new();
+            // The issues with open sub-issues past those read, and the cursor after them.
+            let mut pending: Vec<(String, String)> = Vec::new();
+            let is_open = |s: &Value| state_of(s).as_deref() == Some("open");
             for batch in ids.chunks(TREE_BATCH) {
                 let reply = match self.api.graphql(&query, json!({ "ids": batch })).await {
                     Ok(reply) => reply,
@@ -2576,14 +2589,73 @@ impl Tracker {
                         .get("totalCount")
                         .and_then(Value::as_u64)
                         .unwrap_or(list.len() as u64);
-                    next.extend(list.iter().filter_map(|s| {
-                        Some((
-                            s.get("id")?.as_str()?.to_owned(),
-                            s.pointer("/subIssuesSummary/total")?.as_u64()?,
-                        ))
-                    }));
-                    fetched.insert(id.to_owned(), (list, total));
+                    next.extend(list.iter().filter_map(sub_issue_level));
+                    let open = list.iter().filter(|s| is_open(s)).count() as u64;
+                    let cursor = next_cursor(subs)
+                        .filter(|_| open < open_of.get(id).copied().unwrap_or(u64::MAX));
+                    fetched.insert(id.to_owned(), (list, total, cursor.is_none()));
+                    if let Some(cursor) = cursor {
+                        pending.push((id.to_owned(), cursor));
+                    }
                 }
+            }
+            for _ in 0..TREE_MORE_PAGES {
+                if pending.is_empty() {
+                    break;
+                }
+                let mut again = Vec::new();
+                for batch in pending.chunks(TREE_BATCH) {
+                    let mut variables = serde_json::Map::new();
+                    for (k, (id, after)) in batch.iter().enumerate() {
+                        variables.insert(format!("id{k}"), json!(id));
+                        variables.insert(format!("after{k}"), json!(after));
+                    }
+                    let reply = match self
+                        .api
+                        .graphql(
+                            &more_sub_issues_query(batch.len()),
+                            Value::Object(variables),
+                        )
+                        .await
+                    {
+                        Ok(reply) => reply,
+                        Err(e) => {
+                            notes.push(format!("Couldn't read sub-issues: {e:#}"));
+                            return fetched;
+                        }
+                    };
+                    for (k, (id, _)) in batch.iter().enumerate() {
+                        let alias = format!("i{k}");
+                        let Some(subs) = reply.data.pointer(&format!("/{alias}/subIssues")) else {
+                            notes.push(format!(
+                                "Couldn't read sub-issues: {}",
+                                reply.error_for(&alias)
+                            ));
+                            continue;
+                        };
+                        let Some((list, _, done)) = fetched.get_mut(id) else {
+                            continue;
+                        };
+                        let opens: Vec<Value> = subs
+                            .get("nodes")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| is_open(s))
+                            .cloned()
+                            .collect();
+                        next.extend(opens.iter().filter_map(sub_issue_level));
+                        list.extend(opens);
+                        let open = list.iter().filter(|s| is_open(s)).count() as u64;
+                        let cursor = next_cursor(subs)
+                            .filter(|_| open < open_of.get(id).copied().unwrap_or(u64::MAX));
+                        *done = cursor.is_none();
+                        if let Some(cursor) = cursor {
+                            again.push((id.clone(), cursor));
+                        }
+                    }
+                }
+                pending = again;
             }
             level = next;
         }
@@ -2591,18 +2663,19 @@ impl Tracker {
     }
 
     /// The sub-issues of issue `id`, at level `depth` under an item, as `fetched` has them
-    /// (with their status on the board, from `statuses`), and how many of its `total` it
-    /// leaves out.
+    /// (with their status on the board, from `statuses`), how many of its `total` it
+    /// leaves out, and how many of those are known to be closed.
     fn children(
         &self,
         id: &str,
         total: u64,
         depth: usize,
-        fetched: &HashMap<String, (Vec<Value>, u64)>,
+        fetched: &SubIssuesRead,
         statuses: &HashMap<(String, u64), String>,
-    ) -> (Vec<SubIssue>, u64) {
-        let Some((list, count)) = fetched.get(id).filter(|_| depth <= TREE_DEPTH) else {
-            return (Vec::new(), total);
+    ) -> (Vec<SubIssue>, u64, u64) {
+        let Some((list, count, every_open)) = fetched.get(id).filter(|_| depth <= TREE_DEPTH)
+        else {
+            return (Vec::new(), total, 0);
         };
         let subs: Vec<SubIssue> = list
             .iter()
@@ -2613,10 +2686,11 @@ impl Tracker {
                     .pointer("/subIssuesSummary/total")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let (children, more_children) = match v.get("id").and_then(Value::as_str) {
-                    Some(id) => self.children(id, total, depth + 1, fetched, statuses),
-                    None => (Vec::new(), total),
-                };
+                let (children, more_children, more_closed) =
+                    match v.get("id").and_then(Value::as_str) {
+                        Some(id) => self.children(id, total, depth + 1, fetched, statuses),
+                        None => (Vec::new(), total, 0),
+                    };
                 SubIssue {
                     number,
                     title: text_of(v, "title").unwrap_or_default(),
@@ -2628,11 +2702,12 @@ impl Tracker {
                     repo,
                     children,
                     more_children,
+                    more_closed,
                 }
             })
             .collect();
         let more = count.saturating_sub(subs.len() as u64);
-        (subs, more)
+        (subs, more, if *every_open { more } else { 0 })
     }
 
     /// What issue `item`, read as `v`, needs: the issues GitHub says block it, then those
@@ -2808,6 +2883,7 @@ impl Tracker {
                 .unwrap_or_default(),
             children: Vec::new(),
             more_children: 0,
+            more_closed: 0,
             needs: Vec::new(),
         }
     }
@@ -2842,8 +2918,15 @@ const NO_BLOCKED_BY: &str = "This GitHub has no blocked-by relationship between 
 
 /// How many levels of sub-issues [`Tracker::items`] lists under an item.
 const TREE_DEPTH: usize = 3;
-/// How many sub-issues of an issue it lists (the rest it counts).
+/// What [`Tracker::sub_issue_levels`] read, by issue id: its listed sub-issues, how many it
+/// has, and whether every open one is listed.
+type SubIssuesRead = HashMap<String, (Vec<Value>, u64, bool)>;
+/// How many sub-issues of an issue it reads at a time: the first ones, then more until
+/// every open one is read (the closed ones past the first it counts).
 const TREE_SUB_ISSUES: usize = 50;
+/// The most pages of an issue's sub-issues it reads after the first (GitHub keeps
+/// [`MAX_SUB_ISSUES`] an issue).
+const TREE_MORE_PAGES: usize = MAX_SUB_ISSUES as usize / TREE_SUB_ISSUES;
 /// How many issues' sub-issues it reads at each level (the rest it counts).
 const TREE_LOOKUPS: usize = 200;
 /// How many issues' sub-issues one query reads.
@@ -2853,11 +2936,56 @@ const MAX_NEEDS: usize = 20;
 /// How many issues that only "Needs #N" names it looks up.
 const NEED_LOOKUPS: usize = 100;
 
+/// What [`sub_issues_query`] and [`more_sub_issues_query`] read of a page of sub-issues.
+const SUB_ISSUE_PAGE: &str = "{ totalCount pageInfo { hasNextPage endCursor } nodes { id number title url state repository { nameWithOwner } subIssuesSummary { total completed } } }";
+
 /// The query for issues' sub-issues, by the issues' ids.
 fn sub_issues_query() -> String {
     format!(
-        "query SubIssues($ids: [ID!]!) {{ nodes(ids: $ids) {{ ... on Issue {{ id subIssues(first: {TREE_SUB_ISSUES}) {{ totalCount nodes {{ id number title url state repository {{ nameWithOwner }} subIssuesSummary {{ total }} }} }} }} }} }}"
+        "query SubIssues($ids: [ID!]!) {{ nodes(ids: $ids) {{ ... on Issue {{ id subIssues(first: {TREE_SUB_ISSUES}) {SUB_ISSUE_PAGE} }} }} }}"
     )
+}
+
+/// The query for the next page of `count` issues' sub-issues: issue `$idK`'s after its
+/// cursor `$afterK`, as `iK`.
+fn more_sub_issues_query(count: usize) -> String {
+    let params: Vec<String> = (0..count)
+        .map(|k| format!("$id{k}: ID!, $after{k}: String!"))
+        .collect();
+    let fields: Vec<String> = (0..count)
+        .map(|k| {
+            format!(
+                "i{k}: node(id: $id{k}) {{ ... on Issue {{ subIssues(first: {TREE_SUB_ISSUES}, after: $after{k}) {SUB_ISSUE_PAGE} }} }}"
+            )
+        })
+        .collect();
+    format!(
+        "query MoreSubIssues({}) {{ {} }}",
+        params.join(", "),
+        fields.join(" ")
+    )
+}
+
+/// The issue at the next level of [`Tracker::sub_issue_levels`] that sub-issue `s` is:
+/// its id, how many sub-issues it has and how many of them are closed.
+fn sub_issue_level(s: &Value) -> Option<(String, u64, u64)> {
+    Some((
+        s.get("id")?.as_str()?.to_owned(),
+        s.pointer("/subIssuesSummary/total")?.as_u64()?,
+        s.pointer("/subIssuesSummary/completed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    ))
+}
+
+/// The cursor after page `subs` of an issue's sub-issues, if GitHub has more.
+fn next_cursor(subs: &Value) -> Option<String> {
+    if subs.pointer("/pageInfo/hasNextPage") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    subs.pointer("/pageInfo/endCursor")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn text_of(v: &Value, key: &str) -> Option<String> {
@@ -3385,6 +3513,9 @@ pub struct Item {
     pub children: Vec<SubIssue>,
     /// How many of its sub-issues `children` leaves out.
     pub more_children: u64,
+    /// How many of those it left out are closed: all of them once every open one is read
+    /// (the closed ones past an issue's first [`TREE_SUB_ISSUES`] are only counted).
+    pub more_closed: u64,
     /// The issues an issue needs done first.
     pub needs: Vec<Need>,
 }
@@ -3412,6 +3543,8 @@ pub struct SubIssue {
     pub children: Vec<SubIssue>,
     /// How many of its sub-issues `children` leaves out.
     pub more_children: u64,
+    /// How many of those it left out are closed (as [`Item::more_closed`]).
+    pub more_closed: u64,
 }
 
 /// An issue (or pull request) an item needs done first.
@@ -10506,6 +10639,12 @@ mod tests {
             "subIssuesSummary": { "total": subs, "completed": 0 } })
     }
 
+    /// Issue `v` (as [`gh_issue`] gives it) with `closed` of its sub-issues closed.
+    fn with_closed(mut v: Value, closed: u64) -> Value {
+        v["subIssuesSummary"]["completed"] = json!(closed);
+        v
+    }
+
     /// A page of the board's items, each with its status.
     fn board_page(items: Vec<(Option<&str>, Value)>, next: Option<&str>) -> Value {
         let nodes: Vec<Value> = items
@@ -10519,6 +10658,26 @@ mod tests {
             "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next }, "nodes": nodes } } } })
     }
 
+    /// How many sub-issues a page of `query` asks for.
+    fn page_size(query: &str) -> usize {
+        query
+            .split("subIssues(first: ")
+            .nth(1)
+            .and_then(|s| s.split([',', ')']).next())
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// A page of sub-issues from `all`, from the `start`th, as many as `first`; the cursor
+    /// after it is where the next starts.
+    fn sub_issues_page(all: &[Value], start: usize, first: usize) -> Value {
+        let end = (start + first).min(all.len());
+        json!({ "totalCount": all.len(),
+            "pageInfo": { "hasNextPage": end < all.len(), "endCursor": end.to_string() },
+            "nodes": all[start.min(end)..end].to_vec() })
+    }
+
     /// The answer to the sub-issues query: for each issue asked, the first of its
     /// sub-issues (as many as the query asks for) and how many it has, from `subs`.
     fn sub_issues_reply(
@@ -10526,24 +10685,43 @@ mod tests {
         variables: &Value,
         subs: impl Fn(&str) -> Vec<Value>,
     ) -> Value {
-        let first: usize = query
-            .split("subIssues(first: ")
-            .nth(1)
-            .and_then(|s| s.split(')').next())
-            .unwrap()
-            .parse()
-            .unwrap();
+        let first = page_size(query);
         let nodes: Vec<Value> = variables["ids"]
             .as_array()
             .unwrap()
             .iter()
             .map(|id| {
                 let all = subs(id.as_str().unwrap());
-                json!({ "id": id, "subIssues": { "totalCount": all.len(),
-                    "nodes": all.into_iter().take(first).collect::<Vec<_>>() } })
+                json!({ "id": id, "subIssues": sub_issues_page(&all, 0, first) })
             })
             .collect();
         json!({ "data": { "nodes": nodes } })
+    }
+
+    /// The answer to the query for more sub-issues: for each issue `$idK` asked, those of
+    /// `subs` after its cursor `$afterK`, as `iK`.
+    fn more_sub_issues_reply(
+        query: &str,
+        variables: &Value,
+        subs: impl Fn(&str) -> Vec<Value>,
+    ) -> Value {
+        let first = page_size(query);
+        let mut data = serde_json::Map::new();
+        for k in 0.. {
+            let Some(id) = variables[format!("id{k}")].as_str() else {
+                break;
+            };
+            let start: usize = variables[format!("after{k}")]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            data.insert(
+                format!("i{k}"),
+                json!({ "subIssues": sub_issues_page(&subs(id), start, first) }),
+            );
+        }
+        json!({ "data": data })
     }
 
     /// Sub-issues as a line: `repo#N state status`, their own in brackets, and `+N` for
@@ -10763,11 +10941,12 @@ mod tests {
 
     #[tokio::test]
     async fn item_sub_issues_and_needs_stop_at_their_limits() {
-        // Every sub-issue has 60 of its own; six items each need 25 issues no one has.
+        // Every sub-issue has 60 of its own, the last 10 closed; six items each need 25
+        // issues no one has.
         let subs = |id: &str| -> Vec<Value> {
             let n: u64 = id.rsplit('-').next().unwrap().parse().unwrap();
             (0..60)
-                .map(|k| gh_issue("acme/app", n * 100 + k, true, 60, ""))
+                .map(|k| with_closed(gh_issue("acme/app", n * 100 + k, k < 50, 60, ""), 10))
                 .collect()
         };
         let items: Vec<(Option<&str>, Value)> = (1..=6u64)
@@ -10776,10 +10955,8 @@ mod tests {
                     .map(|k| format!("Needs #{}", 1000 + i * 100 + k))
                     .collect::<Vec<_>>()
                     .join("\n");
-                (
-                    None,
-                    gh_issue("acme/app", i, true, if i == 1 { 60 } else { 0 }, &body),
-                )
+                let issue = gh_issue("acme/app", i, true, if i == 1 { 60 } else { 0 }, &body);
+                (None, with_closed(issue, if i == 1 { 10 } else { 0 }))
             })
             .collect();
         let (api, tracker) = canned(true, move |name, query, variables| match name {
@@ -10791,8 +10968,9 @@ mod tests {
         .await;
         let found = tracker.items().await.unwrap();
         let epic = &found.items[0];
-        // 50 sub-issues an issue, the rest counted, three levels down.
+        // 50 sub-issues an issue, the closed rest counted, three levels down.
         assert_eq!((epic.children.len(), epic.more_children), (50, 10));
+        assert_eq!(epic.more_closed, 10);
         let second = &epic.children[0];
         assert_eq!((second.children.len(), second.more_children), (50, 10));
         let third = &second.children[0];
@@ -10800,9 +10978,10 @@ mod tests {
         assert_eq!(
             (
                 third.children[0].children.len(),
-                third.children[0].more_children
+                third.children[0].more_children,
+                third.children[0].more_closed,
             ),
-            (0, 60)
+            (0, 60, 0)
         );
         // 200 issues' sub-issues a level, 50 to a query: the rest are only counted.
         let late = &epic.children[4].children[0];
@@ -10813,10 +10992,92 @@ mod tests {
             .map(|(_, v)| v["ids"].as_array().unwrap().len())
             .collect();
         assert_eq!(batches, [1, 50, 50, 50, 50, 50]);
+        // Every open one was in the first 50, so no more were read.
+        assert!(api.asked("MoreSubIssues").is_empty());
         // 20 needs an item, and 100 of them looked up.
         assert!(found.items.iter().all(|i| i.needs.len() == 20));
         let needs = api.asked("Needs");
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].0.matches("issueOrPullRequest").count(), 100);
+    }
+
+    #[tokio::test]
+    async fn open_sub_issues_after_the_first_50_are_all_read() {
+        // #1 has 100 sub-issues, open only #110, #160 and #199; #160 has #1600 (open) and
+        // #1601. #2 has 100, every one closed.
+        let subs = |id: &str| -> Vec<Value> {
+            match id {
+                "I-acme/app-1" => (0..100)
+                    .map(|k| {
+                        let open = [10, 60, 99].contains(&k);
+                        gh_issue("acme/app", 100 + k, open, if k == 60 { 2 } else { 0 }, "")
+                    })
+                    .collect(),
+                "I-acme/app-2" => (0..100)
+                    .map(|k| gh_issue("acme/app", 200 + k, false, 0, ""))
+                    .collect(),
+                "I-acme/app-160" => vec![
+                    gh_issue("acme/app", 1600, true, 0, ""),
+                    gh_issue("acme/app", 1601, false, 0, ""),
+                ],
+                _ => Vec::new(),
+            }
+        };
+        let (api, tracker) = canned(true, move |name, query, variables| match name {
+            "Items" => board_page(
+                vec![
+                    (
+                        Some("Todo"),
+                        with_closed(gh_issue("acme/app", 1, true, 100, ""), 97),
+                    ),
+                    (
+                        Some("Todo"),
+                        with_closed(gh_issue("acme/app", 2, true, 100, ""), 100),
+                    ),
+                ],
+                None,
+            ),
+            "SubIssues" => sub_issues_reply(query, variables, subs),
+            "MoreSubIssues" => more_sub_issues_reply(query, variables, subs),
+            other => panic!("unexpected query {other}"),
+        })
+        .await;
+        let found = tracker.items().await.unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        let [epic, done] = &found.items[..] else {
+            panic!("{:?}", found.items);
+        };
+        // The first 50, then the open ones after them; the 48 closed ones left are counted.
+        let numbers: Vec<u64> = epic.children.iter().map(|s| s.number).collect();
+        let expected: Vec<u64> = (100..150).chain([160, 199]).collect();
+        assert_eq!(numbers, expected);
+        assert_eq!((epic.more_children, epic.more_closed), (48, 48));
+        // A later open one's own sub-issues are read too.
+        assert_eq!(
+            outline(&epic.children[50].children, epic.children[50].more_children),
+            "#1600 open -, #1601 closed -"
+        );
+        // Every sub-issue closed: the first 50 read, the rest counted as closed.
+        assert_eq!(
+            (done.children.len(), done.more_children, done.more_closed),
+            (50, 50, 50)
+        );
+        // One more page, for #1 only, after its first 50.
+        let more = api.asked("MoreSubIssues");
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0].1, json!({ "id0": "I-acme/app-1", "after0": "50" }));
+        assert!(more[0].0.contains("subIssues(first: 50, after: $after0)"));
+        let asked: Vec<Value> = api
+            .asked("SubIssues")
+            .into_iter()
+            .map(|(_, v)| v["ids"].clone())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                json!(["I-acme/app-1", "I-acme/app-2"]),
+                json!(["I-acme/app-160"])
+            ]
+        );
     }
 }

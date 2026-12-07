@@ -1422,14 +1422,34 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .tracker-problem code { overflow-wrap: anywhere; font-size: 12px; font-weight: 400; }
 .tracker-groups { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; max-height: 60vh; overflow: auto; overscroll-behavior: contain; }
 .tracker-group h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
-.list li.tracker-item { display: block; border: 1px solid var(--border); background: var(--surface); }
+.tracker-group h3 .btn.link { font: inherit; letter-spacing: inherit; text-transform: inherit; color: var(--muted); }
+/* Board items' filter and Show closed sub-issues switch, above the list. */
+.tracker-items-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin: 0 0 8px; }
+.tracker-items-filter { flex: 1 1 16rem; }
+.tracker-items-filter input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
+#tracker-items-status { margin: 0 0 4px; }
+.list li.tracker-item { display: block; padding: 4px 8px; border: 1px solid var(--border); background: var(--surface); }
 .tracker-item p { margin: 2px 0 0; }
-.tracker-item a.task-title { color: var(--text); }
-.list .tracker-tree { list-style: none; margin: 6px 0 0 4px; padding: 0 0 0 12px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
-.list .tracker-tree li { display: block; padding: 2px 0; border-radius: 0; }
+/* An item on one line: its toggle, its title cut with an ellipsis, its progress, facts and actions. */
+.tracker-item-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.tracker-item-line > .tracker-item-title { flex: 1 1 8rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tracker-item a.task-title { color: var(--text); text-decoration: none; }
+.tracker-item a.task-title:hover, .tracker-item a.task-title:focus-visible { text-decoration: underline; }
+.tracker-item-done { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }
+.tracker-item-done progress { width: 56px; height: 6px; accent-color: var(--success); }
+.tracker-item-facts { flex: 0 1 auto; min-width: 0; max-width: 40%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A tree's toggle: a 24 px target with a chevron that says whether it is open. */
+.btn.link.tracker-toggle { display: inline-flex; align-items: center; gap: 4px; min-width: 24px; min-height: 24px; padding: 0; align-self: center; color: var(--muted); }
+.tracker-toggle::before { content: "▸"; display: inline-block; width: 1em; text-align: center; }
+.tracker-toggle[aria-expanded="true"]::before { content: "▾"; }
+.tracker-toggle-space { flex: none; width: 24px; }
+.list .tracker-tree { list-style: none; margin: 2px 0 0 12px; padding: 0 0 0 12px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 0; }
+.list .tracker-tree li { display: block; padding: 1px 0; border-radius: 0; }
 .list .tracker-tree li:hover { background: none; }
-.tracker-node-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 13px; }
-.tracker-node-line a { display: inline-block; padding: 3px 0; color: var(--text); overflow-wrap: anywhere; }
+.tracker-node-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 13px; }
+.tracker-node-line > a, .tracker-node-line > span:first-child { flex: 0 1 auto; min-width: 0; padding: 2px 0; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; }
+.tracker-node-line > a:hover, .tracker-node-line > a:focus-visible { text-decoration: underline; }
+.tracker-node-line > span.muted { flex: none; white-space: nowrap; }
 .tracker-node.closed > .tracker-node-line a, .tracker-node.closed > .tracker-node-line > span:first-child { color: var(--muted); }
 /* Sub-issues that need one another: one piece of work, shown together with one Plan it. */
 .list .tracker-tree li.tracker-unit { margin: 2px 0; padding: 2px 0 2px 8px; border-left: 2px solid var(--accent); }

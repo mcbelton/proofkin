@@ -4,9 +4,12 @@
 //! Claude Agent and Codex SDKs. Each agent uses its own provider instances and
 //! accounts (see [`profile`]).
 
+pub mod add_ci;
 pub mod agent;
 pub mod audit;
+pub mod audit_export;
 pub mod auth;
+pub mod authorship;
 pub mod awake;
 pub mod boundary;
 pub mod capacity;

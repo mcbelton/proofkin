@@ -74,6 +74,12 @@ pub struct Share {
     /// (#1213). Other collaborators' threads wait for a person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_from: Vec<String>,
+    /// With `pull_requests`: in a repository without a CI workflow, its pull request steps
+    /// run the folder's pull request checks on the head merged with its base, sign the
+    /// record and attach it to the pull request, and the boss merges on them when they pass
+    /// (#1153). Off unless the owner opts in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_without_ci: bool,
     /// The skill the owner saved for the repository shared here (Learn this repository, see
     /// [`crate::repo_skill`]): it goes with the model tasks here whose steps follow no skills
     /// of their own.
@@ -295,6 +301,7 @@ impl ShareStore {
                 pull_request_checks: Vec::new(),
                 ci_checks: Vec::new(),
                 review_from: Vec::new(),
+                merge_without_ci: false,
                 skill: None,
             }],
             reviews: Vec::new(),
@@ -410,6 +417,7 @@ impl ShareStore {
             .filter(|_| pull_requests)
             .map(|s| s.review_from.clone())
             .unwrap_or_default();
+        let merge_without_ci = pull_requests && self.get(name).is_some_and(|s| s.merge_without_ci);
         // The skill describes the repository at its path: it stays with it.
         let skill = self
             .get(name)
@@ -432,6 +440,7 @@ impl ShareStore {
             pull_request_checks,
             ci_checks,
             review_from,
+            merge_without_ci,
             skill,
         });
         Ok(self.shares.last().expect("just pushed"))
@@ -495,7 +504,24 @@ impl ShareStore {
             share.pull_request_checks.clear();
             share.ci_checks.clear();
             share.review_from.clear();
+            share.merge_without_ci = false;
         }
+        Ok(())
+    }
+
+    /// Lets the boss merge share `share`'s pull requests on the checks this agent ran when
+    /// its repository has no CI workflow (`on`), or stops letting it (see
+    /// [`Share::merge_without_ci`]). The folder must take pull request steps.
+    pub fn set_merge_without_ci(&mut self, share: &str, on: bool) -> Result<()> {
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        if on && !share.pull_requests {
+            bail!("'{}' doesn't take pull request steps", share.name);
+        }
+        share.merge_without_ci = on;
         Ok(())
     }
 
@@ -884,6 +910,33 @@ mod tests {
         store.set_pull_requests("repo", true, true).unwrap();
         store.set_pull_requests("repo", false, true).unwrap();
         assert!(!store.get("repo").unwrap().pull_request_approval);
+    }
+
+    #[test]
+    fn merging_without_ci_is_opt_in_and_needs_pull_request_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store
+            .add_with("repo", &repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        let refused = store.set_merge_without_ci("repo", true).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("doesn't take pull request steps")
+        );
+        store.set_pull_requests("repo", true, false).unwrap();
+        assert!(!store.get("repo").unwrap().merge_without_ci);
+        store.set_merge_without_ci("repo", true).unwrap();
+        // Shared again, it keeps it; it ends with the folder's pull request steps.
+        store
+            .add_with("repo", &repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        assert!(store.get("repo").unwrap().merge_without_ci);
+        store.set_pull_requests("repo", false, false).unwrap();
+        assert!(!store.get("repo").unwrap().merge_without_ci);
     }
 
     #[test]

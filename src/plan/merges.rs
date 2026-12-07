@@ -1541,6 +1541,7 @@ async fn try_merge(
     }
     let line = repo_line(&host, &slug);
     let seen = line.merges();
+    checked_without_ci(agent, sent, task, ready)?;
     // Waits while the ready head's checks haven't started or finished.
     let checked = tokio::select! {
         biased;
@@ -1550,8 +1551,9 @@ async fn try_merge(
     };
     // Its checks were slowed if the token's rate limit ran low: the feed says so (#1212).
     agent.report_github_rate(&creds.host, &creds.user);
-    let id = match checked? {
-        PlanMergeCheck::Ready(id) => id,
+    let (id, without_ci) = match checked? {
+        PlanMergeCheck::Ready(id) => (id, false),
+        PlanMergeCheck::WithoutCi(id) => (id, true),
         PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
     };
     let merge = MergeFor {
@@ -1574,10 +1576,43 @@ async fn try_merge(
         wait,
         strict,
     };
-    match merge.merge(id, &recheck, &line, seen).await? {
+    match merge.merge(id, without_ci, &recheck, &line, seen).await? {
         MergeDone::Behind { base } => Ok(MergeOutcome::Behind { base }),
         MergeDone::ByBoss | MergeDone::ByOther => Ok(MergeOutcome::Merged),
     }
+}
+
+/// Checks the record of the checks the step's agent ran without CI that `ready` carries, if
+/// it carries one (#1153): signed by that agent, for this boss and the step's folder, on the
+/// ready head merged with its base, and they all passed.
+fn checked_without_ci(
+    agent: &Agent,
+    sent: &SentStep,
+    task: &LlmTask,
+    ready: &ReadyPullRequest,
+) -> Result<()> {
+    let Some(record) = ready.without_ci.as_deref() else {
+        return Ok(());
+    };
+    let doubt = "the record of the checks its agent ran without CI doesn't check out";
+    record.verify_record().context(doubt)?;
+    let git = record.git.as_ref().context(doubt)?;
+    ensure!(
+        sent.peer_id.as_deref() == Some(record.signer_id.as_str())
+            && record.requester_id == agent.id().to_string()
+            && record.share.is_some()
+            && record.share == task.share,
+        "{doubt}: it isn't from the step's agent, for this boss and the step's folder"
+    );
+    ensure!(
+        git.commit.as_deref() == Some(ready.head.as_str()) && !git.base.is_empty(),
+        "{doubt}: its checks didn't run on the ready head merged with its base"
+    );
+    ensure!(
+        !record.checks.is_empty() && record.checks_passed(),
+        "not all the checks its agent ran without CI passed"
+    );
+    Ok(())
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -1694,10 +1729,12 @@ impl MergeFor<'_> {
     /// request again before each try as it did for the first; a try whose answer was lost
     /// may have merged it, and the boss then records that merge once and doesn't merge
     /// again. Any other refusal, or the last, is an error that says when GitHub refused and
-    /// what it said.
+    /// what it said. `without_ci`: the check that let it merge found no CI, and the checks
+    /// the step's agent ran without CI decided (#1153).
     async fn merge(
         &self,
         mut id: String,
+        mut without_ci: bool,
         recheck: &Recheck<'_>,
         line: &RepoLine,
         seen: u64,
@@ -1713,14 +1750,15 @@ impl MergeFor<'_> {
                 match self.creds.plan_pull_merged(self.slug, self.ready).await? {
                     Some(true) => {
                         line.merged();
-                        self.record(&id).await;
+                        self.record(&id, without_ci).await;
                         return Ok(MergeDone::ByBoss);
                     }
                     Some(false) => return Ok(MergeDone::ByOther),
                     None => {}
                 }
                 match self.recheck(recheck).await? {
-                    PlanMergeCheck::Ready(again) => id = again,
+                    PlanMergeCheck::Ready(again) => (id, without_ci) = (again, false),
+                    PlanMergeCheck::WithoutCi(again) => (id, without_ci) = (again, true),
                     PlanMergeCheck::Behind { base } => return Ok(MergeDone::Behind { base }),
                 }
             }
@@ -1729,7 +1767,7 @@ impl MergeFor<'_> {
             let error = match self.creds.merge_plan_pull(self.slug, &id, self.ready).await {
                 Ok(()) => {
                     line.merged();
-                    self.record(&id).await;
+                    self.record(&id, without_ci).await;
                     return Ok(MergeDone::ByBoss);
                 }
                 Err(error) => error,
@@ -1745,7 +1783,7 @@ impl MergeFor<'_> {
                 match self.creds.plan_pull_merged(self.slug, self.ready).await {
                     Ok(Some(true)) => {
                         line.merged();
-                        self.record(&id).await;
+                        self.record(&id, without_ci).await;
                         return Ok(MergeDone::ByBoss);
                     }
                     Ok(Some(false)) => return Ok(MergeDone::ByOther),
@@ -1870,20 +1908,42 @@ impl MergeFor<'_> {
     }
 
     /// Audits the boss's merge, comments on the pull request and says so in the activity.
-    async fn record(&self, id: &str) {
+    /// `without_ci`: the checks the step's agent ran without CI decided, which it names
+    /// (#1153).
+    async fn record(&self, id: &str, without_ci: bool) {
         let (agent, creds, ready) = (self.agent, self.creds, self.ready);
         let step = self.step;
         let location = self.run.map_or_else(
             || format!("step {step}"),
             |run| format!("step {step} of run {run}"),
         );
-        let text = format!(
+        let decided = ready
+            .without_ci
+            .as_deref()
+            .filter(|_| without_ci)
+            .map(|record| {
+                let who = agent
+                    .peers()
+                    .into_iter()
+                    .find(|peer| peer.id.to_string() == record.signer_id)
+                    .map_or_else(|| "the step's agent".to_owned(), |peer| peer.name);
+                format!(
+                    "This repository has no CI: it merged on {}.",
+                    crate::pulls::checks_without_ci(record, &who)
+                )
+            });
+        let mut text = format!(
             "{}{} for its owner ({location}, head {}, GitHub account {}).",
             crate::audit::MERGE_RECORD,
             ready.url,
             ready.head,
             creds.user
         );
+        let mut said = "The Proofkin boss merged this pull request for its owner.".to_owned();
+        if let Some(decided) = &decided {
+            text += &format!(" {decided}");
+            said += &format!("\n\n{decided}");
+        }
         let mut entry = AuditEntry::from_result(
             agent.name(),
             &agent.id(),
@@ -1896,12 +1956,7 @@ impl MergeFor<'_> {
         entry.origin = Some(text.clone());
         entry.automatic_merge = true;
         AuditLog::new(self.profile.audit_path()).record(&entry);
-        let comment = creds
-            .comment_on_pull_request(
-                id,
-                "The Proofkin boss merged this pull request for its owner.",
-            )
-            .await;
+        let comment = creds.comment_on_pull_request(id, &said).await;
         agent.report_automatic_merge(match comment {
             Ok(()) => text,
             Err(error) => format!(
@@ -1966,6 +2021,7 @@ async fn record_batch_merge(
         url: outcome.url.clone(),
         number: outcome.number,
         head: outcome.head.clone(),
+        without_ci: None,
     };
     let cancelled = RunCancellation::default();
     let merge = MergeFor {
@@ -1982,7 +2038,7 @@ async fn record_batch_merge(
         stopped: None,
         started: SystemTime::now(),
     };
-    merge.record(&outcome.id).await;
+    merge.record(&outcome.id, false).await;
 }
 
 /// Finds whether CI runs on the batch branches of repository `slug` (its queue key `repo`),
@@ -2196,6 +2252,7 @@ impl BatchLead {
             .await?
         {
             PlanMergeCheck::Ready(id) => Ok((base, id)),
+            PlanMergeCheck::WithoutCi(_) => bail!("its repository has no CI"),
             PlanMergeCheck::Behind { base } => bail!("it is behind {base}"),
         }
     }
@@ -2286,6 +2343,7 @@ fn member_ready(member: &Member) -> ReadyPullRequest {
         url: member.url.clone(),
         number: member.number,
         head: member.head.clone(),
+        without_ci: None,
     }
 }
 
@@ -2448,7 +2506,7 @@ pub(super) async fn watch_without_peer(
                         branch: &git.branch,
                         signed: commit,
                     };
-                    let done = merge.merge(id, &recheck, &line, seen).await;
+                    let done = merge.merge(id, false, &recheck, &line, seen).await;
                     match done.and_then(|done| match done {
                         MergeDone::ByBoss => Ok(true),
                         MergeDone::ByOther => Ok(false),

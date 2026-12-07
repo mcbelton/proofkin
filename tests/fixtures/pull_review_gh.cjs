@@ -303,9 +303,11 @@ if (runsMatch) {
 // The merge queue's batches (#1174): the boss reads a branch's head, creates
 // `proofkin/queue/<n>` from main, merges ready heads into it, and deletes it once done; it
 // reads the workflows `state.workflows` gives (file name -> YAML) to see whether CI runs on it.
+// The step's agent lists them too, to see whether the repository has CI at all (#1153).
 const repoEndpoint = args.find((arg) => /^repos[/]acme[/]app[/](git[/]|merges$|contents[/])/.test(arg));
 if (repoEndpoint) {
-  assert.ok(boss, "only the boss builds batches");
+  const listing = repoEndpoint === "repos/acme/app/contents/.github/workflows";
+  assert.ok(boss || listing, "only the boss builds batches");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const method = args[args.indexOf("--method") + 1];
   const reply = (body) => {
@@ -367,8 +369,8 @@ if (repoEndpoint) {
     reply({ sha });
   }
   assert.equal(method, "GET");
-  if (repoEndpoint === "repos/acme/app/contents/.github/workflows") {
-    record({ op: "ReadWorkflows", variables: {} });
+  if (listing) {
+    record({ op: boss ? "ReadWorkflows" : "WorkerReadWorkflows", variables: {} });
     if (!state.workflows) refuse(404, "Not Found");
     reply(Object.keys(state.workflows).map((name) =>
       ({ name, path: `.github/workflows/${name}`, type: "file" })));

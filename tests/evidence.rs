@@ -462,6 +462,127 @@ fn a_new_test_named_only_in_a_claims_file_of_its_own_passes_the_gate() {
 }
 
 #[test]
+fn the_summary_for_ci_has_the_gates_counts_and_only_unproven_claims_and_stays_small() {
+    // As many claims as the repository has, each with a long statement, so the full report
+    // passes GitHub's 1024 KB step-summary limit as the repository's does.
+    let statement = "A claim that this test makes long, as the repository's are. ".repeat(40);
+    let mut cases = String::new();
+    let mut claims = Vec::new();
+    for i in 0..500_u32 {
+        let time = f64::from(i) / 100.0;
+        if i == 42 {
+            let output: Vec<String> = (1..=50).map(|n| format!("output line {n}")).collect();
+            cases += &format!(
+                r#"<testcase name="t042" classname="proofkin::agents" time="{time}">
+      <failure type="test failure">{}</failure>
+    </testcase>
+"#,
+                output.join("\n")
+            );
+        } else {
+            cases += &format!(
+                r#"<testcase name="t{i:03}" classname="proofkin::agents" time="{time}"/>
+"#
+            );
+        }
+        claims.push(serde_json::json!({
+            "id": format!("SUM-{i:03}"), "area": "a",
+            "claim": format!("{i}: {statement}"),
+            "tests": [format!("agents::t{i:03}")],
+        }));
+    }
+    cases += r#"<testcase name="orphan" classname="proofkin::agents" time="0"/>"#;
+    claims.push(serde_json::json!({
+        "id": "SUM-MISSING", "area": "a", "claim": "Names a test that doesn't exist.",
+        "tests": ["agents::not_a_test"],
+    }));
+    claims.push(serde_json::json!({
+        "id": "SUM-NONE", "area": "a", "claim": "Has no evidence.",
+    }));
+    let junit = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run">
+  <testsuite name="proofkin::agents">
+    {cases}
+  </testsuite>
+</testsuites>
+"#
+    );
+    let claims = serde_json::json!({ "claims": claims }).to_string();
+    let files = [
+        ("evidence/claims.json", claims.as_str()),
+        ("junit.xml", junit.as_str()),
+    ];
+    let args = ["--no-gates", "--test-output", "junit.xml"];
+    let Some((out, repo)) = gate_in(&files, &args, None) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    let dir = repo.path().join("target/evidence");
+    let report = std::fs::read_to_string(dir.join("report.md")).unwrap();
+    let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+    assert!(report.len() > 1024 * 1024, "{}", report.len());
+    assert!(summary.len() < 64 * 1024, "{summary}");
+
+    assert!(
+        summary.starts_with("# proofkin evidence summary: FAIL"),
+        "{summary}"
+    );
+    assert!(summary.contains("## Gates"), "{summary}");
+    assert!(summary.contains("| tests | **FAIL** |"), "{summary}");
+    assert!(summary.contains("| proven | 499 |"), "{summary}");
+    assert!(summary.contains("| **unproven** | 3 |"), "{summary}");
+    // Only the claims that aren't proven, with their evidence.
+    assert!(summary.contains("## Claims not proven"), "{summary}");
+    assert!(summary.contains("### SUM-042: 42: "), "{summary}");
+    assert!(
+        summary.contains("- test `agents::t042`: failed"),
+        "{summary}"
+    );
+    assert!(summary.contains("### SUM-MISSING: "), "{summary}");
+    assert!(
+        summary.contains("- test `agents::not_a_test`: missing"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("### SUM-NONE: Has no evidence."),
+        "{summary}"
+    );
+    for i in (0..500).filter(|&i| i != 42) {
+        assert!(!summary.contains(&format!("SUM-{i:03}")), "{summary}");
+    }
+    // The failed test's output, cut after 30 lines as report.md cuts it.
+    assert!(summary.contains("### `agents::t042`"), "{summary}");
+    assert!(summary.contains("---- t042 stdout ----"), "{summary}");
+    assert!(summary.contains("output line 29\n```"), "{summary}");
+    assert!(!summary.contains("output line 30"), "{summary}");
+    assert!(report.contains("output line 29\n```"), "{report}");
+    // The 10 slowest tests, and how much evidence proves no claim.
+    let slowest: Vec<&str> = summary
+        .lines()
+        .filter(|line| line.starts_with("| `agents::"))
+        .collect();
+    assert_eq!(slowest.len(), 10, "{summary}");
+    assert_eq!(slowest[0], "| `agents::t499` | 4.99 |", "{summary}");
+    assert!(
+        summary.contains("1 test and 0 live checks prove no claim"),
+        "{summary}"
+    );
+    let artifact = if cfg!(windows) {
+        "evidence-report-windows"
+    } else {
+        "evidence-report"
+    };
+    let artifact_line = format!("is `report.md` in the run's `{artifact}` artifact.");
+    assert!(
+        summary.contains("The full report, every claim with its evidence, "),
+        "{summary}"
+    );
+    assert!(summary.contains(&artifact_line), "{summary}");
+}
+
+#[test]
 fn the_repositorys_claims_each_have_an_id_of_their_own() {
     let Some(python) = python() else {
         eprintln!("skipping: no python3 or python on PATH to run scripts/evidence.py");

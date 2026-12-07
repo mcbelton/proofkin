@@ -367,8 +367,9 @@ each job does to stay short (issue #1120):
   `cargo test` gives, so the claims don't change. Where nextest isn't installed, as on
   workers, it runs `cargo test` as before; `--cargo-test` does so anyway. Nextest doesn't run
   doctests, and Proofkin has none.
-- **The slowest tests show.** The evidence report (the run's summary, `report.md` and
-  `report.json`'s `slowest_tests`) lists the 10 slowest tests under **Slowest tests**, so a
+- **The slowest tests show.** The evidence report (the run's summary from `summary.md`,
+  `report.md` and `report.json`'s `slowest_tests`) lists the 10 slowest tests under
+  **Slowest tests**, so a
   new slow test shows in its own pull request. A test that waits should wait on paused time
   (`tokio::time::pause`) or a shorter wait the test injects, checking as much. The pull
   request tests make a refused push wait 10 ms per second it reports
@@ -407,8 +408,13 @@ run's summary page.
 
 ## Commits the boss adds to a pull request
 
-The boss's maintenance rounds push commits to a pull request's branch. They are committed
-as `proofkin <proofkin@localhost>`, with these subjects:
+The boss's maintenance rounds push commits to a pull request's branch. Like the task's own
+commits, they are authored and committed by the folder owner's GitHub account (its verified,
+public or noreply email), never as `proofkin <proofkin@localhost>`. They are signed when the
+owner's git signs commits, and they end with `Co-authored-by:` and `AI-Model:` trailers that
+name the AI agent and model that made the change (see
+[Pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+Their subjects:
 
 | Subject | Round |
 | --- | --- |
@@ -421,7 +427,7 @@ List them:
 
 ```powershell
 git fetch origin
-git log --format="%h %an %s" origin/main..origin/<branch>
+git log --format="%h %an %G? %s" origin/main..origin/<branch>   # %G?: G for a good signature
 gh pr view <number> --json commits --jq ".commits[] | .oid[0:7] + \" \" + .messageHeadline"
 ```
 

@@ -180,6 +180,10 @@ pub struct PathApproval {
 pub struct LastPush {
     pub pusher: String,
     pub approved: bool,
+    /// Who approved an earlier head and was asked to review this push, the step's own,
+    /// again (#1208).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_again: Vec<String>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -221,10 +225,17 @@ impl Approvals {
             missing.push(format!("{} needs {}", path.pattern, mention(&path.owners)));
         }
         if let Some(push) = self.last_push.as_ref().filter(|push| !push.approved) {
-            missing.push(format!(
-                "an approval of the last push from someone other than @{}",
-                push.pusher
-            ));
+            missing.push(if push.asked_again.is_empty() {
+                format!(
+                    "an approval of the last push from someone other than @{}",
+                    push.pusher
+                )
+            } else {
+                format!(
+                    "a review of the new push from {}",
+                    mention(&push.asked_again)
+                )
+            });
         }
         if missing.is_empty() {
             missing.push(
@@ -272,10 +283,18 @@ impl Approvals {
             parts.push(format!("stale after a push: {}", names.join(", ")));
         }
         if let Some(push) = self.last_push.as_ref().filter(|push| !push.approved) {
-            parts.push(format!(
-                "last push by @{}: needs someone else's approval",
-                push.pusher
-            ));
+            parts.push(if push.asked_again.is_empty() {
+                format!(
+                    "last push by @{}: needs someone else's approval",
+                    push.pusher
+                )
+            } else {
+                format!(
+                    "last push by @{}: waits for a review of the new push from {}",
+                    push.pusher,
+                    mention(&push.asked_again)
+                )
+            });
         }
         for why in &self.not_asked {
             parts.push(format!("couldn't ask {why}"));
@@ -349,6 +368,7 @@ pub fn work_out(
                 && !same(&review.login, pusher)
                 && author.is_none_or(|author| !same(author, &review.login))
         }),
+        asked_again: Vec::new(),
     });
     let count = u32::try_from(approved.len()).unwrap_or(u32::MAX);
     let complete = count >= policy.required
@@ -413,6 +433,67 @@ pub fn to_ask(
     asking
 }
 
+/// Who approved a head before `head` (by their latest review: approving, or dismissed),
+/// other than the pull request's author and `pusher`, whose approvals GitHub doesn't count.
+fn approved_before(reviews: &PullReviews, head: &str, pusher: &str) -> Vec<String> {
+    let author = reviews.author.as_deref();
+    let mut logins: Vec<String> = Vec::new();
+    for review in &reviews.reviews {
+        let earlier = matches!(review.state.as_str(), "APPROVED" | "DISMISSED")
+            && review.commit.as_deref() != Some(head);
+        let counts = name_ok(&review.login)
+            && !same(&review.login, pusher)
+            && author.is_none_or(|author| !same(author, &review.login));
+        if earlier && counts && !logins.iter().any(|login| same(login, &review.login)) {
+            logins.push(review.login.clone());
+        }
+    }
+    logins
+}
+
+/// What a pull request says when its step pushed `head` after `approvers` approved an
+/// earlier head, and asked them to review the new push (#1208).
+fn last_push_notice(head: &str, approvers: &[String]) -> String {
+    let short: String = head.chars().take(7).collect();
+    let names: Vec<String> = approvers.iter().map(|name| format!("@{name}")).collect();
+    let names = match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    format!(
+        "Proofkin pushed `{short}` after {names} approved an earlier commit. The base branch \
+         requires an approval of the most recent push from someone other than the account \
+         that pushed it, so Proofkin asked {names} to review the new push; this pull request \
+         waits for that review."
+    )
+}
+
+/// Whether base branch `base` of repository `slug` requires signed commits, by its
+/// rulesets or its classic branch protection (#1208). Fails when neither can be read.
+pub(crate) async fn signatures_required(hub: &dyn Hub, slug: &str, base: &str) -> Result<bool> {
+    let branch = branch_path(base);
+    let rules = hub
+        .get(&format!("repos/{slug}/rules/branches/{branch}"))
+        .await;
+    if let Ok(rules) = &rules
+        && rules
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|rule| rule["type"] == "required_signatures")
+    {
+        return Ok(true);
+    }
+    match hub
+        .get(&format!("repos/{slug}/branches/{branch}/protection"))
+        .await
+    {
+        Ok(protection) => Ok(protection["required_signatures"]["enabled"] == true),
+        Err(error) if format!("{error:#}").contains("Branch not protected") => rules.map(|_| false),
+        Err(error) => rules.map(|_| false).map_err(|_| error),
+    }
+}
+
 /// When a pull request step asks people for the approvals it lacks (#1128).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -449,6 +530,10 @@ pub(crate) struct Watch {
     people: PeopleAsk,
     /// The head it last saw, and since when (Unix milliseconds).
     seen: Option<(String, u64)>,
+    /// What to say on the pull request, once (see [`Watch::take_notice`]).
+    notice: Option<String>,
+    /// The heads it said why it asked again on.
+    noticed: std::collections::HashSet<String>,
 }
 
 impl Watch {
@@ -538,7 +623,8 @@ impl Watch {
             reviews.head_committer.as_deref()
         };
         let mut approvals = work_out(&policy, &reviews, head, pusher, &self.asked_ms());
-        let asking = if self.people_now(head, crate::check_history::now_ms()) {
+        let people = self.people_now(head, crate::check_history::now_ms());
+        let asking = if people {
             to_ask(&policy, &reviews, &approvals, reviewers, pusher)
         } else {
             Vec::new()
@@ -562,11 +648,57 @@ impl Watch {
                 }
             }
         }
+        // Its own push after an approval, when the base branch requires an approval of the
+        // most recent push (#1208): those who approved an earlier head are asked to review
+        // the new one, once, and the pull request says why.
+        let mut again: Vec<String> = Vec::new();
+        if let Some(pusher) = pusher.filter(|_| people && self.own_heads.contains(head))
+            && approvals
+                .last_push
+                .as_ref()
+                .is_some_and(|push| !push.approved)
+        {
+            for login in approved_before(&reviews, head, pusher) {
+                let key = login.to_ascii_lowercase();
+                if self.not_asked.contains_key(&key) {
+                    continue;
+                }
+                let reviewer = Reviewer::User(login.clone());
+                let asked_here = self.asked.get(&key).is_some_and(|(at, _)| at == head);
+                if !asked_here && !reviews.requested.iter().any(|r| r.is(&reviewer)) {
+                    match pulls.request_review(share, number, &reviewer).await {
+                        Ok(()) => {
+                            let now = crate::check_history::now_ms();
+                            self.asked.insert(key, (head.to_owned(), now));
+                            asked_now = true;
+                        }
+                        Err(error) => {
+                            let why = format!("@{login}: {}", said(&error));
+                            self.not_asked.insert(key, why);
+                            continue;
+                        }
+                    }
+                }
+                again.push(login);
+            }
+            if !again.is_empty() && self.noticed.insert(head.to_owned()) {
+                self.notice = Some(last_push_notice(head, &again));
+            }
+        }
         if asked_now {
             approvals = work_out(&policy, &reviews, head, pusher, &self.asked_ms());
         }
+        if let Some(push) = approvals.last_push.as_mut() {
+            push.asked_again = again;
+        }
         approvals.not_asked = self.not_asked.values().cloned().collect();
         Some(approvals)
+    }
+
+    /// What to say on the pull request after the last poll, once: why it asked people who
+    /// approved an earlier head to review its new push again (#1208).
+    pub(crate) fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// The people (not teams) it asked to review, by lower-case login.
@@ -1399,6 +1531,7 @@ mod tests {
             Some(LastPush {
                 pusher: "dave".into(),
                 approved: false,
+                asked_again: Vec::new(),
             })
         );
         assert!(!approvals.ready);
@@ -1645,5 +1778,182 @@ mod tests {
         );
         let missing = read_reviews(&FakeHub::default(), "acme/app", 7).await;
         assert!(format!("{:#}", missing.unwrap_err()).contains("no PullRequestApprovals here"));
+    }
+
+    /// A fake pull request for a step's [`Watch`]: its policy and reviews as GitHub reports
+    /// them, and whose reviews the step requested (GitHub refuses erin).
+    struct FakePull {
+        policy: Policy,
+        reviews: Mutex<PullReviews>,
+        requested: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl crate::pulls::PullRequests for FakePull {
+        async fn open(
+            &self,
+            _share: &str,
+            _ask: &crate::pulls::PullRequestAsk,
+            _issues: &[String],
+            _asked: &crate::pulls::Asked,
+        ) -> Result<crate::pulls::Opened> {
+            bail!("not opened here")
+        }
+
+        async fn find(
+            &self,
+            _share: &str,
+            _ask: &crate::pulls::PullRequestAsk,
+        ) -> Result<Option<crate::pulls::Opened>> {
+            Ok(None)
+        }
+
+        async fn status(&self, _share: &str, _number: u64) -> Result<crate::pulls::Status> {
+            bail!("no status here")
+        }
+
+        async fn request_reviews(
+            &self,
+            _share: &str,
+            _number: u64,
+            _logins: &[String],
+        ) -> Vec<crate::pulls::Review> {
+            Vec::new()
+        }
+
+        async fn approval_policy(
+            &self,
+            _share: &str,
+            _number: u64,
+            _base: &str,
+        ) -> Result<Option<Policy>> {
+            Ok(Some(self.policy.clone()))
+        }
+
+        async fn approval_reviews(&self, _share: &str, _number: u64) -> Result<PullReviews> {
+            Ok(self.reviews.lock().unwrap().clone())
+        }
+
+        async fn request_review(
+            &self,
+            _share: &str,
+            _number: u64,
+            reviewer: &Reviewer,
+        ) -> Result<()> {
+            if reviewer.name() == "erin" {
+                bail!("Reviews may only be requested from collaborators");
+            }
+            self.requested.lock().unwrap().push(reviewer.name());
+            Ok(())
+        }
+    }
+
+    /// #1208: when the base branch requires an approval of the most recent push, the step's
+    /// own push after an approval (dismissed by that push, or still standing) asks those who
+    /// approved to review the new push, once per head, says why once (for the pull request),
+    /// and its card waits for a review of the new push. Someone else's push asks no one
+    /// again.
+    #[tokio::test]
+    async fn a_push_after_an_approval_asks_its_approvers_again_and_says_why() {
+        let fake = FakePull {
+            policy: Policy {
+                required: 1,
+                last_push: true,
+                ..Policy::default()
+            },
+            // alice and erin approved the head it opened; the step's push dismissed alice's
+            // approval, and GitHub wants the new push approved.
+            reviews: Mutex::new(reviews(
+                Some("REVIEW_REQUIRED"),
+                vec![
+                    review("alice", "DISMISSED", OLD),
+                    review("erin", "APPROVED", OLD),
+                ],
+            )),
+            requested: Mutex::new(Vec::new()),
+        };
+        let mut watch = Watch::new(OLD, &[], 0);
+        watch.pushed(HEAD);
+        async fn poll(watch: &mut Watch, fake: &FakePull, head: &str) -> Approvals {
+            let polled = watch.poll(fake, "app", 7, Some("main"), head, &[]).await;
+            polled.unwrap()
+        }
+        let approvals = poll(&mut watch, &fake, HEAD).await;
+        assert_eq!(*fake.requested.lock().unwrap(), ["alice"]);
+        assert_eq!(
+            approvals.missing(),
+            ["a review of the new push from @alice"]
+        );
+        assert!(
+            approvals.summary(0).ends_with(
+                "last push by @worker: waits for a review of the new push from @alice · \
+                 couldn't ask @erin: Reviews may only be requested from collaborators"
+            ),
+            "{}",
+            approvals.summary(0)
+        );
+        assert_eq!(
+            watch.take_notice().as_deref(),
+            Some(
+                "Proofkin pushed `c2` after @alice approved an earlier commit. The base branch \
+                 requires an approval of the most recent push from someone other than the \
+                 account that pushed it, so Proofkin asked @alice to review the new push; this \
+                 pull request waits for that review."
+            )
+        );
+        // Once per head: the next poll asks no one and says nothing more.
+        let again = poll(&mut watch, &fake, HEAD).await;
+        assert_eq!(*fake.requested.lock().unwrap(), ["alice"]);
+        assert_eq!(watch.take_notice(), None);
+        assert_eq!(again.missing(), approvals.missing());
+        // alice's approval of the new push meets it.
+        fake.reviews.lock().unwrap().reviews[0] = review("alice", "APPROVED", HEAD);
+        let approved = poll(&mut watch, &fake, HEAD).await;
+        assert!(
+            approved
+                .last_push
+                .as_ref()
+                .is_some_and(|push| push.approved)
+        );
+        // A head someone else pushed (dave) asks no one again.
+        fake.reviews.lock().unwrap().reviews[0] = review("alice", "APPROVED", OLD);
+        let theirs = poll(&mut watch, &fake, "c3").await;
+        assert_eq!(*fake.requested.lock().unwrap(), ["alice"]);
+        assert_eq!(watch.take_notice(), None);
+        assert_eq!(
+            theirs.missing(),
+            ["an approval of the last push from someone other than @dave"]
+        );
+    }
+
+    /// #1208: `proofkin doctor` reads whether a linked repository's base branch requires
+    /// signed commits, by its rulesets or its classic branch protection.
+    #[tokio::test]
+    async fn signed_commits_are_required_by_rulesets_or_branch_protection() {
+        // Its rulesets require them.
+        let hub = protected_repo();
+        assert!(signatures_required(&hub, "acme/app", "main").await.unwrap());
+        // Classic protection requires them.
+        let mut hub = protected_repo();
+        hub.rest
+            .insert("repos/acme/app/rules/branches/main".into(), Ok(json!([])));
+        assert!(!signatures_required(&hub, "acme/app", "main").await.unwrap());
+        hub.rest.insert(
+            "repos/acme/app/branches/main/protection".into(),
+            Ok(json!({"required_signatures": {"enabled": true}})),
+        );
+        assert!(signatures_required(&hub, "acme/app", "main").await.unwrap());
+        // Neither: an unprotected branch without the rule.
+        hub.rest.insert(
+            "repos/acme/app/branches/main/protection".into(),
+            Err("Branch not protected (HTTP 404)".into()),
+        );
+        assert!(!signatures_required(&hub, "acme/app", "main").await.unwrap());
+        // Nothing readable: it can't say.
+        assert!(
+            signatures_required(&FakeHub::default(), "acme/app", "main")
+                .await
+                .is_err()
+        );
     }
 }
