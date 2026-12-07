@@ -1,0 +1,870 @@
+//! A lead session's turns: started for the owner's message or answer, run here in a
+//! read-only checkout or on a peer that runs lead turns, and saved with the lead's answer;
+//! and each turn's lead tools, opened with a bearer of their own.
+
+use super::*;
+
+/// Starts session `id`'s next turn: for the owner's message `text`, or (with none) for the
+/// session's last message, their answer to the lead's request or what happened to what the
+/// session made (see [`follow`]). It counts in the lead's turns today.
+pub(super) fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiError> {
+    let session = find(s, id)?;
+    if text.is_some() && session.waiting().is_some() {
+        return Err(bad_request(
+            "the lead waits for you to approve or reject its request: answer it first",
+        ));
+    }
+    let place = match &session.peer {
+        Some(name) => {
+            let peer = lead_peer(s, name, session.provider, &session.folder)?;
+            Place::Peer(Box::new(peer))
+        }
+        None => {
+            let executor = executor_for(s, session.provider)?;
+            let share = s.agent.shares().get(&session.folder).cloned().ok_or_else(|| {
+                bad_request(format!(
+                    "this agent doesn't share folder {} any more: start a session in a folder it \
+                     shares",
+                    session.folder
+                ))
+            })?;
+            Place::Here(executor, share.path)
+        }
+    };
+    let active = s.agent.try_work_in_progress().map_err(bad_request)?;
+    let turn = develop::new_id();
+    {
+        let mut turns = s.develop.turns();
+        if turns.contains_key(id) {
+            return Err(bad_request(
+                "the lead is still answering: wait for its answer or cancel it",
+            ));
+        }
+        turns.insert(
+            id.to_owned(),
+            Turn {
+                id: turn.clone(),
+                started_ms: now_ms(),
+                abort: None,
+                status: "Starting".to_owned(),
+                activity: None,
+                finishing: false,
+            },
+        );
+    }
+    let store = Sessions::of(&s.info.profile);
+    let refused = |e: String| {
+        s.develop.forget(id, &turn);
+        bad_request(e)
+    };
+    let settings = store
+        .settings()
+        .and_then(|settings| store.take_turn(&settings, now()).map(|_| settings))
+        .map_err(|e| refused(format!("{e:#}")))?;
+    let session = match text {
+        Some(text) => match store.update(id, |session| session.ask(text, now())) {
+            Ok(Some((session, ()))) => session,
+            Ok(None) => {
+                s.develop.forget(id, &turn);
+                return Err(not_found());
+            }
+            Err(e) => return Err(refused(format!("{e:#}"))),
+        },
+        None if session
+            .messages
+            .last()
+            .is_some_and(|m| m.answers.is_some() || m.role == Role::Event) =>
+        {
+            session
+        }
+        None => {
+            return Err(refused(format!(
+                "this session keeps at most {} messages, so the lead can't answer: start a \
+                 new session to go on",
+                develop::MAX_MESSAGES
+            )));
+        }
+    };
+    let question = session
+        .messages
+        .last()
+        .map(develop::asked)
+        .unwrap_or_default();
+    let shared = s.clone();
+    let (asked, turn_id) = (session.clone(), turn.clone());
+    let handle = tokio::spawn(async move {
+        let _work = active;
+        let on = match &place {
+            Place::Here(..) => String::new(),
+            Place::Peer(peer) => format!(" on {}", peer.name),
+        };
+        let _label = shared.agent.name_active_work(format!(
+            "lead session \"{}\" ({}){on}",
+            asked.title, asked.provider
+        ));
+        let (end, calls, pending) = match place {
+            Place::Here(executor, share) => {
+                run_turn(
+                    &shared, &asked, &share, &turn_id, executor, &question, &settings,
+                )
+                .await
+            }
+            Place::Peer(peer) => {
+                run_peer_turn(&shared, &asked, &peer, &turn_id, &question, &settings).await
+            }
+        };
+        finish(&shared, &asked.id, &turn_id, end, calls, pending);
+    });
+    {
+        let mut turns = s.develop.turns();
+        match turns.get_mut(id) {
+            Some(running) if running.id == turn => running.abort = Some(handle.abort_handle()),
+            // Cancelled before it could be: it must not go on.
+            _ if !handle.is_finished() => handle.abort(),
+            _ => {}
+        }
+    }
+    s.send(json!({ "type": "develop", "session": id }));
+    Ok(session)
+}
+
+/// Says what turn `turn` of session `session` is doing now.
+pub(super) fn set_status(s: &Shared, session: &str, turn: &str, status: &str) {
+    update_turn(s, session, turn, |t| t.status = status.to_owned());
+}
+
+fn update_turn(s: &Shared, session: &str, turn: &str, change: impl FnOnce(&mut Turn)) {
+    let view = {
+        let mut turns = s.develop.turns();
+        match turns.get_mut(session) {
+            Some(running) if running.id == turn => {
+                change(running);
+                running.view()
+            }
+            _ => return,
+        }
+    };
+    s.send(json!({ "type": "develop", "session": session, "turn": view }));
+}
+
+/// How a turn ended.
+enum TurnEnd {
+    /// Its model answered.
+    Ran(Box<Ran>),
+    Failed(anyhow::Error),
+    /// It ran longer than a turn may (in minutes).
+    TimedOut(u32),
+    /// It called a change tool that asks the owner first: that ends it.
+    Asked,
+}
+
+/// Runs turn `turn` of `session` for the owner's `question` within `settings`: returns how it
+/// ended, the lead tool calls it made, and the change it asks the owner to approve, if it
+/// asks.
+async fn run_turn(
+    s: &Arc<Shared>,
+    session: &Session,
+    share: &std::path::Path,
+    turn: &str,
+    executor: Arc<dyn Executor>,
+    question: &str,
+    settings: &Settings,
+) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
+    let mut closed = (Vec::new(), None);
+    let limit = turn_limit(s, settings);
+    let end = async {
+        set_status(s, &session.id, turn, "Fetching the folder's default branch");
+        let profile = s.profile_now();
+        let (base, checkout) = checkout_base(&profile, &session.folder, share).await?;
+        let (_, prefix) = Worktree::check_base(share).await?;
+        set_status(s, &session.id, turn, "Making a read-only checkout");
+        let root = profile.worktrees_dir().join(&session.folder);
+        let worktree = Worktree::for_reading(share, &root, &base).await?;
+        let (server, tools, opened) = open_tools(s, session, turn, settings).await?;
+        let mut ctx = TaskContext::new(Access::ReadOnly, worktree.path.join(&prefix));
+        ctx.mcp.insert(TOOLS_SERVER.to_owned(), server);
+        let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
+        let project = project_text(s, session);
+        let mut task = LlmTask::new(
+            session.provider,
+            develop::prompt(session, &checkout, project.as_deref(), earlier, question),
+        );
+        task.model = session.model.clone();
+        task.effort = session.effort.clone();
+        task.title = Some(format!("Lead session: {}", session.title));
+        set_status(s, &session.id, turn, "Thinking");
+        let activity = ActivityReporter::default();
+        let run = executor.execute_with_activity(&task, &ctx, Some(&activity));
+        let running = activity.during(s.agent.while_online(run), |activity| {
+            update_turn(s, &session.id, turn, |t| t.activity = Some(activity));
+        });
+        let end = tokio::select! {
+            ran = tokio::time::timeout(limit, running) => match ran {
+                Ok(Ok(ran)) => TurnEnd::Ran(Box::new(ran)),
+                Ok(Err(e)) => TurnEnd::Failed(e),
+                Err(_) => TurnEnd::TimedOut(settings.turn_minutes),
+            },
+            () = opened.asked.notified() => TurnEnd::Asked,
+        };
+        closed = tools.close();
+        drop(worktree);
+        Ok::<_, anyhow::Error>(end)
+    }
+    .await;
+    let end = end.unwrap_or_else(TurnEnd::Failed);
+    (end, closed.0, closed.1)
+}
+
+/// How long a turn may run.
+fn turn_limit(s: &Shared, settings: &Settings) -> Duration {
+    s.develop
+        .turn_limit
+        .get()
+        .copied()
+        .unwrap_or_else(|| Duration::from_secs(u64::from(settings.turn_minutes) * 60))
+}
+
+/// What the lead is told of the project `session` plans in: its repositories in the order
+/// their changes land, with the peers' folders linked to each (see
+/// [`crate::project::prompt_text`]). None when it plans in none, or this agent no longer has
+/// it.
+fn project_text(s: &Shared, session: &Session) -> Option<String> {
+    let name = session.project.as_deref()?;
+    let projects = crate::project::ProjectStore::load(&s.profile_now().projects_path()).ok()?;
+    let project = projects.get(name)?;
+    Some(crate::project::prompt_text(project, &s.agent.peers()))
+}
+
+/// Where a turn runs: on this agent, with its executor in a folder it shares (at the path), or
+/// on a peer that runs lead turns.
+enum Place {
+    Here(Arc<dyn Executor>, std::path::PathBuf),
+    Peer(Box<PeerInfo>),
+}
+
+/// How a turn on a peer stopped.
+enum PeerStop {
+    /// The peer gave its result, or the task failed.
+    Delivered(Box<Result<Delivered>>),
+    Asked,
+    TimedOut,
+}
+
+/// How much of a peer's reason for a failed turn the session keeps, in characters.
+const MAX_PEER_FAILURE: usize = 2_000;
+
+/// Runs turn `turn` of `session` on `peer`, as [`run_turn`] does here: the peer's model reads
+/// its copy of the folder read-only, and this agent runs the lead tool calls it makes under
+/// the session's rules (its approvals and the calls a turn may make). Returns how it ended,
+/// the calls it made, and the change it asks the owner to approve, if it asks.
+async fn run_peer_turn(
+    s: &Arc<Shared>,
+    session: &Session,
+    peer: &PeerInfo,
+    turn: &str,
+    question: &str,
+    settings: &Settings,
+) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
+    let limit = turn_limit(s, settings);
+    let sending = format!("Sending the turn to {}", peer.name);
+    set_status(s, &session.id, turn, &sending);
+    // Only this agent's memory holds the tools' bearer: they don't listen for the peer.
+    let (tools, opened) = register_tools(s, session, turn, settings);
+    let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
+    let reads = format!("{}'s copy of it, as it is there", peer.name);
+    let project = project_text(s, session);
+    let mut task = LlmTask::new(
+        session.provider,
+        develop::prompt(session, &reads, project.as_deref(), earlier, question),
+    );
+    task.model = session.model.clone();
+    task.effort = session.effort.clone();
+    task.title = Some(format!("Lead session: {}", session.title));
+    task.share = Some(session.folder.clone());
+    task.lead = Some(LeadTurn {
+        session: session.title.clone(),
+    });
+    let started = SystemTime::now();
+    let (delegation, mut calls) = match s.agent.send_lead_turn(peer.id, task.clone(), None) {
+        Ok(sent) => sent,
+        Err(e) => {
+            let (calls, pending) = tools.close();
+            return (TurnEnd::Failed(e), calls, pending);
+        }
+    };
+    let task_id = delegation.task_id();
+    let thinking = format!("Thinking on {}", peer.name);
+    set_status(s, &session.id, turn, &thinking);
+    let mut finished = Box::pin(delegation.finish(|progress| {
+        if let Some(activity) = progress.activity {
+            update_turn(s, &session.id, turn, |t| t.activity = Some(activity));
+        }
+    }));
+    let timeout = tokio::time::sleep(limit);
+    tokio::pin!(timeout);
+    let asked = opened.asked.notified();
+    tokio::pin!(asked);
+    let stop = loop {
+        tokio::select! {
+            delivered = &mut finished => break PeerStop::Delivered(Box::new(delivered)),
+            Some(request) = calls.recv() => answer_call(s, &opened, request),
+            () = &mut asked => break PeerStop::Asked,
+            () = &mut timeout => break PeerStop::TimedOut,
+        }
+    };
+    // Ended here first: the peer is told to stop, and its calls are refused from now on.
+    drop(finished);
+    drop(calls);
+    let (calls, pending) = tools.close();
+    let delivered = match &stop {
+        PeerStop::Delivered(result) => (**result).as_ref().ok(),
+        _ => None,
+    };
+    let end = match &stop {
+        PeerStop::Asked => TurnEnd::Asked,
+        PeerStop::TimedOut => TurnEnd::TimedOut(settings.turn_minutes),
+        PeerStop::Delivered(result) => match &**result {
+            // The signed summary after the answer names the model, which the message shows.
+            Ok(d) if d.ok && d.verified => TurnEnd::Ran(Box::new(
+                Ran::new(
+                    crate::factory::runner::answer_of(&d.output).to_string(),
+                    d.model.clone(),
+                )
+                .with_usage(d.usage.clone()),
+            )),
+            Ok(d) if d.ok => TurnEnd::Failed(anyhow!(
+                "{}'s answer isn't signed by it, so it isn't shown",
+                peer.name
+            )),
+            Ok(d) => TurnEnd::Failed(anyhow!(
+                "{} says: {}",
+                peer.name,
+                develop::cut(&d.output, MAX_PEER_FAILURE)
+            )),
+            Err(e) if e.is::<PeerGone>() => {
+                TurnEnd::Failed(anyhow!("{} went offline during the turn", peer.name))
+            }
+            Err(e) => TurnEnd::Failed(anyhow!("{e:#}")),
+        },
+    };
+    audit_peer_turn(s, session, peer, task_id, &task, started, &end, delivered);
+    (end, calls, pending)
+}
+
+/// Runs lead tool call `request`, which the model of `tools`' turn made on its peer, and
+/// answers the peer, as [`handle`] answers this agent's own turns.
+fn answer_call(s: &Arc<Shared>, tools: &Arc<ToolSession>, mut request: LeadCall) {
+    let (s, tools) = (s.clone(), tools.clone());
+    tokio::spawn(async move {
+        let params = std::mem::take(&mut request.params);
+        let outcome = if !s.develop.tools().contains_key(&tools.turn) {
+            Err("this turn of the lead has ended".to_owned())
+        } else {
+            match request.method.as_str() {
+                "tools/list" => Ok(json!({ "tools": tools_list() })),
+                "tools/call" => Ok(call(&s, &tools, &params).await),
+                other => Err(format!("the lead tools have no method {other}")),
+            }
+        };
+        request.answer(outcome);
+    });
+}
+
+/// Records turn `task_id` of `session`, which ran on `peer`, in this agent's audit, naming the
+/// session (the peer's audit names it too).
+#[allow(clippy::too_many_arguments)]
+fn audit_peer_turn(
+    s: &Shared,
+    session: &Session,
+    peer: &PeerInfo,
+    task_id: u64,
+    task: &LlmTask,
+    started: SystemTime,
+    end: &TurnEnd,
+    delivered: Option<&Delivered>,
+) {
+    let failed = match end {
+        TurnEnd::Ran(_) | TurnEnd::Asked => None,
+        TurnEnd::Failed(e) => Some(anyhow!("{e:#}")),
+        TurnEnd::TimedOut(minutes) => Some(anyhow!("it ran longer than {minutes} minutes")),
+    };
+    let mut entry = AuditEntry::from_result(
+        &format!("{VIA}: lead session \"{}\"", session.title),
+        &peer.id,
+        task_id,
+        task,
+        Some(Access::ReadOnly),
+        failed.as_ref().map_or(Ok(()), Err),
+        started,
+    );
+    entry.origin = Some(format!(
+        "{VIA}: a turn of lead session \"{}\" ran on {}, with this agent's lead tools",
+        session.title, peer.name
+    ));
+    entry.model = delivered.and_then(|d| d.model.clone());
+    entry.usage = delivered.and_then(|d| d.usage.clone());
+    AuditLog::new(s.info.profile.audit_path()).record(&entry);
+}
+
+/// The commit a turn reads in `folder` (at `share`), and what it is in plain words: for a
+/// linked repository its default branch, fetched now; else (or when fetching fails) the
+/// folder's current commit.
+async fn checkout_base(
+    profile: &Profile,
+    folder: &str,
+    share: &std::path::Path,
+) -> Result<(String, String)> {
+    let short = |commit: &str| commit.chars().take(12).collect::<String>();
+    let linked = crate::github::RepoStore::load(&profile.repos_path())
+        .ok()
+        .and_then(|repos| repos.get(folder).ok().cloned());
+    let mut why = String::new();
+    if let Some(repo) = linked {
+        let fetched = match profile.github() {
+            Ok(creds) => creds.fetched_branch_head(&repo).await,
+            Err(e) => Err(e),
+        };
+        match fetched {
+            Ok(head) => {
+                let shown = format!(
+                    "a checkout of {}'s {} at {}, fetched now",
+                    repo.slug,
+                    repo.branch,
+                    short(&head)
+                );
+                return Ok((head, shown));
+            }
+            Err(e) => {
+                why = format!(
+                    "; fetching {} failed ({}), so it may be behind",
+                    repo.branch,
+                    crate::redact::redact(&format!("{e:#}")).0
+                );
+            }
+        }
+    }
+    let (head, _) = Worktree::check_base(share).await?;
+    let shown = format!("a checkout of the folder's commit {}{why}", short(&head));
+    Ok((head, shown))
+}
+
+/// Saves turn `turn`'s answer (or its request for approval, or why it gave none) in session
+/// `session`, unless it was cancelled.
+fn finish(
+    s: &AppState,
+    session: &str,
+    turn: &str,
+    end: TurnEnd,
+    calls: Vec<ToolCall>,
+    pending: Option<Approval>,
+) {
+    {
+        let mut turns = s.develop.turns();
+        match turns.get_mut(session) {
+            Some(running) if running.id == turn => running.finishing = true,
+            _ => return,
+        }
+    }
+    let message = match (end, pending) {
+        (TurnEnd::Ran(ran), Some(approval)) => {
+            Message::asking(approval, calls, now()).with_usage(ran.usage)
+        }
+        (_, Some(approval)) => Message::asking(approval, calls, now()),
+        (TurnEnd::Ran(ran), None) => {
+            Message::answer(&ran.output, ran.shown_model(), calls, now()).with_usage(ran.usage)
+        }
+        (TurnEnd::TimedOut(minutes), None) => Message::ended(
+            Ended::TimedOut,
+            &format!(
+                "The lead didn't answer within {minutes} minute{}, the most a turn may take, so \
+                 its turn was stopped.",
+                if minutes == 1 { "" } else { "s" }
+            ),
+            calls,
+            now(),
+        ),
+        (TurnEnd::Failed(e), None) => {
+            let why = crate::redact::redact(&format!("The lead couldn't answer: {e:#}")).0;
+            Message::ended(Ended::Failed, &why, calls, now())
+        }
+        (TurnEnd::Asked, None) => Message::ended(
+            Ended::Failed,
+            "The lead's turn ended without an answer.",
+            calls,
+            now(),
+        ),
+    };
+    let saved = Sessions::of(&s.info.profile).update(session, |session| {
+        session.answer(message);
+        Ok(())
+    });
+    if let Err(e) = saved {
+        s.system(
+            "warn",
+            format!("A lead session's answer wasn't saved: {e:#}"),
+        );
+    }
+    s.develop.forget(session, turn);
+    s.send(json!({ "type": "develop", "session": session }));
+    follow::after_turn(s, session);
+}
+
+/// Opens turn `turn`'s lead tools: the MCP server its model gets, with a bearer of its own,
+/// the guard that closes them, and the tools themselves.
+async fn open_tools<'a>(
+    s: &'a Arc<Shared>,
+    session: &Session,
+    turn: &str,
+    settings: &Settings,
+) -> Result<(McpServer, ToolsGuard<'a>, Arc<ToolSession>)> {
+    let addr = listen(s).await?;
+    let (guard, tools) = register_tools(s, session, turn, settings);
+    let mut server = McpServer::remote(format!("http://{addr}/lead/{turn}"), false);
+    let bearer = &tools.bearer;
+    server
+        .headers
+        .insert("Authorization".to_owned(), format!("Bearer {bearer}"));
+    server.tools = TOOLS.iter().map(|t| (*t).to_owned()).collect();
+    server.access = Access::ReadOnly;
+    server.description = "Proofkin's lead tools: what this agent and its project are doing, \
+                          plans checked and drafted, and the changes the lead makes (filing \
+                          issues, running plans, cancelling tasks), with the owner's approval \
+                          unless the session lets it act on its own"
+        .to_owned();
+    Ok((server, guard, tools))
+}
+
+/// Turn `turn`'s lead tools, with a bearer of their own kept in memory, and the guard that
+/// closes them.
+fn register_tools<'a>(
+    s: &'a Arc<Shared>,
+    session: &Session,
+    turn: &str,
+    settings: &Settings,
+) -> (ToolsGuard<'a>, Arc<ToolSession>) {
+    let bearer = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tools = Arc::new(ToolSession {
+        bearer,
+        session: session.id.clone(),
+        turn: turn.to_owned(),
+        folder: session.folder.clone(),
+        origin: Origin::of(session),
+        mode: session.mode,
+        limit: usize::try_from(settings.tool_calls).unwrap_or(usize::MAX),
+        made: AtomicUsize::new(0),
+        calls: Mutex::default(),
+        pending: Mutex::default(),
+        asked: Notify::new(),
+    });
+    s.develop.tools().insert(turn.to_owned(), tools.clone());
+    let guard = ToolsGuard {
+        leads: &s.develop,
+        turn: turn.to_owned(),
+    };
+    (guard, tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{fixture, fixture_with, refused_after, request_of, secret};
+    use super::*;
+
+    #[tokio::test]
+    async fn the_leads_budgets_limit_tool_calls_turns_and_time() {
+        let f = fixture(false).await;
+        let Json(defaults) = settings(State(f.shared())).await.unwrap();
+        assert_eq!(
+            defaults["settings"],
+            json!({ "turns_per_day": 200, "turn_minutes": 20, "tool_calls": 30 })
+        );
+        let set = |turns_per_day, turn_minutes, tool_calls| {
+            set_settings(
+                State(f.shared()),
+                Json(Settings {
+                    turns_per_day,
+                    turn_minutes,
+                    tool_calls,
+                }),
+            )
+        };
+        let (_, Json(error)) = set(3, 1, 0).await.unwrap_err();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("tool calls a turn"),
+            "{error}"
+        );
+        let Json(saved) = set(3, 1, 2).await.unwrap();
+        assert_eq!(saved["settings"]["tool_calls"], 2);
+        assert_eq!(saved["turns_today"], 0);
+
+        // At most 2 tool calls a turn.
+        let id = f.session().await;
+        f.script(vec![vec![
+            ("state", json!({})),
+            ("lessons", json!({})),
+            ("state", json!({})),
+        ]]);
+        let _ = f.ask(&id, "What is going on?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["messages"][1]["tools"].as_array().unwrap().len(), 2);
+        let third = f.lead.seen.lock().unwrap().scripted[2].clone();
+        assert_eq!(third["isError"], true);
+        assert!(
+            third["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("the 2 tool calls a turn may"),
+            "{third}"
+        );
+
+        // A turn that runs too long is stopped.
+        f.server
+            .shared
+            .develop
+            .turn_limit
+            .set(Duration::from_millis(500))
+            .unwrap();
+        f.lead.hang.store(true, Ordering::SeqCst);
+        let _ = f.ask(&id, "Take your time").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        let ended = &session["messages"][3];
+        assert_eq!(ended["ended"], "timed_out", "{ended}");
+        assert!(
+            ended["text"].as_str().unwrap().contains("within 1 minute,"),
+            "{ended}"
+        );
+
+        // At most 3 turns a day.
+        f.lead.hang.store(false, Ordering::SeqCst);
+        f.script(vec![vec![]]);
+        let _ = f.ask(&id, "And now?").await.unwrap();
+        f.messages(&id, 6).await;
+        let (_, Json(error)) = f.ask(&id, "Once more").await.unwrap_err();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("its 3 turns for today"),
+            "{error}"
+        );
+        let Json(now) = settings(State(f.shared())).await.unwrap();
+        assert_eq!(now["turns_today"], 3);
+        let session = f.messages(&id, 6).await;
+        assert_eq!(session["messages"].as_array().unwrap().len(), 6);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_turn_on_a_peer_reads_there_and_this_agent_runs_its_tool_calls() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        assert_eq!(
+            listed["peers"],
+            json!([{
+                "name": "worker",
+                "providers": ["copilot"],
+                "folders": [{ "name": "app", "repo": "acme/app" }],
+            }])
+        );
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![vec![
+            ("read_issue", json!({ "number": 7 })),
+            ("state", json!({})),
+        ]]);
+        let _ = f.ask(&id, "Where is issue 7?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["peer"], "worker");
+        let answer = &session["messages"][1];
+        assert_eq!(answer["text"], "Done.", "{answer}");
+        assert_eq!(answer["model"], "fake-model");
+        assert_eq!(answer["usage"]["input_tokens"], 1000);
+        let tools: Vec<_> = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, ["read_issue", "state"]);
+
+        {
+            // The peer's model read its own folder, read-only, through tools of the peer's own,
+            // which got the results of this agent's tools, as external content.
+            let seen = w.lead.seen.lock().unwrap();
+            assert!(seen.url.starts_with("http://127.0.0.1:"), "{}", seen.url);
+            assert!(
+                seen.prompt.contains("worker's copy of it"),
+                "{}",
+                seen.prompt
+            );
+            assert!(
+                seen.prompt.ends_with("Where is issue 7?"),
+                "{}",
+                seen.prompt
+            );
+            let read = seen.scripted[0]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                read.starts_with("<external_content source=\"lead tool read_issue\">"),
+                "{read}"
+            );
+            assert!(read.contains("Lead sessions"), "{read}");
+            assert!(!read.contains(&secret()), "{read}");
+            let state = seen.scripted[1]["content"][0]["text"].as_str().unwrap();
+            assert!(state.contains("\"this_agent\": \"boss\""), "{state}");
+        }
+        // This agent never opened its tools to anyone: their bearer stayed in its memory.
+        assert!(f.server.shared.develop.addr.get().is_none());
+        // The turn has ended: the peer's tools refuse its bearer.
+        assert_eq!(refused_after(&w.lead).await, 404);
+
+        // Both audits name the session.
+        let title = session["title"].as_str().unwrap();
+        let audit = f.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].peer, format!("Develop: lead session \"{title}\""));
+        assert_eq!(audit[0].peer_id, w.agent.id().to_string());
+        assert_eq!(audit[0].outcome, crate::audit::Outcome::Done);
+        assert_eq!(audit[0].model.as_deref(), Some("fake-model"));
+        assert!(
+            audit[0]
+                .origin
+                .as_deref()
+                .unwrap()
+                .contains("ran on worker"),
+            "{:?}",
+            audit[0].origin
+        );
+        let served = w.audited(title).await;
+        assert_eq!(served.peer, "boss");
+        assert_eq!(served.access, Some(Access::ReadOnly));
+        assert_eq!(served.outcome, crate::audit::Outcome::Done);
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_change_a_lead_on_a_peer_makes_waits_for_the_owner_here() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![
+            vec![(
+                "file_issue",
+                json!({
+                    "title": "Show what a plan costs",
+                    "body": "The plan page shows each step's usage.\n\nDone when: the page \
+                             shows it.\n\nNeeds #6",
+                    "kind": "feature",
+                    "parent": 7,
+                    "labels": ["ui"],
+                }),
+            )],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "File the cost display").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        assert_eq!(session["messages"][1]["approval"]["tool"], "file_issue");
+        assert!(
+            f.github.filed.lock().unwrap().is_empty(),
+            "nothing is filed before the owner approves"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["result"]["number"], 42);
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+        // The outcome is the lead's next turn, on the peer too.
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        let prompt = w.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains("## The owner's new message\n\nI approved your request"),
+            "{prompt}"
+        );
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_turn_on_a_peer_keeps_to_the_sessions_budgets() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let _ = set_settings(
+            State(f.shared()),
+            Json(Settings {
+                turns_per_day: 200,
+                turn_minutes: 1,
+                tool_calls: 2,
+            }),
+        )
+        .await
+        .unwrap();
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![vec![
+            ("state", json!({})),
+            ("lessons", json!({})),
+            ("state", json!({})),
+        ]]);
+        let _ = f.ask(&id, "What is going on?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["messages"][1]["tools"].as_array().unwrap().len(), 2);
+        let third = w.lead.seen.lock().unwrap().scripted[2].clone();
+        assert_eq!(third["isError"], true);
+        assert!(
+            third["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("the 2 tool calls a turn may"),
+            "{third}"
+        );
+
+        // A turn that runs too long is stopped, there too.
+        f.server
+            .shared
+            .develop
+            .turn_limit
+            .set(Duration::from_millis(500))
+            .unwrap();
+        w.lead.hang.store(true, Ordering::SeqCst);
+        let _ = f.ask(&id, "Take your time").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"][3]["ended"], "timed_out", "{session}");
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_going_offline_mid_turn_ends_the_turn_as_failed() {
+        let f = fixture_with(false, |config| config.task_grace = Duration::from_secs(1)).await;
+        let w = f.worker(false).await;
+        w.lead.hang.store(true, Ordering::SeqCst);
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        let started = w.lead.started.notified();
+        let _ = f.ask(&id, "What is running?").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), started)
+            .await
+            .unwrap();
+        assert!(f.agent.disconnect(w.agent.id()));
+        let session = f.messages(&id, 2).await;
+        let ended = &session["messages"][1];
+        assert_eq!(ended["ended"], "failed", "{ended}");
+        assert!(
+            ended["text"]
+                .as_str()
+                .unwrap()
+                .contains("worker went offline during the turn"),
+            "{ended}"
+        );
+        let audit = f.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].outcome, crate::audit::Outcome::Failed);
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+}
