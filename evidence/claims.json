@@ -4493,7 +4493,7 @@
       "tests": [
         "lib::develop::a_session_is_kept_in_an_owner_only_file_and_listed_newest_first",
         "lib::develop::sessions_and_their_messages_are_limited",
-        "lib::ui::develop::a_lead_session_needs_a_shared_git_folder_and_a_provider_that_takes_mcp"
+        "lib::ui::develop::routes::a_lead_session_needs_a_shared_git_folder_and_a_provider_that_takes_mcp"
       ]
     },
     {
@@ -4509,7 +4509,7 @@
       "area": "lead sessions",
       "claim": "POST /api/develop/sessions/{id}/messages runs one lead turn at a time: a task for this agent's executor with the session's provider, model and effort, skills/lead.md as its instructions, read-only, in a worktree of the session's folder at its default branch fetched first, with live status while it runs. Its only tools are the lead tools (state, board_items, read_issue, read_pull_request, get_run, lessons): an MCP server on this agent's loopback address for that turn alone, reached with a per-turn bearer token kept only in memory; the web UI's token, a browser Origin and the turn's token after the turn ends are refused. What a tool returns reaches the model as external content with secrets redacted, a tool's failure is a tool error, and the answer is saved with the tools it called.",
       "tests": [
-        "lib::ui::develop::a_turn_answers_with_the_read_tools_as_external_content_and_its_token_ends_with_it"
+        "lib::ui::develop::tools::a_turn_answers_with_the_read_tools_as_external_content_and_its_token_ends_with_it"
       ]
     },
     {
@@ -4517,7 +4517,7 @@
       "area": "lead sessions",
       "claim": "POST /api/develop/sessions/{id}/cancel stops a lead's running turn: its task is aborted, its lead tools and their token are refused from then on, and the session records the turn as cancelled with the tools it had called. Cancelling when no turn runs is refused.",
       "tests": [
-        "lib::ui::develop::the_owner_cancels_a_running_turn_and_its_token_is_refused"
+        "lib::ui::develop::routes::the_owner_cancels_a_running_turn_and_its_token_is_refused"
       ]
     },
     {
@@ -4533,11 +4533,11 @@
       "area": "lead sessions",
       "claim": "While a lead session asks first (the default), a change tool call (file_issue, run_plan, cancel_task) makes no change: it ends the turn with one request for approval, and the session takes no new message until the owner answers it with POST /api/develop/approvals/{id}. Approving makes the change; rejecting makes none and keeps the owner's note; either way the outcome goes back to the lead as its next turn, an unknown request is 404 and an answered one is refused. Editing the plan in the plan editor and running it from there (POST /api/plans with develop_approval) approves it with the edited plan. run_plan checks the plan first and refuses it with its errors, so the lead can fix it with check_plan. A session set to act on its own makes its change at once. Each change made or failed is in the activity feed and the agent's audit log as \"Develop: ...\" naming the session, and the tasks of a plan the lead ran are marked as asked by a lead session.",
       "tests": [
-        "lib::ui::develop::an_issue_is_filed_after_the_owner_approves_it_and_is_in_the_feed_and_audit",
-        "lib::ui::develop::a_plan_refused_by_its_check_is_fixed_approved_and_run",
-        "lib::ui::develop::a_rejection_with_a_note_goes_back_to_the_lead_as_its_next_turn",
-        "lib::ui::develop::a_lead_on_its_own_makes_its_change_at_once",
-        "lib::ui::develop::editing_and_running_the_plan_in_the_plan_editor_approves_it"
+        "lib::ui::develop::changes::an_issue_is_filed_after_the_owner_approves_it_and_is_in_the_feed_and_audit",
+        "lib::ui::develop::changes::a_plan_refused_by_its_check_is_fixed_approved_and_run",
+        "lib::ui::develop::routes::a_rejection_with_a_note_goes_back_to_the_lead_as_its_next_turn",
+        "lib::ui::develop::changes::a_lead_on_its_own_makes_its_change_at_once",
+        "lib::ui::develop::routes::editing_and_running_the_plan_in_the_plan_editor_approves_it"
       ]
     },
     {
@@ -4546,7 +4546,7 @@
       "claim": "The lead's budgets, per profile and settable through GET/POST /api/develop/settings within checked bounds: at most 30 tool calls a turn (later calls are refused as tool errors and not recorded), 200 turns a day (UTC) for all sessions (a message past it is refused), and a 20-minute turn (a longer turn is stopped and the session says so). Each answer keeps the model's usage and a session shows the sum of its turns.",
       "tests": [
         "lib::develop::the_leads_turns_a_day_are_limited_and_its_settings_checked",
-        "lib::ui::develop::the_leads_budgets_limit_tool_calls_turns_and_time"
+        "lib::ui::develop::turns::the_leads_budgets_limit_tool_calls_turns_and_time"
       ]
     },
     {
@@ -4562,11 +4562,11 @@
       "area": "lead sessions",
       "claim": "A lead session's turns can run on a connected peer that runs lead turns (its hello says so) and shares a folder linked to a repository with this agent: GET /api/develop/sessions lists those peers with their providers (not Codex) and those folders, each with its repository, and the Develop tab offers them under Runs on; a peer that is offline, older (it doesn't say it runs lead turns), shares no such folder or doesn't serve the provider is refused in plain words, and this agent never sends a lead turn to an older peer. The peer runs the turn as a task read-only in its own copy of the folder; its model's lead tools are an MCP server on the peer's loopback address with the peer's own token, which passes each call over the peer link to this agent. This agent runs each call under the session's rules, as for a turn here: changes wait for the owner's approval while the session asks first, tool calls and the turn's time are limited by its budgets, results reach the model as external content with secrets redacted, and the turn's own token never leaves this agent and is refused once the turn ends. The peer gets results only and signs the turn's result as for a task; an answer that isn't signed isn't shown. A peer going offline mid-turn ends the turn as failed, saying so. This agent's audit log and the peer's both record the turn naming the session.",
       "tests": [
-        "lib::ui::develop::a_lead_turn_on_a_peer_reads_there_and_this_agent_runs_its_tool_calls",
-        "lib::ui::develop::a_change_a_lead_on_a_peer_makes_waits_for_the_owner_here",
-        "lib::ui::develop::a_lead_turn_on_a_peer_keeps_to_the_sessions_budgets",
-        "lib::ui::develop::a_peer_going_offline_mid_turn_ends_the_turn_as_failed",
-        "lib::ui::develop::a_peer_without_lead_turns_isnt_offered_and_cant_run_one"
+        "lib::ui::develop::turns::a_lead_turn_on_a_peer_reads_there_and_this_agent_runs_its_tool_calls",
+        "lib::ui::develop::turns::a_change_a_lead_on_a_peer_makes_waits_for_the_owner_here",
+        "lib::ui::develop::turns::a_lead_turn_on_a_peer_keeps_to_the_sessions_budgets",
+        "lib::ui::develop::turns::a_peer_going_offline_mid_turn_ends_the_turn_as_failed",
+        "lib::ui::develop::routes::a_peer_without_lead_turns_isnt_offered_and_cant_run_one"
       ]
     },
     {
@@ -4574,7 +4574,7 @@
       "area": "lead sessions",
       "claim": "Runs on, in the Develop tab's Lead, lists where a lead may run as Run task's Run on does, after Provider: This agent when it runs the provider chosen, then each connected peer that runs lead turns, serves that provider, isn't on standby and lets the owner run tasks in a folder linked to a repository; the providers are this agent's and those peers' (Codex listed but not usable). On a peer, Model and Reasoning list what Run task lists for that peer, and Folder the folders linked to a repository it shares with this agent, the tracker's repository first; Send says why it waits when the only peers serving the provider are on standby. The list follows the page's peers: when they change, the agent's list of lead peers is read again. The agent doesn't list a peer's folders that aren't linked to a repository, and refuses a session in one, in plain words.",
       "tests": [
-        "lib::ui::develop::a_peers_folder_not_linked_to_a_repository_isnt_offered_to_a_lead",
+        "lib::ui::develop::routes::a_peers_folder_not_linked_to_a_repository_isnt_offered_to_a_lead",
         "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
       ]
     },
@@ -4608,8 +4608,8 @@
       "area": "lead sessions",
       "claim": "A lead has four more tools, each a change that waits for the owner's approval while its session asks first and is made at once (in the activity and the audit log) while it acts on its own (issue #969). review_pull_request posts a review through the profile's GitHub account on a pull request of the session's repository (or one it names): a plain comment or a request for changes, with comments on lines (a path relative to the repository, a line or a range of lines, a side) as review threads; asking to approve is refused, and it never merges. resume_run is Resume… (POST /api/runs/{id}/resume): each failed step runs again, where the plan put it or on another peer or squad (on), or sends its work back, with an optional note; the session follows the new run. cancel_retry cancels the automatic resume a stopped run has coming, refused when none is coming or the run is still going. run_plan_after keeps a plan, checked as run_plan checks it, that starts once an issue closes as completed or a pull request merges (at once if it already did, refused if it closed otherwise); kept plans are in the profile's develop/waiting.json, so a restart keeps them, and they are checked when the tracker sees issues close and every 2 minutes. When the issue closes as not planned or the pull request closes unmerged, or the owner cancels it (DELETE /api/develop/waiting/{id}, 404 for none), the plan doesn't start and the session wakes hearing why; when it starts, the session wakes with its plan and run and follows it. The state tool lists the automatic resumes coming and the kept plans. Tested against a fake GitHub and tracker.",
       "tests": [
-        "lib::ui::develop::a_review_is_posted_with_line_threads_once_approved_and_never_approves",
-        "lib::ui::develop::a_lead_cancels_an_automatic_resume_and_resumes_the_run_as_resume_does",
+        "lib::ui::develop::changes::a_review_is_posted_with_line_threads_once_approved_and_never_approves",
+        "lib::ui::develop::changes::a_lead_cancels_an_automatic_resume_and_resumes_the_run_as_resume_does",
         "lib::ui::develop::a_plan_kept_for_an_issue_starts_when_it_closes_as_completed_even_after_a_restart",
         "lib::ui::develop::a_kept_plan_whose_item_closes_otherwise_or_is_cancelled_doesnt_start_and_says_so"
       ]
