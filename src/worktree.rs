@@ -891,6 +891,27 @@ impl Worktree {
         Ok(())
     }
 
+    /// Whether `commit` declares a Rust function `name` (`fn name`) in one of its `.rs` files.
+    pub(crate) async fn declares_rust_fn(&self, commit: &str, name: &str) -> bool {
+        let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !plain {
+            return false;
+        }
+        let pattern = format!("fn[[:space:]]+{name}");
+        let args = [
+            "grep",
+            "-q",
+            "-w",
+            "-E",
+            "-e",
+            pattern.as_str(),
+            commit,
+            "--",
+            "*.rs",
+        ];
+        git(&self.path, &self.hooks, &args).await.is_ok()
+    }
+
     /// Settles a conflict in [`claims::CLAIMS_FILE`] where both sides only added claims,
     /// without a model: the merge keeps the merged `base` commit's file and moves the claims
     /// the head added to a claims file of their own, `<stem>.json` (see

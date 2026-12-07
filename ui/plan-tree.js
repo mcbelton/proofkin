@@ -3,7 +3,9 @@
 // GET /api/tracker/items gives them (src/tracker.rs): a step per open issue at the bottom
 // of the issue's open tree, after the steps that work on what it needs, so steps that need
 // nothing of each other run in parallel. Draft with a model… gets the same tree and needs
-// as text, and Board items shows it (shown). Pure: tested in node (tests/plan_tree.test.cjs,
+// as text, and Board items shows it (shown), with what each open issue of it can be planned
+// as: on its own, as one unit of work with its sub-issues (units), or not at all, because
+// a plan has it already (claims). Pure: tested in node (tests/plan_tree.test.cjs,
 // tests/board_items.test.cjs).
 const planTree = (() => {
   "use strict";
@@ -32,10 +34,68 @@ const planTree = (() => {
     return false;
   }
 
+  // An issue's URL on GitHub: its repository and number.
+  const ISSUE_URL = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/issues\/(\d+)/;
+  // The titles the tracker gives the issues a run makes for its pull request and sign-off
+  // steps (src/tracker.rs, step_title).
+  const STEP_TITLE = /^(?:Pull request|Sign-off)(?:: |$)/;
+
+  /** Which plan has each issue, from the plans' steps in Tasks (`tasks`): by
+   * `owner/repo#N` (lower case), { plan, state, step }: the newest plan whose step works on
+   * it (`issue=#N`), a running or waiting one first; `state` is that plan's ("active" while
+   * a step runs or waits, else "failed", "cancelled" or "done"); `step` when a run made the
+   * issue for its step. */
+  function claims(tasks = []) {
+    const plans = new Map();
+    for (const t of tasks) {
+      if (t.plan == null) continue;
+      const p = plans.get(t.plan) ?? { active: false, failed: false, cancelled: false };
+      if (t.status === "running" || t.status === "waiting") p.active = true;
+      else if (t.status === "failed") p.failed = true;
+      else if (t.status === "cancelled") p.cancelled = true;
+      plans.set(t.plan, p);
+    }
+    const out = new Map();
+    for (const t of tasks) {
+      const at = ISSUE_URL.exec(t.issue?.url ?? "");
+      if (!at || t.plan == null) continue;
+      const p = plans.get(t.plan);
+      const state = p.active ? "active" : p.failed ? "failed" : p.cancelled ? "cancelled" : "done";
+      const key = `${at[1]}#${at[2]}`.toLowerCase();
+      const was = out.get(key);
+      const step = !t.shape?.named_issue || Boolean(was?.step);
+      if (!was || state === "active" || was.state !== "active") out.set(key, { plan: t.plan, state, step });
+      else was.step = step;
+    }
+    return out;
+  }
+
+  /** What plan has issue `node` (of the tracker `repo`), as `claims` says or its title
+   * shows, or null: `held` when it is not to be planned again (a running or waiting plan
+   * works on it, or a run made it for a step). */
+  function claimOf(node, claimed, repo) {
+    const c = claimed?.get(`${node.repo ?? repo ?? ""}#${node.number}`.toLowerCase()) ?? null;
+    const step = Boolean(c?.step) || STEP_TITLE.test(node.title);
+    if (!step && (!c || c.state === "done")) return null;
+    return { plan: c?.plan ?? null, state: c?.state ?? null, step, held: step || c.state === "active" };
+  }
+
+  /** What claim `c` says, in parts so the plan can be a link: { lead, plan, tail, text }. */
+  function claimWords(c) {
+    const parts = c.state === "active" ? ["", c.plan, " works on it"]
+      : c.step ? (c.plan != null ? ["a step issue of ", c.plan, ""] : ["a step issue a run made", null, ""])
+        : c.state === "failed" ? ["", c.plan, " failed on it"]
+          : ["", c.plan, " was cancelled on it"];
+    const [lead, plan, tail] = parts;
+    return { lead, plan, tail, text: `${lead}${plan != null ? `plan ${plan}` : ""}${tail}` };
+  }
+
   /** `item`'s tree: its issues (to MAX_LEVELS levels of sub-issues), each with what it
-   * needs (an issue on the board as `all` has it), the open ones at the bottom of its open
-   * tree, and what the tree leaves out. `repo` is the tracker's repository. */
-  function read(item, all, repo) {
+   * needs (an issue on the board as `all` has it) and what plan has it (`claimed`, from
+   * claims), the open ones at the bottom of its open tree, and what the tree leaves out:
+   * the open issues a plan has (`held`), and with `only` (keys), the item's sub-issues it
+   * doesn't name. `repo` is the tracker's repository. */
+  function read(item, all, repo, { claimed = null, only = null } = {}) {
     const own = (r) => (!r || (repo && r.toLowerCase() === repo.toLowerCase()) ? null : r);
     const board = new Map();
     for (const i of all ?? []) {
@@ -54,8 +114,9 @@ const planTree = (() => {
         depth, parent, children: [], more: issue.more_children ?? 0,
         moreClosed: issue.more_closed ?? 0,
         needs: (parent ? board.get(key)?.needs : issue.needs) ?? [],
-        index: order.length,
+        index: order.length, raw: issue,
       };
+      node.claim = claimOf(node, claimed, repo);
       nodes.set(key, node);
       order.push(node);
       const kids = issue.children ?? [];
@@ -70,16 +131,20 @@ const planTree = (() => {
     const root = add(item, 0, null);
     const leaves = [];
     const unread = [];
+    const held = [];
     const walk = (node) => {
       node.walked = true;
       // Closed sub-issues left unread don't change the plan.
       if (node.more > node.moreClosed) unread.push(node);
-      const open = node.children.filter((c) => c.open);
-      if (open.length) open.forEach(walk);
-      else leaves.push(node);
+      const open = node.children.filter((c) => c.open && (node !== root || !only || only.includes(c.key)));
+      const kept = open.filter((c) => !c.claim?.held);
+      held.push(...open.filter((c) => c.claim?.held));
+      // An issue whose open sub-issues plans have all is left to them.
+      if (kept.length) kept.forEach(walk);
+      else if (!open.length) leaves.push(node);
     };
     walk(root);
-    return { root, nodes, order, leaves, unread, board, own };
+    return { root, nodes, order, leaves, unread, held, board, own };
   }
 
   /** The steps each leaf of `tree` waits for (from what it and the issues above it need),
@@ -150,11 +215,18 @@ const planTree = (() => {
   }
 
   /** What Plan it makes of `item` (with every board item `all`): { steps, waves, notes,
-   * track } with each step's { node, id, after }, or { error } for a cycle. `repo` is the
-   * tracker's repository. */
-  function build(item, all, repo) {
-    const tree = read(item, all, repo);
-    const { root, leaves, unread } = tree;
+   * track } with each step's { node, id, after }, or { error } for a cycle, for an item a
+   * plan has, or for one whose open sub-issues plans have. The issues a plan has (`claimed`,
+   * from claims) are left out, and said; with `only` (keys of the item's sub-issues, as
+   * `shown` gives them), the item's other sub-issues are too. `repo` is the tracker's
+   * repository. */
+  function build(item, all, repo, { claimed = null, only = null } = {}) {
+    const tree = read(item, all, repo, { claimed, only });
+    const { root, leaves, unread, held } = tree;
+    if (root.claim?.held) return { error: `Can't plan ${ref(root)}: ${claimWords(root.claim).text}.` };
+    if (!leaves.length) {
+      return { error: `Nothing to plan in ${ref(root)}: plans have all its open sub-issues (${named(held)}).` };
+    }
     const { waits, outside } = dependencies(tree);
     const cycle = cycleOf(leaves, waits);
     if (cycle) {
@@ -205,6 +277,7 @@ const planTree = (() => {
     }
     const left = [];
     if (dropped.length) left.push(`${named(dropped)}: a plan from an issue has at most ${MAX_STEPS} steps`);
+    for (const n of held) left.push(`${ref(n)}: ${claimWords(n.claim).text}`);
     for (const n of unread) {
       const more = n.more - n.moreClosed;
       left.push(n.depth >= MAX_LEVELS
@@ -221,9 +294,9 @@ const planTree = (() => {
   /** The plan text Plan it puts in the composer for issue `item`, or { error }: comments
    * that say its waves, its open needs outside the plan and what it leaves out, then its
    * tracking, its `kind` if given, and a step per open issue at the bottom of the tree on
-   * `target` (`#any:folder`). */
-  function plan(item, all, { repo, target, kind = null }) {
-    const built = build(item, all, repo);
+   * `target` (`#any:folder`). `claimed` and `only` as for build. */
+  function plan(item, all, { repo, target, kind = null, claimed = null, only = null }) {
+    const built = build(item, all, repo, { claimed, only });
     if (built.error) return built;
     const lines = built.notes.map((n) => `// ${n}`);
     // Task plans default to the tasks tracker, but these issue numbers are the main tracker's.
@@ -247,22 +320,104 @@ const planTree = (() => {
     return on ? (on.open ? "open" : "closed") : need.state ?? null;
   }
 
+  /** The item tree node `n` stands for, to plan it on its own: the tree's item itself, or a
+   * sub-issue with what it needs and its labels from its own item on the board, tracked
+   * under the issue above it. */
+  function itemOf(tree, n) {
+    if (!n.parent) return n.raw;
+    const on = tree.board.get(n.key);
+    return {
+      ...n.raw, kind: "issue", open: n.open, needs: on?.needs ?? [], labels: on?.labels ?? [],
+      parent: n.parent.repo ? null : n.parent.number,
+    };
+  }
+
+  /** The units of work the open sub-issues of `tree`'s item make, leaving out those a plan
+   * has: sub-issues that need one another (an issue in one, or under it, needs one in the
+   * other), directly or through other sub-issues, are one unit. In tree order. */
+  function unitsIn(tree) {
+    const { root, leaves } = tree;
+    const kids = root.children.filter((c) => c.walked);
+    if (!kids.length) return [];
+    const { waits } = dependencies(tree);
+    const top = (s) => kids.find((k) => holds(k, s));
+    const up = new Map(kids.map((k) => [k, k]));
+    const find = (k) => (up.get(k) === k ? k : find(up.get(k)));
+    for (const leaf of leaves) {
+      const a = top(leaf);
+      for (const e of waits.get(leaf)) {
+        const b = top(e.step);
+        if (a && b) up.set(find(a), find(b));
+      }
+    }
+    const groups = new Map();
+    for (const k of kids) {
+      const at = find(k);
+      if (!groups.has(at)) groups.set(at, []);
+      groups.get(at).push(k);
+    }
+    return [...groups.values()];
+  }
+
+  /** How issue `item`'s open sub-issues split into units of work (unitsIn), as their
+   * references; `claimed` as for build. */
+  function units(item, all, { repo, claimed = null }) {
+    return unitsIn(read(item, all, repo, { claimed })).map((u) => u.map(ref));
+  }
+
+  /** Whether `tree`'s item can be planned as one piece of work, { can, why, units }: when
+   * it has no open sub-issues, or they are one unit; otherwise `why` says why not, and
+   * `units` gives the units (as tree nodes). */
+  function planning(tree) {
+    const open = tree.root.children.filter((c) => c.open);
+    if (!open.length) return { can: true, why: null, units: [] };
+    const found = unitsIn(tree);
+    if (!found.length) {
+      return { can: false, why: "Plans have all its open sub-issues: nothing is left to plan.", units: [] };
+    }
+    if (found.length === 1) return { can: true, why: null, units: found };
+    const count = found.flat().length;
+    const subs = `${count} open sub-issues${count < open.length ? " that no plan has" : ""}`;
+    return {
+      can: false,
+      why: count === found.length
+        ? `Its ${subs} are separate pieces of work: plan each one.`
+        : `Its ${subs} are ${found.length} separate pieces of work: plan each one.`,
+      units: found,
+    };
+  }
+
   /** `item`'s tree as Board items reads it: the item and its sub-issues (to MAX_LEVELS
    * levels, each once), each with its reference, title, URL, whether it is open, its status
    * on the board and what it needs (with each need's state), how many of its sub-issues
    * aren't shown (`below`: because they are under the third level) and how many of those
-   * are closed. `visible` says what of it shows. */
-  function shown(item, all, repo) {
-    const tree = read(item, all, repo);
-    const view = (n) => ({
-      ref: ref(n), title: n.title, url: n.url, open: n.open, status: n.status,
-      needs: n.needs.map((need) => ({
-        ref: ref({ repo: tree.own(need.repo), number: need.number }), state: needState(tree, need),
-      })),
-      children: n.children.map(view), more: n.more, moreClosed: Math.min(n.moreClosed, n.more),
-      below: n.depth >= MAX_LEVELS,
-    });
-    return view(tree.root);
+   * are closed. Each says what plan has it (`claim`, from `claimed` as claims gives it, with
+   * its words), and, for an open issue of the tracker's repository that no plan has (nor one
+   * above it), what Plan it can do (`plan`): { item, can, why, units } with the item to plan
+   * it on its own (planning), and its units of work as lists of its sub-issues' keys.
+   * `visible` says what of it shows. */
+  function shown(item, all, repo, claimed = null) {
+    const tree = read(item, all, repo, { claimed });
+    const view = (n, under) => {
+      const held = under || Boolean(n.claim?.held);
+      let plan = null;
+      if (n.open && !n.repo && !held) {
+        const own = itemOf(tree, n);
+        const made = planning(n.parent ? read(own, all, repo, { claimed }) : tree);
+        plan = { item: own, ...made, units: made.units.map((u) => u.map((k) => k.key)) };
+      }
+      return {
+        key: n.key, ref: ref(n), title: n.title, url: n.url, open: n.open, status: n.status,
+        needs: n.needs.map((need) => ({
+          ref: ref({ repo: tree.own(need.repo), number: need.number }), state: needState(tree, need),
+        })),
+        claim: n.claim ? { ...n.claim, words: claimWords(n.claim) } : null,
+        plan,
+        children: n.children.map((c) => view(c, held)), more: n.more, moreClosed: Math.min(n.moreClosed, n.more),
+        below: n.depth >= MAX_LEVELS,
+      };
+    };
+    return view(tree.root, false);
   }
 
   /** Whether `text` has what the filter `query` says (any case); any text does for none. */
@@ -317,9 +472,10 @@ const planTree = (() => {
   }
 
   /** `item`'s tree and what each of its issues needs, as text for the model that drafts a
-   * plan for it (Draft with a model…), with what Plan it would make of it. */
-  function outline(item, all, { repo }) {
-    const tree = read(item, all, repo);
+   * plan for it (Draft with a model…), with what plan has an issue (`claimed` as for build)
+   * and what Plan it would make of it. */
+  function outline(item, all, { repo, claimed = null }) {
+    const tree = read(item, all, repo, { claimed });
     const stateOf = (need) => needState(tree, need);
     const lines = tree.order.slice(0, MAX_OUTLINE).map((n) => {
       const title = n.title.length > MAX_TITLE ? `${n.title.slice(0, MAX_TITLE - 1)}…` : n.title;
@@ -328,16 +484,17 @@ const planTree = (() => {
         return `${ref({ repo: tree.own(need.repo), number: need.number })}${state ? ` (${state})` : ""}`;
       });
       const more = n.more ? `; ${plural(n.more, "more sub-issue")} not listed` : "";
-      return `${n.depth ? `${"  ".repeat(n.depth - 1)}- ` : ""}${ref(n)} ${title} (${n.open ? "open" : "closed"}${more})`
+      const has = n.claim ? `; ${claimWords(n.claim).text}` : "";
+      return `${n.depth ? `${"  ".repeat(n.depth - 1)}- ` : ""}${ref(n)} ${title} (${n.open ? "open" : "closed"}${more}${has})`
         + (needs.length ? `, needs ${and(needs)}` : "");
     });
     if (tree.order.length > MAX_OUTLINE) lines.push(`… and ${plural(tree.order.length - MAX_OUTLINE, "more issue")}`);
-    const built = build(item, all, repo);
+    const built = build(item, all, repo, { claimed });
     lines.push("");
     if (built.error) lines.push(built.error);
     else lines.push(`Plan it would make ${plural(built.steps.length, "step")}: ${built.notes.join(". ")}.`);
     return lines.join("\n");
   }
 
-  return { MAX_LEVELS, MAX_STEPS, plan, outline, shown, visible, matches, needsWords };
+  return { MAX_LEVELS, MAX_STEPS, plan, outline, shown, visible, matches, needsWords, claims, units };
 })();

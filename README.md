@@ -232,7 +232,7 @@ repository are built in the tests with test keys.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
@@ -1419,6 +1419,11 @@ If the checks use Rust, install rustup and prepare the toolchain before joining:
 rustup toolchain install stable --profile minimal -c clippy -c rustfmt --no-self-update
 ```
 
+For other stacks, install what the checks run: Node.js and the package manager, Python, Go,
+the .NET SDK or a JDK. After joining, `proofkin doctor --profile <name>` names each one that is
+missing or older than the repository asks for, and how to get it
+([Other stacks' tools](#other-stacks-tools)).
+
 On the worker, install Git and sign a fresh profile in to a provider. For repositories,
 install the GitHub CLI and sign in. For example, to use Copilot:
 
@@ -2105,7 +2110,7 @@ report after api,tests @helper Write a one-paragraph status report
   (*Typical check times in app: …*).
 - **Steps go where they should finish soonest.** When every member a squad step (`#any`
   included) could go to, after the rules above that leave members out (a timed-out check,
-  a machine under a floor, a Rust toolchain that will fail, a full queue, the boss's own
+  a machine under a floor, a Rust toolchain or another tool that will fail, a full queue, the boss's own
   machine), reports its machine's resources and has a recent passing run of the step's
   checks in its folder, the boss forecasts each one from what it already knows, with no
   model call: a 5-minute allowance for the model for each round of tasks ahead of the step
@@ -3818,6 +3823,19 @@ ship after ok pr @alice:shop
   the round's note says why. Otherwise it runs once, stopped at twice the check's recorded
   time on the worker (at least 5 minutes, at most the check timeout); a run stopped there
   counts as unknown.
+- **A CI fix is judged by CI's failing tests** (issue #1301): a test that fails only on a
+  busy worker or on one devbox doesn't stop a fix CI would pass. Once the `failing tests`
+  check passes, a check whose `cargo test` output fails only in tests CI's own run passed
+  doesn't stop the round: it pushes the fix, lets CI verify it, and its comment warns
+  "Warning: `test` fails on this worker, passed in CI: `tests::x`. CI verifies the fix on
+  the new head." (up to 10 tests, then how many more). That holds only when the check's
+  output accounts for every failure it reports (each target's `failures:` list and
+  `test result: FAILED` counts, and cargo's closing error), CI's log shows its run went
+  through all its tests (the claims gate's `N/M tests passed`, nextest's `M tests run:` or
+  cargo's `N targets failed:`), and the head CI ran declares each of those tests. A local
+  failure in one of CI's failing tests or in a test CI didn't run (such as one the fix adds),
+  or any other failed check (`fmt`, `clippy`, a build error, a timeout), still stops the
+  round with `CI needs a person: <job>`. Review and conflict rounds are unchanged.
 - GitHub's CI builds a pull request's head merged into its current base. So when the base
   has commits the head lacks, a review round or CI fix first merges the fetched base into
   its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
@@ -4962,6 +4980,42 @@ older boss ignores it. The boss uses it three ways:
   (`w1 skipped in 'app': Rust 1.93.1, needs 1.94: …`). If every member is held back, the
   usual order decides.
 
+<a id="other-stacks-tools"></a>
+
+**Other stacks' tools.** Doctor checks the same way the tools besides Rust's that each
+folder's checks need, as this shell's `PATH` finds them. It finds them from each check's
+command: the first word of each part (`npm ci && npm test`), past `NAME=value` assignments
+and wrappers such as `env`, `bash -c` or `sudo`. `npm` and `npx` need Node.js and npm;
+`pnpm` and `yarn` need Node.js and that package manager; `python`, `pip`, `pytest` and `uv`
+need Python (and pytest or uv); `go` needs Go, `dotnet` the .NET SDK, `mvn` and `gradle`
+Java with Maven or Gradle, `./mvnw` and `./gradlew` a JDK, and `make` what its targets run.
+It compares each version with what the repository asks for: `engines` in `package.json`
+(`engines.node`, and the package manager's), `.nvmrc`, `requires-python` in
+`pyproject.toml`, `.python-version`, `go.mod`'s `go` line and `global.json`'s SDK (with its
+`rollForward`). Python and pytest are those of the folder's `.venv` or `venv` when it has
+one. Each tool gets a line; a `MISS` ends with its fix:
+
+```text
+  OK   npm web                npm 9.6.7
+  MISS node web               Node 18.17.0 is older than engines.node >=20; fix: install Node 20 or later (nvm install 20, or https://nodejs.org)
+  MISS pnpm web               pnpm isn't installed (not on PATH) and the test check needs it; fix: corepack enable pnpm (it comes with Node.js), or npm install -g pnpm
+  MISS python svc             Python 3.11.9 in .venv is older than requires-python >=3.12; fix: install Python 3.12 or later (https://www.python.org/downloads/, pyenv install 3.12 or uv python install 3.12)
+  MISS dotnet api             the .NET SDK 8.0.100 that global.json asks for isn't installed (it has 6.0.400); fix: install the .NET SDK 8.0.100 (https://dotnet.microsoft.com/download)
+```
+
+Doctor only asks each tool its version (with downloads turned off, such as
+`COREPACK_ENABLE_NETWORK=0` and `GOTOOLCHAIN=local`) and changes nothing. The agent measures
+the same with the `PATH` it started with, on the Rust check's schedule, and its share info
+carries each folder's `tools`: each tool's name and `version`, what of the repository's it
+`needs` and doesn't meet, the `fix` and the checks that will be `failing`; never paths.
+Older agents send none. The boss uses them as it does the Rust toolchain: **Peers** shows a
+chip for each tool that will fail a folder's checks, after the folder's Rust warning
+(`web: pnpm isn't installed: its test check will fail; fix: corepack enable pnpm …`); the
+plan check warns on a step whose `verify=` names a check that needs a tool missing or too
+old on every peer that can run it; and `#any` and squads skip a member that can't pass the
+step's checks while another can (`w1 skipped in 'web': pnpm isn't installed: its test check
+will fail`). A tool holds a member back only from steps whose checks need it.
+
 ```powershell
 gh auth login                                           # once, if you haven't (or github login --new, below)
 proofkin github login --gh-user alice --profile alice  # github status / logout
@@ -5452,7 +5506,9 @@ The tree says how many open sub-issues it doesn't show, and the item's
 own line what it still needs. Tab walks the tree in order, and screen readers hear each list's
 level; text and dimmed titles use the theme's colors, AA in both themes, as
 [docs/ux-guidelines.md](docs/ux-guidelines.md) asks. **Plan it** and **Draft with a
-model…** stay on the item's own line. **Plan it** starts a plan on an
+model…** are on the item's own line, and each open sub-issue has its own **Plan…** menu
+button with both, named for it (*Plan #838*) and reached by Tab after its link. They plan
+just that issue's open tree and what it needs. **Plan it** starts a plan on an
 item, of the kind its labels say (`bug`, `feature`, `enhancement`, `documentation` or
 `task`). With open sub-issues, the run is tracked on the item. It gets a step for each open
 issue at the bottom of the item's open sub-issue tree, each with `issue=` on `#any:<folder>`
@@ -5480,6 +5536,16 @@ make of them, as external content of at most 12,000 characters (**Plan › From 
 issue…** opens the same list). The cycle message is plain text in an alert in the item's
 row, and the buttons are labelled and reachable from the keyboard, as in
 [docs/ux-guidelines.md](docs/ux-guidelines.md).
+An issue is planned with its sub-issues only when they are one piece of work: it has one
+open sub-issue, or they all need one another, directly or through each other. Otherwise it
+has no **Plan it**, and its line says why (*Its 3 open sub-issues are separate pieces of
+work: plan each one.*). Sub-issues that need one another show next to each other as a group
+with one **Plan it**, which plans just them. Work a plan has isn't planned again: an issue
+a running or waiting plan works on (a step has `issue=#N`) and a step issue a run made
+(*Pull request: …*, *Sign-off: …*) have no **Plan it**. Each says which plan has it
+(*plan 443 works on it*), with a link to that plan's card in Tasks, and a parent's plan
+leaves it out and says so in its comment. An issue whose plan failed or was cancelled can
+be planned again, and says so (*plan 408 failed on it*).
 **Add existing issues** (`tracker add`) puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already
@@ -9426,6 +9492,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
 - [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
+- [src/check_tools.rs](src/check_tools.rs): [other stacks' tools](#other-stacks-tools): the tools besides Rust's that a folder's checks need (from each command's first words, wrappers and make targets), the versions its repository asks for, what doctor reports of each with its fix, and what peers learn
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files

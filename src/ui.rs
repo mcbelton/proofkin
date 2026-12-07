@@ -1005,13 +1005,15 @@ impl Shared {
                         })
                     })
                     .collect();
-                // Its folders whose Rust toolchain will fail their Cargo checks, and why.
+                // Its folders whose Rust toolchain will fail their Cargo checks, and why; then
+                // those where a tool their checks need is missing or too old, with the fix.
                 let toolchain_warnings: Vec<Value> = p
                     .shares
                     .iter()
-                    .filter_map(|s| {
-                        let text = s.toolchain.as_ref()?.warning()?;
-                        Some(json!({ "share": s.name, "text": text }))
+                    .flat_map(|s| {
+                        s.tool_warnings()
+                            .into_iter()
+                            .map(move |text| json!({ "share": s.name, "text": text }))
                     })
                     .collect();
                 // Its folders whose repository GitHub refuses its account (SSO, IP allow

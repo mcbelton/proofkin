@@ -1513,7 +1513,9 @@ function machineChart(chart) {
 
 /** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
  * checks, as its agent measured it ("app: Rust 1.93.1, needs 1.94: its clippy and test checks
- * will fail"), and where its owner finds the fix. Null when there is none. */
+ * will fail"), and for each tool those checks need that is missing or too old there, with its
+ * fix ("web: pnpm isn't installed: its test check will fail; fix: ..."), and where its owner
+ * finds the fix. Null when there is none. */
 function peerToolchainWarnings(p) {
   const warnings = p.toolchain_warnings ?? [];
   if (!warnings.length) return null;
@@ -9760,16 +9762,18 @@ function wireTrackerItems() {
 }
 
 /** Board items' list: the open items the filter keeps, by status (or all as Open without a
- * board), then those with every sub-issue done in a last group, closed at first. */
+ * board), then those with every sub-issue done in a last group, closed at first. Each says
+ * what plan has it and its sub-issues (planTree.claims of the plans in Tasks). */
 function renderTrackerItems() {
   const res = trackerBoard;
   if (!res) return;
   const list = $("#tracker-items");
   const shows = { closed: $("#tracker-items-closed").checked, query: $("#tracker-items-filter").value };
+  const claimed = planTree.claims(state.tasks ?? []);
   const groups = new Map();
   const done = [];
   for (const i of res.items.filter((item) => item.open)) {
-    const row = trackerItemNode(i, res.items, res.repo, shows);
+    const row = trackerItemNode(i, res.items, res.repo, shows, claimed);
     if (!row) continue;
     if (i.sub_issues && i.sub_issues[1] > 0 && i.sub_issues[0] >= i.sub_issues[1]) {
       done.push(row);
@@ -9803,14 +9807,16 @@ function renderTrackerItems() {
     ? `${nOf(kept, "item")} ${kept === 1 ? "matches" : "match"} the filter.` : "";
 }
 
-/** Board items' row for item `i` (of `all`, on the tracker `repo`), on one line: a toggle
- * for its sub-issue tree, its number and title (cut, the whole in its tooltip), how many of
- * its sub-issues are done, its facts and open needs, and Plan it and Draft with a model…
- * for an issue of the tracker's repository; then its tree, as `shows` says (its `closed`
- * switch and filter `query`). Null when the filter keeps neither it nor a sub-issue. */
-function trackerItemNode(i, all, repo, shows = {}) {
+/** Board items' row for item `i` (of `all`, on the tracker `repo`, with what plan has each
+ * issue, `claimed`: planTree.claims), on one line: a toggle for its sub-issue tree, its
+ * number and title (cut, the whole in its tooltip), how many of its sub-issues are done, its
+ * facts and open needs, and Plan it and Draft with a model… for an issue of the tracker's
+ * repository that can be planned as one piece of work; then what plan has it or why it
+ * can't be planned, and its tree, as `shows` says (its `closed` switch and filter `query`).
+ * Null when the filter keeps neither it nor a sub-issue. */
+function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
-  const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo) : null;
+  const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo, claimed) : null;
   const seen = tree ? planTree.visible(tree, shows) : null;
   if (!(seen ? seen.matches : planTree.matches(name, shows.query))) return null;
   const facts = [
@@ -9822,10 +9828,12 @@ function trackerItemNode(i, all, repo, shows = {}) {
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
     tree ? planTree.needsWords(tree.needs) : "",
   ].filter(Boolean).join(" · ");
-  const plannable = i.kind === "issue" && !i.repo;
+  const plannable = i.kind === "issue" && !i.repo && Boolean(tree?.plan?.can);
   const key = `${i.repo ?? ""}#${i.number}`;
   const id = `tracker-tree-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
-  const subs = seen ? trackerTreeNode(seen.tree, `Sub-issues of ${tree.ref}`, seen.hidden) : null;
+  const subs = seen
+    ? trackerTreeNode(seen.tree, { all, repo, claimed, row: i.number }, `Sub-issues of ${tree.ref}`, seen.hidden)
+    : null;
   const row = el("li", { class: "tracker-item" });
   let toggle = el("span", { class: "tracker-toggle-space", "aria-hidden": "true" });
   if (subs) {
@@ -9857,13 +9865,15 @@ function trackerItemNode(i, all, repo, shows = {}) {
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
           title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, for you to check and run",
-          onclick: () => planFromItem(i, all, repo, row),
+          onclick: () => planFromItem(i, all, repo, row, { claimed }),
         }, "Plan it"),
         el("button", {
           type: "button", class: "btn small", "aria-label": `Draft a plan for #${i.number} with a model`,
           title: "Your profile's model reads the issue, its sub-issues and what they need, and writes a plan for it, for you to review and run",
-          onclick: () => draftFromItem(i, all, repo),
+          onclick: () => draftFromItem(i, all, repo, claimed),
         }, "Draft with a model…")) : null));
+  const note = tree ? trackerPlanNote(tree, "p") : null;
+  if (note) row.append(note);
   if (subs) row.append(subs);
   return row;
 }
@@ -9871,18 +9881,26 @@ function trackerItemNode(i, all, repo, shows = {}) {
 /** The sub-issues of `node` (planTree.visible's tree) as nested lists, so Tab walks them in
  * tree order and screen readers say each list's level: each a link to the issue on GitHub
  * (its title cut, the whole in its tooltip) with its status and open needs, then its own;
- * how many aren't shown, and at the top level how many closed ones are `hidden`. `label`
- * names the list. Null for none. */
-function trackerTreeNode(node, label = null, hidden = 0) {
-  const kids = node.children.map((c) => {
-    const name = `${c.ref} ${c.title}`;
-    const facts = [c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs)].filter(Boolean).join(" · ");
-    return el("li", { class: c.open ? "tracker-node" : "tracker-node closed" },
-      el("span", { class: "tracker-node-line" },
-        c.url ? externalLink(c.url, name, name, { title: name }) : el("span", { text: name, title: name }),
-        el("span", { class: "muted small", text: facts })),
-      trackerTreeNode(c));
-  });
+ * how many aren't shown, and at the top level how many closed ones are `hidden`. When they
+ * are separate pieces of work, those that need one another show together as one (see
+ * trackerUnitNode). `ctx` is the row's { all, repo, claimed, row: its item's number };
+ * `label` names the list. Null for none. */
+function trackerTreeNode(node, ctx, label = null, hidden = 0) {
+  const byKey = new Map(node.children.map((c) => [c.key, c]));
+  // While the filter leaves out some of a group, the sub-issues it keeps show on their own.
+  const groups = node.plan && !node.plan.can
+    ? node.plan.units.filter((u) => u.length > 1 && u.every((k) => byKey.has(k)))
+    : [];
+  const shownGroups = new Set();
+  const kids = [];
+  for (const c of node.children) {
+    const group = groups.find((g) => g.includes(c.key));
+    if (!group) kids.push(trackerSubNode(c, ctx));
+    else if (!shownGroups.has(group)) {
+      shownGroups.add(group);
+      kids.push(trackerUnitNode(node, group.map((k) => byKey.get(k)), ctx));
+    }
+  }
   if (node.unread > 0) {
     kids.push(el("li", { class: "tracker-node muted small", text: node.below
       ? `${nOf(node.unread, "more sub-issue")} below the third level, not shown`
@@ -9892,6 +9910,95 @@ function trackerTreeNode(node, label = null, hidden = 0) {
   if (!kids.length) return null;
   return el("ul", { class: "tracker-tree", "aria-label": label }, ...kids);
 }
+
+/** Sub-issue `c`'s item in its tree: its link (its title cut, the whole in its tooltip),
+ * status and needs, what plan has it or why it can't be planned, its Plan… menu when it can
+ * be (trackerPlanMenu), then its sub-issues. A cycle in what its issues need is said in it. */
+function trackerSubNode(c, ctx) {
+  const name = `${c.ref} ${c.title}`;
+  const facts = [c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs)].filter(Boolean).join(" · ");
+  const li = el("li", { class: c.open ? "tracker-node" : "tracker-node closed" });
+  li.append(el("span", { class: "tracker-node-line" },
+    c.url ? externalLink(c.url, name, name, { title: name }) : el("span", { text: name, title: name }),
+    el("span", { class: "muted small", text: facts }),
+    trackerPlanNote(c),
+    c.plan?.can ? trackerPlanMenu(c, ctx, li) : null));
+  const subs = trackerTreeNode(c, ctx);
+  if (subs) li.append(subs);
+  return li;
+}
+
+/** Sub-issues of `parent` (`members`) that need one another, together: a line that says
+ * they are one piece of work with one Plan it, which plans `parent` with just them, then
+ * each of them. */
+function trackerUnitNode(parent, members, ctx) {
+  const refs = members.map((m) => m.ref);
+  const names = `${refs.slice(0, -1).join(", ")} and ${refs.at(-1)}`;
+  const li = el("li", { class: "tracker-unit" });
+  li.append(
+    el("span", { class: "tracker-node-line tracker-unit-line" },
+      el("span", { text: `One piece of work: ${names} need one another` }),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Plan ${names} together`,
+        title: `A plan for these sub-issues of ${parent.ref}: a step per open issue at the bottom of their trees, after the steps for what each needs`,
+        onclick: () => planFromItem(parent.plan.item, ctx.all, ctx.repo, li, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names }),
+      }, "Plan it")),
+    el("ul", { class: "tracker-tree", "aria-label": `${names}, one piece of work` }, ...members.map((m) => trackerSubNode(m, ctx))));
+  return li;
+}
+
+/** Sub-issue `c`'s Plan… menu, named for it: Plan it and Draft with a model… on just it,
+ * its open sub-issues and what they need. A cycle is said in `li`, its item. */
+function trackerPlanMenu(c, ctx, li) {
+  return menuButton({
+    id: `tracker-plan-${ctx.row}-${c.key.replace(/[^A-Za-z0-9]/g, "-")}`,
+    label: "Plan…",
+    ariaLabel: `Plan ${c.ref}`,
+    title: "Plan this issue on its own: its open sub-issues and what they need",
+    items: [
+      {
+        text: "Plan it", hint: "A step per open sub-issue at the bottom of its tree, after what each needs",
+        onclick: () => planFromItem(c.plan.item, ctx.all, ctx.repo, li, { claimed: ctx.claimed }),
+      },
+      {
+        text: "Draft with a model…", hint: "Your profile's model reads it and writes a plan for it",
+        onclick: () => draftFromItem(c.plan.item, ctx.all, ctx.repo, ctx.claimed),
+      },
+    ],
+  });
+}
+
+/** What plan has issue `node` (planTree.shown), with a link to that plan's card, and why it
+ * can't be planned as one piece of work, as a `tag` element; null when there's nothing to
+ * say. */
+function trackerPlanNote(node, tag = "span") {
+  const words = node.claim?.words;
+  const why = node.plan?.why;
+  if (!words && !why) return null;
+  return el(tag, { class: "muted small tracker-plan-note" },
+    words ? [words.lead, words.plan != null ? trackerPlanLink(words.plan) : null, words.tail] : null,
+    words && why ? " · " : null,
+    why);
+}
+
+/** A link to plan `plan`'s card in Tasks: it closes Board items and shows the card. */
+function trackerPlanLink(plan) {
+  return el("a", {
+    href: `#plan-${plan}`, title: `Show plan ${plan} in Tasks`,
+    onclick: (event) => {
+      event.preventDefault();
+      $("#tracker-items-dialog").close();
+      const card = document.getElementById(`plan-${plan}`);
+      if (!card) {
+        toast(`Plan ${plan} isn't in Tasks any more`, "error");
+        return;
+      }
+      card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      card.focus();
+    },
+  }, `plan ${plan}`);
+}
+
 /** The plan kind an issue's labels say (bug, feature, enhancement, documentation, task). */
 function kindOfLabels(labels = []) {
   const names = labels.map((l) => l.toLowerCase());
@@ -9900,13 +10007,15 @@ function kindOfLabels(labels = []) {
 
 /** A plan that works on issue `item` (ui/plan-tree.js): a step per open issue at the bottom
  * of its open sub-issue tree (or one for it), after the steps for what it needs, on #any in
- * the first folder a worker shares, of the kind its labels say. A cycle in what its issues
- * need shows in `row`, the item's line, instead. */
-function planFromItem(item, all, repo, row) {
+ * the first folder a worker shares, of the kind its labels say. The issues a plan has
+ * (`claimed`) are left out; with `only`, so are the item's sub-issues it doesn't name, and
+ * `name` says which sub-issues the plan is for. A cycle in what its issues need shows in
+ * `row`, the item's line, instead. */
+function planFromItem(item, all, repo, row, { claimed = null, only = null, name = null } = {}) {
   const workers = state.peers.filter((p) => p.capabilities.length);
   const share = workers.flatMap((p) => p.shares ?? []).find((s) => s.name !== "data");
   const kind = kindOfLabels(item.labels);
-  const made = planTree.plan(item, all, { repo, target: share ? `#any:${share.name}` : "#any", kind });
+  const made = planTree.plan(item, all, { repo, target: share ? `#any:${share.name}` : "#any", kind, claimed, only });
   row?.querySelector(".form-error")?.remove();
   if (made.error) {
     row?.append(el("p", { class: "form-error", role: "alert", text: made.error }));
@@ -9920,7 +10029,7 @@ function planFromItem(item, all, repo, row) {
   // Checks the plan and brings Track on GitHub and Kind up to date with it.
   composer.dispatchEvent(new Event("input", { bubbles: true }));
   composer.focus();
-  toast(`A plan for #${item.number}: check who does each step and how it is checked, then run it`);
+  toast(`A plan for ${name ?? `#${item.number}`}: check who does each step and how it is checked, then run it`);
 }
 
 /** The issue Draft with a model… was opened on from Board items, with its tree and needs
@@ -9928,9 +10037,9 @@ function planFromItem(item, all, repo, row) {
 let draftTree = null;
 
 /** Opens Describe with issue `item` named: the profile's model reads it, with its sub-issues
- * and what they need, and drafts the plan. */
-function draftFromItem(item, all, repo) {
-  draftTree = { issue: `#${item.number}`, text: planTree.outline(item, all, { repo }) };
+ * and what they need (and what plan has any of them, `claimed`), and drafts the plan. */
+function draftFromItem(item, all, repo, claimed = null) {
+  draftTree = { issue: `#${item.number}`, text: planTree.outline(item, all, { repo, claimed }) };
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
   openPlanDraft();

@@ -1454,6 +1454,10 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .tracker-node-line > a:hover, .tracker-node-line > a:focus-visible { text-decoration: underline; }
 .tracker-node-line > span.muted { flex: none; white-space: nowrap; }
 .tracker-node.closed > .tracker-node-line a, .tracker-node.closed > .tracker-node-line > span:first-child { color: var(--muted); }
+/* Sub-issues that need one another: one piece of work, shown together with one Plan it. */
+.list .tracker-tree li.tracker-unit { margin: 2px 0; padding: 2px 0 2px 8px; border-left: 2px solid var(--accent); }
+.tracker-unit-line > span:first-child { font-weight: 600; }
+.tracker-plan-note a { color: var(--accent); }
 dialog textarea, dialog select, dialog input[type=text] { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
 
 /* Dialog */
