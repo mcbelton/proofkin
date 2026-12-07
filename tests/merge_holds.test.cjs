@@ -5,21 +5,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, statement } = require("./app-loader.cjs");
 
-const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declaration = (name) => {
-  const start = app.includes(`async function ${name}(`) ? `async function ${name}(` : `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-};
-const constant = (name) => {
-  const start = `const ${name} = `;
-  assert.ok(app.includes(start), `app.js defines ${name}`);
-  return start + app.split(start)[1].split(eol + "};")[0] + eol + "};";
-};
 
 class Node {
   constructor(tag, text = "") {
@@ -39,7 +27,7 @@ class Node {
 
 const calls = [];
 let answer = async () => ({ message: "done" });
-const shared = {
+const shared = Object.assign(loadApp({}), {
   Node,
   state: { tasks: [], runs: [], mergeFreeze: null }, openPlans: new Map(),
   document: {
@@ -65,17 +53,13 @@ const shared = {
     calls.push({ url, options });
     return answer(url, options);
   },
-};
+});
 shared.toast = (text, kind) => shared.toasts.push({ text, kind });
 
-const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode",
-  "taskActivityNode", "shownStatus", "waitKind", "taskWait",
-  "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode",
-  "pausedLine", "pauseButton", "setPause", "mergeHoldName", "releaseMergeHold", "taskNode"];
-const card = vm.runInNewContext(
-  [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();",
-    "const pauseRequests = new Map();", "const mergeReleases = new Set();",
-    ...cardFunctions.map(declaration), "({ taskNode, pauseRequests, mergeReleases })"].join(eol), shared);
+const card = vm.runInContext(
+  [statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("const openRounds ="),
+    statement("const pauseRequests ="), statement("const mergeReleases ="), statement("const MOVE_WAITING_PHASES ="),
+    "({ taskNode, pauseRequests, mergeReleases })"].join(eol), shared);
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
 const findAll = (node, test) => [...(test(node) ? [node] : []), ...node.children.flatMap((c) => findAll(c, test))];

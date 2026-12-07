@@ -4715,6 +4715,159 @@ if (!text.startsWith('valid')) process.exitCode = 1;
     );
 }
 
+/// What `cargo test` ends with when `test` failed in its target, as a check keeps it.
+fn cargo_test_failed(test: &str) -> String {
+    format!(
+        "test tests::steady ... ok
+test {test} ... FAILED
+
+failures:
+
+---- {test} stdout ----
+assertion failed
+
+failures:
+    {test}
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `--lib`"
+    )
+}
+
+impl Fixture {
+    /// Fails CI's `test` job on the head ([`Mode::RoundChecks`]): its log names the Node test
+    /// file `round.test.cjs` and the Rust test `ci::ci_failing_test` as failing, and shows CI
+    /// ran all its tests. The folder's `test` check fails on this worker, its output saying
+    /// as `cargo test` does that `local` failed.
+    fn fail_ci_tests(&mut self, local: &str) {
+        let script = self.dir.path().join("round-check.cjs");
+        let output = serde_json::to_string(&cargo_test_failed(local)).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(script).unwrap();
+        write!(
+            file,
+            "\nif (process.argv[2] === 'test') {{ console.log({output}); process.exitCode = 1; }}\n"
+        )
+        .unwrap();
+        *self.reviewer.checks.lock().unwrap() =
+            vec!["failing tests".into(), "fmt".into(), "test".into()];
+        self.fail_ci_named("test");
+        let mut lines: Vec<String> = self.state["jobLog"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines[100] = "not ok 1 - round.test.cjs".to_owned();
+        lines[101] = "  TEST FAILED            ci::ci_failing_test".to_owned();
+        lines[102] = "FAIL: 40/41 claims proven, 998/1000 tests passed.".to_owned();
+        self.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
+        self.save();
+    }
+}
+
+/// Starts a CI-fix round for issue #1301 on a head that has the Node test file
+/// `round.test.cjs` CI's log names (it passes on a README that starts with `valid`) and the
+/// Rust tests `ci_failing_test` and `other_flaky_test`, CI's `test` job failed as
+/// [`Fixture::fail_ci_tests`] says. Returns the fixture, its run and the adopted head.
+async fn start_ci_fix_failing_locally_on(gh: &Path, local: &str) -> (Fixture, Run, String) {
+    let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+    f.advance_main(
+        "round.test.cjs",
+        "const text = require('node:fs').readFileSync('README.md', 'utf8');
+if (!text.startsWith('valid')) process.exitCode = 1;
+",
+    );
+    f.advance_main(
+        "tests.rs",
+        "#[test]\nfn ci_failing_test() {}\n\n#[test]\nfn other_flaky_test() {}\n",
+    );
+    let run = f.start();
+    f.wait_polls(2).await;
+    let adopted = f.merge_main_as_contributor();
+    f.fail_ci_tests(local);
+    (f, run, adopted)
+}
+
+/// Issue #1301: once CI's failing tests pass on the worker, a local failure in a test that
+/// CI's own run passed (one the head CI ran has, while CI's log shows it ran every test)
+/// doesn't stop the round: it pushes the fix, and its report names the test as a warning.
+#[test]
+fn a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_worker",
+        async |gh| {
+            let (mut f, run, adopted) =
+                start_ci_fix_failing_locally_on(gh, "tests::other_flaky_test").await;
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            let origin = &f.reviewer.origin;
+            assert_eq!(
+                bare_git(origin, &["rev-parse", &format!("{head}^1")]),
+                adopted
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{head}:README.md")]),
+                "valid CI fix 1"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                f.round_checks_on("valid CI fix 1"),
+                [("fmt".to_owned(), true), ("test".to_owned(), true)]
+            );
+            let comments = f.ci_comments();
+            for expected in [
+                "Fixed CI: `test`",
+                "Checks run: `failing tests`, `fmt`, `test`; passed: `failing tests`, `fmt`.",
+                "Warning: `test` fails on this worker, passed in CI: \
+                 `tests::other_flaky_test`. CI verifies the fix on the new head.",
+            ] {
+                assert!(comments[0].contains(expected), "{comments:?}");
+            }
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1301: a local failure that CI's run didn't pass still stops a CI fix: `local` fails
+/// in the folder's `test` check after the fix, while the Node test CI's log names passes.
+async fn a_ci_fix_stops_on(gh: &Path, local: &str) {
+    let (mut f, run, adopted) = start_ci_fix_failing_locally_on(gh, local).await;
+    wait_for("the failed CI round", || f.ci_comments().len() == 1).await;
+    let comments = f.ci_comments();
+    assert!(
+        comments[0].starts_with("CI needs a person: `test`"),
+        "{comments:?}"
+    );
+    assert!(
+        comments[0].contains(&format!("checks failed: `test` (`{local}`)")),
+        "{comments:?}"
+    );
+    assert!(!comments[0].contains("passed in CI"), "{comments:?}");
+    assert_eq!(f.head(), adopted);
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+    f.finish(run, false).await;
+    f.shutdown().await;
+}
+
+#[test]
+fn a_ci_fix_needs_a_person_when_one_of_ci_s_failing_tests_fails_on_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_when_one_of_ci_s_failing_tests_fails_on_the_worker",
+        async |gh| a_ci_fix_stops_on(gh, "tests::ci_failing_test").await,
+    );
+}
+
+/// The head CI ran has no test `added_by_the_fix`, so CI's run didn't run it.
+#[test]
+fn a_ci_fix_needs_a_person_when_a_test_ci_did_not_run_fails_on_the_worker() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_when_a_test_ci_did_not_run_fails_on_the_worker",
+        async |gh| a_ci_fix_stops_on(gh, "tests::added_by_the_fix").await,
+    );
+}
+
 #[test]
 fn pull_request_checks_run_in_review_conflict_and_ci_fix_rounds() {
     with_fake_gh(

@@ -6328,6 +6328,16 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     worker.grant("boss", Access::WorkspaceWrite, &["app"]);
     worker.grant("eve", Access::WorkspaceWrite, &["app"]);
     worker.pulls = Some(pulls.clone());
+    // You proved you sign in to GitHub as boss-gh (#1204), and the worker works on model
+    // fake-big: its pull request names both (#1208).
+    let boss_gh = ProvenGithub {
+        login: "boss-gh".into(),
+        host: "github.com".into(),
+    };
+    worker
+        .trust
+        .set_proven_github(&boss.id(), Some(boss_gh.clone()));
+    proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
     let mut allowed = worker.shares.clone();
     allowed.set_pull_requests("app", true, false).unwrap();
     let (worker, _we) = worker.start().await;
@@ -6432,6 +6442,18 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
             asked.approval
         ),
         ("app", "boss", Some("run-2"), Some("ship"), None)
+    );
+    // Its description names who asked, by the GitHub account they proved, and the agent,
+    // AI agent and model that did the work, as its commit says (#1208).
+    assert_eq!(asked.github, Some(boss_gh));
+    assert_eq!(
+        asked.done_by,
+        Some(proofkin::pulls::DoneBy {
+            agent: "worker".into(),
+            release: None,
+            provider: Some(Provider::Copilot),
+            model: Some("fake-big".into()),
+        })
     );
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(
@@ -12327,14 +12349,35 @@ async fn delegated_tasks_report_each_attempt_and_check() {
     );
 }
 
+/// The worker's owner's GitHub account, for its commits' author (#1208): no public or
+/// verified email it can read, so commits use its noreply address.
+struct OwnerGithub;
+
+#[async_trait]
+impl proofkin::authorship::OwnerAccount for OwnerGithub {
+    async fn github(&self) -> Option<proofkin::authorship::GithubUser> {
+        Some(proofkin::authorship::GithubUser {
+            host: "github.com".into(),
+            login: "owner".into(),
+            id: Some(42),
+            name: Some("Worker Owner".into()),
+            public_email: None,
+            verified: Vec::new(),
+        })
+    }
+}
+
 /// A task's commit has its title as the subject, whatever skills were put in front
 /// of the prompt, says who asked and who did it, and references the issues the task
 /// is for (only well-formed ones: they come from the peer), which the branch's pull
-/// request then closes.
+/// request then closes. It is by the worker's owner's GitHub account, never
+/// `proofkin@localhost`, and its trailers name the AI agent and the model that made the
+/// change (#1208).
 #[tokio::test]
 async fn a_task_with_skills_commits_with_its_title_as_the_subject() {
     let repo = git_repo();
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
     let mut boss = Node::new("boss");
     worker
         .shares
@@ -12342,7 +12385,9 @@ async fn a_task_with_skills_commits_with_its_title_as_the_subject() {
         .unwrap();
     mutual(&mut worker, &mut boss);
     worker.grant("boss", Access::WorkspaceWrite, &["data", "app"]);
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker
+        .start_with(|config| config.commit_author = Some(Arc::new(OwnerGithub)))
+        .await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -12373,10 +12418,30 @@ async fn a_task_with_skills_commits_with_its_title_as_the_subject() {
     assert!(message.starts_with("create note.txt\n\nTask "), "{message}");
     assert!(
         message.ends_with(
-            " from boss, done by worker with Proofkin.\n\nRefs: acme/app#24\nRefs: other/lib#3"
+            " from boss, done by worker with Proofkin.\n\nRefs: acme/app#24\nRefs: other/lib#3\n\
+             Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\
+             AI-Model: fake-big"
         ),
         "{message}"
     );
+    let who = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args([
+            "log",
+            "-1",
+            "--format=%an <%ae>|%cn <%ce>",
+            &git_record.branch,
+        ])
+        .output()
+        .unwrap();
+    let who = String::from_utf8_lossy(&who.stdout);
+    assert_eq!(
+        who.trim(),
+        "Worker Owner <42+owner@users.noreply.github.com>|\
+         Worker Owner <42+owner@users.noreply.github.com>"
+    );
+    assert!(!who.contains("proofkin@localhost"));
     let linked = proofkin::github::Repo {
         name: "app".into(),
         slug: "acme/app".into(),

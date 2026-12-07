@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "COMMIT-AUTHOR-1208",
+      "area": "github",
+      "claim": "Task commits and the commits a pull request step's rounds push (CI fixes, review fixes, merges of the base and their fixes) are authored and committed by the folder owner's GitHub account, never as proofkin@localhost: with the owner's git email when GitHub verified it for the account, else the account's public email, else its ID+login@users.noreply.<host> address, and the name on its profile, else the owner's git name, else the login. Without a GitHub account they use the owner's git identity, else Proofkin <noreply@proofkin.invalid>. Each ends with trailers saying that an AI agent made the change and with which model (Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com> for Copilot tasks, then AI-Model: <model>), and a task commit keeps its Refs trailers before them.",
+      "tests": [
+        "lib::authorship::a_commit_is_authored_with_the_owners_verified_public_or_noreply_github_email",
+        "lib::authorship::ai_trailers_name_the_agent_and_model_and_the_model_reads_back",
+        "lib::worktree::task_and_round_commits_are_by_the_owner_and_signed_when_their_git_signs",
+        "agents::a_task_with_skills_commits_with_its_title_as_the_subject"
+      ]
+    },
+    {
+      "id": "PR-WHO-ASKED-1208",
+      "area": "github",
+      "claim": "A pull request a step opens says who asked for it: the asking agent, by the name the folder's allowlist has for it, and the GitHub account it proved it signs in with (#1204), as a link that notifies no one and only for a valid login and host. It names the plan and run the step is part of, and who did the work: the agent that signed it, the agent release it worked as, and the AI agent and model, read from the work's commit (else the route the work fell back to). The proof and sign-offs stay.",
+      "tests": [
+        "lib::pulls::a_pull_requests_description_names_who_asked_their_github_account_and_who_did_the_work",
+        "agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged"
+      ]
+    },
+    {
+      "id": "SIGNED-COMMITS-1208",
+      "area": "github",
+      "claim": "When the folder owner's git is set to sign (commit.gpgsign, or gpg.format=ssh with user.signingkey), task and round commits are signed with it, and otherwise they are made with --no-gpg-sign. proofkin doctor --profile P reads whether each linked repository's base branch requires signed commits (a ruleset's required_signatures rule, or classic branch protection) and prints MISS, saying how to set signing up, when they are required and git isn't set to sign in its clone, OK when it is, and nothing for a repository that doesn't require them or whose rules can't be read.",
+      "tests": [
+        "lib::authorship::commits_are_signed_as_the_owners_git_signing_settings_say",
+        "lib::worktree::task_and_round_commits_are_by_the_owner_and_signed_when_their_git_signs",
+        "lib::pulls::approvals::signed_commits_are_required_by_rulesets_or_branch_protection",
+        "lib::setup::doctor_warns_when_rules_require_signed_commits_and_git_doesnt_sign"
+      ]
+    },
+    {
+      "id": "LAST-PUSH-ASK-AGAIN-1208",
+      "area": "github",
+      "claim": "When a pull request's base branch requires an approval of the most recent push, a pull request step's own push after an approval (dismissed by the push or still standing) asks those who approved an earlier head, other than the author and the pusher, to review the new push, once per head. It says once on the pull request why it asked them, and its card and approvals line wait for a review of the new push from them. Those GitHub refuses are shown and not asked again, and a head someone else pushed asks no one again.",
+      "tests": [
+        "lib::pulls::approvals::a_push_after_an_approval_asks_its_approvers_again_and_says_why"
+      ]
+    }
+  ]
+}

@@ -4,16 +4,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declaration = (name) => {
-  const start = app.includes(`async function ${name}(`) ? `async function ${name}(` : `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-};
 
 class Node {
   constructor(tag, text = "") {
@@ -34,7 +28,7 @@ const calls = [];
 const toasts = [];
 let answer = async () => ({});
 let drawn = [];
-const context = {
+const context = Object.assign(loadApp({}), {
   Node,
   document: {
     createElement: (tag) => new Node(tag),
@@ -47,10 +41,9 @@ const context = {
     return answer(url, options);
   },
   toast: (text, kind) => toasts.push({ text, kind }),
-};
-const card = vm.runInNewContext(
+});
+const card = vm.runInContext(
   ["const waitRequests = new Map();", "const openOverlaps = new Set();",
-    ...["el", "planWaitParts", "overlapWho", "planOverlaps", "waitButton", "setWait"].map(declaration),
     "({ parts: planWaitParts })"].join(eol), context);
 // The page draws the cards again on each change: here, the parts of plan 9's card.
 let steps = [];

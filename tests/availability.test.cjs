@@ -3,31 +3,34 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
 const workers = fs.readFileSync(process.argv[3], "utf8");
-const menu = fs.readFileSync(path.join(path.dirname(process.argv[2]), "menu.js"), "utf8");
-const peerCode = app.slice(app.indexOf("function availabilityNotice("), app.indexOf("function renderPeers("));
+const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
 const workerCode = workers.slice(workers.indexOf("function workerOnline("), workers.indexOf("async function setStartWithOwner("));
 const calls = [];
 const confirmations = [];
 let confirm = false;
 let error = null;
 const state = { peers: [], tasks: [] };
-const { peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen } = vm.runInNewContext(
-  [menu, peerCode, workerCode, "({ peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen })"].join(String.fromCharCode(10)),
-  {
-    state, workerState: { loaded: false },
-    document: { activeElement: null, getElementById: () => null },
-    el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean), hidePopover() {} }),
-    avatar: () => null, icon: () => null, ICONS: {},
-    renderPeers() {}, loadWorkers() {}, focusLost: () => false,
-    confirmDialog: (details) => { confirmations.push(details); return confirm; },
-    api: async (route, options) => {
-      calls.push([route, JSON.parse(options.body)]);
-      if (error) throw new Error(error);
-    },
+const page = loadApp({
+  state, workerState: { loaded: false },
+  document: { activeElement: null, getElementById: () => null },
+  ICONS: {}, loadWorkers() {},
+}, slice("function availabilityNotice(", "function renderPeers("));
+Object.assign(page, {
+  el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean), hidePopover() {} }),
+  avatar: () => null, icon: () => null,
+  renderPeers() {}, focusLost: () => false,
+  confirmDialog: (details) => { confirmations.push(details); return confirm; },
+  api: async (route, options) => {
+    calls.push([route, JSON.parse(options.body)]);
+    if (error) throw new Error(error);
   },
+});
+const { peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen } = vm.runInContext(
+  [menu, workerCode, "({ peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen })"].join(String.fromCharCode(10)),
+  page,
 );
 
 function findAll(node, test) {

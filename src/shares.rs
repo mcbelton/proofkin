@@ -165,6 +165,10 @@ pub struct ShareInfo {
     /// last measured it (older agents send none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain: Option<crate::protocol::ShareToolchain>,
+    /// The tools besides Rust's its checks need (Node, package managers, Python, Go, .NET,
+    /// Java, make), as its agent last found them there (older agents send none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::protocol::ShareTool>,
     /// Its checks its pull requests' CI also runs (see [`Share::ci_checks`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_checks: Vec<String>,
@@ -192,6 +196,16 @@ impl ShareInfo {
             (default_host(), repo)
         };
         valid_repo_slug(slug).then_some((host, slug))
+    }
+
+    /// What the boss's Peers list warns about this folder, as its agent last measured it:
+    /// its Rust toolchain's warning when its Cargo checks will fail, then each tool its checks
+    /// need that is missing or too old there, with the fix (see
+    /// [`crate::protocol::ShareTool::report`]).
+    pub fn tool_warnings(&self) -> Vec<String> {
+        let rust = self.toolchain.as_ref().and_then(|t| t.warning());
+        let tools = self.tools.iter().filter_map(|t| t.report());
+        rust.into_iter().chain(tools).collect()
     }
 }
 
@@ -851,6 +865,8 @@ impl ShareStore {
                         && s.pull_request_approval,
                     // The agent adds what it measured (see [`crate::setup::Toolchains`]).
                     toolchain: None,
+                    // And the other tools its checks need (see `crate::check_tools`).
+                    tools: Vec::new(),
                     ci_checks: if s.pull_requests && s.worktrees {
                         s.ci_checks.clone()
                     } else {

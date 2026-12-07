@@ -656,21 +656,13 @@ impl GithubCredentials {
             )
             .await?;
         }
+        let name = format!("user.name={}", self.user);
+        let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
         self.git(
             dir,
             &[
-                "-c",
-                "user.name=proofkin",
-                "-c",
-                "user.email=proofkin@localhost",
-                "notes",
-                "--ref",
-                &published,
-                "add",
-                "-f",
-                "-C",
-                &record,
-                &head,
+                "-c", &name, "-c", &email, "notes", "--ref", &published, "add", "-f", "-C",
+                &record, &head,
             ],
         )
         .await?;
