@@ -2,7 +2,9 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
@@ -16,12 +18,13 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
 use super::{
-    ApiError, AppState, TaskBody, bad_request, now_ms, page_keep_alive, page_stream,
-    standalone_task, start_task_with,
+    ApiError, AppState, Shared, TaskBody, TaskControl, bad_request, now_ms, page_keep_alive,
+    page_stream, standalone_task, start_task_with,
 };
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
 use crate::llm::Provider;
+use crate::workiq::client::{Progress as WorkIqProgress, ProgressSink};
 use crate::workiq::content::Source;
 use crate::workiq::conversation::Conversation;
 
@@ -253,7 +256,19 @@ pub(super) struct WorkIqAnswer {
 
 pub(super) type WorkIqConversations = VecDeque<(u64, Conversation)>;
 const MAX_CONVERSATIONS: usize = 32;
+/// How long a new ask waits for the one before it to let go of the conversations, as when
+/// it was just stopped.
+const ASK_LOCK_WAIT: Duration = Duration::from_secs(2);
 
+/// What a Microsoft 365 ask that was stopped says, in its turn and under Tasks.
+pub(super) fn workiq_stopped(shared: &Shared, by: &str) -> String {
+    let who = if by == shared.agent.name() { "you" } else { by };
+    format!("Stopped by {who} before Microsoft 365 answered.")
+}
+
+/// Starts a Microsoft 365 ask as a running task and returns it at once. What Work IQ reports
+/// while it answers updates the task over the page's live stream; `DELETE /api/tasks/{id}`
+/// stops it. The conversation keeps a turn only once its answer is in.
 async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiError> {
     if body.provider.is_some()
         || body.model.is_some()
@@ -265,58 +280,122 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
             "Microsoft 365 answers directly, without a model or peer.",
         ));
     }
-    let prompt = body.prompt.trim();
+    let prompt = body.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err(bad_request("Enter a question for Microsoft 365."));
     }
-    let agent = body.target.strip_prefix("workiq:");
-    let _work = app.agent.try_work_in_progress().map_err(bad_request)?;
-    let _label = app.agent.name_active_work("Microsoft 365 chat".into());
+    let agent = body.target.strip_prefix("workiq:").map(str::to_owned);
     let failed = |error: anyhow::Error| bad_request(crate::redact::redact(&format!("{error:#}")).0);
-    // Serialize local Asks so simultaneous tabs can't race the chat history or the budget.
-    let mut conversations = app.workiq_chat.lock().await;
+    // One ask at a time, so simultaneous tabs can't race the chat history or the budget.
+    let lock = app.workiq_chat.clone().lock_owned();
+    let Ok(mut conversations) = tokio::time::timeout(ASK_LOCK_WAIT, lock).await else {
+        return Err(bad_request(
+            "Microsoft 365 is still answering your last question. Wait for it, or stop it.",
+        ));
+    };
     let (holder, account) = app.profile_now().workiq_account().map_err(failed)?;
     let previous = body
         .conversation
         .map(|id| {
             conversations.iter().position(|(key, thread)| {
-            *key == id && thread.matches(&holder, &account, agent)
+            *key == id && thread.matches(&holder, &account, agent.as_deref())
         }).ok_or_else(|| bad_request(
             "This Microsoft 365 conversation is no longer available. Start a new conversation.",
         ))
         })
         .transpose()?;
-    let started_ms = now_ms();
-    let ask = async {
-        if let Some(index) = previous {
-            let answer = conversations[index].1.ask(&holder, prompt).await?;
-            Ok((conversations.remove(index).unwrap().1, answer))
-        } else {
-            let mut thread = Conversation::new(&holder, account, agent)?;
-            let answer = thread.ask(&holder, prompt).await?;
-            Ok((thread, answer))
-        }
+    let thread = match previous {
+        Some(_) => None,
+        None => Some(Conversation::new(&holder, account, agent.as_deref()).map_err(failed)?),
     };
-    let (thread, answer) = app.agent.while_online(ask).await.map_err(failed)?;
+    let work = app.agent.try_work_in_progress().map_err(bad_request)?;
     let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
-    conversations.push_back((id, thread));
-    if conversations.len() > MAX_CONVERSATIONS {
-        conversations.pop_front();
-    }
-    let mut task = standalone_task(id, Provider::Copilot, prompt.to_owned(), body.target, None);
+    let mut task = standalone_task(id, Provider::Copilot, prompt.clone(), body.target, None);
     task.workiq = true;
-    task.status = "done";
-    task.started_ms = started_ms;
-    task.finished_ms = Some(now_ms());
-    task.output = Some(answer.text);
-    task.workiq_ask = Some(WorkIqAnswer {
-        sources: answer.sources,
-        withheld: answer.withheld.total(),
-    });
     app.add_task(&task);
-    let mut reply = json!(task);
-    reply["conversation"] = json!(id);
-    Ok(Json(reply))
+
+    let shared = app.clone();
+    let handle = tokio::spawn(async move {
+        let _work = work;
+        let _label = shared.agent.name_active_work("Microsoft 365 chat".into());
+        let progress = progress_sink(shared.clone(), id);
+        let ask = async {
+            if let Some(index) = previous {
+                let thread = &mut conversations[index].1;
+                let answer = thread
+                    .ask_with_progress(&holder, &prompt, Some(progress))
+                    .await?;
+                Ok((conversations.remove(index).unwrap().1, answer))
+            } else {
+                let mut thread = thread.expect("a new conversation");
+                let answer = thread
+                    .ask_with_progress(&holder, &prompt, Some(progress))
+                    .await?;
+                Ok((thread, answer))
+            }
+        };
+        let outcome: anyhow::Result<_> = shared.agent.while_online(ask).await;
+        let outcome = outcome.map(|(thread, answer)| {
+            conversations.push_back((id, thread));
+            if conversations.len() > MAX_CONVERSATIONS {
+                conversations.pop_front();
+            }
+            answer
+        });
+        drop(conversations);
+        shared.running.lock().unwrap().remove(&id);
+        shared.update_task(id, |t| {
+            if t.status != "running" {
+                return;
+            }
+            t.finished_ms = Some(now_ms());
+            t.progress = None;
+            match outcome {
+                Ok(answer) => {
+                    t.status = "done";
+                    t.output = Some(answer.text);
+                    t.workiq_ask = Some(WorkIqAnswer {
+                        sources: answer.sources,
+                        withheld: answer.withheld.total(),
+                    });
+                }
+                Err(error) => {
+                    t.status = "failed";
+                    t.output = Some(crate::redact::redact(&format!("{error:#}")).0);
+                }
+            }
+        });
+    });
+    {
+        // The ask removes itself when done; insert only if it's still running.
+        let mut running = app.running.lock().unwrap();
+        if !handle.is_finished() {
+            running.insert(id, TaskControl::Standalone(handle.abort_handle()));
+        }
+    }
+    Ok(Json(json!(task)))
+}
+
+/// Shows what Work IQ reports on running ask `id`: the step it is on, and the answer so far
+/// (redacted; the finished answer, filtered by the content policy, replaces it).
+fn progress_sink(shared: AppState, id: u64) -> ProgressSink {
+    Arc::new(move |progress: WorkIqProgress| {
+        shared.update_task(id, |t| {
+            if t.status != "running" {
+                return;
+            }
+            if let Some(step) = progress.step {
+                let step = crate::redact::redact(&step).0;
+                t.progress = Some(crate::protocol::Progress::new(
+                    crate::protocol::Phase::Running,
+                    step,
+                ));
+            }
+            if let Some(text) = progress.partial_text {
+                t.output = Some(crate::redact::redact(&text).0);
+            }
+        });
+    })
 }
 
 #[derive(Deserialize)]

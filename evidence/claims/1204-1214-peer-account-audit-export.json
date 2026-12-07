@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "AUDIT-EXPORT-PEER-ACCOUNT-1",
+      "area": "audit",
+      "claim": "An agent's audit export sends the records of a peer's GitHub account check (#1204), the account it proved and its pause until it proves its account again, with that peer as the requester: its name in the allowlist, the key its connection proved and the GitHub account it proved it signs in with, also while it is paused (issues #1204 and #1214).",
+      "tests": [
+        "lib::audit_export::a_peers_account_proof_and_pause_go_with_that_peer_as_the_requester"
+      ]
+    }
+  ]
+}

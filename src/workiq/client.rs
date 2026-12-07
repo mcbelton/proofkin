@@ -27,6 +27,12 @@ pub const DEFAULT_URL: &str = "https://workiq.svc.cloud.microsoft/mcp";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest Proofkin waits for an `ask` answer, retries included. It is not sent again
+/// once this has passed.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+/// How much longer than its answer limit an `ask` request may take, so the limit is reached
+/// first and the request is never sent again after a timeout.
+const ANSWER_GRACE: Duration = Duration::from_secs(5);
 const TOOL_LIST_RETRY_DELAY: Duration = Duration::from_secs(2);
 const ERROR_BODY_CHARS: usize = 300;
 /// The longest Proofkin waits for a throttled call; a longer delay is reported instead.
@@ -591,6 +597,52 @@ pub struct Outgoing {
     pub protocol_version: Option<String>,
     pub bearer: String,
     pub client_request_id: String,
+    /// Gets the progress Work IQ reports for this request (`notifications/progress` with the
+    /// request's `_meta.progressToken`) while it waits for the response.
+    pub progress: Option<ProgressSink>,
+    /// How long to wait for the response, when not the transport's usual limit.
+    pub timeout: Option<Duration>,
+}
+
+/// What Work IQ reported while it works on a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The step it is on (the notification's `message`), such as "Searching your mail".
+    pub step: Option<String>,
+    /// The answer so far, when it sends one (`partialText`, in `params` or its `_meta`).
+    pub partial_text: Option<String>,
+}
+
+/// Where a request's [`Progress`] goes.
+pub type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
+
+/// The progress in `message` when it is a `notifications/progress` for the request `sent`,
+/// which asked for progress with `_meta.progressToken`.
+pub(crate) fn progress_for(message: &Value, sent: &Value) -> Option<Progress> {
+    let token = sent.pointer("/params/_meta/progressToken")?;
+    if message.get("method").and_then(Value::as_str) != Some("notifications/progress") {
+        return None;
+    }
+    let params = message.get("params")?;
+    if params.get("progressToken") != Some(token) {
+        return None;
+    }
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let progress = Progress {
+        step: text(params.get("message")),
+        partial_text: text(
+            params
+                .get("partialText")
+                .or_else(|| params.pointer("/_meta/partialText")),
+        ),
+    };
+    (progress != Progress::default()).then_some(progress)
 }
 
 /// What came back.
@@ -682,7 +734,10 @@ impl Transport for HttpTransport {
         if let Some(session) = &outgoing.session_id {
             request = request.header("Mcp-Session-Id", session);
         }
-        let response = request.send().await.map_err(transport_error)?;
+        if let Some(timeout) = outgoing.timeout {
+            request = request.timeout(timeout);
+        }
+        let mut response = request.send().await.map_err(transport_error)?;
         let status = response.status();
         let ids = RequestIds::from_headers(response.headers(), &outgoing.client_request_id);
         let session_id = response
@@ -705,6 +760,34 @@ impl Transport for HttpTransport {
         };
         let www_authenticate = header_text("www-authenticate");
         let retry_after = header_text("retry-after");
+        let streamed = status.is_success() && content_type.contains("text/event-stream");
+        if let (true, Some(expect_id)) = (streamed, outgoing.expect_id) {
+            // Read as it arrives, so progress is passed on while the answer is being written.
+            let mut events = SseEvents::default();
+            loop {
+                let chunk = response.chunk().await.map_err(transport_error)?;
+                let data = match &chunk {
+                    Some(bytes) => events.push(bytes),
+                    None => events.finish(),
+                };
+                for data in data {
+                    let progress = outgoing.progress.as_ref();
+                    if let Some(body) = sse_message(&data, expect_id, &outgoing.message, progress) {
+                        return Ok(Incoming {
+                            body: Some(body),
+                            session_id,
+                            ids,
+                        });
+                    }
+                }
+                if chunk.is_none() {
+                    return Err(WorkIqError::protocol(
+                        format!("the event stream has no response to request {expect_id}"),
+                        ids,
+                    ));
+                }
+            }
+        }
         let bytes = response.bytes().await.map_err(transport_error)?;
         if !status.is_success() {
             return Err(WorkIqError::http(
@@ -746,25 +829,90 @@ impl Transport for HttpTransport {
 /// The JSON-RPC response with `id` in a Server-Sent Events body. Events are split by a blank
 /// line and their `data:` lines joined; notifications and other messages are skipped.
 fn find_sse_response(text: &str, id: u64) -> Result<Value, String> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    for event in text.split("\n\n") {
-        let data: Vec<&str> = event
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data))
-            .collect();
-        if data.is_empty() {
-            continue;
+    let mut events = SseEvents::default();
+    let mut data = events.push(text.as_bytes());
+    data.extend(events.finish());
+    data.iter()
+        .find_map(|data| sse_message(data, id, &Value::Null, None))
+        .ok_or_else(|| format!("the event stream has no response to request {id}"))
+}
+
+/// The response with `id` when an event's `data` is one. Progress Work IQ reports for the
+/// request `sent` goes to `progress`; other notifications and messages are skipped.
+fn sse_message(
+    data: &str,
+    id: u64,
+    sent: &Value,
+    progress: Option<&ProgressSink>,
+) -> Option<Value> {
+    let message = serde_json::from_str::<Value>(data).ok()?;
+    let answers = message.get("id") == Some(&json!(id));
+    if answers && (message.get("result").is_some() || message.get("error").is_some()) {
+        return Some(message);
+    }
+    if let (Some(sink), Some(update)) = (progress, progress_for(&message, sent)) {
+        sink(update);
+    }
+    None
+}
+
+/// Splits a Server-Sent Events stream into its events' data as the bytes arrive. An event
+/// ends at a blank line; its `data:` lines are joined with newlines.
+#[derive(Default)]
+struct SseEvents {
+    /// The start of a line that hasn't ended yet.
+    partial: Vec<u8>,
+    data: Vec<String>,
+}
+
+impl SseEvents {
+    /// The data of the events that `bytes` completes.
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.partial.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        let (mut start, mut at) = (0, 0);
+        while at < self.partial.len() {
+            let next = match self.partial[at] {
+                b'\n' => at + 1,
+                // A `\r` at the end may be the first half of `\r\n`.
+                b'\r' if at + 1 == self.partial.len() => break,
+                b'\r' if self.partial[at + 1] == b'\n' => at + 2,
+                b'\r' => at + 1,
+                _ => {
+                    at += 1;
+                    continue;
+                }
+            };
+            let line = String::from_utf8_lossy(&self.partial[start..at]).into_owned();
+            self.line(&line, &mut events);
+            (start, at) = (next, next);
         }
-        let Ok(message) = serde_json::from_str::<Value>(&data.join("\n")) else {
-            continue;
-        };
-        let answers = message.get("id") == Some(&json!(id));
-        if answers && (message.get("result").is_some() || message.get("error").is_some()) {
-            return Ok(message);
+        self.partial.drain(..start);
+        events
+    }
+
+    /// The data of the last event, when the stream ends without a blank line after it.
+    fn finish(&mut self) -> Vec<String> {
+        let mut events = Vec::new();
+        let rest = String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned();
+        let rest = rest.trim_end_matches('\r');
+        if !rest.is_empty() {
+            self.line(rest, &mut events);
+        }
+        self.line("", &mut events);
+        events
+    }
+
+    fn line(&mut self, line: &str, events: &mut Vec<String>) {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                events.push(std::mem::take(&mut self.data).join("\n"));
+            }
+        } else if let Some(data) = line.strip_prefix("data:") {
+            self.data
+                .push(data.strip_prefix(' ').unwrap_or(data).to_string());
         }
     }
-    Err(format!("the event stream has no response to request {id}"))
 }
 
 /// A tool Work IQ offers.
@@ -842,6 +990,8 @@ pub struct Client {
     next_id: AtomicU64,
     audit: Option<Arc<Audit>>,
     context: CallContext,
+    progress: Option<ProgressSink>,
+    answer_timeout: Duration,
 }
 
 /// Whether a call may be sent again after a failure that leaves it unknown whether it ran.
@@ -882,7 +1032,22 @@ impl Client {
             next_id: AtomicU64::new(1),
             audit: None,
             context: CallContext::command(),
+            progress: None,
+            answer_timeout: ANSWER_TIMEOUT,
         }
+    }
+
+    /// Asks Work IQ to report progress on tool calls (`_meta.progressToken`) and passes what
+    /// it reports, and any answer so far, to `sink` while the call runs.
+    pub fn with_progress(mut self, sink: ProgressSink) -> Self {
+        self.progress = Some(sink);
+        self
+    }
+
+    /// Waits up to `limit` for an `ask` answer instead of [`ANSWER_TIMEOUT`].
+    pub fn with_answer_timeout(mut self, limit: Duration) -> Self {
+        self.answer_timeout = limit;
+        self
     }
 
     /// Audits every tool call in `audit`, and refuses the calls its budgets don't allow.
@@ -984,13 +1149,32 @@ impl Client {
     }
 
     async fn send_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
-        let reply = self
-            .rpc(
-                "tools/call",
-                json!({ "name": name, "arguments": arguments }),
-                Repeat::of_tool(name),
-            )
-            .await?;
+        let params = json!({ "name": name, "arguments": arguments });
+        let repeat = Repeat::of_tool(name);
+        let reply = if name == "ask" {
+            // A Microsoft 365 answer can take minutes. Each attempt may use the whole limit,
+            // so an ask that timed out is never sent again.
+            let limit = self.answer_timeout;
+            let call = self.rpc_with("tools/call", params, repeat, Some(limit + ANSWER_GRACE));
+            match tokio::time::timeout(limit, call).await {
+                Ok(reply) => reply?,
+                Err(_) => {
+                    let message = format!(
+                        "Microsoft 365 took too long to answer: no answer in {}",
+                        spoken_duration(limit)
+                    );
+                    let error = WorkIqError::new(
+                        WorkIqErrorKind::Transport,
+                        Class::Transient,
+                        message,
+                        RequestIds::default(),
+                    );
+                    return Err(error.into());
+                }
+            }
+        } else {
+            self.rpc("tools/call", params, repeat).await?
+        };
         let result = reply.result;
         let content = match result.get("content") {
             Some(Value::Array(items)) => items.clone(),
@@ -1205,11 +1389,22 @@ impl Client {
     /// A request in the current session. A 404 on a session means the server forgot it: a new
     /// session is started once and the request sent again.
     async fn rpc(&self, method: &str, params: Value, repeat: Repeat) -> Result<Reply> {
+        self.rpc_with(method, params, repeat, None).await
+    }
+
+    /// [`Client::rpc`], waiting up to `timeout` for each attempt when given.
+    async fn rpc_with(
+        &self,
+        method: &str,
+        params: Value,
+        repeat: Repeat,
+        timeout: Option<Duration>,
+    ) -> Result<Reply> {
         let mut renewed = false;
         loop {
             let session = self.session().await?;
             let outcome = self
-                .retrying(repeat, || self.call(&session, method, &params))
+                .retrying(repeat, || self.call(&session, method, &params, timeout))
                 .await;
             match outcome {
                 Err(e) if !renewed && session.id.is_some() && is_http_status(&e, 404) => {
@@ -1221,8 +1416,16 @@ impl Client {
         }
     }
 
-    async fn call(&self, session: &Session, method: &str, params: &Value) -> Result<Reply> {
-        let reply = self.request(Some(session), method, params.clone()).await?;
+    async fn call(
+        &self,
+        session: &Session,
+        method: &str,
+        params: &Value,
+        timeout: Option<Duration>,
+    ) -> Result<Reply> {
+        let reply = self
+            .request(Some(session), method, params.clone(), timeout)
+            .await?;
         if method == "tools/call" {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
             check_tool_result(tool, &reply.result, &reply.ids)?;
@@ -1320,7 +1523,7 @@ impl Client {
         });
         let reply = self
             .retrying(Repeat::Safe, || {
-                self.request(None, "initialize", params.clone())
+                self.request(None, "initialize", params.clone(), None)
             })
             .await?;
         let protocol_version = reply
@@ -1335,7 +1538,7 @@ impl Client {
         };
         let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         self.retrying(Repeat::Safe, || {
-            self.post(initialized.clone(), None, Some(&session))
+            self.post(initialized.clone(), None, Some(&session), None, None)
         })
         .await?;
         Ok(session)
@@ -1345,11 +1548,18 @@ impl Client {
         &self,
         session: Option<&Session>,
         method: &str,
-        params: Value,
+        mut params: Value,
+        timeout: Option<Duration>,
     ) -> Result<Reply> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let progress = self.progress.clone().filter(|_| method == "tools/call");
+        if progress.is_some() {
+            params["_meta"] = json!({ "progressToken": id });
+        }
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let incoming = self.post(message, Some(id), session).await?;
+        let incoming = self
+            .post(message, Some(id), session, progress, timeout)
+            .await?;
         let ids = incoming.ids;
         let body = incoming.body.ok_or_else(|| {
             WorkIqError::protocol(format!("no response to {method}"), ids.clone())
@@ -1389,6 +1599,8 @@ impl Client {
         message: Value,
         expect_id: Option<u64>,
         session: Option<&Session>,
+        progress: Option<ProgressSink>,
+        timeout: Option<Duration>,
     ) -> Result<Incoming> {
         let bearer = self
             .tokens
@@ -1402,8 +1614,21 @@ impl Client {
             protocol_version: session.map(|s| s.protocol_version.clone()),
             bearer,
             client_request_id: uuid::Uuid::new_v4().to_string(),
+            progress,
+            timeout,
         };
         Ok(self.transport.send(outgoing).await?)
+    }
+}
+
+/// `duration` in words: "3 minutes", "90 seconds".
+fn spoken_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    match seconds {
+        60 => "1 minute".to_string(),
+        s if s > 60 && s % 60 == 0 => format!("{} minutes", s / 60),
+        1 => "1 second".to_string(),
+        s => format!("{s} seconds"),
     }
 }
 
@@ -1542,6 +1767,9 @@ mod tests {
         Http(u16, String),
         Result(Value),
         RpcError(i64, String),
+        /// An event stream: a progress notification for the request's `_meta.progressToken`
+        /// at once, then the answer once the test lets it go.
+        Streamed(tokio::sync::oneshot::Receiver<()>),
     }
 
     /// The scripted answer to one `tools/call`.
@@ -1677,6 +1905,7 @@ mod tests {
                     out.insert(name, HeaderValue::from_str(&value).unwrap());
                 }
                 let (status, body) = match canned.answer {
+                    Answer::Streamed(gate) => return streamed(out, &message, gate),
                     Answer::Http(status, body) => (status, body),
                     Answer::Result(result) => (
                         200,
@@ -1733,6 +1962,39 @@ mod tests {
             out.insert("content-type", HeaderValue::from_static("application/json"));
             (out, reply.to_string()).into_response()
         }
+    }
+
+    /// [`Answer::Streamed`]: the events are written as they happen, as Work IQ streams them.
+    fn streamed(
+        mut out: HeaderMap,
+        message: &Value,
+        gate: tokio::sync::oneshot::Receiver<()>,
+    ) -> Response {
+        let token = message["params"]["_meta"]["progressToken"].clone();
+        let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": { "progressToken": token, "progress": 1,
+                "message": "Searching your mail", "partialText": "The launch" } });
+        let reply = json!({ "jsonrpc": "2.0", "id": message["id"].clone(), "result": {
+            "content": [{ "type": "text", "text": "The launch moved to May." }],
+            "isError": false,
+        }});
+        let (events, stream) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(4);
+        tokio::spawn(async move {
+            let _ = events
+                .send(Ok(format!("event: message\ndata: {progress}\n\n")))
+                .await;
+            let _ = gate.await;
+            let _ = events
+                .send(Ok(format!("event: message\ndata: {reply}\n\n")))
+                .await;
+        });
+        out.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let body =
+            axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(stream));
+        (out, body).into_response()
     }
 
     async fn start() -> (Arc<Fake>, String) {
@@ -2405,6 +2667,104 @@ mod tests {
             assert!(text.contains("may or may not have been made"), "{text}");
             assert!(text.contains("client-request-id"), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_ask_passes_on_work_iq_progress_while_it_streams_the_answer() {
+        let (fake, url) = start().await;
+        let (go_on, gate) = tokio::sync::oneshot::channel();
+        fake.canned
+            .lock()
+            .unwrap()
+            .push_back(Canned::new(Answer::Streamed(gate)));
+        let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let sink: ProgressSink = Arc::new(move |progress| {
+            let _ = reported.send(progress);
+        });
+        let client = client(&url).with_progress(sink);
+        let ask = client.call_tool("ask", json!({ "question": "When is the launch?" }));
+        tokio::pin!(ask);
+
+        // The progress arrives while the answer is still being written.
+        let progress = tokio::select! {
+            _ = &mut ask => panic!("the ask ended before Work IQ answered"),
+            progress = reports.recv() => progress.unwrap(),
+        };
+        assert_eq!(
+            progress,
+            Progress {
+                step: Some("Searching your mail".into()),
+                partial_text: Some("The launch".into()),
+            }
+        );
+        go_on.send(()).unwrap();
+        let answer = tokio::time::timeout(secs(10), ask).await.unwrap().unwrap();
+
+        assert_eq!(answer.content[0]["text"], "The launch moved to May.");
+        assert_eq!(fake.count("tools/call"), 1);
+        let seen = fake.seen.lock().unwrap();
+        let call = seen.iter().find(|s| s.method == "tools/call").unwrap();
+        assert!(
+            !call.params["_meta"]["progressToken"].is_null(),
+            "{}",
+            call.params
+        );
+    }
+
+    /// An `ask` to a fake server that answers with `canned`, waiting up to `limit`.
+    async fn run_ask(canned: Vec<Canned>, limit: Duration) -> Run {
+        let (fake, url) = start().await;
+        fake.canned.lock().unwrap().extend(canned);
+        let recorder = Arc::new(Recorder::default());
+        let tokens = Arc::new(Tokens {
+            current: std::sync::Mutex::new("test-token".to_string()),
+            refreshes: AtomicUsize::new(0),
+            refresh_fails: AtomicBool::new(false),
+        });
+        let transport = HttpTransport::with_timeout(&url, TEST_TIMEOUT).unwrap();
+        let client = Client::with_transport(Arc::new(transport), tokens.clone())
+            .with_sleeper(recorder.clone())
+            .with_answer_timeout(limit);
+        let outcome = client
+            .call_tool("ask", json!({ "question": "Summarize my week" }))
+            .await;
+        Run {
+            fake,
+            recorder,
+            tokens,
+            outcome,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_waits_past_the_request_timeout_up_to_its_limit_and_is_sent_once() {
+        // Both at once, so the test waits for the limit once. The limit stands in for the
+        // three minutes an ask may take; the transport's own timeout is shorter.
+        let limit = Duration::from_millis(TIMED_OUT_MS + 3_000);
+        let [slow, too_slow]: [Run; 2] = futures_util::future::join_all([
+            run_ask(
+                vec![Canned::ok().delayed(TIMED_OUT_MS), Canned::ok()],
+                limit,
+            ),
+            run_ask(
+                vec![Canned::ok().delayed(TIMED_OUT_MS + 6_000), Canned::ok()],
+                limit,
+            ),
+        ])
+        .await
+        .try_into()
+        .ok()
+        .unwrap();
+
+        assert!(slow.outcome.is_ok(), "{:?}", slow.outcome.as_ref().err());
+        assert_eq!(slow.sent(), 1);
+        assert!(slow.slept().is_empty());
+
+        assert_eq!(too_slow.sent(), 1);
+        assert!(too_slow.slept().is_empty());
+        let text = too_slow.error().to_string();
+        assert!(text.contains("took too long to answer"), "{text}");
+        assert!(text.contains("10 seconds"), "{text}");
     }
 
     #[tokio::test]

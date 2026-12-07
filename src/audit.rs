@@ -545,6 +545,56 @@ pub enum AuditRecord {
     Limits(LimitsRecord),
     PeerReview(Box<PeerReviewRecord>),
     PeerApproval(Box<PeerApprovalRecord>),
+    PeerAccount(Box<PeerAccountRecord>),
+}
+
+/// What happened to a peer's GitHub account here (see [`crate::account_proof`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerAccountEvent {
+    /// It proved its account (first, or another one than before).
+    Proven,
+    /// It was paused until it proves its account again.
+    Paused,
+    /// It proved its account again, and got its grants back.
+    Resumed,
+}
+
+/// A peer's GitHub account proven or gone, and the pause that followed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAccountRecord {
+    pub ts_ms: u64,
+    pub peer_account: PeerAccountEvent,
+    /// The peer's name on the allowlist.
+    pub peer: String,
+    pub peer_id: iroh::EndpointId,
+    /// `host/login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PeerAccountRecord {
+    /// In words: "carol proved GitHub account github.com/carol-gh", "carol paused until it
+    /// proves its GitHub account again: GitHub reports github.com/carol-gh suspended".
+    pub fn describe(&self) -> String {
+        let peer = &self.peer;
+        let account = self.account.as_deref().unwrap_or("its account");
+        let mut text = match self.peer_account {
+            PeerAccountEvent::Proven => format!("{peer} proved GitHub account {account}"),
+            PeerAccountEvent::Paused => {
+                format!("{peer} paused until it proves its GitHub account again")
+            }
+            PeerAccountEvent::Resumed => {
+                format!("{peer} proved GitHub account {account} again and got its grants back")
+            }
+        };
+        if let Some(reason) = &self.reason {
+            text.push_str(&format!(": {reason}"));
+        }
+        text
+    }
 }
 
 /// A pull request this agent approved, or was asked to approve, for a peer with its own
@@ -761,6 +811,15 @@ impl AuditLog {
     /// Notes a pull request approval this agent made, declined or was asked for, for a peer
     /// (see [`PeerApprovalRecord`]).
     pub fn record_peer_approval(&self, mut record: PeerApprovalRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a peer's GitHub account proven, and its pause or resumption (see
+    /// [`PeerAccountRecord`]).
+    pub fn record_peer_account(&self, mut record: PeerAccountRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

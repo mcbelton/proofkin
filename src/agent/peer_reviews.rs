@@ -65,6 +65,9 @@ impl Inner {
         let Some(reviewer) = &self.reviewer else {
             return Vec::new();
         };
+        if self.account_hold(peer).is_some() {
+            return Vec::new();
+        }
         let Some(name) = self.peer_name(peer) else {
             return Vec::new();
         };
@@ -106,7 +109,11 @@ impl Inner {
     ) -> ReviewAnswer {
         let name = self.peer_name(&peer);
         let requester = name.clone().unwrap_or_else(|| peer.fmt_short().to_string());
-        let answer = match self.review_checked(name, &ask).await {
+        let checked = match self.account_hold(&peer) {
+            Some(why) => Err(why),
+            None => self.review_checked(name, &ask).await,
+        };
+        let answer = match checked {
             Ok(answer) => answer,
             Err(why) => ReviewAnswer::refused(why),
         };
@@ -248,15 +255,31 @@ impl Agent {
     }
 
     /// The connected peers that review pull requests for this agent: id, name and what each
-    /// reviews.
+    /// reviews. A peer paused until it proves its GitHub account again reviews nothing, and
+    /// where this agent checks peers' accounts, a peer reviews and approves only as the account
+    /// it proved (#1204): GitHub is asked for its review by that account only.
     pub fn review_peers(&self) -> Vec<(EndpointId, String, Vec<ReviewerInfo>)> {
-        self.inner
+        let offers: Vec<(EndpointId, String, Vec<ReviewerInfo>)> = self
+            .inner
             .peers
             .lock()
             .unwrap()
             .iter()
             .filter(|(_, handle)| !handle.reviews.is_empty())
             .map(|(id, handle)| (*id, handle.name.clone(), handle.reviews.clone()))
+            .collect();
+        let proven_only = self.inner.account_lookup().is_some();
+        let trust = self.inner.trust.lock().unwrap();
+        offers
+            .into_iter()
+            .filter(|(id, _, _)| !trust.is_held(id))
+            .filter_map(|(id, name, infos)| {
+                let infos: Vec<ReviewerInfo> = infos
+                    .into_iter()
+                    .filter(|info| !proven_only || trust.reviews_as(&id, &info.host, &info.login))
+                    .collect();
+                (!infos.is_empty()).then_some((id, name, infos))
+            })
             .collect()
     }
 }

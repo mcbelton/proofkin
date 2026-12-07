@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PEER-ACCOUNT-PROOF-1204",
+      "area": "security",
+      "claim": "Peers prove their GitHub account (host and login) to each other without sending a token (issue #1204): when two agents connect, every day while connected, and on proofkin peers verify, each signs a challenge naming both endpoint IDs, the asker's nonce, the time and the account with an SSH signing key its owner registered to the account (proofkin github signing-key [--add]), and the asker checks it against the keys GitHub lists for the account (GET /users/{login}/ssh_signing_keys), which works for Enterprise Managed Users. A proof for the pair, the nonce sent and the account, made in the last 5 minutes by a key GitHub lists for the account, is accepted; one for another endpoint ID, an expired one, or one not made by a key of the account is refused, as is an account GitHub no longer finds or reports suspended. The allowlist keeps the proven account apart from the login typed for it: peers list, the web UI's Allowlist and /api/state show the proven host, login and when, and flag a typed login that disagrees; pull request steps ask a peer to review, for its sign-offs or reviewers=, only with the account it proved, never the typed one, and a peer reviews or approves pull requests for this agent only as the account it proved at the repository's host, and not while paused for its account. The owner lists their own GitHub accounts (proofkin peers mine); a peer proven as one of them counts as the owner's own machine. When a peer's proof fails, it stops proving the account it proved, or GitHub no longer finds its account or reports it suspended (asked daily for a proven peer that isn't connected), the peer is paused until it proves its account again: it gets no tasks, shared folders, Microsoft 365 content, agents, reviews, approvals, control or upgrades, the feed and the audit log say why, its owner's grants are kept and still editable, and a new proof gives them back.",
+      "tests": [
+        "lib::account_proof::a_proof_for_the_pair_is_accepted",
+        "lib::account_proof::a_proof_for_another_endpoint_an_expired_one_or_one_not_made_by_the_account_is_refused",
+        "lib::account_proof::an_account_github_no_longer_finds_or_reports_suspended_is_refused",
+        "lib::account_proof::signatures_are_ssh_signatures_as_ssh_keygen_makes_them",
+        "lib::plan::a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review",
+        "lib::trust::a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own",
+        "lib::trust::a_peer_reviews_and_approves_only_as_the_account_it_proved",
+        "lib::trust::a_held_peer_has_no_grants_until_released_and_keeps_its_owners_edits_meanwhile",
+        "lib::trust::github_accounts_parse_only_plain_hosts_and_logins",
+        "lib::agent::peer_accounts::a_suspended_or_missing_account_pauses_the_peer_and_stops_its_shares",
+        "lib::agent::peer_accounts::a_peer_that_no_longer_proves_the_account_it_proved_is_paused"
+      ]
+    }
+  ]
+}

@@ -201,6 +201,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         },
         AuditRecord::PeerReview(review) => Asker::Peer(&review.requester, None),
         AuditRecord::PeerApproval(approval) => Asker::Peer(&approval.requester, None),
+        // The peer whose GitHub account this agent checked (#1204): its proof, or its pause.
+        AuditRecord::PeerAccount(account) => Asker::Peer(&account.peer, Some(account.peer_id)),
         AuditRecord::Pause(_) | AuditRecord::MergeHold(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
@@ -835,7 +837,10 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use crate::audit::{AuditEntry, AuditLog, LimitsRecord, MergeHoldEvent, MergeHoldRecord};
+    use crate::audit::{
+        AuditEntry, AuditLog, LimitsRecord, MergeHoldEvent, MergeHoldRecord, PeerAccountEvent,
+        PeerAccountRecord,
+    };
     use crate::llm::{Access, LlmTask, Provider};
     use crate::trust::TrustedPeer;
 
@@ -992,6 +997,57 @@ mod tests {
             (&agent, &boss_account)
         );
         assert_eq!(event["record"]["task_id"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_peers_account_proof_and_pause_go_with_that_peer_as_the_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = iroh::SecretKey::generate().public();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let file = dir.path().join("events.jsonl");
+        let export = worker(dir.path(), boss, Sink::File(file.clone()));
+        assert_eq!(export.send_pending().await.unwrap(), 0);
+        let suspended = "GitHub reports github.com/bob-gh suspended";
+        for (peer_account, reason) in [
+            (PeerAccountEvent::Proven, None),
+            (PeerAccountEvent::Paused, Some(suspended.to_owned())),
+        ] {
+            log.record_peer_account(PeerAccountRecord {
+                ts_ms: 0,
+                peer_account,
+                peer: "boss".into(),
+                peer_id: boss,
+                account: Some("github.com/bob-gh".into()),
+                reason,
+            });
+        }
+        // Paused, its allowlist entry keeps no grants, but it is still the boss.
+        let mut trust = TrustStore::load(&export.trust).unwrap();
+        assert!(trust.hold(&boss, suspended, 1));
+        trust.save(&export.trust).unwrap();
+        assert_eq!(export.send_pending().await.unwrap(), 2);
+
+        let events: Vec<Value> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["record"]["peer_account"].as_str())
+            .collect();
+        assert_eq!(kinds, [Some("proven"), Some("paused")]);
+        let boss_account = serde_json::json!({
+            "name": "boss",
+            "key": boss.to_string(),
+            "github": { "login": "bob-gh", "host": "github.com" },
+        });
+        assert!(
+            events
+                .iter()
+                .all(|event| event["requester"] == boss_account),
+            "{events:#?}"
+        );
     }
 
     #[derive(Default)]

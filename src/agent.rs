@@ -46,6 +46,7 @@ use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, mark
 mod check_run;
 mod lead;
 mod pause;
+mod peer_accounts;
 mod peer_approvals;
 mod peer_control;
 mod peer_reviews;
@@ -1019,6 +1020,9 @@ pub struct AgentConfig {
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
+    /// How it proves its owner's GitHub account to peers and checks theirs, on connect and
+    /// daily (see [`crate::account_proof`]). None: it proves and checks none.
+    pub accounts: Option<crate::account_proof::AccountChecks>,
     /// Records what each peer's tasks use of its owner's model accounts, refuses them at the
     /// caps its owner set, and sums it up each week (see [`crate::peer_usage`]). None: it
     /// records nothing.
@@ -1092,6 +1096,7 @@ impl AgentConfig {
             rust_tools: None,
             tool_path: None,
             reviewer: None,
+            accounts: None,
             peer_usage: None,
             key_profile: None,
             key_successors: Vec::new(),
@@ -1123,6 +1128,13 @@ pub enum Event {
     /// A peer's load or its machine's load changed (see [`PeerInfo::load`]).
     PeerBusy {
         id: EndpointId,
+    },
+    /// A peer's account was checked (see [`crate::account_proof`]): it proved its GitHub
+    /// account, or it was paused or resumed for it. `warn` when it was paused or its typed
+    /// account disagrees.
+    PeerAccount {
+        warn: bool,
+        text: String,
     },
     PauseChanged {
         paused: bool,
@@ -2375,6 +2387,10 @@ struct Inner {
     name: String,
     upgrades: peer_upgrade::Upgrades,
     controls: peer_control::Controls,
+    /// How it proves its account and checks peers' (see [`peer_accounts`]).
+    accounts: Option<crate::account_proof::AccountChecks>,
+    /// The account challenges it sent and when it last checked each peer's account.
+    account_checks: Mutex<peer_accounts::Challenges>,
     service: bool,
     endpoint: Endpoint,
     trust: Mutex<TrustStore>,
@@ -2607,6 +2623,8 @@ impl Agent {
                 config.updater,
             ),
             controls: peer_control::Controls::new(pause_profile.clone()),
+            accounts: config.accounts,
+            account_checks: Mutex::default(),
             service: config.service,
             endpoint,
             trust: Mutex::new(config.trust),
@@ -2722,6 +2740,9 @@ impl Agent {
         }
         if inner.github_policy.is_some() && inner.repos_path.is_some() {
             tokio::spawn(inner.clone().watch_github_policy());
+        }
+        if inner.accounts.as_ref().is_some_and(|a| a.lookup.is_some()) {
+            tokio::spawn(inner.clone().watch_accounts());
         }
         if inner.repo_access.is_some() {
             tokio::spawn(inner.clone().check_shares_after_upgrade());
@@ -12437,6 +12458,8 @@ async fn run_connection(
     drop(dialed);
     inner.received_catalog(peer_id, &name, catalog);
     inner.send_held(peer_id, &tx);
+    // It proves its GitHub account again on every connection.
+    inner.challenge_account(peer_id, conn_id, &tx, None);
     // A shutdown that raced with this handshake missed our close handle.
     if *inner.shutdown.borrow() {
         close.notify_one();
@@ -12997,6 +13020,22 @@ async fn run_connection(
                     {
                         let _ = wait.reply.send(*answer);
                     }
+                }
+                Message::AccountChallenge { nonce } => {
+                    let (inner, tx) = (inner.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let _ = tx.send(inner.prove_account(peer_id, nonce).await);
+                    });
+                }
+                Message::AccountProof {
+                    nonce,
+                    proof,
+                    error,
+                } => {
+                    let proved = inner
+                        .clone()
+                        .account_proved(peer_id, conn_id, nonce, proof, error);
+                    tokio::spawn(proved);
                 }
                 Message::Hello { .. } => bail!("unexpected second hello"),
                 Message::Unknown => {}

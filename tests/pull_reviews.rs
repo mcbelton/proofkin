@@ -1235,7 +1235,10 @@ exec node '{}' "$@"
         // And the boss tries a refused merge again 50 ms later, not 10 s.
         .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50")
         // And a refused push waits 10 ms for each second it reports: 50 ms for "5 s".
-        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10");
+        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10")
+        // The test thread there gets 16 MiB, not 2: the agents' futures the test awaits
+        // inline are large in debug builds, and boxing its own future wasn't enough (#1204).
+        .env("RUST_MIN_STACK", "16777216");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }

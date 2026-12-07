@@ -688,7 +688,8 @@ struct Shared {
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
     private_chat: Mutex<chat::History>,
-    workiq_chat: tokio::sync::Mutex<chat::WorkIqConversations>,
+    /// Owned by a running Microsoft 365 ask until it ends, so asks don't race the history.
+    workiq_chat: Arc<tokio::sync::Mutex<chat::WorkIqConversations>>,
     tasks: Mutex<Vec<TaskView>>,
     /// How to cancel each running task, for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, TaskControl>>,
@@ -942,17 +943,22 @@ impl Shared {
             eprintln!("could not read saved peer settings, using the live allowlist: {error:#}");
             self.agent.trusted()
         });
+        // A peer paused until it proves its GitHub account again shows the grants its owner
+        // gave it, which it gets back then.
+        let owners: Vec<crate::trust::TrustedPeer> = saved
+            .peers
+            .iter()
+            .filter_map(|p| saved.unheld(&p.id))
+            .collect();
         PeerListing {
             private_chat: self.agent.private_chat_peers(),
             ignored: saved.ignored.iter().map(ToString::to_string).collect(),
-            upgrade_grants: saved
-                .peers
+            upgrade_grants: owners
                 .iter()
                 .filter(|p| p.can_upgrade)
                 .map(|p| p.id)
                 .collect(),
-            control_grants: saved
-                .peers
+            control_grants: owners
                 .iter()
                 .filter(|p| p.can_control)
                 .map(|p| p.id)
@@ -1091,7 +1097,13 @@ impl Shared {
         let trusted: Vec<Value> = allowlist
             .peers
             .iter()
-            .map(|t| {
+            .map(|entry| {
+                // A peer paused until it proves its GitHub account again shows the grants its
+                // owner gave it (Change… edits them); `hold` says why it has none now.
+                let t = allowlist.unheld(&entry.id).unwrap_or_else(|| entry.clone());
+                let hold = allowlist
+                    .hold_of(&t.id)
+                    .map(|hold| json!({ "reason": hold.reason, "since_ms": hold.since_ms }));
                 json!({
                     "id": t.id.to_string(),
                     "short": t.id.fmt_short().to_string(),
@@ -1103,7 +1115,15 @@ impl Shared {
                     "shares": t.shares,
                     "m365": t.m365,
                     "own": t.own,
+                    // The GitHub login typed for it: only shown, and flagged when it isn't
+                    // the account it proved (`proven`: host, login, proven_ms), which pull
+                    // request steps ask.
                     "github": t.github,
+                    "proven": allowlist.proven_account(&t.id),
+                    "github_flagged": allowlist.typed_disagrees(&t.id),
+                    // It proved one of the owner's own accounts: the owner's own machine.
+                    "owners_own": allowlist.is_owners_own(&t.id),
+                    "hold": hold,
                     "paused": t.paused,
                     "can_upgrade": listing.upgrade_grants.contains(&t.id),
                     "can_control": listing.control_grants.contains(&t.id),
@@ -1915,7 +1935,7 @@ async fn start_inner(
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
         private_chat: Mutex::default(),
-        workiq_chat: tokio::sync::Mutex::default(),
+        workiq_chat: Arc::default(),
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -2088,6 +2108,11 @@ async fn start_inner(
                 Event::MachineNotice { text } => pump.system("info", text),
                 Event::PeerReview { warn, text } => {
                     pump.system(if warn { "warn" } else { "info" }, text);
+                    pump.send(json!({ "type": "audit" }));
+                }
+                Event::PeerAccount { warn, text } => {
+                    pump.system(if warn { "warn" } else { "info" }, text);
+                    pump.broadcast_peers();
                     pump.send(json!({ "type": "audit" }));
                 }
                 Event::PeerControl { warn, text } => {
@@ -4096,7 +4121,11 @@ async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result<bool, Stri
     shared.update_task(id, |t| {
         t.finished_ms = Some(now_ms());
         t.status = "cancelled";
-        t.output = Some(cancelled_by(shared, by));
+        t.output = Some(if t.workiq {
+            chat::workiq_stopped(shared, by)
+        } else {
+            cancelled_by(shared, by)
+        });
         t.progress = None;
         t.clear_review();
     });
@@ -8769,7 +8798,7 @@ fn grant_folder(s: &Shared, folder: &str, grant: &[String]) -> Result<(), ApiErr
         |agent, granted| {
             let live = agent.trusted();
             for id in granted {
-                if let Some(mut peer) = live.get(id).cloned()
+                if let Some(mut peer) = live.unheld(id)
                     && !peer.shares.iter().any(|f| f == folder)
                 {
                     peer.shares.push(folder.to_owned());
@@ -10063,6 +10092,9 @@ async fn audit(
                 }
                 crate::audit::AuditRecord::PeerApproval(approval) => {
                     Some(("peer_approval_text", approval.describe()))
+                }
+                crate::audit::AuditRecord::PeerAccount(account) => {
+                    Some(("peer_account_text", account.describe()))
                 }
                 _ => None,
             };

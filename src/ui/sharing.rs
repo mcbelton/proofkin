@@ -42,7 +42,7 @@ pub(super) async fn publish_agent(
             |agent, (_, changed)| {
                 let live = agent.trusted();
                 for saved in changed {
-                    if let Some(mut peer) = live.get(&saved.id).cloned() {
+                    if let Some(mut peer) = live.unheld(&saved.id) {
                         peer.agents.retain(|entry| entry != &name);
                         if saved.agents.contains(&name) {
                             peer.agents.push(name.clone());
