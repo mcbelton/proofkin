@@ -6925,8 +6925,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   being resumed stay", as its tooltip and to screen readers), and its confirmation says the
   failed ones stay. While failed plans or tasks can be cleared, the head says how many ("2
   failed, kept until you clear them") and offers **Select failed**, which ticks them and
-  shows the bar below. A plan that failed while a run resuming it goes on has no box: its
-  card says "Resumed in plan N; clear it with that run". To clear only some, failed ones
+  shows the bar below. A plan that failed while a run resuming it goes on has no box: once
+  you select something, the bar says "Plan N is resumed in plan M: clear it with that run".
+  To clear only some, failed ones
   included, tick
   the box on each finished plan or task card (done, failed or cancelled; running and waiting
   ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
@@ -7141,9 +7142,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   plan 72 · resumes plan 71*. The outer
   card's bar and line show the newest run's state (*3 of 4 steps done · ship running in plan
   71*), and a failed or cancelled step of an earlier run shows **resumed**, linking to the
-  plan that took it up. Only the newest run offers **Resume…**, once it has stopped: on an
-  earlier run the button is disabled and the text beside it says why (*Resumed in plan 71*,
-  or *Resuming in plan 71* while that run goes on). A stopped run the boss will resume by
+  plan that took it up. Only the newest run offers **Resume…**, once it has stopped: an
+  earlier run has no Resume…, and its title line links instead to the run that resumed it
+  (*Resumed in plan 71*, while that run goes on and after it ends). A stopped run the boss will resume by
   itself says so: *Resumes automatically at 12:10 (try 1 of 2): belton-devbox stopped before
   it finished the task*, with **Resume now**, which starts that resume at once as a manual
   resume, taking it over. Its button says **Resuming…** while the request runs, a second

@@ -3,7 +3,7 @@
     {
       "id": "TASKS-CLEAR-HEAD-1173",
       "area": "web ui",
-      "claim": "Clear finished stays in the Tasks head while nothing can be cleared: disabled, with \"Nothing finished to clear: plans that run, wait or are being resumed stay\" as its tooltip and its accessible description (aria-describedby), and enabled as soon as a done or cancelled plan or task can go. While failed plans or tasks can be cleared, the head says how many (\"N failed, kept until you clear them\") and offers Select failed, which ticks their checkboxes and shows the Clear selected bar. A plan that failed and that a resume still going takes up has no checkbox, and its card says \"Resumed in plan N; clear it with that run\" (issue #1173).",
+      "claim": "Clear finished stays in the Tasks head while nothing can be cleared: disabled, with \"Nothing finished to clear: plans that run, wait or are being resumed stay\" as its tooltip and its accessible description (aria-describedby), and enabled as soon as a done or cancelled plan or task can go. While failed plans or tasks can be cleared, the head says how many (\"N failed, kept until you clear them\") and offers Select failed, which ticks their checkboxes and shows the Clear selected bar. A plan that failed and that a resume still going takes up has no checkbox, and once something is selected the Clear selected bar says \"Plan N is resumed in plan M: clear it with that run.\"; its card's title line says nothing of clearing (issues #1173, #1310).",
       "tests": [
         "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
       ]

@@ -1197,6 +1197,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-clear-bar #clear-selected-btn { margin-left: auto; }
 .task-clear-bar .form-error { flex-basis: 100%; }
 .task-clear-bar .form-error:empty { display: none; }
+.task-clear-bar #task-clear-kept { flex-basis: 100%; margin: 0; }
 .plan-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
 .plan-bar .seg { min-width: 6px; }
 .plan-bar .seg.done { background: var(--success); }

@@ -13809,7 +13809,8 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
 /// clears the done and cancelled ones, is disabled saying why while none can go and says the
 /// failed ones stay until they are picked; the head counts the failed ones and offers Select
-/// failed; a failed plan a going resume takes up says where it's resumed; a plan and the runs that resume it clear together, from one
+/// failed; a failed plan a going resume takes up has no checkbox, and once something is
+/// selected the bar says where it's resumed, to clear it with that run; a plan and the runs that resume it clear together, from one
 /// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
 fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
@@ -13826,8 +13827,9 @@ fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
 
 /// A plan's resumes show inside its card (a second resume inside the first), titled with how
 /// they started; the outer card sums up the newest run; an earlier run's failed step shows
-/// resumed, linking to the run that took it up; Resume… is disabled with why on an earlier
-/// run and offered only by the newest once it stopped; a pending automatic resume says when,
+/// resumed, linking to the run that took it up; an earlier run has no Resume…, only one
+/// "Resumed in plan N" link to the run that resumed it, running or done, and only the newest
+/// offers Resume… once it stopped; a pending automatic resume says when,
 /// which try and why, with Resume now, which two quick clicks start once
 /// (tests/plan_family.test.cjs, run in node).
 #[test]

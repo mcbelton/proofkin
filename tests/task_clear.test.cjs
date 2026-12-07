@@ -305,13 +305,19 @@ async function familyCases() {
     "Select the plan started T1050 with the 2 runs that resume it (done) to clear");
   assert.equal(list.querySelector('[data-plan="60"]').querySelector(".task-pick"), null);
   assert.ok(!$("#clear-tasks-btn").disabled);
-  // Plan 80 failed and 90 resumes it: its card says where, and why it has no checkbox.
-  assert.equal(list.querySelector('[data-plan="80"] .task-clear-note').textContent,
-    "Resumed in plan 90; clear it with that run");
-  assert.equal(list.querySelector('[data-plan="50"] .task-clear-note'), null, "a family that ended has no note");
+  // Plan 80 failed and 90 resumes it: it has no checkbox, and its title line no note; once
+  // something is selected, the bar says why it isn't and where to clear it.
+  assert.equal(list.querySelector('[data-plan="80"] .task-pick'), null);
+  assert.doesNotMatch(list.querySelector('[data-plan="80"] .plan-head').textContent, /clear it with that run/);
+  const kept = $("#task-clear-kept");
+  assert.ok(bar.hidden, "nothing selected: no bar");
+  assert.equal(kept.textContent, "Plan 80 is resumed in plan 90: clear it with that run.");
 
   // Clear selected takes the family together.
   await tick("plan:50");
+  assert.ok(!bar.hidden);
+  assert.ok(!kept.hidden);
+  assert.equal(kept.textContent, "Plan 80 is resumed in plan 90: clear it with that run.");
   assert.equal(statusText(), "1 plan selected");
   answer = (r) => {
     assert.deepEqual(JSON.parse(r.body), { plans: [50, 60, 70], tasks: [] });

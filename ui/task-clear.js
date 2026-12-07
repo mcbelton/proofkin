@@ -79,6 +79,12 @@ function taskClearResumed(tasks) {
   return found;
 }
 
+/** What the Clear selected bar says of the families taskClearResumed finds in `tasks`, which
+ * have no checkbox: "Plan 80 is resumed in plan 90: clear it with that run." each. */
+function taskClearKept(tasks) {
+  return [...taskClearResumed(tasks)].map(([plan, going]) => `Plan ${plan} is resumed in plan ${going}: clear it with that run.`);
+}
+
 /** The Tasks head: Clear finished, disabled with the reason while nothing can be cleared, and
  * how many failed plans and tasks are kept, with Select failed. */
 function renderTaskClearHead(tasks) {
@@ -146,16 +152,11 @@ function taskClearName(item) {
  * had it before the list was drawn again (`focused`, its key). */
 function taskClearMark(list, tasks, focused = null) {
   const items = new Map(taskClearItems(tasks).map((i) => [i.key, i]));
-  const resumed = taskClearResumed(tasks);
   for (const card of list.children) {
     const key = card.hasAttribute("data-plan") ? `plan:${card.getAttribute("data-plan")}`
       : card.hasAttribute("data-task") ? `task:${card.getAttribute("data-task")}` : null;
     const item = items.get(key);
     const top = card.querySelector(".plan-head, .task-top");
-    const going = card.hasAttribute("data-plan") ? resumed.get(Number(card.getAttribute("data-plan"))) : undefined;
-    if (!item && top && going != null) {
-      top.append(el("span", { class: "muted small task-clear-note", text: `Resumed in plan ${going}; clear it with that run` }));
-    }
     if (!item || !top) continue;
     const box = el("input", {
       type: "checkbox", "data-clear": key, "aria-label": taskClearName(item), checked: taskClearPicked.has(key),
@@ -186,7 +187,8 @@ function taskClearSay(node, text) {
  * not on every redraw of the list. */
 let taskClearSaid = "";
 
-/** The bar over the list: shown while something is picked, with Clear selected (N). */
+/** The bar over the list: shown while something is picked, with Clear selected (N) and what
+ * it can't select yet (taskClearKept). */
 function renderTaskClearBar() {
   const bar = $("#task-clear-bar");
   const n = taskClearPicked.size;
@@ -196,6 +198,10 @@ function renderTaskClearBar() {
   const button = $("#clear-selected-btn");
   button.disabled = taskClearBusy;
   taskClearSay(button, taskClearBusy ? "Clearing…" : `Clear selected (${n})`);
+  const kept = $("#task-clear-kept");
+  const keptText = taskClearKept(state.tasks).join(" ");
+  taskClearSay(kept, keptText);
+  kept.hidden = !keptText;
   const said = n ? `${taskClearWords(taskClearPicked)} selected` : "";
   if (said !== taskClearSaid) {
     taskClearSaid = said;
