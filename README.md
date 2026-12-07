@@ -1150,6 +1150,21 @@ of its own still ends first). A peer that doesn't let the boss control it refuse
 What to check after an upgrade or a restart is in
 [After a deploy or upgrade](docs/troubleshooting.md#after-a-deploy-or-upgrade).
 
+While a peer installs an upgrade (10 to 15 seconds), it refuses new tasks with **This agent
+is installing a Proofkin upgrade; try again shortly**, a machine stop. A plan step it
+refuses so doesn't fail: it waits for the peer to come back, up to the plan step's grace
+for a lost connection (15 minutes, below), and is then sent again. Its card says
+**waiting for worker to finish installing a Proofkin upgrade; waiting up to 900 s for it
+to come back**. A squad step that isn't tied to that peer may go to another member
+instead. If the peer doesn't come back in time, the step fails with a machine stop
+(**worker was installing a Proofkin upgrade and didn't come back within 900 s**), so the
+boss [resumes the plan by itself](#what-the-boss-does-by-itself). The boss knows this
+refusal from peers on older versions too, by its words. Tests
+`a_plan_step_refused_by_a_peer_installing_an_upgrade_waits_and_goes_once_it_is_back`
+and `a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_stop` in
+`tests/upgrade.rs`, and `an_older_peers_upgrade_refusal_is_a_machine_stop` in
+`src/plan.rs` (claim UPG-1264).
+
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
 sleep doesn't use up a peer's grace. If the peer stays away, the ordinary tasks you gave
@@ -2107,6 +2122,23 @@ report after api,tests @helper Write a one-paragraph status report
   If no other member can take it, it keeps waiting where it is. A step on a named `@peer`
   keeps waiting there, and its progress says why, unless it has a
   [fallback](#plan-move) or you move it.
+- <a id="squad-folders"></a>**Squad steps start where their folder can start them now.**
+  Each peer reports each folder's task limit (`share tasks`) and how many editing tasks it
+  runs or queues; an older peer that reports neither counts as one task at a time per
+  folder. A squad or `#any` step that edits a folder goes only to a member whose folder
+  can start it now: a member whose folder runs as many tasks as it may is skipped while
+  another's is free, and the card says why (*on w2: w1 skipped: plan 402's build is using
+  its proofkin folder*). If no member's folder is free, the step waits at the boss, its
+  card saying *waiting for a free proofkin folder on #devboxes (6 busy)*, and goes to the
+  first member that frees up.
+- **A step sent to a member doesn't run until its model starts.** Until then its card and
+  `progress` say what it waits for, not **Running**: *sent to worker3: waiting for it to
+  start*, or, queued there for its folder, *waiting for worker3's proofkin folder: plan
+  402's build is using it (next in line)*. While its model hasn't started, it moves to
+  another member that can start it now (its card says **moved here** and why), and it
+  moves when its member leaves the squad (*moved here: worker3: it left #devboxes*). A step
+  whose model has started stays. Steps on a named `@peer`, pull request steps and
+  **Move to…** keep working as before.
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
@@ -3931,10 +3963,18 @@ ship after ok pr @alice:shop
   status on the head says why. Descriptions are redacted and limited to 140 characters.
   Proofkin doesn't make this a required check. If GitHub refuses the status, the step
   reports that once in its progress and keeps working.
-- **Ask Copilot to review each pull request** on the GitHub card (or
-  `proofkin github copilot-review on --profile P`) is off by default. When on, the folder's
-  agent asks GitHub Copilot to review each pull request it opens as a plan step and each
-  update it pushes while review rounds remain. An already-requested review is fine. If
+- **Ask Copilot to review each pull request your plans open, on any of your peers** on the
+  GitHub card (or `proofkin github copilot-review on --profile P`) is off by default. When
+  on, the agent that runs the step asks GitHub Copilot to review each pull request it opens
+  as a plan step and each update it pushes while review rounds remain, and its review rounds
+  wait for Copilot's review. The boss's setting covers its plans' pull request steps on any of
+  its owner's own peers, as their proven GitHub accounts tell them apart: the step tells the
+  peer that runs it to ask, and the peer asks with its own GitHub sign-in. A peer's own
+  setting still covers the plans it runs for itself. Another person's peer follows only its
+  own setting, since its account would pay for the review. A peer on a release before 0.56.0
+  can't take the boss's request: it still opens the pull request, and the step's card says
+  Copilot wasn't asked there because of the peer's version. An already-requested review is
+  fine. If
   GitHub refuses with HTTP 403 or 422, the step says so once and doesn't ask again on that
   pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
 - The step says what it is waiting for, including GitHub checks that failed rather than
@@ -6534,7 +6574,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | `proofkin ui github-users add\|remove\|list [<LOGIN>] --profile <NAME>` | the profile's own github.com account | GitHub accounts that may sign in there besides the profile's own |
 | `proofkin ui tunnel status\|setup\|start\|stop\|check\|replace\|remove [--yes] --profile <NAME>` | none | Through the running agent, as **Settings** › **Remote access** does: set up a private Dev Tunnel to the web UI and allow its host, host it as a supervised child process, check it end to end, replace one whose port the relay wedged, or remove it (replace and remove need `--yes`) ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
-| `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
+| `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests this profile's plans open and update, on any of its owner's own peers |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|usage|caps|remove`,
 `proofkin invite`, `proofkin join`,
@@ -8843,9 +8883,12 @@ A worker decides exactly what each peer can see:
   once they passed, with their record signed by your agent and attached to the pull request,
   which the boss verifies first ([Repositories without CI](#repositories-without-ci)).
 - `proofkin github copilot-review on|off --profile P` (GitHub card: **Ask Copilot to
-  review each pull request**) is a separate, off-by-default opt-in for the profile that
-  opens the pull request step. It asks GitHub's Copilot code review service to review
-  the branch using the GitHub account the profile uses for repositories. Neither this
+  review each pull request your plans open, on any of your peers**) is a separate,
+  off-by-default opt-in for the profile whose plans open pull request steps. The peer that
+  runs the step asks GitHub's Copilot code review service to review the branch using the
+  GitHub account it uses for repositories. A peer asks on its boss's setting only when the
+  boss is its owner's own peer, so another person's setting never spends your account on
+  Copilot reviews. Neither this
   setting nor `draft=on` gives peers more folder access, bypasses opening approval,
   or lets the agent merge a pull request.
 - `proofkin share reviews … --approve auto` lets a peer's agent approve its pull requests

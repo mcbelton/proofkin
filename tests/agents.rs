@@ -19,7 +19,9 @@ use proofkin::llm::bridge::Bridge;
 use proofkin::mcp::McpServer;
 use proofkin::peer_usage::{Caps, UsageBook};
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
-use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Origin, Phase, Progress};
+use proofkin::protocol::{
+    ActivityCheck, ActivityCheckStatus, FolderTasks, Origin, Phase, Progress,
+};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
 use proofkin::repo_access::{Checks, Own, Permissions, RECHECK_AFTER, RepoAccess, RepoPermission};
 use proofkin::runs::{RunRecord, Verdict};
@@ -3206,6 +3208,8 @@ async fn peer_tasks_run_in_the_shared_data_folder_by_default() {
         [ShareInfo {
             name: DATA_SHARE.into(),
             access: Access::ReadOnly,
+            // The tasks in it now (#1286): none.
+            tasks: Some(FolderTasks::default()),
             ..Default::default()
         }],
         "peers learn folder names and access, never paths"
@@ -4705,6 +4709,7 @@ async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_
         boss_merges: false,
         people: Default::default(),
         requester_github: None,
+        copilot_review: false,
     }));
     let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
     assert!(
@@ -6213,6 +6218,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         boss_merges: false,
         people: Default::default(),
         requester_github: None,
+        copilot_review: false,
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await
@@ -13249,8 +13255,9 @@ async fn a_squad_step_skips_the_member_whose_last_run_of_its_check_timed_out() {
         );
     }
     assert_eq!(
-        started["next"], None,
-        "the least busy, first by name: nothing to say"
+        started["next"].as_deref(),
+        Some("sent to w1: waiting for it to start"),
+        "the least busy, first by name: no reason to give, only that it waits to start (#1286)"
     );
 }
 

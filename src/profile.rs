@@ -444,7 +444,8 @@ pub struct ProfileConfig {
         skip_serializing_if = "crate::network::NetworkServices::is_empty"
     )]
     pub network: crate::network::NetworkServices,
-    /// Ask GitHub Copilot to review the pull requests this profile's plan steps open.
+    /// Ask GitHub Copilot to review the pull requests this profile's plans open, on any of its
+    /// owner's own peers (#1282), and the ones it opens for its own plans.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_review: bool,
     /// Don't automatically resume plans that stop for a machine reason.

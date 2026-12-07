@@ -108,6 +108,16 @@
       ]
     },
     {
+      "id": "UPG-1264",
+      "area": "install",
+      "claim": "A plan step a peer refuses while it installs a Proofkin upgrade doesn't fail: the peer marks that refusal (This agent is installing a Proofkin upgrade; try again shortly) as a machine stop, and the step waits for the peer to come back, up to the plan step's grace for a lost connection, its card saying so, and is then sent again; a squad step that isn't tied to that peer may go to another member instead. If the peer doesn't come back in time, the step fails with a machine stop, so the boss resumes the run by itself. The same refusal from a peer on an older version, which doesn't mark it, is recognized by its words and counts as a machine stop.",
+      "tests": [
+        "upgrade::a_plan_step_refused_by_a_peer_installing_an_upgrade_waits_and_goes_once_it_is_back",
+        "upgrade::a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_stop",
+        "lib::plan::an_older_peers_upgrade_refusal_is_a_machine_stop"
+      ]
+    },
+    {
       "id": "SERVICE-1",
       "area": "install",
       "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. On Windows the entry starts the supervisor through conhost --headless so no window opens. Ending the task stops the supervisor and agent, and status gives the command, with its saved start arguments, to reinstall an older entry. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",
@@ -4678,6 +4688,40 @@
         "lib::plan::a_squad_step_held_back_on_its_machine_for_long_moves_to_another_member",
         "lib::plan::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
         "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings"
+      ]
+    },
+    {
+      "id": "REPORT-1286",
+      "area": "squads",
+      "claim": "Each peer reports each folder's task limit and how many editing tasks it runs or queues there, and how many of those are the receiving agent's; a folder without a limit runs any number. An older peer that reports neither counts as one task at a time per folder, the boss's own (issue #1286).",
+      "tests": [
+        "lib::shares::peers_report_each_folders_task_limit_and_tasks_and_older_ones_count_as_one",
+        "lib::agent::an_agent_reports_each_folders_tasks_and_how_many_are_the_peers",
+        "lib::plan::a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task"
+      ]
+    },
+    {
+      "id": "PLACE-1286",
+      "area": "squads",
+      "claim": "The boss places a squad step only on a member whose folder can start it now: it never sends the step to a member whose folder is at its task limit while another member's folder is free, and the choice says why. If no member can start it, the step waits at the boss and its card says so ('waiting for a free proofkin folder on #devboxes (6 busy)'); it goes to the first member that frees up (issue #1286).",
+      "tests": [
+        "lib::plan::a_squad_step_goes_only_where_its_folder_can_start_it_now"
+      ]
+    },
+    {
+      "id": "MOVE-1286",
+      "area": "squads",
+      "claim": "A squad step queued at a member whose model hasn't started moves before its model starts: to another member that can start it now, and when its member leaves the squad; it stays while no other member can start it now. A step whose model has started doesn't move (issue #1286).",
+      "tests": [
+        "lib::plan::a_queued_squad_step_moves_before_its_model_starts"
+      ]
+    },
+    {
+      "id": "CARD-1286",
+      "area": "squads",
+      "claim": "Until its model starts, a squad step sent to a member doesn't count as running: its card and progress say what it waits for instead of Running ('sent to worker3: waiting for it to start', or 'waiting for worker3's proofkin folder: plan 402's build is using it' when queued there for its folder) (issue #1286).",
+      "tests": [
+        "lib::plan::until_its_model_starts_a_squad_steps_card_says_what_it_waits_for"
       ]
     },
     {

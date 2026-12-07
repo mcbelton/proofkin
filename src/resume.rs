@@ -441,6 +441,7 @@ impl ContinuedPull {
             boss_merges: false,
             people: crate::pulls::approvals::PeopleAsk::Now,
             requester_github: None,
+            copilot_review: false,
         })
     }
 

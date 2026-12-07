@@ -28,10 +28,15 @@ use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
 };
 use proofkin::pulls::{
-    Asked, ChecksWait, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
-    ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status,
+    Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
+    MergedPullRequest, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads,
+    Status,
+};
+use proofkin::repo_access::{
+    Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
 use proofkin::runs::{self, RunRecord};
+use proofkin::trust::ProvenGithub;
 use proofkin::ui::{self, UiInfo};
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
@@ -406,8 +411,9 @@ impl PullRequests for FastPulls {
         share: &str,
         number: u64,
         head: Option<&str>,
+        boss_asks: bool,
     ) -> Result<(CopilotReview, Option<String>)> {
-        self.0.copilot_review(share, number, head).await
+        self.0.copilot_review(share, number, head, boss_asks).await
     }
 
     async fn copilot_reviewed(
@@ -687,12 +693,22 @@ impl Fixture {
         status_pause: Option<Arc<StatusPause>>,
         boss_model: Option<Arc<dyn Executor>>,
     ) -> Self {
-        Self::build(gh, mode, threads, status_pause, boss_model, None).await
+        Self::build(gh, mode, threads, status_pause, boss_model, None, |_, _| {}).await
     }
 
     /// A fixture whose folder's agent announces release `version`.
     async fn with_worker_version(gh: &Path, mode: Mode, version: &str) -> Self {
-        Self::build(gh, mode, Vec::new(), None, None, Some(version)).await
+        Self::build(gh, mode, Vec::new(), None, None, Some(version), |_, _| {}).await
+    }
+
+    /// A fixture whose folder's agent announces release `version`, set up further by
+    /// `setup` with the boss's endpoint ID before it starts.
+    async fn with_worker(
+        gh: &Path,
+        version: &str,
+        setup: impl FnOnce(&mut AgentConfig, iroh::EndpointId),
+    ) -> Self {
+        Self::build(gh, Mode::Off, Vec::new(), None, None, Some(version), setup).await
     }
 
     async fn build(
@@ -702,6 +718,7 @@ impl Fixture {
         status_pause: Option<Arc<StatusPause>>,
         boss_model: Option<Arc<dyn Executor>>,
         worker_version: Option<&str>,
+        setup: impl FnOnce(&mut AgentConfig, iroh::EndpointId),
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -879,6 +896,7 @@ impl Fixture {
             github: None,
             agents: Vec::new(),
         });
+        setup(&mut worker, boss_key.public());
         let boss = boss_config(boss_key.clone(), worker.secret_key.public(), boss_model);
         let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
         let (boss, boss_events) = Agent::bind(boss).await.unwrap();
@@ -949,6 +967,7 @@ impl Fixture {
             boss_merges: false,
             people: Default::default(),
             requester_github: Some("boss".into()),
+            copilot_review: false,
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
@@ -1227,7 +1246,17 @@ exec node '{}' "$@"
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
+    // The test's git, the fake gh's and Proofkin's use only the settings the test's
+    // repositories set: none from the machine's git configuration (its hooks, say) or from
+    // the GIT_* variables of the agent that runs the tests (#1290).
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            child.env_remove(name);
+        }
+    }
     child
+        .env("GIT_CONFIG_GLOBAL", machine_free_git_config(gh))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["--exact", test, "--nocapture"])
         .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         // Tries for a failed job's log wait 50 ms apart here, not 150 s.
@@ -1249,6 +1278,113 @@ exec node '{}' "$@"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+/// A global git configuration, in `dir`, that stands in for the machine's: it only points
+/// the attributes and ignore files git would still read from `~/.config/git` at empty files.
+fn machine_free_git_config(dir: &Path) -> PathBuf {
+    let path = |name: &str| {
+        fs::write(dir.join(name), "").unwrap();
+        dir.join(name).display().to_string().replace('\\', "/")
+    };
+    let config = dir.join("gitconfig");
+    let text = format!(
+        "[core]\n\tattributesFile = \"{}\"\n\texcludesFile = \"{}\"\n",
+        path("git-attributes"),
+        path("git-ignore"),
+    );
+    fs::write(&config, text).unwrap();
+    config
+}
+
+/// Issue #1290: on a devbox, these tests' git ran the hooks and settings of the machine's
+/// git configuration, and failed with "error: Please commit or stash them.". A conflict
+/// round still merges, checks and pushes when the machine's configuration, and the GIT_*
+/// variables the tests inherit, name hooks that all fail that way and settings unlike
+/// those the tests' repositories set.
+#[test]
+fn a_conflict_round_passes_whatever_git_hooks_and_settings_the_machine_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = dir.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    for name in [
+        "pre-commit",
+        "post-checkout",
+        "pre-merge-commit",
+        "post-merge",
+        "pre-push",
+    ] {
+        let hook = hooks.join(name);
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'error: Please commit or stash them.' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let hooks_path = hooks.display().to_string().replace('\\', "/");
+    let config = dir.path().join("machine.gitconfig");
+    fs::write(
+        &config,
+        format!(
+            "[core]\n\thooksPath = \"{hooks_path}\"\n\tautocrlf = true\n\tsafecrlf = true\n\
+             [merge]\n\tff = only\n[pull]\n\trebase = true\n"
+        ),
+    )
+    .unwrap();
+    let on_this_machine = |command: &mut Command| {
+        command
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", &hooks_path);
+    };
+    // Such a machine's git fails a commit as the devbox's failed the tests.
+    let repo = dir.path().join("repo");
+    let mut init = Command::new("git");
+    init.arg("init").arg("-q").arg(&repo);
+    on_this_machine(&mut init);
+    assert!(init.status().unwrap().success());
+    // CRLF: with this machine's autocrlf and safecrlf, git refuses to add a file with LF
+    // line ends ("LF would be replaced by CRLF"), so only the hooks fail the commit.
+    fs::write(repo.join("README.md"), "base\r\n").unwrap();
+    let mut add = Command::new("git");
+    add.arg("-C").arg(&repo).args(["add", "README.md"]);
+    on_this_machine(&mut add);
+    assert!(add.status().unwrap().success());
+    let mut commit = Command::new("git");
+    commit.arg("-C").arg(&repo).args([
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@test",
+        "commit",
+        "-qm",
+        "Base",
+    ]);
+    on_this_machine(&mut commit);
+    let refused = commit.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Please commit or stash them."));
+
+    let mut round = Command::new(std::env::current_exe().unwrap());
+    round.args([
+        "--exact",
+        "a_conflicting_pull_request_has_its_running_ci_cancelled_once_then_waits_for_ci_on_the_merge",
+        "--nocapture",
+    ]);
+    on_this_machine(&mut round);
+    let out = round.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
 
 struct MergePlan {
@@ -6403,4 +6539,211 @@ async fn a_new_pr_does_not_ask_copilot_by_default(gh: &Path) {
     assert!(f.calls("RequestCopilot").is_empty());
     assert!(f.calls("CopilotReviews").is_empty());
     f.shutdown().await;
+}
+
+/// GitHub, asked what an account may do in the repository: it may write.
+struct WriteAccess;
+
+#[async_trait]
+impl Permissions for WriteAccess {
+    async fn permission(&self, _host: &str, _slug: &str, _login: &str) -> Result<RepoPermission> {
+        Ok(RepoPermission::Write)
+    }
+}
+
+/// Has the worker tell its owner's own peers from other people's by the GitHub accounts
+/// they proved (#1204): its owner signs in as `worker`, and the boss proved `boss_login`.
+/// Were the boss another person's, its account may write the repository, as checked just
+/// now.
+fn boss_proved(boss_login: &'static str) -> impl FnOnce(&mut AgentConfig, iroh::EndpointId) {
+    move |worker, boss| {
+        let account = |login: &str| ProvenGithub {
+            login: login.into(),
+            host: "github.com".into(),
+        };
+        worker
+            .trust
+            .set_proven_github(&boss, Some(account(boss_login)));
+        let path = worker.worktrees_dir.with_file_name("repo-access.json");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        Checks {
+            upgraded: true,
+            checks: vec![RepoCheck {
+                peer: boss,
+                host: "github.com".into(),
+                repo: "acme/app".into(),
+                login: Some(boss_login.into()),
+                permission: RepoPermission::Write,
+                why: None,
+                checked_ms: u64::try_from(now.as_millis()).unwrap(),
+            }],
+        }
+        .save(&path)
+        .unwrap();
+        let own = Own {
+            account: Some(account("worker")),
+            peers: Vec::new(),
+        };
+        worker.repo_access = Some(Arc::new(RepoAccess::new(path, Arc::new(WriteAccess), own)));
+    }
+}
+
+impl Fixture {
+    /// Runs a plan whose step `ship` opens a new pull request on the worker for the boss,
+    /// whose **Ask Copilot to review each pull request** is `boss_switch`. GitHub accepts a
+    /// Copilot request and reports the pull request clean.
+    fn copilot_plan(&mut self, boss_switch: bool) -> MergePlan {
+        let mut profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "boss".into(),
+            host: "github.com".into(),
+        });
+        profile.config.plan_merge = PlanMerge::Owner;
+        profile.config.copilot_review = boss_switch;
+        profile.save().unwrap();
+        self.state["openNew"] = json!(true);
+        self.state["mergeStateStatus"] = json!("CLEAN");
+        self.state["copilotResponses"] = json!([201]);
+        self.save();
+        let ctx = RunContext {
+            owner_profile: Some(profile),
+            run_id: Some("copilot-test".into()),
+            merge_checks: self.merge_checks,
+            ..RunContext::default()
+        };
+        self.run_merge_plan(
+            &[
+                "track: off",
+                "impl @worker:app Signed work",
+                "ship after impl pr @worker:app update=off comments=off ci=off",
+            ],
+            ctx,
+        )
+    }
+
+    /// Waits for Copilot to be asked to review the signed head, then for the step to wait
+    /// for that review without calling the pull request ready; then Copilot reviews it.
+    async fn copilot_reviews(&mut self, run: &MergePlan) {
+        wait_for("Copilot asked to review", || {
+            !self.calls("RequestCopilot").is_empty()
+        })
+        .await;
+        run.says("Copilot's review").await;
+        self.wait_polls(2).await;
+        assert!(
+            self.ready_comments().is_empty(),
+            "not ready before Copilot's review"
+        );
+        self.state["copilotReviews"] = json!([submitted(COPILOT, "Bot", &self.signed)]);
+        self.save();
+    }
+}
+
+#[test]
+fn the_boss_switch_has_its_own_worker_ask_copilot_on_a_plans_pull_request_and_wait_for_it() {
+    with_fake_gh(
+        "the_boss_switch_has_its_own_worker_ask_copilot_on_a_plans_pull_request_and_wait_for_it",
+        async |gh| {
+            // The boss proved the worker's owner's account: it is the owner's own peer.
+            let mut f = Fixture::with_worker(gh, COPILOT_ASK_SINCE, boss_proved("worker")).await;
+            assert!(!f.profile.reload().unwrap().config.copilot_review);
+            let run = f.copilot_plan(true);
+            f.copilot_reviews(&run).await;
+            run.says("ready for you to merge").await;
+            // The worker asked once, with its own account, not the boss's.
+            assert_eq!(
+                f.calls("RequestCopilot"),
+                [json!({"head": f.signed, "code": 201})]
+            );
+            assert!(f.calls("BossRequestCopilot").is_empty());
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| !p.text.contains("Copilot wasn't asked")),
+            );
+            f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn with_the_boss_switch_off_the_workers_own_switch_still_asks_copilot_for_its_plans() {
+    with_fake_gh(
+        "with_the_boss_switch_off_the_workers_own_switch_still_asks_copilot_for_its_plans",
+        async |gh| {
+            let mut f = Fixture::with_worker(gh, COPILOT_ASK_SINCE, boss_proved("worker")).await;
+            f.profile.set_copilot_review(true).unwrap();
+            let run = f.copilot_plan(false);
+            f.copilot_reviews(&run).await;
+            run.says("ready for you to merge").await;
+            assert_eq!(
+                f.calls("RequestCopilot"),
+                [json!({"head": f.signed, "code": 201})]
+            );
+            f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn another_persons_peer_follows_its_own_copilot_switch_not_the_boss() {
+    with_fake_gh(
+        "another_persons_peer_follows_its_own_copilot_switch_not_the_boss",
+        async |gh| {
+            for worker_switch in [false, true] {
+                // The boss proved an account other than the worker's owner's: it is another
+                // person's, whose switch would have the worker's account pay for the review.
+                let mut f =
+                    Fixture::with_worker(gh, COPILOT_ASK_SINCE, boss_proved("boss-gh")).await;
+                f.profile.set_copilot_review(worker_switch).unwrap();
+                let run = f.copilot_plan(true);
+                if worker_switch {
+                    f.copilot_reviews(&run).await;
+                }
+                run.says("ready for you to merge").await;
+                assert_eq!(
+                    f.calls("RequestCopilot").len(),
+                    usize::from(worker_switch),
+                    "the worker's switch is {worker_switch}"
+                );
+                assert!(f.calls("BossRequestCopilot").is_empty());
+                f.waits_for_owner(run, "ready for you to merge").await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_worker_on_an_older_release_opens_the_pull_request_and_its_card_says_copilot_was_not_asked() {
+    with_fake_gh(
+        "a_worker_on_an_older_release_opens_the_pull_request_and_its_card_says_copilot_was_not_asked",
+        async |gh| {
+            // Like a release before the boss's request, the worker asks only on its own switch.
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.55.0").await;
+            let run = f.copilot_plan(true);
+            let note = format!("runs v0.55.0 (v{COPILOT_ASK_SINCE} asks)");
+            run.says("Copilot wasn't asked to review on your setting: ")
+                .await;
+            run.says(&note).await;
+            run.says("ready for you to merge").await;
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains("ready for you to merge") && p.text.contains(&note)),
+                "the card keeps saying why"
+            );
+            assert!(f.calls("RequestCopilot").is_empty());
+            f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
 }
