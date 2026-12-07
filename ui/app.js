@@ -9407,60 +9407,150 @@ async function syncTracker(button) {
   }
 }
 
+// Board items as GET /api/tracker/items gave them last; the trees the owner opened or closed
+// (by item), and whether the All sub-issues done group is open, until the dialog opens again.
+let trackerBoard = null;
+const trackerTreeOpen = new Map();
+let trackerDoneOpen = false;
+// Whether Board items shows closed sub-issues ("shown"), remembered by the page.
+const TRACKER_CLOSED_KEY = "p2pagents-board-closed";
+// The most open sub-issues a tree shows open at first.
+const TRACKER_TREE_OPEN = 5;
+
 async function openTrackerItems() {
   const list = $("#tracker-items");
   list.replaceChildren(el("li", { class: "muted small", text: "Loading…" }));
   $("#tracker-items-desc").textContent = "";
+  $("#tracker-items-status").textContent = "";
+  $("#tracker-items-filter").value = "";
+  $("#tracker-items-closed").checked = localStorage.getItem(TRACKER_CLOSED_KEY) === "shown";
+  trackerBoard = null;
+  trackerTreeOpen.clear();
+  trackerDoneOpen = false;
   $("#tracker-items-dialog").showModal();
   $("#tracker-items-close").focus();
   try {
     const res = await api("/api/tracker/items");
     const open = res.items.filter((i) => i.open);
     $("#tracker-items-h").textContent = res.board ? "Board items" : "Open issues";
-    const plans = "Each issue shows its sub-issues, three levels down, with their status and what they need. Plan it starts a plan that works on the issue: a step per open sub-issue at the bottom of its tree, after the steps for what each needs.";
     $("#tracker-items-desc").textContent = res.board
-      ? `${nOf(open.length, "open item")} on ${res.board.title}. ${plans}`
-      : `${nOf(open.length, "open issue")} of ${res.repo} (no board). ${plans}`;
+      ? `${nOf(open.length, "open item")} on ${res.board.title}.`
+      : `${nOf(open.length, "open issue")} of ${res.repo} (no board).`;
     if (res.notes?.length) {
       const sentences = res.notes.map((n) => (/[.!?]$/.test(n) ? n : `${n}.`));
       $("#tracker-items-desc").textContent += ` ${sentences.join(" ")}`;
     }
-    const groups = new Map();
-    for (const i of open) {
-      const key = res.board ? i.status || "No status" : "Open";
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(i);
-    }
-    list.replaceChildren(...(groups.size ? [...groups].map(([status, items]) => el("li", { class: "tracker-group" },
-      el("h3", { text: `${status} (${items.length})` }),
-      el("ul", { class: "list" }, ...items.map((i) => trackerItemNode(i, res.items, res.repo)))))
-      : [el("li", { class: "muted small", text: "Nothing open." })]));
+    trackerBoard = res;
+    renderTrackerItems();
   } catch (err) {
     list.replaceChildren(el("li", { class: "form-error", role: "alert", text: err.message }));
   }
 }
 
-/** Board items' row for item `i` (of `all`, on the tracker `repo`): its title line with
- * Plan it and Draft with a model… for an issue of the tracker's repository, its facts and
- * what it needs, then its sub-issue tree. */
-function trackerItemNode(i, all, repo) {
+/** Board items' filter and Show closed sub-issues switch redraw the list as they change;
+ * the page remembers the switch. */
+function wireTrackerItems() {
+  $("#tracker-items-filter").addEventListener("input", renderTrackerItems);
+  $("#tracker-items-closed").addEventListener("change", () => {
+    localStorage.setItem(TRACKER_CLOSED_KEY, $("#tracker-items-closed").checked ? "shown" : "hidden");
+    renderTrackerItems();
+  });
+}
+
+/** Board items' list: the open items the filter keeps, by status (or all as Open without a
+ * board), then those with every sub-issue done in a last group, closed at first. */
+function renderTrackerItems() {
+  const res = trackerBoard;
+  if (!res) return;
+  const list = $("#tracker-items");
+  const shows = { closed: $("#tracker-items-closed").checked, query: $("#tracker-items-filter").value };
+  const groups = new Map();
+  const done = [];
+  for (const i of res.items.filter((item) => item.open)) {
+    const row = trackerItemNode(i, res.items, res.repo, shows);
+    if (!row) continue;
+    if (i.sub_issues && i.sub_issues[1] > 0 && i.sub_issues[0] >= i.sub_issues[1]) {
+      done.push(row);
+      continue;
+    }
+    const key = res.board ? i.status || "No status" : "Open";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const shown = [...groups].map(([status, rows]) => el("li", { class: "tracker-group" },
+    el("h3", { text: `${status} (${rows.length})` }),
+    el("ul", { class: "list" }, ...rows)));
+  if (done.length) {
+    const rows = el("ul", { class: "list", id: "tracker-items-done", hidden: !trackerDoneOpen }, ...done);
+    const toggle = el("button", {
+      type: "button", class: "btn link small tracker-toggle", "aria-expanded": String(trackerDoneOpen),
+      "aria-controls": "tracker-items-done",
+      title: "Items still open with every sub-issue done: they can be closed",
+      onclick: () => {
+        trackerDoneOpen = !trackerDoneOpen;
+        rows.hidden = !trackerDoneOpen;
+        toggle.setAttribute("aria-expanded", String(trackerDoneOpen));
+      },
+    }, `All sub-issues done (${done.length})`);
+    shown.push(el("li", { class: "tracker-group" }, el("h3", {}, toggle), rows));
+  }
+  const empty = planTree.matches("", shows.query) ? "Nothing open." : "No item or open sub-issue matches the filter.";
+  list.replaceChildren(...(shown.length ? shown : [el("li", { class: "muted small", text: empty })]));
+  const kept = [...groups.values()].reduce((n, rows) => n + rows.length, done.length);
+  $("#tracker-items-status").textContent = shows.query.trim()
+    ? `${nOf(kept, "item")} ${kept === 1 ? "matches" : "match"} the filter.` : "";
+}
+
+/** Board items' row for item `i` (of `all`, on the tracker `repo`), on one line: a toggle
+ * for its sub-issue tree, its number and title (cut, the whole in its tooltip), how many of
+ * its sub-issues are done, its facts and open needs, and Plan it and Draft with a model…
+ * for an issue of the tracker's repository; then its tree, as `shows` says (its `closed`
+ * switch and filter `query`). Null when the filter keeps neither it nor a sub-issue. */
+function trackerItemNode(i, all, repo, shows = {}) {
+  const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo) : null;
+  const seen = tree ? planTree.visible(tree, shows) : null;
+  if (!(seen ? seen.matches : planTree.matches(name, shows.query))) return null;
   const facts = [
     i.kind === "pull_request" ? "pull request" : i.kind === "draft" ? "draft" : "",
     i.repo ?? "",
     i.agent ? `agent ${i.agent}` : "",
     i.assignees.length ? `assigned to ${i.assignees.join(", ")}` : "",
-    i.sub_issues ? `${i.sub_issues[0]} of ${i.sub_issues[1]} sub-issues done` : "",
     i.parent ? `part of #${i.parent}` : "",
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
     tree ? planTree.needsWords(tree.needs) : "",
   ].filter(Boolean).join(" · ");
-  const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const plannable = i.kind === "issue" && !i.repo;
+  const key = `${i.repo ?? ""}#${i.number}`;
+  const id = `tracker-tree-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  const subs = seen ? trackerTreeNode(seen.tree, `Sub-issues of ${tree.ref}`, seen.hidden) : null;
   const row = el("li", { class: "tracker-item" });
+  let toggle = el("span", { class: "tracker-toggle-space", "aria-hidden": "true" });
+  if (subs) {
+    const open = trackerTreeOpen.get(key) ?? (seen.rows > 0 && seen.open <= TRACKER_TREE_OPEN);
+    subs.id = id;
+    subs.hidden = !open;
+    toggle = el("button", {
+      type: "button", class: "btn link small tracker-toggle", "aria-expanded": String(open), "aria-controls": id,
+      "aria-label": `Sub-issues of ${tree.ref}`, title: "Show or hide its sub-issues",
+      onclick: () => {
+        const now = subs.hidden;
+        subs.hidden = !now;
+        toggle.setAttribute("aria-expanded", String(now));
+        trackerTreeOpen.set(key, now);
+      },
+    });
+  }
+  const sub = i.sub_issues;
   row.append(
-    el("div", { class: "task-top" },
-      i.url ? externalLink(i.url, name, name, { class: "task-title" }) : el("span", { class: "task-title", text: name }),
+    el("div", { class: "tracker-item-line" },
+      toggle,
+      i.url ? externalLink(i.url, name, name, { class: "task-title tracker-item-title", title: name })
+        : el("span", { class: "task-title tracker-item-title", text: name, title: name }),
+      sub ? el("span", { class: "tracker-item-done muted small" },
+        el("progress", { max: sub[1], value: sub[0], "aria-hidden": "true" }),
+        `${sub[0]} of ${sub[1]} done`) : null,
+      facts ? el("span", { class: "tracker-item-facts muted small", text: facts, title: facts }) : null,
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
@@ -9472,35 +9562,34 @@ function trackerItemNode(i, all, repo) {
           title: "Your profile's model reads the issue, its sub-issues and what they need, and writes a plan for it, for you to review and run",
           onclick: () => draftFromItem(i, all, repo),
         }, "Draft with a model…")) : null));
-  if (facts) row.append(el("p", { class: "muted small", text: facts }));
-  const subs = tree ? trackerTreeNode(tree, `Sub-issues of ${tree.ref}`) : null;
   if (subs) row.append(subs);
   return row;
 }
 
-/** The sub-issues of `node` (planTree.shown) as nested lists, so Tab walks them in tree
- * order and screen readers say each list's level: each a link to the issue on GitHub with
- * its status and what it needs, then its own; and how many aren't shown. `label` names the
- * list. Null for none. */
-function trackerTreeNode(node, label = null) {
+/** The sub-issues of `node` (planTree.visible's tree) as nested lists, so Tab walks them in
+ * tree order and screen readers say each list's level: each a link to the issue on GitHub
+ * (its title cut, the whole in its tooltip) with its status and open needs, then its own;
+ * how many aren't shown, and at the top level how many closed ones are `hidden`. `label`
+ * names the list. Null for none. */
+function trackerTreeNode(node, label = null, hidden = 0) {
   const kids = node.children.map((c) => {
     const name = `${c.ref} ${c.title}`;
     const facts = [c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs)].filter(Boolean).join(" · ");
     return el("li", { class: c.open ? "tracker-node" : "tracker-node closed" },
       el("span", { class: "tracker-node-line" },
-        c.url ? externalLink(c.url, name) : el("span", { text: name }),
+        c.url ? externalLink(c.url, name, name, { title: name }) : el("span", { text: name, title: name }),
         el("span", { class: "muted small", text: facts })),
       trackerTreeNode(c));
   });
-  if (node.more) {
+  if (node.unread > 0) {
     kids.push(el("li", { class: "tracker-node muted small", text: node.below
-      ? `${nOf(node.more, "more sub-issue")} below the third level, not shown`
-      : `${nOf(node.more, "more sub-issue")} not read from GitHub` }));
+      ? `${nOf(node.unread, "more sub-issue")} below the third level, not shown`
+      : `${nOf(node.unread, "more sub-issue")} not read from GitHub` }));
   }
+  if (hidden) kids.push(el("li", { class: "tracker-node tracker-hidden muted small", text: `${hidden} closed hidden` }));
   if (!kids.length) return null;
   return el("ul", { class: "tracker-tree", "aria-label": label }, ...kids);
 }
-
 /** The plan kind an issue's labels say (bug, feature, enhancement, documentation, task). */
 function kindOfLabels(labels = []) {
   const names = labels.map((l) => l.toLowerCase());
@@ -10880,6 +10969,7 @@ function init() {
   $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
   $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
   $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
+  wireTrackerItems();
   $("#link-repo-btn").addEventListener("click", openRepoDialog);
   $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
   $("#repo-new-form").addEventListener("submit", submitRepoNew);

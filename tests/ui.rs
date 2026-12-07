@@ -14142,12 +14142,14 @@ fn draft_with_a_model_from_a_board_item_gets_its_tree_and_needs() {
     plan_tree_cases("draft");
 }
 
-/// Board items shows each issue's sub-issue tree on a fake board: nested lists, three
-/// levels down, each sub-issue a link (reached by Tab in tree order) with its board status
-/// (or open or closed) and what it needs, the done needs with their state, and how many
-/// sub-issues aren't shown; the item's facts say what it needs. Plan it and Draft with a
-/// model… stay on the item's line and work on the tree; a cycle shows in its row and an
-/// error in the dialog (tests/board_items.test.cjs, run in node).
+/// Board items shows each item on one line on a fake board, with its open sub-issues in
+/// nested lists three levels down (a closed one only above an open one, and "N closed
+/// hidden"), each a link (reached by Tab in tree order) with its board status and open
+/// needs; Show closed sub-issues shows them all and is remembered; items with every
+/// sub-issue done go last; the filter keeps matching items and sub-issues and the counts
+/// follow it; a tree with more than 5 open sub-issues starts closed and opens with its
+/// toggle. Plan it and Draft with a model… stay on the item's line and work on the tree; a
+/// cycle shows in its row and an error in the dialog (tests/board_items.test.cjs, in node).
 #[test]
 fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_items.test.cjs");

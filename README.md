@@ -5170,12 +5170,22 @@ the run on GitHub: issue #M, which continues #12 (full), …*. A later run with
 when a run passes. An issue GitHub refuses to make is left out, and the run's tracking
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
-tracker, and **Board items** lists what is open by status. Under each issue is its tree:
-its sub-issues and theirs, three levels down, as indented lists. Each sub-issue links to
-GitHub (in a new tab) with its status on the board (else *open*, or *closed*, shown
-dimmed) and what it needs, when it is on the board too (*needs #836*, a done one with its
-state: *#12 (closed)*). The tree says how many sub-issues it doesn't show, and the item's
-own line what it needs. Tab walks the tree in order, and screen readers hear each list's
+tracker, and **Board items** lists what is open by status, and says how many items are
+open. Each item is one line: its number and title (cut with an ellipsis; the full title is
+in its tooltip), *N of M done* with a small progress bar, and its actions. Its tree opens
+and closes under it with the arrow before it, and starts closed when it has more than 5
+open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
+indented lists; a closed one shows only where an open one sits under it, dimmed, and the
+tree says how many closed sub-issues it hides (*3 closed hidden*). **Show closed
+sub-issues** shows them all, and the page remembers it. Each sub-issue links to GitHub (in
+a new tab) with its status on the board (else *open* or *closed*) and what it still
+needs, when it is on the board too (*needs #836*; needs already met are left out). Items
+still open with every sub-issue done go in a last group, **All sub-issues done (N)**,
+closed at first, so you can see what to close. **Filter** keeps the items and open
+sub-issues whose number or title has what you type, and the groups' counts follow it. The
+tracker reads every open sub-issue of an issue, past the first 50, up to GitHub's 100.
+The tree says how many open sub-issues it doesn't show, and the item's
+own line what it still needs. Tab walks the tree in order, and screen readers hear each list's
 level; text and dimmed titles use the theme's colors, AA in both themes, as
 [docs/ux-guidelines.md](docs/ux-guidelines.md) asks. **Plan it** and **Draft with a
 model…** stay on the item's own line. **Plan it** starts a plan on an
@@ -5219,7 +5229,9 @@ relationship, then each issue that a line saying `Needs #N` names in the issue's
 (`Needs owner/repo#N` for another repository; `needs`, `Needs:` and lists such as
 `Needs #3, #4 and acme/lib#5` count, code doesn't). Needs that are not on the board are
 looked up for their title and state. `tracker items` shows them as *needs #4, acme/lib#5*.
-To keep GitHub's rate limit, it lists 50 sub-issues of an issue and counts the rest. It
+To keep GitHub's rate limit, it reads 50 sub-issues of an issue, then the next pages only
+while the issue has open sub-issues not yet read, keeping just the open ones, so every
+open sub-issue is listed; the rest are counted. It
 reads the sub-issues of at most 200 issues at each level, and lists at most 20 needs per
 item (100 looked up in all). Where GitHub has no *blocked by* relationship (an older GitHub
 Enterprise Server), needs come only from `Needs #N` lines, and the list says so once.
