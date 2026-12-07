@@ -15934,6 +15934,24 @@ fn capacity_cases(part: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The node UI tests load ui/app.js through one loader (tests/app-loader.cjs, #1293): a section
+/// of the page runs with the helpers it calls from elsewhere in app.js, which no test names, and
+/// a fake a test defines after the loader replaces the page's own function.
+#[test]
+fn a_sliced_app_js_function_calls_helpers_from_outside_its_slice() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("app-loader.test.cjs"))
+        .output()
+        .expect("node must be installed to run the app.js loader's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The boss's Machine limits… dialog shows each limit with its owner's value and range,
 /// refuses a value past it naming the range, and keeps today's form for an older peer.
 #[test]

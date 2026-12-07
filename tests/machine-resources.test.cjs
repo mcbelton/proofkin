@@ -1,16 +1,12 @@
 // The machine line of a peer card: its resources, short and in full, or that none came.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const start = app.indexOf("function machineLine(");
-const end = app.indexOf("const peerUpgradePending", start);
-assert(start >= 0 && end > start, "read the web UI's machine line");
 const state = { peers: [] };
-const { machineLine } = vm.runInNewContext(
-  `${app.slice(start, end)};({ machineLine })`,
-  { state, el: (tag, attrs) => ({ tag, ...attrs }) },
+const { machineLine } = vm.runInContext(
+  `${slice("function machineLine(", "const peerUpgradePending")};({ machineLine })`,
+  Object.assign(loadApp({}), { state, el: (tag, attrs) => ({ tag, ...attrs }) }),
 );
 
 const GIB = 2 ** 30;

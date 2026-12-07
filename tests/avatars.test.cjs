@@ -7,16 +7,10 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const avatars = vm.runInThisContext(`${fs.readFileSync(path.join(ui, "avatars.js"), "utf8")}\n;avatars`);
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
-const eol = String.fromCharCode(10);
-const functions = ["el", "svgNode", "agentKind", "avatar", "renderMeAvatar"].map((name) => {
-  const start = `function ${name}(`;
-  assert.ok(app.includes(start), `app.js defines ${name}`);
-  return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
-});
 
 // Endpoint ids as agents have them: 64 hex characters.
 const keys = Array.from({ length: 64 }, (_, i) => crypto.createHash("sha256").update(`peer ${i}`).digest("hex"));
@@ -68,13 +62,13 @@ const page = {
     createTextNode: (text) => Object.assign(new Node("#text"), { textContent: text }),
   },
   XMLSerializer: class { serializeToString(node) { return markup(node); } },
-  $: (selector) => elements[selector],
   avatars,
   state: { me: { id: keys[1] }, peers: [{ id: keys[2], owner: "boss" }, { id: keys[3] }] },
   workerState: { owner: null, list: [{ id: keys[4] }, { name: "not-started" }] },
 };
-const { avatar, renderMeAvatar } =
-  vm.runInNewContext(`let shownFavicon = null;\n${functions.join(eol)}\n;({ avatar, renderMeAvatar })`, page);
+loadApp(page, statement("let shownFavicon"));
+page.$ = (selector) => elements[selector];
+const { avatar, renderMeAvatar } = page;
 
 const drawn = avatar({ id: keys[0] }, true);
 assert.equal(drawn.attrs.class, "avatar");

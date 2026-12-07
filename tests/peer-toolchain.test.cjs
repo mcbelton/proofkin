@@ -1,20 +1,13 @@
 // The Peers list's warning chips for a peer's folders whose Rust toolchain will fail their
 // Cargo checks, as its agent measured it, and where its owner finds the fix.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
-const code = section("function peerToolchainWarnings(", "/** The peer whose machine limits");
-const vmApi = vm.runInNewContext(
+const code = slice("function peerToolchainWarnings(", "/** The peer whose machine limits");
+const vmApi = vm.runInContext(
   `${code};({ peerToolchainWarnings })`,
-  { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) },
+  Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
 );
 const chips = (peer) => JSON.parse(JSON.stringify(vmApi.peerToolchainWarnings(peer) ?? null));
 
@@ -45,7 +38,7 @@ assert.equal(chips({ name: "carol", toolchain_warnings: [] }), null);
 assert.equal(chips({ name: "dave" }), null);
 
 // Each connected peer's row shows them under its machine line.
-const render = section("function renderPeers(", "function peerRows(");
+const render = slice("function renderPeers(", "function peerRows(");
 assert.match(render, /machineLine\(p\),\s*peerToolchainWarnings\(p\),/);
 
 console.log("ok: peer toolchain chips");

@@ -2,12 +2,9 @@
 // they name as short links (and no other links), commits shortened, long notices cut with Show
 // more, and the All, Messages and Activity filter. tests/ui.rs runs this with node.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(path.join(__dirname, "..", "ui", "app.js"), "utf8");
-const codeBetween = (start, end) => app.slice(app.indexOf(start), app.indexOf(end));
 const el = (tag, attrs = {}, ...children) => ({
   tag, attrs, children: children.flat().filter((c) => c != null && c !== false),
   replaceChildren(...nodes) { this.children = nodes; },
@@ -18,7 +15,7 @@ const opened = [];
 const stored = new Map();
 const avatarsDrawn = [];
 const feed = { children: [], append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; }, querySelector: () => null };
-const context = {
+const context = Object.assign(loadApp({}), {
   el, stamp: () => "now", state: { feed: [], ignored: [] },
   externalLink: (href, label, name) => el("a", { href, "aria-label": `${name} (opens a new tab)` }, label),
   openRun: (id) => opened.push(id),
@@ -29,9 +26,9 @@ const context = {
   keepAwakeAction: () => null, resolvedRefusal: () => true, refusalActions: () => null,
   // A message's bubble (tests/chat_markdown.test.cjs renders it for real).
   markdownShown: { chat: (words) => el("div", { class: "bubble" }, words) }, chatRefs: () => ({}),
-};
-const page = vm.runInNewContext(
-  `${codeBetween("function feedNode(", "// ---------- chat conversations ----------")};({ feedNode, feedParts, shortText, setFeedShow })`,
+});
+const page = vm.runInContext(
+  `${slice("function feedNode(", "// ---------- chat conversations ----------")};({ feedNode, feedParts, shortText, setFeedShow })`,
   context,
 );
 

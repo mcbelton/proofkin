@@ -2,7 +2,9 @@
 // with textContent (never innerHTML), so chat and task output can't inject markup.
 "use strict";
 
-const $ = (sel) => document.querySelector(sel);
+function $(sel) {
+  return document.querySelector(sel);
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -2132,7 +2134,9 @@ const chat = {
   m365: { account: null, agents: [] }, thread: { id: null, turns: [] },
 };
 const PRIVATE_CHAT = "/api/private-chat";
-const chatKey = (members) => members.slice().sort().join(",");
+function chatKey(members) {
+  return members.slice().sort().join(",");
+}
 
 function chatName(id) {
   const peer = state.trusted.find((item) => item.id === id);
@@ -2154,7 +2158,9 @@ function chatRefs() {
   add(state.me?.name, state.me?.id);
   return { mentions, issues: tracker?.linked ? tracker.tracker?.repo ?? null : null };
 }
-const chatRefsKey = (refs) => JSON.stringify([refs.issues, [...refs.mentions]]);
+function chatRefsKey(refs) {
+  return JSON.stringify([refs.issues, [...refs.mentions]]);
+}
 let chatRefsDrawn = null;
 
 /** Draws the messages again when what they link changed (a peer's name came or went, the
@@ -6294,9 +6300,15 @@ function perfMs(ms) {
   if (ms < 10_000) return `${ms.toFixed(1)} ms`;
   return `${(ms / 1000).toFixed(1)} s`;
 }
-const perfRate = (rate) => (rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`);
-const perfErrors = (rate) => (rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`);
-const perfBytes = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+function perfRate(rate) {
+  return rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`;
+}
+function perfErrors(rate) {
+  return rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`;
+}
+function perfBytes(bytes) {
+  return `${(bytes / 1e6).toFixed(1)} MB`;
+}
 
 /** The rows a perf report's charts and table show: each endpoint, or the whole run if the
  * tool measured no endpoints. */
@@ -6707,7 +6719,9 @@ async function loadPlaybooks() {
   renderPlanExplain();
 }
 
-const nOf = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+function nOf(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
 
 const PLAN_INTRO = [
   "**A plan runs several agent tasks on your peers, in order, and keeps evidence of what was proven.**",

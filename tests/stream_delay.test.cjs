@@ -4,19 +4,10 @@
 // stream the agent ended again at once. Runs ui/app.js's live updates, startSession and
 // connectPrivateChat with a fake clock and fake EventSource.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2] ?? path.join(__dirname, "..", "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const section = (start, end) => {
-  const from = app.indexOf(start);
-  const to = app.indexOf(end, from);
-  assert(from >= 0 && to > from, `read ${start} from the web UI`);
-  return app.slice(from, to);
-};
-const fn = (head) => `${head}${app.split(head)[1].split(`${eol}}`)[0]}${eol}}`;
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const DELAYED = "Live updates delayed: refreshing every 10 s";
 
@@ -86,7 +77,7 @@ function page() {
     emit(type) { for (const listener of this.listeners[type] ?? []) listener({ data: "{}" }); }
   }
   const noop = () => {};
-  const context = {
+  const context = Object.assign(loadApp({}), {
     ...clock, document, EventSource,
     signIn: Promise.resolve(null), authLost: false, token: "tab-session",
     state: {}, chat: { history: new Map(), drafts: new Map(), active: "all" },
@@ -119,14 +110,12 @@ function page() {
     loadConnect: noop, loadFactory: noop, loadInvites: noop, loadPlaybooks: async () => {},
     loadSkills: async () => {}, loadGithub: async () => {}, loadWorkiq: async () => {},
     loadTracker: async () => {},
-  };
-  const { startSession } = vm.runInNewContext([
+  });
+  vm.runInContext([
     'const PRIVATE_CHAT = "/api/private-chat";',
-    section("// ---------- live updates ----------", "// ---------- wiring ----------"),
-    fn("function connectPrivateChat() {"),
-    fn("async function startSession() {"),
-    ";({ startSession })",
+    slice("// ---------- live updates ----------", "// ---------- wiring ----------"),
   ].join(eol), context);
+  const { startSession } = context;
   const streams = () => sources.filter((s) => s.url.startsWith("/api/events?"));
   const chats = () => sources.filter((s) => s.url.startsWith("/api/private-chat/events?"));
   const visible = async (shown) => {
