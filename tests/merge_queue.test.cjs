@@ -4,21 +4,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, statement } = require("./app-loader.cjs");
 
-const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declaration = (name) => {
-  const start = app.includes(`async function ${name}(`) ? `async function ${name}(` : `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-};
-const constant = (name) => {
-  const start = `const ${name} = `;
-  assert.ok(app.includes(start), `app.js defines ${name}`);
-  return start + app.split(start)[1].split(eol + "};")[0] + eol + "};";
-};
 
 class Node {
   constructor(tag, text = "") {
@@ -35,12 +23,9 @@ class Node {
   addEventListener() {}
 }
 
-const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "taskActivityNode", "shownStatus", "waitKind", "taskWait",
-  "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode",
-  "taskNode"];
-const card = vm.runInNewContext(
-  [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();",
-    ...cardFunctions.map(declaration), "taskNode"].join(eol), {
+const card = vm.runInContext(
+  [statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("const openRounds ="),
+    "taskNode"].join(eol), Object.assign(loadApp({}), {
     Node,
     state: { tasks: [], runs: [] }, openPlans: new Map(),
     document: {
@@ -53,7 +38,7 @@ const card = vm.runInNewContext(
     planResumeParts: () => ({ actions: [], line: null }),
     externalLink: (href, text) => new Node("a", text),
     renderMarkdown: (text) => new Node("markdown", text),
-  });
+  }));
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
 const byClass = (node, name) => find(node, (n) => n.className?.split(" ").includes(name));
@@ -104,16 +89,15 @@ const page = {
 };
 const calls = [];
 let answer = async () => ({ mode: "strict" });
-const setting = vm.runInNewContext(
+const setting = vm.runInContext(
   ["let mergeMode = \"auto\";", "let mergeQueueMode;", "let savingMergeQueue = false;",
-    ...["renderMergeSwitch", "renderMergeQueueSetting", "loadMergeQueueSetting", "changeMergeQueueSetting"].map(declaration),
-    "({ load: loadMergeQueueSetting, change: changeMergeQueueSetting, render: renderMergeQueueSetting, manual: () => { mergeMode = \"owner\"; } })"].join(eol), {
+    "({ load: loadMergeQueueSetting, change: changeMergeQueueSetting, render: renderMergeQueueSetting, manual: () => { mergeMode = \"owner\"; } })"].join(eol), Object.assign(loadApp({}), {
     $: (selector) => page[selector],
     api: (url, options) => {
       calls.push({ url, options });
       return answer(url, options);
     },
-  });
+  }));
 
 (async () => {
   const button = page["#plan-merge-queue"];

@@ -1,16 +1,9 @@
 // Settings › Remote access (Web UI hosts) says how the UI is protected and, while the profile
 // allows other host names (proofkin ui hosts add), shows each with Remove (ui/app.js renderMe).
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(`function ${start}(`);
-  const last = app.indexOf(`function ${end}(`, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
 const element = () => ({
   children: [], dataset: {},
   append(...children) { this.children.push(...children); },
@@ -28,7 +21,7 @@ const state = { me: { profile: "boss", name: "boss", providers: [], ui_hosts: []
 const calls = { api: [], toasts: [], confirms: [] };
 let confirmAnswer = true;
 let apiReply = null;
-const context = {
+const context = Object.assign(loadApp({}), {
   $, state, document: {}, encodeURIComponent,
   el: (tag, attrs, ...children) => ({ tag, attrs: attrs ?? {}, children: children.flat().filter(Boolean) }),
   renderMeAvatar() {}, providerLabel: (p) => p, savingPause: false, changeAgentPause() {},
@@ -36,9 +29,9 @@ const context = {
   api: (path, options) => { calls.api.push({ path, method: options?.method }); return apiReply; },
   toast: (text, kind) => calls.toasts.push({ text, kind }),
   focusLost: () => false,
-};
-const { renderMe } = vm.runInNewContext(
-  `${section("renderMe", "availabilityNotice")};({ renderMe })`, context);
+});
+const { renderMe } = vm.runInContext(
+  `${slice("function renderMe(", "function availabilityNotice(")};({ renderMe })`, context);
 const text = (node) => typeof node === "string" ? node
   : [node.attrs?.text, ...(node.children ?? []).map(text)].filter(Boolean).join(" ");
 const nodes = (node, found = []) => {

@@ -10,22 +10,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount, newEvent } = require("./fake-page.cjs");
+const { loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const source = (file) => fs.readFileSync(path.join(ui, file), "utf8");
-const app = source("app.js");
 const index = source("index.html");
-const take = (name) => {
-  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-  assert.ok(found, `app.js defines ${name}`);
-  return found[0];
-};
-const line = (re, what) => {
-  const found = re.exec(app);
-  assert.ok(found, `app.js defines ${what}`);
-  return found[0];
-};
-const constant = (name) => line(new RegExp(`^const ${name} = (?:\\{[\\s\\S]*?\\r?\\n\\};|.*;)$`, "m"), name);
 
 const settle = async () => {
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
@@ -109,10 +98,6 @@ const findings = [
   root.remove();
 
   // ---------- the page: pick the findings, then Improve ----------
-  const helpers = [line(/^const \$ = .*$/m, "$"), line(/^let playbooks = .*$/m, "playbooks"),
-    line(/^const playbookPicker = .*$/m, "playbookPicker"), ...["CHECK_VARS", "APPROVER_VARS", "VAR_HELP",
-      "PLAYBOOK_VAR_HELP", "NO_WORKER"].map(constant),
-    ...["el", "api", "setPlaybookStep", "renderPlaybookVars", "openPlaybookFill"].map(take)];
   const requests = [];
   let answer = () => assert.fail("no request was expected");
   const sandbox = {
@@ -130,15 +115,12 @@ const findings = [
     },
     signIn: Promise.resolve(), authLost: false, token: "token",
     SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
-    showAuthError: () => assert.fail("the agent refused the page's token"),
     fetch: async (p, options = {}) => {
       const request = { method: options.method ?? "GET", path: p, body: JSON.parse(options.body ?? "null") };
       requests.push(request);
       const { status = 200, body } = answer(request);
       return { ok: status < 400, status, statusText: "", json: async () => body };
     },
-    folderChoiceLabel: (s) => s.name,
-    providerLabel: (p) => p,
     github: { repos: [] },
     state: {
       mode: "task",
@@ -150,8 +132,13 @@ const findings = [
     },
     console,
   };
-  vm.createContext(sandbox);
-  vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+  loadApp(sandbox, ...["let playbooks", "const playbookPicker", "const CHECK_VARS", "const APPROVER_VARS",
+    "const VAR_HELP", "const PLAYBOOK_VAR_HELP", "const NO_WORKER"].map(statement));
+  Object.assign(sandbox, {
+    showAuthError: () => assert.fail("the agent refused the page's token"),
+    folderChoiceLabel: (s) => s.name,
+    providerLabel: (p) => p,
+  });
   vm.runInContext(source("docs.js"), sandbox, { filename: "docs.js" });
   vm.runInContext(`playbooks = ${JSON.stringify([
     { name: "review-docs", description: "Review documents with a model",

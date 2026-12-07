@@ -2,11 +2,12 @@
 // can't deploy before it sends, Evaluate shows the last evaluation's result, and approving a
 // release redraws Deployments; with --list, the card's list of agents; with --catalog, its
 // Agents from peers dialog; with --accessibility, its WCAG checks. tests/ui.rs runs this with
-// node, on a small fake page: the script runs with the page's own el() and $ from ui/app.js.
+// node, on a small fake page: the script runs with app.js's functions (tests/app-loader.cjs).
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { app, loadApp } = require("./app-loader.cjs");
 
 // ---------- a fake page: what factory.js uses of the DOM ----------
 class Node {
@@ -383,14 +384,7 @@ const posts = () => calls.filter((c) => c.method === "POST");
 
 // ---------- the scripts, loaded as the page does ----------
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
-const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m].map((re) => {
-  const found = re.exec(app);
-  assert.ok(found, `app.js has ${re}`);
-  return found[0];
-});
-for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog)[\s\S]*?^}/gm)) helpers.push(source);
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document,
   Node,
   HTMLElement: Element,
@@ -410,9 +404,7 @@ const sandbox = {
   setTimeout,
   clearTimeout,
   console,
-};
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+});
 const el = (...args) => sandbox.el(...args);
 
 // Mount the factory's HTML fragments rather than duplicating their labels, roles and order.
