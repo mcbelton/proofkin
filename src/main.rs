@@ -11037,6 +11037,10 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.repo_access = Some(Arc::new(proofkin::repo_access::RepoAccess::for_profile(
             &profile,
         )));
+        // Its task and round commits are by its owner's GitHub account (#1208).
+        config.commit_author = Some(Arc::new(proofkin::authorship::ProfileAccount::new(
+            profile.clone(),
+        )));
         if args.serve {
             let data = profile.data_folder();
             std::fs::create_dir_all(&data)
