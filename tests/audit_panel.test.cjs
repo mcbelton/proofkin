@@ -2,21 +2,7 @@
 // pages, is folded and stays open across reloads; an automatic merge is one, not a peer's
 // task, including entries from before it was flagged.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
-const eol = String.fromCharCode(10);
-const section = (start, end) => {
-  const from = app.indexOf(start);
-  assert.ok(from >= 0 && app.indexOf(end, from) > from, `app.js has ${start}`);
-  return app.slice(from, app.indexOf(end, from));
-};
-const fn = (name) => {
-  const start = `function ${name}(`;
-  return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
-};
+const { loadApp, slice } = require("./app-loader.cjs");
 
 class Node {
   constructor(tag, text = "") {
@@ -36,20 +22,22 @@ class Node {
 const elements = { "#audit-panel": new Node("section"), "#audit-list": new Node("ul"), "#audit-count": new Node("span") };
 let entries = [];
 const markdown = [];
-const page = vm.runInNewContext(
-  [fn("el"), section("const FEED_LINKS = ", "function feedParts("), fn("feedParts"),
-    section("// ---------- audit log ----------", "// ---------- composer ----------"), "({ loadAudit })"].join(eol), {
-    Node,
-    document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
-    $: (selector) => elements[selector],
-    api: async () => ({ enabled: true, entries }),
-    stamp: (ms) => `at ${ms}`, duration: (ms) => `${ms} ms`, providerLabel: () => "Copilot",
-    usageText: () => "", ACCESS_SHORT: { full: "Full", "read-only": "Read only" },
-    externalLink: (href, text) => Object.assign(new Node("a", text), { href }),
-    openRun: () => {},
-    renderMarkdown: (text) => { markdown.push(text); return new Node("markdown", text); },
-    markdownShown: { note: (text) => { markdown.push(text); return new Node("markdown", text); } },
-  });
+const page = loadApp({
+  Node,
+  document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
+  ACCESS_SHORT: { full: "Full", "read-only": "Read only" },
+  renderMarkdown: (text) => { markdown.push(text); return new Node("markdown", text); },
+  markdownShown: { note: (text) => { markdown.push(text); return new Node("markdown", text); } },
+}, slice("const FEED_LINKS = ", "function feedParts("),
+slice("// ---------- audit log ----------", "// ---------- composer ----------"));
+Object.assign(page, {
+  $: (selector) => elements[selector],
+  api: async () => ({ enabled: true, entries }),
+  stamp: (ms) => `at ${ms}`, duration: (ms) => `${ms} ms`, providerLabel: () => "Copilot",
+  usageText: () => "",
+  externalLink: (href, text) => Object.assign(new Node("a", text), { href }),
+  openRun: () => {},
+});
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
 const items = () => elements["#audit-list"].children;

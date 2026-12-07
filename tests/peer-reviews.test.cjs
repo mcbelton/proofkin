@@ -14,25 +14,13 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice, statement } = require("./app-loader.cjs");
 
 const PARTS = ["card", "badge", "audit"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: peer-reviews.test.cjs <${PARTS.join("|")}>`);
 
 const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
-const eol = String.fromCharCode(10);
-const declaration = (name) => {
-  const start = app.includes(`async function ${name}(`) ? `async function ${name}(` : `function ${name}(`;
-  const body = app.split(start)[1];
-  assert.ok(body, `app.js defines ${name}`);
-  return start + body.split(eol + "}")[0] + eol + "}";
-};
-const constant = (name) => {
-  const start = `const ${name} = `;
-  assert.ok(app.includes(start), `app.js defines ${name}`);
-  return start + app.split(start)[1].split(eol + "};")[0] + eol + "};";
-};
 
 class Node {
   constructor(tag, text = "") {
@@ -60,16 +48,13 @@ const NOW = Date.UTC(2026, 2, 3, 10, 0);
 const MIN = 60000;
 
 function cardCases() {
-  const cardFunctions = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "taskActivityNode",
-    "shownStatus", "waitKind", "taskWait", "waitingTitle", "statusNode", "taskStatusText", "lastRoundNode",
-    "approvalsNode", "reviewMinutes", "peerReviewNode", "stepRetryChoice", "stepRetryNode", "taskNode"];
   class FixedDate extends Date {
     static now() { return NOW; }
   }
   const links = [];
-  const card = vm.runInNewContext(
-    [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();",
-      ...cardFunctions.map(declaration), "taskNode"].join(eol), {
+  const page = loadApp({}, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="),
+    "const openRounds = new Set();");
+  const card = Object.assign(page, {
       Node, Date: FixedDate, document,
       state: { tasks: [], runs: [] }, openPlans: new Map(),
       stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
@@ -84,7 +69,7 @@ function cardCases() {
         return a;
       },
       renderMarkdown: (text) => new Node("markdown", text),
-    });
+    }).taskNode;
   const step = (peer_reviews, more = {}) => ({
     id: 7, step: "ship", plan: 3, provider: "copilot", target: "belton-devbox:app",
     pull_request: true, started_ms: 1, status: "running", progress: {
@@ -143,15 +128,10 @@ function cardCases() {
 async function badgeCases() {
   const fake = require("./fake-page.cjs");
   const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-  const start = app.indexOf("const peerUpgradePending =");
-  const end = app.indexOf("function resolvedRefusal(", start);
-  assert.ok(start >= 0 && end > start, "app.js draws the connected peer cards");
-  const el = /^function el\([\s\S]*?\r?\n\}\r?\n/m.exec(app);
-  const dollar = /^const \$ = .*$/m.exec(app);
   fake.mount(index, "section", 'class="card" aria-labelledby="peers-h"');
   fake.mount(index, "section", 'class="card" aria-labelledby="trust-h"');
   const state = { me: { name: "release-boss" }, peers: [], trusted: [] };
-  const sandbox = {
+  const sandbox = Object.assign(loadApp({}), {
     document: fake.document, Node: fake.Node, state,
     avatar: () => null,
     loadBadge: () => null,
@@ -162,9 +142,9 @@ async function badgeCases() {
     hideResolvedRefusals() {},
     renderTaskOptions() {},
     syncEditorModels() {},
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(`"use strict";${eol}${dollar[0]}${eol}${el[0]}${eol}${app.slice(start, end)}`, sandbox, { filename: "app.js" });
+  });
+  vm.runInContext(`"use strict";\n${slice("const peerUpgradePending =", "function resolvedRefusal(")}`, sandbox,
+    { filename: "app.js" });
   const hex = (c) => c.repeat(64);
   state.peers = [
     { id: hex("a"), short: "aaaa…aaaa", name: "belton-devbox", version: "0.40.0", capabilities: ["copilot"],
@@ -202,7 +182,7 @@ async function auditCases() {
     engine: "skill:code-review", error: "it doesn't review ada/app for mallory",
     peer_review_text: "Refused to review https://github.com/ada/app/pull/8 for mallory: it doesn't review ada/app for mallory",
   }];
-  const loadAudit = vm.runInNewContext([declaration("el"), declaration("loadAudit"), "loadAudit"].join(eol), {
+  const loadAudit = Object.assign(loadApp({}), {
     Node, document,
     api: async () => ({ enabled: true, entries }),
     $: (sel) => nodes[sel],
@@ -212,7 +192,7 @@ async function auditCases() {
       Object.assign(a.attrs, { href, "aria-label": label });
       return a;
     },
-  });
+  }).loadAudit;
   await loadAudit();
   const items = nodes["#audit-list"].children;
   assert.equal(items.length, 2);

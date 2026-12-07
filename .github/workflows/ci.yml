@@ -46,9 +46,24 @@ jobs:
         with:
           name: evidence-report
           path: target/evidence/
+      # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
+      # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
         if: always()
-        run: test -f target/evidence/report.md && cat target/evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          summary=target/evidence/summary.md
+          test -f "$summary"
+          limit=$((1000 * 1024))
+          if [ "$(wc -c < "$summary")" -le "$limit" ]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
+            cut="$RUNNER_TEMP/evidence-summary-cut.md"
+            head -c "$limit" "$summary" > "$cut"
+            fences=$(grep -c '^```' "$cut" || true)
+            if [ $((fences % 2)) -eq 1 ]; then printf '\n```' >> "$cut"; fi
+            printf '\n\n**This summary was cut at 1000 KB.** The full report is `report.md` in the run'"'"'s `evidence-report` artifact.\n' >> "$cut"
+            cat "$cut" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Whether the pull request changes what the image is built from.
   changes:

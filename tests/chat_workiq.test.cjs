@@ -2,19 +2,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { app, loadApp, slice, statement } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const composer = app.slice(app.indexOf("function chatAskTargets()"), app.indexOf("function showChatContext("));
-const declarations = ["el", "chatName", "externalLink", "async submitComposer", "shownStatus", "waitKind", "taskWait",
-  "waitingTitle", "statusNode", "taskStatusText", "reviewText", "stepRetryChoice", "stepRetryNode",
-  "taskNode", "resultContent"].map((name) => {
-  const start = name.startsWith("async ") ? `async function ${name.slice(6)}(` : `function ${name}(`;
-  return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
-});
-const statuses = "const STATUS_TEXT = " + app.split("const STATUS_TEXT = ")[1].split("};")[0] + "};"
-  + eol + "const WAITING_ON = " + app.split("const WAITING_ON = ")[1].split("};")[0] + "};";
 assert(app.includes('$("#chat-new-ask").addEventListener("click", newWorkiqConversation)'));
 // The elapsed time of a running question goes on counting, and the live stream updates its turn.
 assert(app.includes('document.querySelectorAll(".ask-elapsed[data-start]")'));
@@ -89,11 +80,15 @@ const deleted = [];
 // What POST /api/chat/ask answers, in order: a task, or a promise of one.
 const replies = [];
 let listings = 0;
-const page = {
-  $, Node, state, chat, workiq: signedOut, authLost: false, composerBusy: false, openResults: new Map(),
+const page = loadApp({
+  Node, state, chat, workiq: signedOut, authLost: false, composerBusy: false, openResults: new Map(),
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
-  stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot", promptNode: () => null,
-  ICONS: {}, icon: () => null, renderMarkdown: (text) => new Node(null, text),
+  ICONS: {}, renderMarkdown: (text) => new Node(null, text),
+}, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="),
+slice("function chatAskTargets()", "function showChatContext("));
+Object.assign(page, {
+  $, stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot", promptNode: () => null,
+  icon: () => null,
   showChatContext() {}, async loadWorkiq() {}, toast(text) { throw new Error(`unexpected toast: ${text}`); },
   updateComposer: () => page.renderChatAsk(), updateChatAudience: () => page.renderChatAsk(),
   // As the page does with a task from the live stream.
@@ -118,9 +113,9 @@ const page = {
     posted.push(JSON.parse(request.body));
     return replies.shift();
   },
-};
+});
 const scripts = ["m365.js", "models.js"].map((file) => fs.readFileSync(path.join(ui, file), "utf8"));
-vm.runInNewContext([...scripts, statuses, composer, ...declarations].join(eol), page);
+vm.runInContext(scripts.join(eol), page);
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const feed = () => $("#ask-feed").textContent;

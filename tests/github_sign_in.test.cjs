@@ -7,16 +7,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { app, loadApp, statement, take } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(process.argv[2] ?? path.join(ui, "app.js"), "utf8");
 const linkJs = fs.readFileSync(path.join(ui, "link.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const take = (name) => {
-  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-  assert.ok(found, `app.js defines ${name}`);
-  return found[0];
-};
 const line = (pattern, script = app) => {
   const found = script.split(/\r?\n/).find((l) => pattern.test(l));
   assert.ok(found, `the script has ${pattern}`);
@@ -35,7 +30,7 @@ const timers = [];
 const stored = new Map();
 let replaced = null;
 let authShown = 0;
-const sandbox = {
+const sandbox = loadApp({
   document, Node, HTMLElement: Element, token: "",
   fetch: async (url, options = {}) => {
     const request = { method: options.method ?? "GET", url, redirect: options.redirect };
@@ -48,20 +43,14 @@ const sandbox = {
   clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
   sessionStorage: { setItem: (k, v) => stored.set(k, v), getItem: (k) => stored.get(k) ?? null },
   location: { pathname: "/", replace: (url) => { replaced = url; } },
-  // The real one ends a session's page; here, that it was asked to and what it shows.
-  showAuthError: () => {
-    authShown += 1;
-    sandbox.showGithubSignInBanner();
-  },
   console,
+}, line(/^const UI_SESSION_KEY = /, linkJs), statement("const UNREACHABLE ="), statement("let githubHere ="),
+statement("let githubFlow ="));
+// The real one ends a session's page; here, that it was asked to and what it shows.
+sandbox.showAuthError = () => {
+  authShown += 1;
+  sandbox.showGithubSignInBanner();
 };
-vm.createContext(sandbox);
-vm.runInContext([
-  line(/^const \$ = /), line(/^const UI_SESSION_KEY = /, linkJs), line(/^const UNREACHABLE = /),
-  line(/^let githubHere = /), line(/^let githubFlow = /),
-  take("showGithubSignInBanner"),
-  ...["showGithubSignIn", "startGithubSignIn", "pollGithubSignIn", "cancelGithubSignIn", "endGithubSignIn"].map(take),
-].join("\n"), sandbox, { filename: "app.js" });
 mount(index, "section", 'class="session-banner" id="github-signin-banner"');
 vm.runInContext(line(/\$\("#github-signin-start"\)\.addEventListener/), sandbox);
 vm.runInContext(line(/\$\("#github-signin-cancel"\)\.addEventListener/), sandbox);

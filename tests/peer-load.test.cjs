@@ -1,16 +1,12 @@
 // Badge labels and tooltips, from the same pure function the Squads card uses.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const start = app.indexOf("function availabilityNotice(");
-const end = app.indexOf("function machineLine(", start);
-assert(start >= 0 && end > start, "read the web UI's peer state and badge");
 const state = { tasks: [] };
-const { peerState, loadBadge } = vm.runInNewContext(
-  `${app.slice(start, end)};({ peerState, loadBadge })`,
-  { state, el: (tag, attrs) => ({ tag, ...attrs }) },
+const { peerState, loadBadge } = vm.runInContext(
+  `${slice("function availabilityNotice(", "function machineLine(")};({ peerState, loadBadge })`,
+  Object.assign(loadApp({}), { state, el: (tag, attrs) => ({ tag, ...attrs }) }),
 );
 
 const peer = { id: "1", name: "worker", capabilities: ["copilot"] };

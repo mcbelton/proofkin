@@ -2,22 +2,15 @@
 // what each check typically costs there, and its older peers named with the release to
 // upgrade to. Numbers only; text, never markup or style attributes.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
-const app = fs.readFileSync(process.argv[2], "utf8");
-const section = (start, end) => {
-  const first = app.indexOf(start);
-  const last = app.indexOf(end, first);
-  assert(first >= 0 && last > first, start);
-  return app.slice(first, last);
-};
-const code = section("function machineGib(", "function machineResources(")
-  + section("function spanText(", "function progressTime(")
-  + section("function peerRows(", "function resolvedRefusal(");
-const vmApi = vm.runInNewContext(
+const code = slice("function machineGib(", "function machineResources(")
+  + slice("function spanText(", "function progressTime(")
+  + slice("function peerRows(", "function resolvedRefusal(");
+const vmApi = vm.runInContext(
   `${code};({ peerRows, peerMachineGroups, machineGroupRow, machineCharts })`,
-  { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) },
+  Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
 );
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -138,6 +131,19 @@ assert.equal(plain(vmApi.machineGroupRow(quiet)).children.length, 2, "heading an
 assert.deepEqual(
   plain(vmApi.peerRows([peers[2]], {}, now)).map((r) => (r.peer ? r.peer.name : r.notes)),
   [["old (an older release): resources not reported: v0.52.0; upgrade to report them"], "old"],
+);
+
+// A peer whose owner withholds its machine's readings from this agent (#1214) is named with
+// why, not with a release to upgrade to.
+const withheld = {
+  name: "carol-pc",
+  version: "0.60.0",
+  load: { slots: 2, room: true, machine_withheld: true },
+  telemetry_note: "machine readings not shared with this agent: it sends only its free slots and whether it has room",
+};
+assert.deepEqual(
+  plain(vmApi.peerRows([withheld], {}, now)).map((r) => (r.peer ? r.peer.name : r.notes)),
+  [[`carol-pc: ${withheld.telemetry_note}`], "carol-pc"],
 );
 
 console.log("ok: machine charts, check costs and upgrade notes");

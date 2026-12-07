@@ -2,7 +2,9 @@
 // with textContent (never innerHTML), so chat and task output can't inject markup.
 "use strict";
 
-const $ = (sel) => document.querySelector(sel);
+function $(sel) {
+  return document.querySelector(sel);
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -794,6 +796,8 @@ function peerState(peer, tasks) {
     `${running} running in ${slots} task slots; ${queued} queued for a slot${limit != null ? `; at most ${limit} may wait` : ""}${yours ? `; ${yours} of those are yours` : ""}`,
   ] : [];
   if (full) lines.push("Its queue is full: a task sent now is refused, and a plan's step waits here for room.");
+  // Another person's peer that shares only its slots and whether it has room (#1214).
+  if (load.machine_withheld) lines.push(load.room ? "It has room for a task now." : "It has no room for a task now.");
   lines.push(...waits.map(([n, where]) => `${n} waiting ${where} (not using a slot)`));
   if (inferred) lines.push("This peer hasn't reported what your tasks are waiting for.");
   for (const t of own) {
@@ -1188,6 +1192,7 @@ function renderPeers() {
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: t.name, title: t.name }),
           t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
+          t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
           t.paused ? el("span", { class: "badge paused", title: "Paused by you: this agent sends it no new work", text: "paused" }) : null),
         el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
         // What it may ask of this agent, when it may run tasks here (the note above the list
@@ -1435,10 +1440,13 @@ function machineCosts(peers) {
 }
 
 /** Each of `peers` on a release that reports less, with the release to upgrade to:
- * "w2 (v0.53.0): history and check costs not reported: v0.54.0; upgrade to report them". */
+ * "w2 (v0.53.0): history and check costs not reported: v0.54.0; upgrade to report them", and
+ * each whose owner withholds its machine's readings from this agent (#1214). */
 function machineNotes(peers) {
   return peers.filter((p) => p.telemetry_note)
-    .map((p) => `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
+    .map((p) => p.load?.machine_withheld
+      ? `${p.name}: ${p.telemetry_note}`
+      : `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
 }
 
 /** The floors or ceiling one agent's machine report crosses, by its own limits or the
@@ -2126,7 +2134,9 @@ const chat = {
   m365: { account: null, agents: [] }, thread: { id: null, turns: [] },
 };
 const PRIVATE_CHAT = "/api/private-chat";
-const chatKey = (members) => members.slice().sort().join(",");
+function chatKey(members) {
+  return members.slice().sort().join(",");
+}
 
 function chatName(id) {
   const peer = state.trusted.find((item) => item.id === id);
@@ -2148,7 +2158,9 @@ function chatRefs() {
   add(state.me?.name, state.me?.id);
   return { mentions, issues: tracker?.linked ? tracker.tracker?.repo ?? null : null };
 }
-const chatRefsKey = (refs) => JSON.stringify([refs.issues, [...refs.mentions]]);
+function chatRefsKey(refs) {
+  return JSON.stringify([refs.issues, [...refs.mentions]]);
+}
 let chatRefsDrawn = null;
 
 /** Draws the messages again when what they link changed (a peer's name came or went, the
@@ -2923,7 +2935,10 @@ function approvalsNode(a) {
   }
   if (a.stale?.length) parts.push([`stale after a push: ${a.stale.map((n) => `@${n}`).join(", ")}`]);
   if (a.last_push && !a.last_push.approved) {
-    parts.push([`last push by @${a.last_push.pusher}: needs someone else's approval`]);
+    const again = a.last_push.asked_again ?? [];
+    parts.push([again.length
+      ? `last push by @${a.last_push.pusher}: waits for a review of the new push from ${mentions(again)}`
+      : `last push by @${a.last_push.pusher}: needs someone else's approval`]);
   }
   for (const why of a.not_asked ?? []) parts.push([`couldn't ask ${why}`]);
   for (const what of a.unreadable ?? []) parts.push([`couldn't read ${what}`]);
@@ -6452,9 +6467,15 @@ function perfMs(ms) {
   if (ms < 10_000) return `${ms.toFixed(1)} ms`;
   return `${(ms / 1000).toFixed(1)} s`;
 }
-const perfRate = (rate) => (rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`);
-const perfErrors = (rate) => (rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`);
-const perfBytes = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+function perfRate(rate) {
+  return rate === null || rate === undefined ? "–" : `${rate.toFixed(1)}/s`;
+}
+function perfErrors(rate) {
+  return rate === null || rate === undefined ? "–" : `${(rate * 100).toFixed(2)}%`;
+}
+function perfBytes(bytes) {
+  return `${(bytes / 1e6).toFixed(1)} MB`;
+}
 
 /** The rows a perf report's charts and table show: each endpoint, or the whole run if the
  * tool measured no endpoints. */
@@ -6865,7 +6886,9 @@ async function loadPlaybooks() {
   renderPlanExplain();
 }
 
-const nOf = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+function nOf(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
 
 const PLAN_INTRO = [
   "**A plan runs several agent tasks on your peers, in order, and keeps evidence of what was proven.**",
@@ -10388,6 +10411,8 @@ function syncDelegateFields() {
   const chosen = $("#add-access").value;
   // Full access for another person's peer needs an explicit choice (#1211).
   $("#shell-field").hidden = !(on && chosen === "full" && $("#add-other").checked);
+  // Only another person's peer can go without this machine's readings (#1214).
+  $("#readings-field").hidden = !$("#add-other").checked;
   const hint = [];
   if (chosen === "full") {
     hint.push("Shell commands run in an OS sandbox: writes only in the folder, no network.");
@@ -10466,6 +10491,7 @@ function openGrantDialog(peer, opener) {
   renderShareChecks(peer.shares?.length ? peer.shares : ["data"]);
   $("#add-delegate").checked = !!peer.can_delegate;
   $("#add-other").checked = !!peer.other_person;
+  $("#add-readings").checked = !!peer.other_person && !!peer.machine_readings;
   // Full access it already has was chosen explicitly.
   $("#add-allow-shell").checked = !!peer.other_person && !!peer.can_delegate && peer.access === "full";
   $("#add-rate").value = peer.tasks_per_hour ?? 20;
@@ -10505,6 +10531,7 @@ async function submitAdd(e) {
     access: delegate ? $("#add-access").value : "read-only",
     shares: delegate ? [...document.querySelectorAll("#add-shares input:checked")].map((i) => i.value) : null,
     other_person: other,
+    machine_readings: other && $("#add-readings").checked,
     allow_shell: !$("#shell-field").hidden && $("#add-allow-shell").checked,
   };
   // Empty forgets a peer's account when changing it; adding a peer again keeps the one it had.
@@ -10543,6 +10570,8 @@ async function submitAdd(e) {
         limits: !!peer.can_control && peer.control_scope?.limits !== false,
       };
       const scopeChanged = availability !== had.availability || limits !== had.limits;
+      const readings = grant.machine_readings;
+      const hadReadings = !!peer.other_person && !!peer.machine_readings;
       await api(`/api/trust/${encodeURIComponent(peer.id)}`, {
         method: "PUT",
         body: JSON.stringify({
@@ -10551,6 +10580,7 @@ async function submitAdd(e) {
           can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
           can_control: control !== !!peer.can_control ? control : undefined,
           control_scope: control && scopeChanged ? { availability, limits } : undefined,
+          machine_readings: readings !== hadReadings ? readings : undefined,
         }),
       });
       if (dialog.open) dialog.close();

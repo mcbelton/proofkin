@@ -6,6 +6,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const code = fs.readFileSync(path.join(__dirname, "..", "ui", "models.js"), "utf8");
 const { modelMenu, effortChoices, fitEffort, modelOptionText, effortRange, modelsByVendor, modelsSummary, squadMember } =
@@ -274,14 +275,12 @@ const fakeState = {
   peers: [Object.assign({ id: "named-peer", chat_context: true, shares: [{ name: "data" }], capabilities: ["copilot"] }, chatResponder),
     { id: "source-peer", chat_context: true, capabilities: [] }],
 };
-const script = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
-const renderer = script.slice(script.indexOf("function chatAskTargets()"), script.indexOf("function updateChatAudience()"));
-const submitter = script.slice(script.indexOf("async function submitComposer("), script.indexOf("// ---------- allowlist ----------"));
-const inputBinding = script.slice(script.indexOf('$("#chat-input").addEventListener("input",'),
-  script.indexOf('$("#chat-input").addEventListener("keydown",'));
-const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
+const renderer = slice("function chatAskTargets()", "function updateChatAudience()");
+const submitter = slice("async function submitComposer(", "// ---------- allowlist ----------");
+const inputBinding = slice('$("#chat-input").addEventListener("input",', '$("#chat-input").addEventListener("keydown",');
+const { renderChatAsk, showChatContext, submitComposer } = vm.runInContext(
   [code, renderer, submitter, inputBinding, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
-  {
+  Object.assign(loadApp({}), {
     state: fakeState, chat: fakeChat, workiq: null, AbortController,
     setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
@@ -299,7 +298,7 @@ const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
         { text: snippet, source: { peer: "named-peer", share: "data", file: "chat-context/note.txt", line: 2 } },
       ] } };
     },
-  },
+  }),
 );
 
 async function checkChatSubmit() {
