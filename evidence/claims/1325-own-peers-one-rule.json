@@ -10,7 +10,7 @@
         "lib::trust::the_profiles_own_marks_migration_runs_once_and_returns_the_feed_item",
         "lib::trust::a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own",
         "lib::shares::an_mcp_offer_naming_no_peers_is_used_by_the_owners_own_peers_only",
-        "lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them",
+        "lib::pulls::peer_approve::opt_in::auto_for_another_persons_agent_needs_a_confirmation_naming_them",
         "lib::plan::a_peer_is_another_persons_unless_it_is_a_digital_worker_or_on_the_owners_github",
         "lib::repo_access::the_owners_own_peers_are_not_checked",
         "agents::peers_own_marks_a_peer_as_the_owners_own_and_back"

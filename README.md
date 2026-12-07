@@ -3854,14 +3854,14 @@ ship after ok pr @alice:shop
   `ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent` and
   `ui::the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people`.
   The marked body and its evidence links:
-  `lib::pulls::peer_approve::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body`;
+  `lib::pulls::peer_approve::approving::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body`;
   comment-only:
-  `lib::pulls::peer_approve::comment_only_posts_a_comment_never_an_approval` and
-  `lib::pulls::peer_approve::comment_only_peers_are_asked_last`; the policy:
-  `lib::pulls::peer_approve::forbidding_auto_turns_it_into_ask_keeping_the_limits` and
-  `lib::pulls::peer_approve::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids`;
+  `lib::pulls::peer_approve::approving::comment_only_posts_a_comment_never_an_approval` and
+  `lib::pulls::peer_approve::choosing::comment_only_peers_are_asked_last`; the policy:
+  `lib::pulls::peer_approve::opt_in::forbidding_auto_turns_it_into_ask_keeping_the_limits` and
+  `lib::pulls::peer_approve::modes::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids`;
   the confirmation:
-  `lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them`.
+  `lib::pulls::peer_approve::opt_in::auto_for_another_persons_agent_needs_a_confirmation_naming_them`.
 - If someone pushes to the pull request branch (including GitHub's **Update branch**),
   the step fetches it and checks that it still contains the signed commit. If it does,
   progress names the adopted commit and its author, and the step continues handling

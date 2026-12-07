@@ -5,7 +5,7 @@
       "area": "pull-requests",
       "claim": "A peer approves pull requests only once its owner adds an approve mode to its review opt-in, per requester and repository, with `proofkin share reviews --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N]` or Approve in This agent > Pull request reviews; it is off by default. In ask mode each request waits in the owner's Approvals, with what code checked on the head and a link to the pull request, until Approve or Decline; turning approving off declines the requests waiting at once.",
       "tests": [
-        "lib::pulls::peer_approve::approving_is_off_by_default_and_set_per_requester_and_repository",
+        "lib::pulls::peer_approve::opt_in::approving_is_off_by_default_and_set_per_requester_and_repository",
         "lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them",
         "ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer",
         "ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline"
@@ -16,13 +16,13 @@
       "area": "pull-requests",
       "claim": "In auto mode a peer approves only when every condition holds, each checked by code on the exact head the request names: the requester is allowed and GitHub reports that head; the required checks passed there with at least one check run; no review thread that counts is unresolved; its own review of that head found nothing blocking; no never-approve path is touched (.github/**, CODEOWNERS, **/CODEOWNERS and Proofkin's policy files by default) and the change is within the size limit (1,000 lines by default); the hourly limit (10 by default) isn't reached; and the request's Proofkin evidence verifies (the signed work is in the head and its sign-offs are approved). A failing condition declines with its reason before any approval or model review; the model's review can only find problems and never waives a condition.",
       "tests": [
-        "lib::pulls::peer_approve::each_condition_failing_declines_with_its_reason",
-        "lib::pulls::peer_approve::checks_need_a_check_run_and_every_required_check_passed",
-        "lib::pulls::peer_approve::never_approve_paths_and_the_size_limit_decline",
-        "lib::pulls::peer_approve::the_hourly_limit_declines_once_reached",
-        "lib::pulls::peer_approve::evidence_verifies_the_signed_work_is_in_the_head_and_its_signoffs_approved",
-        "lib::pulls::peer_approve::a_failing_condition_declines_before_any_approval_or_model_review",
-        "lib::pulls::peer_approve::an_approval_request_is_checked_before_anything_runs"
+        "lib::pulls::peer_approve::conditions::each_condition_failing_declines_with_its_reason",
+        "lib::pulls::peer_approve::conditions::checks_need_a_check_run_and_every_required_check_passed",
+        "lib::pulls::peer_approve::conditions::never_approve_paths_and_the_size_limit_decline",
+        "lib::pulls::peer_approve::conditions::the_hourly_limit_declines_once_reached",
+        "lib::pulls::peer_approve::conditions::evidence_verifies_the_signed_work_is_in_the_head_and_its_signoffs_approved",
+        "lib::pulls::peer_approve::approving::a_failing_condition_declines_before_any_approval_or_model_review",
+        "lib::pulls::peer_approve::request::an_approval_request_is_checked_before_anything_runs"
       ]
     },
     {
@@ -30,7 +30,7 @@
       "area": "pull-requests",
       "claim": "When every condition holds, the peer posts an APPROVE review of the head with its own GitHub account, its body saying it was automatic and on what: the checks, its review, the model and skill, and the evidence run. Approvals and declines go to the peer's audit log and feed, shown in its web UI's audit log with a link to the approval.",
       "tests": [
-        "lib::pulls::peer_approve::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body",
+        "lib::pulls::peer_approve::approving::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body",
         "ui::the_audit_log_shows_each_approval_and_decline_for_a_peer"
       ]
     },
@@ -39,10 +39,10 @@
       "area": "pull-requests",
       "claim": "For each approval a pull request step's pull request still needs, code-owned paths first, the boss asks code owners whose peers approve automatically, then other automatic approvers, then code owners whose peers ask their owners, then people. It never asks the author or the last pusher, and leaves out the work's own agent while another can approve. After a decline or no answer within 15 minutes it asks the next; when new commits make approvals stale, it asks again once the new head is green.",
       "tests": [
-        "lib::pulls::peer_approve::missing_approvals_put_code_owned_paths_first",
-        "lib::pulls::peer_approve::the_boss_asks_code_owners_that_approve_automatically_first",
-        "lib::pulls::peer_approve::the_author_the_last_pusher_and_the_works_own_agent_are_left_out",
-        "lib::pulls::peer_approve::a_declined_or_timed_out_peer_is_passed_over_for_the_next",
+        "lib::pulls::peer_approve::choosing::missing_approvals_put_code_owned_paths_first",
+        "lib::pulls::peer_approve::choosing::the_boss_asks_code_owners_that_approve_automatically_first",
+        "lib::pulls::peer_approve::choosing::the_author_the_last_pusher_and_the_works_own_agent_are_left_out",
+        "lib::pulls::peer_approve::choosing::a_declined_or_timed_out_peer_is_passed_over_for_the_next",
         "lib::plan::peer_approvals::after_a_decline_or_a_timeout_the_next_peer_is_asked",
         "lib::plan::peer_approvals::a_new_head_asks_again_once_green_after_stale_approvals"
       ]
