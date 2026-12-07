@@ -7,27 +7,17 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { app, loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const take = (name) => {
-  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-  assert.ok(found, `app.js defines ${name}`);
-  return found[0];
-};
-const dollar = /^const \$ = .*$/m.exec(app);
-assert.ok(dollar, "app.js defines $");
-const helpers = [dollar[0], ...["el", "api", "confirmDialog", "shownStatus", "waitKind", "taskWait", "stepRetryChoice",
-  "stepRetryNode", "taskNode", "planTitle", "planNode", "planWaitParts", "planIssueLinks",
-  "pausedLine", "pauseButton", "renderTasks", "clearTasks"].map(take)];
 
 // ---------- the page ----------
 const toasts = [];
 const requests = [];
 let answer = () => assert.fail("no request was expected");
 let gate = Promise.resolve();
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document, Node, HTMLElement: Element,
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
@@ -48,9 +38,8 @@ const sandbox = {
   resumeOffer: () => ({}), resumeCardLine: () => null, icon: () => null, ICONS: {},
   resumeAnd: (words) => words.join(" and "), autoResumeEnabled: true,
   renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
-};
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+  renderMergeCard() {},
+});
 vm.runInContext(fs.readFileSync(path.join(ui, "plan-family.js"), "utf8"), sandbox, { filename: "plan-family.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "task-clear.js"), "utf8"), sandbox, { filename: "task-clear.js" });
 const C = vm.runInContext(`({ taskClearPicked, taskClearItems, taskClearFinished, taskClearSelect, taskClearPrune,

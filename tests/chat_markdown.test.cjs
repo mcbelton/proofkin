@@ -12,23 +12,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { app, loadApp, statement, take } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
-const app = read("app.js");
-const eol = String.fromCharCode(10);
-const fn = (source, name) => {
-  const start = `function ${name}(`;
-  const parts = source.split(start);
-  assert.ok(parts.length > 1, `${name} is defined`);
-  const head = parts[0].endsWith("async ") ? "async " : "";
-  return head + start + parts[1].split(eol + "}")[0] + eol + "}";
-};
-const line = (source, re) => {
-  const found = re.exec(source);
-  assert.ok(found, `has ${re}`);
-  return found[0];
-};
 
 // A small DOM: what el, mdEl, avatar, renderMarkdown and md-preview.js use.
 class Node {
@@ -169,21 +156,19 @@ function page({ trusted = [], peers = [], tracker = null } = {}) {
     h("textarea", { id: "plan-draft-goal" }), h("textarea", { id: "plan-draft-note" }));
   const $ = (selector) => find(document.body, (n) => n instanceof Element && `#${n.id}` === selector) ?? null;
   const drawn = { feed: 0, private: 0 };
-  const context = vm.createContext({
-    Node, document, $, console,
+  const context = loadApp({
+    Node, document, console,
     state: { me: { id: ids.me, name: "me-agent" }, trusted, peers, feed: [] },
+  });
+  Object.assign(context, {
+    $,
     stamp: () => "now",
     // The feeds, drawn as renderFeed and renderPrivateFeed draw them: from the top, scrolled down.
     renderFeed: () => { drawn.feed++; $("#feed").scrollTop = $("#feed").scrollHeight; },
     renderPrivateFeed: () => { drawn.private++; },
   });
   for (const file of ["markdown.js", "md-preview.js", "avatars.js"]) vm.runInContext(read(file), context, { filename: file });
-  vm.runInContext([
-    `let tracker = ${JSON.stringify(tracker)};`,
-    fn(app, "el"), fn(app, "svgNode"), fn(app, "agentKind"), fn(app, "avatar"), fn(app, "feedNode"),
-    fn(app, "chatName"), fn(app, "chatRefs"), line(app, /^const chatRefsKey = .*;$/m), "let chatRefsDrawn = null;",
-    fn(app, "redrawChats"), fn(app, "markdownBoxes"),
-  ].join(eol), context, { filename: "page" });
+  vm.runInContext(`let tracker = ${JSON.stringify(tracker)};${statement("let chatRefsDrawn")}`, context, { filename: "page" });
   const run = (code) => vm.runInContext(code, context);
   return {
     document, $, run, h, drawn,
@@ -239,7 +224,7 @@ function feedCases() {
   assert.equal(bubble(p, undefined).textContent, "");
   // feedNode draws a message's bubble only through markdownShown.chat, with the page's refs;
   // the page never builds a bubble from a message's text itself.
-  assert.match(fn(app, "feedNode"), /markdownShown\.chat\(item\.text \?\? "", chatRefs\(\)\)/);
+  assert.match(take("feedNode"), /markdownShown\.chat\(item\.text \?\? "", chatRefs\(\)\)/);
   assert.doesNotMatch(app, /class: "bubble"/);
   for (const file of ["markdown.js", "md-preview.js"]) {
     assert.doesNotMatch(read(file), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|DOMParser/, file);
@@ -444,7 +429,7 @@ function issueCases() {
   p.setTracker(linked);
   p.redrawChats();
   assert.equal(p.drawn.feed, before + 1);
-  assert.match(fn(app, "loadTracker"), /tracker = await api\("\/api\/tracker"\);\s+\/\/[^\n]*\n\s+redrawChats\(\);/);
+  assert.match(take("loadTracker"), /tracker = await api\("\/api\/tracker"\);\s+\/\/[^\n]*\n\s+redrawChats\(\);/);
   // Other Markdown (task text, results) links nothing.
   assert.equal(walk(p.renderMarkdown("Fixes #12 for @alice"), (n) => n.tagName !== "DIV" && n.tagName !== "P" && n instanceof Element).length, 0);
   return `issues (${links.length} links)`;
@@ -510,7 +495,7 @@ function previewCases() {
   const again = c.preview.firstChild.firstChild.firstChild;
   assert.deepEqual(walk(again, (n) => n.className === "mention").map((n) => n.textContent), ["@alice", "@bob", "@dave"]);
   assert.equal(shape(again), shape(bubble(p, text)));
-  assert.match(fn(app, "markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{ name: "your message", shown: "chat", refs: chatRefs, mentions: true \}\);/);
+  assert.match(take("markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{ name: "your message", shown: "chat", refs: chatRefs, mentions: true \}\);/);
   return "preview (the composer's and the feed's bubbles alike)";
 }
 
@@ -522,8 +507,8 @@ async function recipientCases() {
     if (!nodes.has(selector)) nodes.set(selector, { value: "", textContent: "", disabled: false, checked: false, focus() {} });
     return nodes.get(selector);
   };
-  const context = vm.createContext({
-    $, console,
+  const context = loadApp({
+    console,
     state: {
       mode: "chat", me: { id: ids.me, name: "me-agent" },
       trusted: [...allowlist, { id: ids.carol, name: "carol" }],
@@ -532,6 +517,9 @@ async function recipientCases() {
     chat: { active: "all", selected: new Set(), history: new Map(), lookup: null },
     authLost: false, composerBusy: false,
     planTrack: { ready: () => true },
+  });
+  Object.assign(context, {
+    $,
     updateComposer() {}, chooseChat() {}, rememberPrivate() {}, toast() {}, showChatContext() {},
     chatAskTargets: () => new Map(),
     api: async (route, request) => {
@@ -540,10 +528,7 @@ async function recipientCases() {
     },
   });
   vm.runInContext(read("chat-audience.js"), context);
-  vm.runInContext([
-    line(app, /^const PRIVATE_CHAT = .*;$/m), line(app, /^const chatKey = .*;$/m),
-    fn(app, "privateChatAudience"), fn(app, "submitComposer"),
-  ].join(eol), context);
+  vm.runInContext(statement("const PRIVATE_CHAT ="), context);
   const send = async (active, text, selected = []) => {
     context.chat.active = active;
     context.chat.selected = new Set(selected);
@@ -565,7 +550,7 @@ async function recipientCases() {
   assert.deepEqual(await send(`${ids.bob},${ids.me}`, "@dave @someone"),
     { route: "/api/private-chat", body: { text: "@dave @someone", recipients: [ids.bob] } });
   // Sending never reads what a message links.
-  assert.doesNotMatch(fn(app, "submitComposer"), /chatRefs|mention/i);
+  assert.doesNotMatch(take("submitComposer"), /chatRefs|mention/i);
   assert.doesNotMatch(read("chat-audience.js"), /chatRefs|mention|@/);
   return "recipients (4 messages)";
 }

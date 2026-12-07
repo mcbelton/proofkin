@@ -7,18 +7,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { app, loadApp, take } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const take = (name) => {
-  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
-  assert.ok(found, `app.js defines ${name}`);
-  return found[0];
-};
-const dollar = /^const \$ = .*$/m.exec(app);
-assert.ok(dollar, "app.js defines $");
-const helpers = [dollar[0], ...["el", "api", "confirmDialog", "externalLink", "usageText", "taskActivityNode"].map(take)];
 
 // ---------- the page ----------
 const toasts = [];
@@ -33,7 +25,6 @@ const sandbox = {
   document, Node, HTMLElement: Element,
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
-  showAuthError: () => assert.fail("the agent refused the page's token"),
   fetch: async (p, options = {}) => {
     const request = { method: options.method ?? "GET", path: p, body: options.body ? JSON.parse(options.body) : undefined };
     requests.push(request);
@@ -43,9 +34,6 @@ const sandbox = {
     const { status = 200, body } = route(request);
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
-  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
-  stamp: (ms) => `T${ms}`,
-  providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
   STATUS_TEXT: { running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" },
   state: {
     me: { providers: ["copilot", "claude", "codex"], model_lists: { listing: ["copilot"] } },
@@ -65,16 +53,25 @@ const sandbox = {
       return boxes.get(input);
     },
   },
-  planSuggestions: () => ({ on: (...args) => sandbox.suggested.push(args) }),
   suggested: [],
   CHAT_SUGGEST_SOURCES: { peers: true },
-  chatRefs: () => ({ issues: "acme/api" }),
   // Run task's own picker (ui/models.js), as it lists This agent's models: what it was
   // asked to list, and what it says was chosen.
   modelPicker: (prefix) => ({
     render: (...args) => renders.push([prefix, ...args]),
     selected: () => ({ model: "gpt-5.5", effort: "high" }),
   }),
+  setTimeout, clearTimeout, console,
+};
+loadApp(sandbox);
+// The page's functions these cases replace: what the Develop tab calls outside it.
+Object.assign(sandbox, {
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+  stamp: (ms) => `T${ms}`,
+  providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
+  planSuggestions: () => ({ on: (...args) => sandbox.suggested.push(args) }),
+  chatRefs: () => ({ issues: "acme/api" }),
   openPlanEditor: () => {
     $("#plan-editor-text").value = $("#composer-input").value;
     $("#plan-editor").showModal();
@@ -83,10 +80,7 @@ const sandbox = {
   showStep: (id) => shownSteps.push(id),
   updateComposer() {},
   submitComposer: (press) => submits.push(press.key),
-  setTimeout, clearTimeout, console,
-};
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+});
 vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
 const D = vm.runInContext(`({ developState, developFolders, developProviders, developLead, developTargets, developResult,
   developMade, developPlanStatus, developBlocked, developKeys, developComposer, developShow, developSend, developRunEdited,
