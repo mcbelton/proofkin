@@ -201,6 +201,8 @@ pub enum GithubAuth {
 
 /// Secret store key of the Work IQ refresh token.
 const WORKIQ_TOKEN: &str = "workiq";
+/// Secret store key of the SSH signing key that proves the owner's GitHub account.
+const ACCOUNT_SIGNING_KEY: &str = "github-signing-key";
 
 /// How a profile reaches Work IQ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1169,8 +1171,16 @@ impl Profile {
                 .with_context(|| {
                     format!("no allowlisted peer {peer} in profile '{}'", self.name)
                 })?;
+            let (id, name) = (entry.id, entry.name.clone());
             entry.paused = paused;
-            Ok(entry.name.clone())
+            if !paused && let Some(hold) = trust.hold_of(&id) {
+                bail!(
+                    "{name} stays paused until it proves its GitHub account again ({}); it does \
+                     when it connects, or run: proofkin peers verify {name}",
+                    hold.reason
+                );
+            }
+            Ok(name)
         })?;
         Ok(name)
     }
@@ -1634,6 +1644,34 @@ impl Profile {
         self.secret_delete("identity")
     }
 
+    /// The SSH signing key this profile proves its owner's GitHub account with (see
+    /// [`crate::account_proof`]): created on first use and kept in the secret store. Its owner
+    /// registers its public half to the account (`proofkin github signing-key --add`).
+    pub fn account_signing_key(&self) -> Result<iroh::SecretKey> {
+        if let Some(key) = self.existing_account_signing_key()? {
+            return Ok(key);
+        }
+        let key = iroh::SecretKey::generate();
+        let hex = data_encoding::HEXLOWER.encode(&key.to_bytes());
+        self.secret_set(ACCOUNT_SIGNING_KEY, &hex)
+            .context("saving the GitHub signing key")?;
+        Ok(key)
+    }
+
+    /// [`Profile::account_signing_key`], if it was created.
+    pub fn existing_account_signing_key(&self) -> Result<Option<iroh::SecretKey>> {
+        let Some(hex) = self.secret_get(ACCOUNT_SIGNING_KEY)? else {
+            return Ok(None);
+        };
+        let key = hex.parse::<iroh::SecretKey>().map_err(|e| {
+            anyhow!(
+                "the stored GitHub signing key of profile '{}' is invalid: {e}",
+                self.name
+            )
+        })?;
+        Ok(Some(key))
+    }
+
     /// Replaces this profile's identity key with `key` (see [`crate::keys::rotate`]).
     pub fn replace_identity(&self, key: &iroh::SecretKey) -> Result<()> {
         if self.identity_file().is_some() {
@@ -1980,6 +2018,18 @@ impl Profile {
             .map(|GithubAuth::Gh { user, .. }| user.clone())
     }
 
+    /// The host of [`Profile::github`]'s account (`github.com` or an Enterprise Server
+    /// host). `None`: the profile isn't signed in to GitHub.
+    pub fn github_host(&self) -> Option<String> {
+        if self.config.owner.is_some() {
+            return self.account_profile().ok()?.github_host();
+        }
+        self.config
+            .github
+            .as_ref()
+            .map(|GithubAuth::Gh { host, .. }| host.clone())
+    }
+
     /// The host and login of [`Profile::github`]'s account, without fetching its token.
     /// `None`: the profile isn't signed in to GitHub.
     pub fn github_account(&self) -> Option<(String, String)> {
@@ -2063,6 +2113,7 @@ impl Profile {
         self.delete_telemetry_header()?;
         self.delete_audit_sink_header()?;
         self.delete_workiq_token()?;
+        self.secret_delete(ACCOUNT_SIGNING_KEY)?;
         self.delete_identity()?;
         if self.dir.exists() {
             std::fs::remove_dir_all(&self.dir)

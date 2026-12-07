@@ -70,6 +70,8 @@ function earlyPage() {
     peerReportsPause: () => false, hideResolvedRefusals: noop, renderTaskOptions: noop,
     syncEditorModels: noop, renderMe: noop, renderPlanDraftModels: noop, renderFeed: noop,
     renderTasks: () => seen.taskRenders.push(Array.from(state.tasks, (t) => `${t.id}:${t.status}`)),
+    // The Work IQ conversation (tests/chat_workiq.test.cjs) isn't on this page.
+    syncWorkiqTurns: noop,
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,

@@ -91,6 +91,8 @@ fn call(id: u64, tool: &str) -> Outgoing {
         protocol_version: None,
         bearer: String::new(),
         client_request_id: "test".to_string(),
+        progress: None,
+        timeout: None,
     }
 }
 

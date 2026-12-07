@@ -1506,6 +1506,9 @@ pub struct Recipients {
     /// The profile's own GitHub login (see [`crate::profile::Profile::github_user`]): pull
     /// request steps ask it to review for `reviewers=me` and for the owner's own sign-offs.
     pub github: Option<String>,
+    /// The host of the profile's GitHub account: pull request steps ask peers to review only
+    /// with accounts they proved there (none: wherever they proved one).
+    pub github_host: Option<String>,
     /// Where the profile keeps its evidence runs: `base=` steps start from their work (see
     /// [`base_patch`]), and squads learn from them how their members' checks did (see
     /// [`choose_peer`]).
@@ -1521,6 +1524,7 @@ impl Recipients {
             workiq_account: false,
             workiq_changes: false,
             github: None,
+            github_host: None,
             runs_dir: None,
         }
     }
@@ -1540,8 +1544,17 @@ impl Recipients {
             workiq_account: profile.workiq_account().is_ok(),
             workiq_changes: profile.config.workiq_changes.is_some(),
             github: profile.github_user(),
+            github_host: profile.github_host(),
             runs_dir: Some(profile.runs_dir()),
         }
+    }
+
+    /// The GitHub login pull request steps ask peer `id` to review with: the account it
+    /// proved (see [`TrustStore::review_login`]), never one typed for it.
+    pub fn peer_login(&self, id: &EndpointId) -> Option<String> {
+        self.trust
+            .review_login(id, self.github_host.as_deref())
+            .map(str::to_owned)
     }
 
     /// The audience `id` is: the owner's digital worker, a peer with a grant, or none.
@@ -5344,8 +5357,8 @@ pub(crate) fn pr_ask(
 
 /// The GitHub accounts a pull request asks to review (see [`Step::reviewers`]): those
 /// `names` says, else those of the people whose sign-offs it carries (`signoffs`), as this
-/// agent (`own`) and its allowlist know them. A name without a known account is left
-/// out; the plan check warned about it.
+/// agent (`own`) knows them and its peers proved them (see [`Recipients::peer_login`]). A
+/// name without a known account is left out; the plan check warned about it.
 fn reviewers_for(
     names: Option<&[String]>,
     signoffs: &[crate::pulls::SignOff],
@@ -5356,7 +5369,7 @@ fn reviewers_for(
         if id == own {
             recipients.github.clone()
         } else {
-            recipients.trust.get(id).and_then(|p| p.github.clone())
+            recipients.peer_login(id)
         }
     };
     let found: Vec<Option<String>> = match names {
@@ -5366,7 +5379,7 @@ fn reviewers_for(
                 if name == "me" {
                     recipients.github.clone()
                 } else if let Some(peer) = recipients.trust.get_by_name(name) {
-                    peer.github.clone()
+                    recipients.peer_login(&peer.id)
                 } else {
                     Some(name.clone()).filter(|n| crate::github::login_ok(n))
                 }
@@ -5410,7 +5423,7 @@ fn reviewer_problems(plan: &Plan, step: &Step, recipients: &Recipients) -> Vec<(
     };
     let no_account = |what: &str, peer: &str| {
         format!(
-            "{what}, but the allowlist has no GitHub account for {peer}, so {peer} isn't asked to review the pull request; set one with: proofkin peers github {peer} <login>{profile}"
+            "{what}, but {peer} hasn't proven a GitHub account to this agent, so {peer} isn't asked to review the pull request; it proves one when it connects, or check with: proofkin peers verify {peer}{profile}"
         )
     };
     let mut problems = Vec::new();
@@ -5426,7 +5439,7 @@ fn reviewer_problems(plan: &Plan, step: &Step, recipients: &Recipients) -> Vec<(
                         problems.push((false, not_signed_in("reviewers= names me")));
                     }
                 } else if let Some(peer) = recipients.trust.get_by_name(name) {
-                    if peer.github.is_none() {
+                    if recipients.peer_login(&peer.id).is_none() {
                         let what = format!("reviewers= names {name}");
                         problems.push((false, no_account(&what, name)));
                     }
@@ -5458,7 +5471,7 @@ fn reviewer_problems(plan: &Plan, step: &Step, recipients: &Recipients) -> Vec<(
                 } else if recipients
                     .trust
                     .get_by_name(name)
-                    .is_some_and(|p| p.github.is_none())
+                    .is_some_and(|p| recipients.peer_login(&p.id).is_none())
                 {
                     no_account(&format!("{name} signs off in step '{}'", s.id), name)
                 } else {
@@ -9581,6 +9594,7 @@ mod tests {
     use super::*;
     use crate::llm::Access;
     use crate::shares::ShareInfo;
+    use crate::trust::GithubAccount;
 
     #[test]
     fn a_planned_merge_hold_holds_once_and_merge_holds_are_kept_apart_from_pauses() {
@@ -11728,11 +11742,12 @@ p after a pr @bob:app {option}"
             assert!(err(text).contains(why), "{text}: {}", err(text));
         }
 
-        // You are me-gh on GitHub; the allowlist knows carol's account, not dave's.
+        // You are me-gh on GitHub; carol proved her account, dave proved none (the one typed
+        // for him isn't used).
         let key = || iroh::SecretKey::generate().public();
         let (own, carol, dave) = (key(), key(), key());
         let mut trust = TrustStore::default();
-        for (name, id, github) in [("carol", carol, Some("carol-gh")), ("dave", dave, None)] {
+        for (name, id, github) in [("carol", carol, None), ("dave", dave, Some("dave-gh"))] {
             trust.allow(crate::trust::TrustedPeer {
                 name: name.into(),
                 id,
@@ -11749,6 +11764,7 @@ p after a pr @bob:app {option}"
                 agents: Vec::new(),
             });
         }
+        trust.prove(&carol, &GithubAccount::parse("carol-gh").unwrap(), 1);
         let mut recipients = Recipients::new(trust, Vec::new());
         recipients.profile = Some("boss".into());
         recipients.github = Some("me-gh".into());
@@ -11791,7 +11807,7 @@ p after a pr @bob:app {option}"
             check(three, &recipients),
             [(
                 false,
-                "dave signs off in step 'd-ok', but the allowlist has no GitHub account for dave, so dave isn't asked to review the pull request; set one with: proofkin peers github dave <login> --profile boss; or ask no one with reviewers=none".to_owned()
+                "dave signs off in step 'd-ok', but dave hasn't proven a GitHub account to this agent, so dave isn't asked to review the pull request; it proves one when it connects, or check with: proofkin peers verify dave --profile boss; or ask no one with reviewers=none".to_owned()
             )]
         );
         let mut signed_out = recipients.clone();
@@ -11817,11 +11833,79 @@ p after a pr @bob:app {option}"
                 .starts_with("reviewers= names me, but this profile isn't signed in")
         );
         assert!(found[1].1.starts_with(
-            "reviewers= names dave, but the allowlist has no GitHub account for dave"
+            "reviewers= names dave, but dave hasn't proven a GitHub account to this agent"
         ));
         assert_eq!(
             found[2].1,
             "reviewers= names \"x.y\", who isn't on the allowlist and can't be a GitHub login"
+        );
+    }
+
+    #[test]
+    fn a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review() {
+        let key = || iroh::SecretKey::generate().public();
+        let (own, carol, dave, erin) = (key(), key(), key(), key());
+        let mut trust = TrustStore::default();
+        // The owner typed mallory-gh for carol, who proved carol-gh; dave proved dave-gh on an
+        // Enterprise Server; erin has only a typed account.
+        for (name, id, typed) in [
+            ("carol", carol, "mallory-gh"),
+            ("dave", dave, "ghe.example.com/dave-gh"),
+            ("erin", erin, "erin-gh"),
+        ] {
+            trust.allow(crate::trust::TrustedPeer {
+                name: name.into(),
+                id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: Vec::new(),
+                m365: None,
+                github: Some(typed.into()),
+                agents: Vec::new(),
+            });
+        }
+        trust.prove(&carol, &GithubAccount::parse("carol-gh").unwrap(), 1);
+        let ghe = GithubAccount::parse("ghe.example.com/dave-gh").unwrap();
+        trust.prove(&dave, &ghe, 1);
+        assert!(trust.typed_disagrees(&carol));
+        assert!(!trust.typed_disagrees(&dave) && !trust.typed_disagrees(&erin));
+
+        let recipients = Recipients::new(trust, Vec::new());
+        let signed = |by: EndpointId| crate::pulls::SignOff {
+            step: "ok".into(),
+            output: "Approved".into(),
+            evidence: Evidence::new(crate::evidence::EvidenceKind::Approval, "x", by, own, 1),
+        };
+        let signoffs = [signed(carol), signed(dave), signed(erin)];
+        let asks = |names: Option<&[String]>, recipients: &Recipients| {
+            reviewers_for(names, &signoffs, &own, recipients)
+        };
+        assert_eq!(asks(None, &recipients), ["carol-gh", "dave-gh"]);
+        let named = ["carol".to_owned(), "erin".to_owned()];
+        assert_eq!(asks(Some(&named), &recipients), ["carol-gh"]);
+        // A profile signed in to github.com asks only accounts proven there.
+        let mut on_github = recipients.clone();
+        on_github.github_host = Some("github.com".into());
+        assert_eq!(asks(None, &on_github), ["carol-gh"]);
+
+        // The plan check says carol is asked with the account she proved, and erin isn't.
+        let plan = Plan::parse(
+            "a @bob:app do\nok after a approve @carol Fine?\ne-ok after a approve @erin Fine?\np after ok,e-ok pr @bob:app",
+        )
+        .unwrap();
+        let step = plan.steps.iter().find(|s| s.pr).unwrap().clone();
+        let found = reviewer_problems(&plan, &step, &recipients);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .1
+                .starts_with("erin signs off in step 'e-ok', but erin hasn't proven"),
+            "{found:?}"
         );
     }
 
@@ -12076,9 +12160,14 @@ p after a pr @bob:app {option}"
             access: Access::ReadOnly,
             shares: Vec::new(),
             m365: None,
-            github: Some("carol-gh".into()),
+            github: None,
             agents: Vec::new(),
         });
+        trust.prove(
+            &carol.public(),
+            &GithubAccount::parse("carol-gh").unwrap(),
+            1,
+        );
         let mut recipients = Recipients::new(trust, Vec::new());
         recipients.github = Some("me-gh".into());
         let (w, ask) =
