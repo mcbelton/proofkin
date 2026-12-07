@@ -126,9 +126,11 @@ if (args[0] === "pr") {
   assert.equal(args[1], "create");
   assert.ok(state.openNew);
   assert.equal(args[args.indexOf("--body-file") + 1], "-");
-  assert.ok(fs.readFileSync(0, "utf8").startsWith(
-    "Opened by Proofkin for **boss**, who asked for it.\n",
-  ));
+  // A direct ask says who asked; a plan's pull request step names the plan instead.
+  assert.match(
+    fs.readFileSync(0, "utf8"),
+    /^Opened by Proofkin for \*\*boss\*\*, (who asked for it\.\n|as a pull request step of their plan)/,
+  );
   const draft = args.includes("--draft");
   assert.equal(draft, state.expectDraft ?? false);
   record({ op: "OpenPullRequest", variables: { draft } });
