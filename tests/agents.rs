@@ -21,8 +21,10 @@ use proofkin::peer_usage::{Caps, UsageBook};
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Origin, Phase, Progress};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
+use proofkin::repo_access::{Checks, Own, Permissions, RECHECK_AFTER, RepoAccess, RepoPermission};
 use proofkin::runs::{RunRecord, Verdict};
 use proofkin::shares::{DATA_SHARE, ShareInfo, ShareStore, parse_checks, parse_task_limit};
+use proofkin::trust::ProvenGithub;
 use proofkin::{
     Access, Agent, AgentConfig, EndpointId, Event, Executor, LlmTask, Network, Profile, Provider,
     Ran, SecretKey, TaskContext, TrustStore, TrustedPeer, Usage,
@@ -4428,6 +4430,316 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
     );
 }
 
+/// A fake GitHub: what each account may do in repository `acme/app` on github.com (nothing
+/// unless set), and how many times it was asked.
+#[derive(Default)]
+struct FakeGithub {
+    permissions: Mutex<std::collections::BTreeMap<String, RepoPermission>>,
+    asked: AtomicUsize,
+}
+
+impl FakeGithub {
+    fn set(&self, login: &str, permission: RepoPermission) {
+        self.permissions
+            .lock()
+            .unwrap()
+            .insert(login.to_owned(), permission);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Permissions for FakeGithub {
+    async fn permission(
+        &self,
+        host: &str,
+        slug: &str,
+        login: &str,
+    ) -> anyhow::Result<RepoPermission> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let permission = self.permissions.lock().unwrap().get(login).copied();
+        Ok(permission
+            .filter(|_| host == "github.com" && slug == "acme/app")
+            .unwrap_or(RepoPermission::None))
+    }
+}
+
+/// Alice's agent shares folder `app`, her clone of `acme/app`, with full access with Bob's
+/// peer `bob`, which proved GitHub account `bob-gh`. It asks a fake GitHub what that account
+/// may do in the repository, and keeps the checks in `repo-access.json`.
+struct GithubShare {
+    dir: tempfile::TempDir,
+    github: Arc<FakeGithub>,
+    access: Arc<RepoAccess>,
+}
+
+impl GithubShare {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        let github = Arc::new(FakeGithub::default());
+        let access = Arc::new(RepoAccess::new(
+            dir.path().join("repo-access.json"),
+            github.clone(),
+            Own::default(),
+        ));
+        Self {
+            dir,
+            github,
+            access,
+        }
+    }
+
+    fn app(&self) -> PathBuf {
+        self.dir.path().join("app")
+    }
+
+    fn repos_path(&self) -> PathBuf {
+        self.dir.path().join("repos.json")
+    }
+
+    fn checks(&self) -> Checks {
+        Checks::load(&self.dir.path().join("repo-access.json")).unwrap()
+    }
+
+    /// Alice's and Bob's agents, not started yet.
+    fn nodes(&self) -> (Node, Node) {
+        let mut alice = Node::new("alice").serving(vec![Provider::Copilot]);
+        let mut bob = Node::new("bob");
+        mutual(&mut alice, &mut bob);
+        let path = alice
+            .shares
+            .add("app", &self.app(), Access::Full)
+            .unwrap()
+            .path
+            .clone();
+        let app = proofkin::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path,
+            branch: "main".into(),
+        };
+        proofkin::github::RepoStore { repos: vec![app] }
+            .save(&self.repos_path())
+            .unwrap();
+        alice.grant("bob", Access::Full, &["app"]);
+        let bob_gh = ProvenGithub {
+            login: "bob-gh".into(),
+            host: "github.com".into(),
+        };
+        alice.trust.set_proven_github(&bob.id(), Some(bob_gh));
+        (alice, bob)
+    }
+
+    /// Shares folder `app` with bob as `proofkin peers allow --share` does before it saves
+    /// the grant: notes on what bob gets read-only, or why it can't have the folder.
+    async fn share(&self, alice: &Node, bob: &Node) -> Result<Vec<String>, String> {
+        let repos = proofkin::github::RepoStore::load(&self.repos_path()).unwrap();
+        self.access
+            .check_grant(
+                &alice.trust,
+                &bob.id(),
+                "bob",
+                &[],
+                &["app".to_owned()],
+                &alice.shares,
+                &repos.repos,
+            )
+            .await
+    }
+
+    /// Makes the recorded checks `by` older.
+    fn age_checks(&self, by: Duration) {
+        let mut checks = self.checks();
+        for check in &mut checks.checks {
+            check.checked_ms -= u64::try_from(by.as_millis()).unwrap();
+        }
+        checks
+            .save(&self.dir.path().join("repo-access.json"))
+            .unwrap();
+    }
+
+    /// Starts both agents, Bob's connected to Alice's, once Alice's has checked the folders
+    /// shared before the upgrade.
+    async fn start(&self, alice: Node, bob: Node) -> (Started, Started) {
+        let alice = alice
+            .start_with(|config| {
+                config.repos_path = Some(self.repos_path());
+                config.repo_access = Some(self.access.clone());
+            })
+            .await;
+        timeout(wait(), async {
+            while !self.checks().upgraded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the folders shared before the upgrade were checked");
+        let bob = bob.start().await;
+        bob.0.connect(alice.0.addr()).await.unwrap();
+        wait_for_peers(&bob.0, 1).await;
+        (alice, bob)
+    }
+}
+
+/// The text of the next feed item that says a folder was suspended for a peer.
+async fn share_suspended(events: &mut UnboundedReceiver<Event>) -> String {
+    match next_matching(events, |e| matches!(e, Event::ShareSuspended { .. })).await {
+        Event::ShareSuspended { text } => text,
+        _ => unreachable!(),
+    }
+}
+
+/// A task that creates `file` in folder `app`.
+fn create_in_app(file: &str) -> LlmTask {
+    LlmTask::new(Provider::Copilot, format!("create {file}")).in_share("app")
+}
+
+#[tokio::test]
+async fn a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_it_runs() {
+    let setup = GithubShare::new();
+    setup.github.set("bob-gh", RepoPermission::Write);
+    let (alice, bob) = setup.nodes();
+    assert_eq!(setup.share(&alice, &bob).await, Ok(Vec::new()));
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+
+    // Its account lost access, but the last check is less than an hour old: GitHub isn't
+    // asked again, and the task runs.
+    setup.github.set("bob-gh", RepoPermission::None);
+    bob.delegate(alice.id(), create_in_app("before.txt"))
+        .await
+        .unwrap();
+    assert!(setup.app().join("before.txt").is_file());
+    assert_eq!(setup.github.asked(), 1);
+
+    // Once it is an hour old, the next task checks again and is refused before it runs.
+    setup.age_checks(RECHECK_AFTER + Duration::from_secs(60));
+    let refused = bob
+        .delegate(alice.id(), create_in_app("after.txt"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("bob's GitHub account can no longer read acme/app"),
+        "{refused:#}"
+    );
+    assert!(
+        !setup.app().join("after.txt").exists(),
+        "the task didn't run"
+    );
+    assert_eq!(setup.github.asked(), 2);
+
+    // The folder is suspended for bob: the feed says why, and bob no longer sees it.
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for bob: bob's GitHub account can no longer read acme/app"
+    );
+    timeout(wait(), async {
+        while bob.peers()[0].shares.iter().any(|s| s.name == "app") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bob's folder list lost app");
+    let again = bob
+        .delegate(alice.id(), create_in_app("later.txt"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{again:#}").contains("bob's GitHub account can no longer read acme/app"),
+        "{again:#}"
+    );
+    assert!(!setup.app().join("later.txt").exists());
+}
+
+#[tokio::test]
+async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps() {
+    let setup = GithubShare::new();
+    setup.github.set("bob-gh", RepoPermission::Read);
+    let (alice, bob) = setup.nodes();
+    assert_eq!(
+        setup.share(&alice, &bob).await.unwrap(),
+        [
+            "bob's GitHub account bob-gh can only read acme/app, so it gets folder app \
+             read-only, without pull request steps"
+        ]
+    );
+    let ((alice, _ae), (bob, _be)) = setup.start(alice, bob).await;
+    let seen: Vec<(String, Access, bool)> = bob.peers()[0]
+        .shares
+        .iter()
+        .map(|s| (s.name.clone(), s.access, s.pull_requests))
+        .collect();
+    assert_eq!(
+        seen,
+        [("app".to_owned(), Access::ReadOnly, false)],
+        "granted full access, bob sees the folder read-only"
+    );
+
+    let in_app = |prompt: &str| LlmTask::new(Provider::Copilot, prompt).in_share("app");
+    let access = bob.delegate(alice.id(), in_app("access")).await.unwrap();
+    assert_eq!(access, "read-only");
+
+    let mut ship = in_app("open the pull request");
+    ship.pull_request = Some(Box::new(PullRequestAsk {
+        branch: "p2p/bob/feature".into(),
+        commit: "0".repeat(40),
+        title: "A feature".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: false,
+        comments_off: false,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: Default::default(),
+        requester_github: None,
+    }));
+    let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains(
+            "bob's GitHub account can only read acme/app, so it gets no pull request steps there"
+        ),
+        "{refused:#}"
+    );
+    assert_eq!(
+        setup.github.asked(),
+        1,
+        "the check is less than an hour old"
+    );
+}
+
+#[tokio::test]
+async fn an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item() {
+    // Folder app was shared with bob before the upgrade, so it was never checked; Bob's
+    // account can't read acme/app.
+    let setup = GithubShare::new();
+    let (alice, bob) = setup.nodes();
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app"
+    );
+    assert!(bob.peers()[0].shares.iter().all(|s| s.name != "app"));
+    let late = create_in_app("late.txt");
+    let refused = bob.delegate(alice.id(), late).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("bob's GitHub account bob-gh can't read acme/app"),
+        "{refused:#}"
+    );
+    assert!(
+        !setup.app().join("late.txt").exists(),
+        "the task didn't run"
+    );
+    assert_eq!(setup.github.asked(), 1, "checked once");
+}
+
 #[derive(Clone, Copy)]
 enum OriginMove {
     OtherFile,
@@ -6014,6 +6326,16 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     worker.grant("boss", Access::WorkspaceWrite, &["app"]);
     worker.grant("eve", Access::WorkspaceWrite, &["app"]);
     worker.pulls = Some(pulls.clone());
+    // You proved you sign in to GitHub as boss-gh (#1204), and the worker works on model
+    // fake-big: its pull request names both (#1208).
+    let boss_gh = ProvenGithub {
+        login: "boss-gh".into(),
+        host: "github.com".into(),
+    };
+    worker
+        .trust
+        .set_proven_github(&boss.id(), Some(boss_gh.clone()));
+    proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
     let mut allowed = worker.shares.clone();
     allowed.set_pull_requests("app", true, false).unwrap();
     let (worker, _we) = worker.start().await;
@@ -6118,6 +6440,18 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
             asked.approval
         ),
         ("app", "boss", Some("run-2"), Some("ship"), None)
+    );
+    // Its description names who asked, by the GitHub account they proved, and the agent,
+    // AI agent and model that did the work, as its commit says (#1208).
+    assert_eq!(asked.github, Some(boss_gh));
+    assert_eq!(
+        asked.done_by,
+        Some(proofkin::pulls::DoneBy {
+            agent: "worker".into(),
+            release: None,
+            provider: Some(Provider::Copilot),
+            model: Some("fake-big".into()),
+        })
     );
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(
@@ -7706,6 +8040,85 @@ fn redirect_join_repo(
             &format!("url.{origin}.insteadOf"),
             &repo_url,
         ],
+    );
+}
+
+/// #1151: `proofkin start --repo owner/repo --check NAME=COMMAND` asks nothing, for scripts
+/// (its stdin is closed): it uses the GitHub CLI's account for the profile, links the
+/// repository with its checks, runs the work on this machine and shows the steps. Run again,
+/// it leaves the link as it is.
+#[tokio::test]
+async fn proofkin_start_with_flags_links_a_repository_without_questions() {
+    let home = tempfile::tempdir().unwrap();
+    let (_seed, _origin, git_config) = join_test_repo(home.path());
+    let args = [
+        "start",
+        "--profile",
+        "me",
+        "--repo",
+        "acme/app",
+        "--check",
+        "test=git status",
+    ];
+    let start = async || {
+        let out = join_output(join_repo_command(home.path(), &args, &git_config)).await;
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !stdout.contains("[Y/n]") && !stdout.contains("Enter to skip"),
+            "it asked: {stdout}"
+        );
+        stdout
+    };
+    let step = |out: &str, title: &str| {
+        out.lines()
+            .find(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("{title} in {out}"))
+            .to_owned()
+    };
+
+    let first = start().await;
+    for said in [
+        "GitHub: using the GitHub CLI's account test-user on github.com.",
+        "Linked acme/app as folder app (main), with a worktree per task.",
+        "Work runs on this machine (",
+    ] {
+        assert!(first.contains(said), "{said:?} in {first}");
+    }
+    let linked = step(&first, "3. Link a repository");
+    assert!(
+        linked.starts_with("  OK") && linked.ends_with("acme/app as folder app, checked with test"),
+        "{linked}"
+    );
+    assert!(step(&first, "4. Choose where work runs").starts_with("  OK"));
+    assert!(step(&first, "5. What do you want to build?").starts_with("  MISS"));
+    let profile = Profile::open_in(&home.path().join("profiles"), "me").unwrap();
+    assert!(
+        matches!(&profile.config.github, Some(proofkin::profile::GithubAuth::Gh { user, host })
+            if user == "test-user" && host == "github.com"),
+        "{:?}",
+        profile.config.github
+    );
+    let shares = profile.shares().unwrap();
+    let share = shares.get("app").unwrap();
+    assert_eq!(share.checks["test"], "git status");
+    assert!(share.worktrees && share.max_access == Access::WorkspaceWrite);
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    assert_eq!(repos.get("app").unwrap().slug, "acme/app");
+    assert!(proofkin::start::here(&profile));
+
+    let again = start().await;
+    assert!(
+        again.contains("acme/app is linked already, as folder app."),
+        "{again}"
+    );
+    assert!(
+        !again.contains("Linked acme/app") && !again.contains("GitHub: using"),
+        "{again}"
     );
 }
 
@@ -11932,14 +12345,35 @@ async fn delegated_tasks_report_each_attempt_and_check() {
     );
 }
 
+/// The worker's owner's GitHub account, for its commits' author (#1208): no public or
+/// verified email it can read, so commits use its noreply address.
+struct OwnerGithub;
+
+#[async_trait]
+impl proofkin::authorship::OwnerAccount for OwnerGithub {
+    async fn github(&self) -> Option<proofkin::authorship::GithubUser> {
+        Some(proofkin::authorship::GithubUser {
+            host: "github.com".into(),
+            login: "owner".into(),
+            id: Some(42),
+            name: Some("Worker Owner".into()),
+            public_email: None,
+            verified: Vec::new(),
+        })
+    }
+}
+
 /// A task's commit has its title as the subject, whatever skills were put in front
 /// of the prompt, says who asked and who did it, and references the issues the task
 /// is for (only well-formed ones: they come from the peer), which the branch's pull
-/// request then closes.
+/// request then closes. It is by the worker's owner's GitHub account, never
+/// `proofkin@localhost`, and its trailers name the AI agent and the model that made the
+/// change (#1208).
 #[tokio::test]
 async fn a_task_with_skills_commits_with_its_title_as_the_subject() {
     let repo = git_repo();
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
     let mut boss = Node::new("boss");
     worker
         .shares
@@ -11947,7 +12381,9 @@ async fn a_task_with_skills_commits_with_its_title_as_the_subject() {
         .unwrap();
     mutual(&mut worker, &mut boss);
     worker.grant("boss", Access::WorkspaceWrite, &["data", "app"]);
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker
+        .start_with(|config| config.commit_author = Some(Arc::new(OwnerGithub)))
+        .await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -11978,10 +12414,30 @@ async fn a_task_with_skills_commits_with_its_title_as_the_subject() {
     assert!(message.starts_with("create note.txt\n\nTask "), "{message}");
     assert!(
         message.ends_with(
-            " from boss, done by worker with Proofkin.\n\nRefs: acme/app#24\nRefs: other/lib#3"
+            " from boss, done by worker with Proofkin.\n\nRefs: acme/app#24\nRefs: other/lib#3\n\
+             Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\
+             AI-Model: fake-big"
         ),
         "{message}"
     );
+    let who = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args([
+            "log",
+            "-1",
+            "--format=%an <%ae>|%cn <%ce>",
+            &git_record.branch,
+        ])
+        .output()
+        .unwrap();
+    let who = String::from_utf8_lossy(&who.stdout);
+    assert_eq!(
+        who.trim(),
+        "Worker Owner <42+owner@users.noreply.github.com>|\
+         Worker Owner <42+owner@users.noreply.github.com>"
+    );
+    assert!(!who.contains("proofkin@localhost"));
     let linked = proofkin::github::Repo {
         name: "app".into(),
         slug: "acme/app".into(),
@@ -12396,6 +12852,58 @@ async fn a_serving_agent_reports_its_machine_to_the_boss_history() {
         !note.as_deref().is_some_and(|n| n.starts_with("resources")),
         "{note:?}"
     );
+}
+
+/// Issue #1214: a serving agent shares its machine's readings with its owner's own bosses
+/// only. Another person's boss gets its free task slots and whether it has room, but no
+/// machine and no machine history, until the owner opts it in; then it gets both at once.
+#[tokio::test]
+async fn another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    worker.machine_home = Some(home.path().to_path_buf());
+    mutual(&mut worker, &mut boss);
+    worker.trust.set_other_person(boss.id(), true);
+    let boss_id = boss.id();
+    let (boss, _be) = boss.start().await;
+    let (worker, _we) = worker.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    wait_until(|| {
+        let peers = boss.peers();
+        peers[0]
+            .load
+            .is_some_and(|l| l.machine_withheld && l.room.is_some())
+    })
+    .await;
+    let peers = boss.peers();
+    let load = peers[0].load.unwrap();
+    let slots = proofkin::agent::MAX_CONCURRENT_TASKS as u32;
+    assert_eq!((load.slots, load.room), (slots, Some(true)), "{load:?}");
+    assert!(peers[0].machine.is_none(), "{:?}", peers[0].machine);
+    // It samples its machine every second it has someone to report to: nobody gets them.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(boss.machine_history().is_empty());
+    assert!(boss.peers()[0].machine.is_none());
+    let report = boss.machines_report();
+    assert!(report.peers[0].withheld);
+    let text = proofkin::telemetry::machines_text(&report, proofkin::check_history::now_ms());
+    let note = format!("worker: {}", proofkin::telemetry::WITHHELD_NOTE);
+    assert!(text.contains(&note), "{text}");
+
+    // Opted in, the boss gets its machine and the samples from then on.
+    worker.set_machine_readings(boss_id, true);
+    wait_until(|| {
+        let peers = boss.peers();
+        let load = peers[0].load.unwrap_or_default();
+        peers[0].machine.is_some()
+            && !load.machine_withheld
+            && load.room.is_none()
+            && !boss.machine_history().is_empty()
+    })
+    .await;
+    assert!(!boss.machines_report().peers[0].withheld);
 }
 
 #[tokio::test]

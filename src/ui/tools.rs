@@ -78,7 +78,7 @@ impl Staging {
     }
 }
 
-fn err400(e: anyhow::Error) -> ApiError {
+pub(super) fn err400(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
 }
 
@@ -685,7 +685,7 @@ pub(super) struct TeamBody {
     approve: bool,
 }
 
-fn no_share(name: &str) -> ApiError {
+pub(super) fn no_share(name: &str) -> ApiError {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": format!("this agent shares no folder named '{name}'") })),
@@ -838,11 +838,15 @@ pub(super) struct PullRequestsBody {
     on: bool,
     /// You approve each one before it is opened; absent keeps how it is.
     approval: Option<bool>,
+    /// In a repository without CI, the boss merges on the checks this agent ran (#1153);
+    /// absent keeps how it is.
+    merge_without_ci: Option<bool>,
 }
 
 /// Lets peers with edit access end their plans with pull request steps in a shared
 /// folder (a linked repository shared with worktrees), each opened once you approve it if
-/// you like, or stops letting them.
+/// you like, or stops letting them. In a repository without CI, the boss may merge them on
+/// the checks this agent ran, if you like.
 pub(super) async fn set_pull_requests(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -858,7 +862,7 @@ pub(super) async fn set_pull_requests(
                 ))
             })?;
     }
-    let mut approval = false;
+    let (mut approval, mut without_ci) = (false, false);
     let (found, shares) = s
         .info
         .profile
@@ -867,7 +871,11 @@ pub(super) async fn set_pull_requests(
                 return Ok(false);
             };
             approval = body.approval.unwrap_or(share.pull_request_approval);
+            without_ci = body.on && body.merge_without_ci.unwrap_or(share.merge_without_ci);
             shares.set_pull_requests(&name, body.on, approval)?;
+            if body.on {
+                shares.set_merge_without_ci(&name, without_ci)?;
+            }
             Ok(true)
         })
         .map_err(err400)?;
@@ -875,22 +883,30 @@ pub(super) async fn set_pull_requests(
         return Err(no_share(&name));
     }
     let approval = body.on && approval;
+    let merges = if without_ci {
+        "; without CI, the boss merges them on this agent's checks"
+    } else {
+        ""
+    };
     shares_changed(
         &s,
         shares,
         if approval {
             format!(
-                "'{name}' takes pull request steps from peers with edit access, each once you approve it"
+                "'{name}' takes pull request steps from peers with edit access, each once you approve it{merges}"
             )
         } else if body.on {
-            format!("'{name}' takes pull request steps from peers with edit access")
+            format!("'{name}' takes pull request steps from peers with edit access{merges}")
         } else {
             format!("'{name}' no longer takes pull request steps")
         },
     );
-    Ok(Json(
-        json!({ "name": name, "on": body.on, "approval": approval }),
-    ))
+    Ok(Json(json!({
+        "name": name,
+        "on": body.on,
+        "approval": approval,
+        "merge_without_ci": without_ci,
+    })))
 }
 
 /// The pull request reviews this agent does for peers (#1127): what it reviews, for whom

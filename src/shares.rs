@@ -74,6 +74,12 @@ pub struct Share {
     /// (#1213). Other collaborators' threads wait for a person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_from: Vec<String>,
+    /// With `pull_requests`: in a repository without a CI workflow, its pull request steps
+    /// run the folder's pull request checks on the head merged with its base, sign the
+    /// record and attach it to the pull request, and the boss merges on them when they pass
+    /// (#1153). Off unless the owner opts in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_without_ci: bool,
     /// The skill the owner saved for the repository shared here (Learn this repository, see
     /// [`crate::repo_skill`]): it goes with the model tasks here whose steps follow no skills
     /// of their own.
@@ -157,6 +163,10 @@ pub struct ShareInfo {
     /// last measured it (older agents send none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain: Option<crate::protocol::ShareToolchain>,
+    /// The tools besides Rust's its checks need (Node, package managers, Python, Go, .NET,
+    /// Java, make), as its agent last found them there (older agents send none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::protocol::ShareTool>,
     /// Its checks its pull requests' CI also runs (see [`Share::ci_checks`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_checks: Vec<String>,
@@ -184,6 +194,16 @@ impl ShareInfo {
             (default_host(), repo)
         };
         valid_repo_slug(slug).then_some((host, slug))
+    }
+
+    /// What the boss's Peers list warns about this folder, as its agent last measured it:
+    /// its Rust toolchain's warning when its Cargo checks will fail, then each tool its checks
+    /// need that is missing or too old there, with the fix (see
+    /// [`crate::protocol::ShareTool::report`]).
+    pub fn tool_warnings(&self) -> Vec<String> {
+        let rust = self.toolchain.as_ref().and_then(|t| t.warning());
+        let tools = self.tools.iter().filter_map(|t| t.report());
+        rust.into_iter().chain(tools).collect()
     }
 }
 
@@ -233,6 +253,21 @@ pub fn parse_checks(defs: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(checks)
 }
 
+/// `checks` with their names and commands trimmed, if each is named as `--check` names one
+/// and has a command.
+pub fn valid_checks(checks: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut valid = BTreeMap::new();
+    for (name, command) in &checks {
+        let (name, command) = (name.trim(), command.trim());
+        validate_name(name).with_context(|| format!("invalid check name {name:?}"))?;
+        if command.is_empty() {
+            bail!("check '{name}' has no command");
+        }
+        valid.insert(name.to_owned(), command.to_owned());
+    }
+    Ok(valid)
+}
+
 /// Parses the editing task limit set by a folder's owner.
 pub fn parse_task_limit(value: &str) -> Result<Option<NonZeroU32>> {
     let value = value.trim();
@@ -280,6 +315,7 @@ impl ShareStore {
                 pull_request_checks: Vec::new(),
                 ci_checks: Vec::new(),
                 review_from: Vec::new(),
+                merge_without_ci: false,
                 skill: None,
             }],
             reviews: Vec::new(),
@@ -395,6 +431,7 @@ impl ShareStore {
             .filter(|_| pull_requests)
             .map(|s| s.review_from.clone())
             .unwrap_or_default();
+        let merge_without_ci = pull_requests && self.get(name).is_some_and(|s| s.merge_without_ci);
         // The skill describes the repository at its path: it stays with it.
         let skill = self
             .get(name)
@@ -417,6 +454,7 @@ impl ShareStore {
             pull_request_checks,
             ci_checks,
             review_from,
+            merge_without_ci,
             skill,
         });
         Ok(self.shares.last().expect("just pushed"))
@@ -480,7 +518,24 @@ impl ShareStore {
             share.pull_request_checks.clear();
             share.ci_checks.clear();
             share.review_from.clear();
+            share.merge_without_ci = false;
         }
+        Ok(())
+    }
+
+    /// Lets the boss merge share `share`'s pull requests on the checks this agent ran when
+    /// its repository has no CI workflow (`on`), or stops letting it (see
+    /// [`Share::merge_without_ci`]). The folder must take pull request steps.
+    pub fn set_merge_without_ci(&mut self, share: &str, on: bool) -> Result<()> {
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        if on && !share.pull_requests {
+            bail!("'{}' doesn't take pull request steps", share.name);
+        }
+        share.merge_without_ci = on;
         Ok(())
     }
 
@@ -537,6 +592,27 @@ impl ShareStore {
             bail!("'{}' doesn't take pull request steps", share.name);
         }
         share.ci_checks = offered_checks(share, checks)?;
+        Ok(())
+    }
+
+    /// Replaces the checks of share `share` with `checks`, as its owner kept, edited or
+    /// dropped them (#1152); each named as `--check` names one, with a command. Its pull
+    /// request rounds and its CI keep only the checks it still offers.
+    pub fn set_checks(&mut self, share: &str, checks: BTreeMap<String, String>) -> Result<()> {
+        if share == DATA_SHARE {
+            bail!("the built-in '{DATA_SHARE}' share runs no checks; share a folder");
+        }
+        let checks = valid_checks(checks)?;
+        let share = self
+            .shares
+            .iter_mut()
+            .find(|s| s.name == share)
+            .with_context(|| format!("no share named '{share}'"))?;
+        share
+            .pull_request_checks
+            .retain(|name| offers_check(&checks, name));
+        share.ci_checks.retain(|name| offers_check(&checks, name));
+        share.checks = checks;
         Ok(())
     }
 
@@ -729,6 +805,8 @@ impl ShareStore {
                         && s.pull_request_approval,
                     // The agent adds what it measured (see [`crate::setup::Toolchains`]).
                     toolchain: None,
+                    // And the other tools its checks need (see `crate::check_tools`).
+                    tools: Vec::new(),
                     ci_checks: if s.pull_requests && s.worktrees {
                         s.ci_checks.clone()
                     } else {
@@ -848,6 +926,33 @@ mod tests {
         store.set_pull_requests("repo", true, true).unwrap();
         store.set_pull_requests("repo", false, true).unwrap();
         assert!(!store.get("repo").unwrap().pull_request_approval);
+    }
+
+    #[test]
+    fn merging_without_ci_is_opt_in_and_needs_pull_request_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut store = ShareStore::with_data(dir.path().join("data"));
+        store
+            .add_with("repo", &repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        let refused = store.set_merge_without_ci("repo", true).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("doesn't take pull request steps")
+        );
+        store.set_pull_requests("repo", true, false).unwrap();
+        assert!(!store.get("repo").unwrap().merge_without_ci);
+        store.set_merge_without_ci("repo", true).unwrap();
+        // Shared again, it keeps it; it ends with the folder's pull request steps.
+        store
+            .add_with("repo", &repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        assert!(store.get("repo").unwrap().merge_without_ci);
+        store.set_pull_requests("repo", false, false).unwrap();
+        assert!(!store.get("repo").unwrap().merge_without_ci);
     }
 
     #[test]

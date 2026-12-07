@@ -1,7 +1,8 @@
 // Cases for the web UI's Stand-in card (ui/standin.js), run by tests/ui.rs against the agent's
 // own /api/standin: the card and its dialog load as the page loads them, on a small fake page
-// (tests/fake-page.cjs), with the page's own $, el, api, guardDialog, confirmDialog and
-// externalLink from ui/app.js, and call the real endpoints. Each error the card shows is
+// (tests/fake-page.cjs), with the page's own functions from ui/app.js ($, el, api,
+// guardDialog, confirmDialog, externalLink...: tests/app-loader.cjs), and call the real
+// endpoints. Each error the card shows is
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
@@ -11,6 +12,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const contrastOf = require("./factory-contrast.cjs");
+const { app, loadApp } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const [section, base, token] = process.argv.slice(2);
@@ -19,20 +21,12 @@ assert.ok(["card", "try", "log", "answer", "accessibility"].includes(section) &&
 
 // ---------- the page: the card, its dialog and the confirmation dialog ----------
 const ui = path.join(__dirname, "..", "ui");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^async function api\(path[\s\S]*?^}/m]
-  .map((re) => {
-    const found = re.exec(app);
-    assert.ok(found, `app.js has ${re}`);
-    return found[0];
-  });
-for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog|externalLink)[\s\S]*?^}/gm)) helpers.push(source);
 
 const toasts = [];
 const requests = [];
 const stamp = (ms) => new Date(ms).toISOString();
-const sandbox = {
+const sandbox = Object.assign(loadApp({}), {
   document,
   Node,
   HTMLElement: Element,
@@ -52,9 +46,7 @@ const sandbox = {
   setTimeout,
   clearTimeout,
   console,
-};
-vm.createContext(sandbox);
-vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+});
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
 for (const id of ["standin-dialog", "standin-answer-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);

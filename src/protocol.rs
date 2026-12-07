@@ -162,6 +162,15 @@ pub enum Message {
         /// Older agents omit it (and queue without a limit).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_limit: Option<u32>,
+        /// Whether it can take a task now, sent with `machine_withheld` in place of its
+        /// machine's readings (#1214). Older agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<bool>,
+        /// Its owner shares its machine's readings only with the owner's own peers, and with
+        /// other people's that the owner opts in (#1214): the receiver gets its slots and
+        /// `room`, and no `machine`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        machine_withheld: bool,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -1176,6 +1185,69 @@ impl ShareToolchain {
     }
 }
 
+/// A tool besides Rust's that a shared folder's checks need (Node, a package manager, Python,
+/// Go, the .NET SDK, Java, make...), as the agent that shares it last found it there (see
+/// [`crate::check_tools::share_tools`]): its version, what the repository asks for that it
+/// doesn't meet, and the fix. Versions and fixes only, never paths. Older agents send none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareTool {
+    /// What it is called: `Node`, `pnpm`, `Python`, `.NET SDK`.
+    pub tool: String,
+    /// Its version there. None: it isn't installed or doesn't answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// What the repository asks for that the version doesn't meet: `engines.node >=20`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+    /// How its owner fixes it, when it is missing, too old or doesn't answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    /// The folder's checks that need it and will fail, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<String>,
+}
+
+impl ShareTool {
+    /// What is wrong, when a check will fail: "Node 18.17.0, needs engines.node >=20: its test
+    /// check will fail". None while the checks that need it can pass.
+    pub fn warning(&self) -> Option<String> {
+        if self.failing.is_empty() {
+            return None;
+        }
+        let problem = match (&self.version, &self.needs) {
+            (None, _) => format!("{} isn't installed", self.tool),
+            (Some(version), Some(needs)) => format!("{} {version}, needs {needs}", self.tool),
+            (Some(version), None) => format!("{} {version}", self.tool),
+        };
+        let checks = if self.failing.len() == 1 {
+            "check"
+        } else {
+            "checks"
+        };
+        Some(format!(
+            "{problem}: its {} {checks} will fail",
+            and_list(&self.failing)
+        ))
+    }
+
+    /// [`ShareTool::warning`] with the fix: what the boss's Peers list shows.
+    pub fn report(&self) -> Option<String> {
+        let warning = self.warning()?;
+        Some(match &self.fix {
+            Some(fix) => format!("{warning}; fix: {fix}"),
+            None => warning,
+        })
+    }
+
+    /// Whether work in the folder should go elsewhere when it can: it fails one of `checks`
+    /// (a step's `verify=`), or any of the folder's checks when the step names none.
+    pub fn holds_back(&self, checks: &[String]) -> bool {
+        !self.failing.is_empty()
+            && (checks.is_empty() || checks.iter().any(|c| self.failing.contains(c)))
+    }
+}
+
 /// `a`, `a and b`, `a, b and c`.
 fn and_list(items: &[String]) -> String {
     match items {
@@ -1460,6 +1532,11 @@ pub struct ReadyPullRequest {
     pub url: String,
     pub number: u64,
     pub head: String,
+    /// In a repository without a CI workflow whose folder lets the boss merge without CI
+    /// (#1153): the record the worker signed of the folder's pull request checks it ran on
+    /// `head` merged with its base, which passed. The boss merges on it instead of CI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_ci: Option<Box<Evidence>>,
 }
 
 impl Progress {
@@ -1904,6 +1981,98 @@ mod tests {
         assert!(!fine.holds_back(&["test".into()]));
     }
 
+    /// A share's tools ride in its share info: share info without them (from an older agent)
+    /// still reads, and older peers read a share that has them. Each one's warning says what
+    /// is missing or too old and which checks will fail, its report adds the fix, it holds
+    /// work back only from steps that run those checks (or name none), and the boss's Peers
+    /// list shows each report after the folder's Rust warning.
+    #[test]
+    fn a_shares_tools_keep_older_peers_working_and_say_what_will_fail() {
+        use crate::shares::ShareInfo;
+        #[derive(Debug, Deserialize)]
+        struct OlderShareInfo {
+            name: String,
+            checks: Vec<String>,
+        }
+
+        let node = ShareTool {
+            tool: "Node".into(),
+            version: Some("18.17.0".into()),
+            needs: Some("engines.node >=20".into()),
+            fix: Some("install Node 20.0.0 or later (nvm install 20.0.0)".into()),
+            failing: vec!["lint".into(), "test".into()],
+        };
+        let pnpm = ShareTool {
+            tool: "pnpm".into(),
+            fix: Some("corepack enable pnpm".into()),
+            failing: vec!["test".into()],
+            ..ShareTool::default()
+        };
+        let go = ShareTool {
+            tool: "Go".into(),
+            version: Some("1.22.1".into()),
+            ..ShareTool::default()
+        };
+        let share = ShareInfo {
+            name: "web".into(),
+            access: crate::llm::Access::Full,
+            checks: vec!["build".into(), "lint".into(), "test".into()],
+            tools: vec![node.clone(), pnpm.clone(), go.clone()],
+            ..ShareInfo::default()
+        };
+        let json = serde_json::to_value(&share).unwrap();
+        assert_eq!(
+            json["tools"][1],
+            serde_json::json!({
+                "tool": "pnpm", "fix": "corepack enable pnpm", "failing": ["test"],
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ShareInfo>(json.clone()).unwrap(),
+            share
+        );
+        let older: OlderShareInfo = serde_json::from_value(json).unwrap();
+        assert_eq!((older.name.as_str(), older.checks.len()), ("web", 3));
+        let old: ShareInfo =
+            serde_json::from_value(serde_json::json!({ "name": "web", "access": "full" })).unwrap();
+        assert!(old.tools.is_empty());
+
+        assert_eq!(
+            node.warning().as_deref(),
+            Some("Node 18.17.0, needs engines.node >=20: its lint and test checks will fail")
+        );
+        assert_eq!(
+            pnpm.report().as_deref(),
+            Some("pnpm isn't installed: its test check will fail; fix: corepack enable pnpm")
+        );
+        assert_eq!((go.warning(), go.report()), (None, None));
+        assert!(pnpm.holds_back(&["test".into()]) && pnpm.holds_back(&[]));
+        assert!(!pnpm.holds_back(&["build".into()]));
+        assert!(!go.holds_back(&[]));
+
+        // The boss's Peers list warns about the folder's Rust first, then each tool that will
+        // fail its checks, with the fix.
+        let share = ShareInfo {
+            toolchain: Some(ShareToolchain {
+                rustc: Some("1.93.1".into()),
+                rust_version: Some("1.94".into()),
+                meets: Some(false),
+                failing: vec!["build".into()],
+                ..ShareToolchain::default()
+            }),
+            ..share
+        };
+        assert_eq!(
+            share.tool_warnings(),
+            [
+                "Rust 1.93.1, needs 1.94: its build check will fail",
+                "Node 18.17.0, needs engines.node >=20: its lint and test checks will fail; fix: \
+                 install Node 20.0.0 or later (nvm install 20.0.0)",
+                "pnpm isn't installed: its test check will fail; fix: corepack enable pnpm",
+            ]
+        );
+    }
+
     /// The boss reads from a machine report whether its agent holds tasks back (memory or a
     /// volume under the agent's floor, its own or the default) and how much room the machine
     /// has left: its scarcest resource, as a share of the whole.
@@ -1995,6 +2164,7 @@ mod tests {
             url: ["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"),
             number: 7,
             head: "c".repeat(40),
+            without_ci: None,
         });
         let round_trip: Progress =
             serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();
@@ -2085,6 +2255,8 @@ mod tests {
                 paused: false,
                 machine: None,
                 queue_limit: None,
+                room: None,
+                machine_withheld: false,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -2103,6 +2275,8 @@ mod tests {
             paused: false,
             machine: None,
             queue_limit: Some(10),
+            room: None,
+            machine_withheld: false,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(

@@ -9,16 +9,10 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadApp, slice } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const models = fs.readFileSync(path.join(ui, "models.js"), "utf8");
-const app = fs.readFileSync(path.join(ui, "app.js"), "utf8").replace(/\r\n/g, "\n");
-const start = app.indexOf("function renderSquads() {");
-const card = app.slice(start, app.indexOf("\n}\n", start) + 3);
-assert(start > 0 && card.endsWith("\n}\n"), "app.js renders the Squads card in renderSquads");
-
-const peerStateCode = app.slice(app.indexOf("function availabilityNotice("), app.indexOf("function loadBadge("));
-vm.runInThisContext(peerStateCode);
 
 // The page as renderSquads sees it: the list it fills, elements as plain objects.
 const list = {
@@ -26,8 +20,9 @@ const list = {
   replaceChildren() { this.rows = []; },
   append(...rows) { this.rows.push(...rows); },
 };
-Object.assign(globalThis, {
-  state: { peers: [], tasks: [], squads: [] },
+const state = { peers: [], tasks: [], squads: [] };
+const page = Object.assign(loadApp({}, slice("function availabilityNotice(", "function loadBadge(")), {
+  state,
   $: (selector) => (selector === "#squad-list" ? list : null),
   el: (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat().filter((c) => c != null && c !== false) }),
   icon: () => ({ tag: "svg", attrs: {}, children: [] }),
@@ -38,7 +33,9 @@ Object.assign(globalThis, {
   removeSquad() {},
 });
 const { renderSquads, squadOnline, squadTargets } =
-  vm.runInThisContext(`${models}\n${card}\n;({ renderSquads, squadOnline, squadTargets })`);
+  vm.runInContext(`${models}\n;({ renderSquads, squadOnline, squadTargets })`, page);
+// The page's arrays, as this script's, to compare them strictly.
+const plain = (value) => JSON.parse(JSON.stringify(value));
 
 // What a node reads as, and the buttons in a row's actions by what they say they do.
 const text = (n) => (typeof n === "string" ? n : `${n.attrs.text ?? ""}${n.children.map(text).join("")}`);
@@ -109,13 +106,13 @@ assert.strictEqual(squadOnline(devs), "1/1 online");
 
 // The plan builder: a squad of yours as it is; #any in its data folder and in each other
 // folder a worker shares with you, once each and in order.
-assert.deepStrictEqual(squadTargets([any, devs], [w1, w3]), [
+assert.deepStrictEqual(plain(squadTargets([any, devs], [w1, w3])), [
   ["#any", "#any: any peer on your allowlist, in its data folder"],
   ["#any:app", "#any:app: any peer on your allowlist that shares app"],
   ["#any:web", "#any:web: any peer on your allowlist that shares web"],
   ["#devs", "#devs: any online member"],
 ]);
-assert.deepStrictEqual(squadTargets([any], []), [["#any", "#any: any peer on your allowlist, in its data folder"]]);
-assert.deepStrictEqual(squadTargets([old], [w1]), [["#any", "#any: any online member"]]);
+assert.deepStrictEqual(plain(squadTargets([any], [])), [["#any", "#any: any peer on your allowlist, in its data folder"]]);
+assert.deepStrictEqual(plain(squadTargets([old], [w1])), [["#any", "#any: any online member"]]);
 
 console.log("ok: squads and the built-in #any");

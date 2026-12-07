@@ -37,6 +37,9 @@ if (args[0] === "-C") {
 
 const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
 const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
+// Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
+const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
+if (reruns && state.rerun) Object.assign(state, state.rerun);
 const user = (login) => ({ login, __typename: "User" });
 const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread"];
 const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
@@ -153,10 +156,12 @@ if (args[0] === "run") {
     fs.writeFileSync(path.join(args[8], "report.json"), JSON.stringify(state.evidenceReport));
     process.exit(0);
   }
-  assert.deepEqual(args, ["run", "view", ...repo, "--job", "713", "--log-failed"]);
+  // The failed job is 713, or the one `state.failedJob` names (as its re-run does).
+  const job = state.failedJob ?? "713";
+  assert.deepEqual(args, ["run", "view", ...repo, "--job", job, "--log-failed"]);
   assert.equal(head(), state.checkHead);
   const n = prior.filter((call) => call.op === "FailedJobLog").length;
-  record({ op: "FailedJobLog", variables: { head: head() } });
+  record({ op: "FailedJobLog", variables: { head: head(), ...(state.failedJob ? { job } : {}) } });
   // `jobLogs` gives each try's answer: a log, "" for an empty one, or null for a refusal.
   const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.jobLog;
   if (answer === null) {
@@ -253,13 +258,29 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   process.exit(0);
 }
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
+// Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
 const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";
-const runsMatch = runsEndpoint.match(/^repos[/]acme[/]app[/]actions[/]runs(?:[?](.*)|[/](\d+)[/]cancel)$/);
+const runsMatch = runsEndpoint.match(
+  /^repos[/]acme[/]app[/]actions[/]runs(?:[?](.*)|[/](\d+)(?:[/](cancel|rerun-failed-jobs))?)$/);
 if (runsMatch) {
   assert.equal(process.env.GH_TOKEN, "fake-token", "the worker cancels with its own credentials");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const method = args[args.indexOf("--method") + 1];
   const cancelled = (id) => prior.some((c) => c.op === "CancelRun" && c.variables.id === id);
+  if (runsMatch[2] && runsMatch[3] !== "cancel") {
+    assert.equal(runsMatch[2], "42");
+    assert.equal(head(), state.checkHead);
+    if (runsMatch[3]) {
+      assert.equal(method, "POST");
+      record({ op: "RerunFailedJobs", variables: { id: 42, head: head() } });
+      console.log("{}");
+    } else {
+      assert.equal(method, "GET");
+      record({ op: "RunAttempt", variables: { id: 42, attempt: reruns + 1 } });
+      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed" }));
+    }
+    process.exit(0);
+  }
   if (runsMatch[2]) {
     assert.equal(method, "POST");
     const id = Number(runsMatch[2]);
@@ -282,9 +303,11 @@ if (runsMatch) {
 // The merge queue's batches (#1174): the boss reads a branch's head, creates
 // `proofkin/queue/<n>` from main, merges ready heads into it, and deletes it once done; it
 // reads the workflows `state.workflows` gives (file name -> YAML) to see whether CI runs on it.
+// The step's agent lists them too, to see whether the repository has CI at all (#1153).
 const repoEndpoint = args.find((arg) => /^repos[/]acme[/]app[/](git[/]|merges$|contents[/])/.test(arg));
 if (repoEndpoint) {
-  assert.ok(boss, "only the boss builds batches");
+  const listing = repoEndpoint === "repos/acme/app/contents/.github/workflows";
+  assert.ok(boss || listing, "only the boss builds batches");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const method = args[args.indexOf("--method") + 1];
   const reply = (body) => {
@@ -346,8 +369,8 @@ if (repoEndpoint) {
     reply({ sha });
   }
   assert.equal(method, "GET");
-  if (repoEndpoint === "repos/acme/app/contents/.github/workflows") {
-    record({ op: "ReadWorkflows", variables: {} });
+  if (listing) {
+    record({ op: boss ? "ReadWorkflows" : "WorkerReadWorkflows", variables: {} });
     if (!state.workflows) refuse(404, "Not Found");
     reply(Object.keys(state.workflows).map((name) =>
       ({ name, path: `.github/workflows/${name}`, type: "file" })));

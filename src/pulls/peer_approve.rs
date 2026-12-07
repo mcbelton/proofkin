@@ -2954,6 +2954,7 @@ pub(crate) mod tests {
         pushed.last_push = Some(LastPush {
             pusher: "worker-bot".into(),
             approved: false,
+            asked_again: Vec::new(),
         });
         let needs = needs_of(&pushed, &[], &members);
         assert_eq!(needs[0].what, "last push");

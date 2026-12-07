@@ -1,19 +1,5 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
-const eol = String.fromCharCode(10);
-const declarations = ["el", "shownStatus", "waitKind", "taskWait", "waitingTitle", "statusNode", "taskStatusText",
-  "reviewText", "teamResult", "progressParts", "spanText", "progressTime", "progressTimeNode", "usageText", "taskActivityNode",
-  "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent", "planTitle", "planNode", "planWaitParts", "planIssueLinks",
-  "pausedLine", "pauseButton"].map((name) => {
-  const start = `function ${name}(`;
-  return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
-});
-const statuses = "const STATUS_TEXT = " + app.split("const STATUS_TEXT = ")[1].split("};")[0] + "};"
-  + eol + "const WAITING_ON = " + app.split("const WAITING_ON = ")[1].split("};")[0] + "};";
+const { loadApp, statement } = require("./app-loader.cjs");
 
 class Node {
   constructor(tag, text = "") {
@@ -32,7 +18,9 @@ class Node {
 }
 
 const shown = [];
-const planNode = vm.runInNewContext([statuses, ...declarations, "planNode"].join(eol), {
+const { planNode } = Object.assign(loadApp({}, statement("const STATUS_TEXT ="), statement("const WAITING_ON =")), {
+  // The card checks the redo, not moving steps or grouping pull requests: leave those out.
+  stepMovable: undefined, planPullGroups: undefined,
   Node,
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
   state: { runs: [] }, openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(),

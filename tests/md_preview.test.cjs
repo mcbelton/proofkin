@@ -17,12 +17,13 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { app, loadApp, statement, take } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
-const app = read("app.js");
 const tools = read("tools.js");
 const eol = String.fromCharCode(10);
+// tools.js's code under test (app.js's comes from tests/app-loader.cjs).
 const fn = (source, name) => {
   const start = `function ${name}(`;
   const parts = source.split(start);
@@ -204,23 +205,24 @@ function page({ approvals = [] } = {}) {
       h("button", { id: "run-close" })));
   const $ = (selector) => find(document.body, (n) => n instanceof Element && `#${n.id}` === selector) ?? null;
   let served = null;
-  const context = vm.createContext({
-    Node, document, $, console,
+  const context = loadApp({
+    Node, document, console,
     state: { approvals },
+    loadTools: async () => {},
+  });
+  Object.assign(context, {
+    $,
     api: async () => served,
     toast: (text) => { throw new Error(text); },
     runDialogFor: () => {},
-    loadTools: async () => {},
     previewText: () => "Preview", openPreview: () => {}, approvalChanges: () => null,
     chatRefs: () => ({ mentions: new Map(), issues: null }),
   });
   vm.runInContext(read("markdown.js"), context, { filename: "markdown.js" });
   vm.runInContext(read("md-preview.js"), context, { filename: "md-preview.js" });
   vm.runInContext([
-    fn(app, "el"), "const openAuditNotes = new Set();", "const expandedPrompts = new Set();", "let shownTopic = null;",
-    /const PROMPT_LINES = \d+;/.exec(app)[0], fn(app, "promptNode"), fn(app, "auditNote"),
-    fn(app, "openSkill"), fn(app, "openTopic"), fn(app, "delegationErrorText"), fn(app, "renderApprovals"),
-    fn(app, "markdownBoxes"), fn(app, "showPlanHint"), slice(tools, "let fieldSeq = 0;", "async function loadTools("), fn(tools, "buildSkillsPanel"),
+    statement("const openAuditNotes ="), statement("const expandedPrompts ="), statement("let shownTopic ="),
+    statement("const PROMPT_LINES ="), slice(tools, "let fieldSeq = 0;", "async function loadTools("), fn(tools, "buildSkillsPanel"),
   ].join(eol), context, { filename: "page" });
   const run = (code) => vm.runInContext(code, context);
   return {
@@ -366,10 +368,10 @@ async function boxCases() {
     assert.match(md, new RegExp(`^  ${kind}: \\(text(?:, refs)?\\) => .*renderMarkdown\\(`, "m"), `${kind} renders with renderMarkdown`);
   }
   // The chat preview's frame is the feed's: a message, its body, its bubble.
-  assert.match(fn(app, "feedNode"), /el\("div", \{ class: `msg\$\{item\.self \? " self" : ""\}` \}[\s\S]*el\("div", \{ class: "msg-body" \}[\s\S]*markdownShown\.chat\(item\.text/);
+  assert.match(take("feedNode"), /el\("div", \{ class: `msg\$\{item\.self \? " self" : ""\}` \}[\s\S]*el\("div", \{ class: "msg-body" \}[\s\S]*markdownShown\.chat\(item\.text/);
   // The chat composer's switch comes and goes with it.
-  assert.ok(fn(app, "updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
-  assert.ok(fn(app, "init").includes("markdownBoxes();"));
+  assert.ok(take("updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
+  assert.ok(take("init").includes("markdownBoxes();"));
 
   // The page loads md-preview.js after markdown.js, before the scripts that use it; the
   // Describe tab's labels name their boxes by for=, so the switch never takes the label.
@@ -669,13 +671,13 @@ function hintCases() {
     c.writeOption.fire("click");
   }
   // The chat composer's hint is the one that names @ and #: init has it suggest.
-  assert.match(fn(app, "markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{[^}]*\bmentions: true\b[^}]*\}\);/);
+  assert.match(take("markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{[^}]*\bmentions: true\b[^}]*\}\);/);
   for (const other of [/#plan-draft-goal"\), \{[^}]*\}/, /#plan-draft-note"\), \{[^}]*\}/]) {
-    assert.doesNotMatch(other.exec(fn(app, "markdownBoxes"))[0], /mentions/);
+    assert.doesNotMatch(other.exec(take("markdownBoxes"))[0], /mentions/);
   }
   assert.doesNotMatch(/mdPreview\.attach\(note, \{[^}]*\}/.exec(app)[0], /mentions/);
   assert.doesNotMatch(/mdPreview\.attach\(text, \{[^}]*\}/.exec(tools)[0], /mentions/);
-  assert.match(fn(app, "init"), /planSuggestions\(\)\?\.on\(\$\("#chat-input"\), true, CHAT_SUGGEST_SOURCES/);
+  assert.match(take("init"), /planSuggestions\(\)\?\.on\(\$\("#chat-input"\), true, CHAT_SUGGEST_SOURCES/);
 
   // In Plan mode (the composer) and the plan editor's Text view: the plan's own hint, under
   // the plan's box, with what is typed as code; no Markdown, which a plan isn't.
@@ -693,9 +695,9 @@ function hintCases() {
   // The composer shows it in Plan mode only (a task prompt is plain text, and Chat mode shows
   // the chat's Markdown hint, in the chat box's wrapper); the plan editor whenever it opens,
   // its Builder view hiding it with the plan's text box.
-  assert.match(fn(app, "updateComposer"), /const plan = state\.mode === "plan";[\s\S]*const input = \$\("#composer-input"\);[\s\S]*showPlanHint\(input, \$\("#composer-plan-hint"\), plan\);/);
-  assert.ok(fn(app, "updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
-  assert.match(fn(app, "openPlanEditor"), /const editor = \$\("#plan-editor-text"\);[\s\S]*showPlanHint\(editor, \$\("#plan-editor-text-hint"\), true\);/);
+  assert.match(take("updateComposer"), /const plan = state\.mode === "plan";[\s\S]*const input = \$\("#composer-input"\);[\s\S]*showPlanHint\(input, \$\("#composer-plan-hint"\), plan\);/);
+  assert.ok(take("updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
+  assert.match(take("openPlanEditor"), /const editor = \$\("#plan-editor-text"\);[\s\S]*showPlanHint\(editor, \$\("#plan-editor-text-hint"\), true\);/);
   const { rules, rule, meets, count } = themeColors();
   const builder = rules.find((r) => r.sel.split(",").map((s) => s.trim()).includes('.editor-body[data-view="builder"] #plan-editor-text-hint'));
   assert.ok(builder && /display: none/.test(builder.body) && builder.sel.includes('.editor-body[data-view="builder"] #plan-editor-text,'));

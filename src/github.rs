@@ -83,6 +83,9 @@ impl RepoStore {
 /// start in it without fetching the branch again.
 pub const FETCH_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Where a repository's GitHub Actions workflows are.
+pub const WORKFLOWS_DIR: &str = ".github/workflows";
+
 /// Serializes clone updates and lets a task pin the base from its own fetch.
 static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -534,6 +537,23 @@ impl GithubCredentials {
             .await
     }
 
+    /// Pushes `commit` to the repository as new branch `branch` (`proofkin/...`), which must
+    /// not exist there yet: it overwrites nothing.
+    pub(crate) async fn push_new_branch(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        branch: &str,
+    ) -> Result<()> {
+        if !branch.starts_with("proofkin/") {
+            bail!("only Proofkin's own branches (proofkin/...) are pushed new from here");
+        }
+        let lease = format!("--force-with-lease=refs/heads/{branch}:");
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        let args = ["push", "-q", "--no-verify", &lease, "origin", &refspec];
+        self.push_refs(&repo.path, &args).await
+    }
+
     /// Fetches the actual tip of a pull request's base or head branch.
     pub(crate) async fn fetch_pr_branch(&self, repo: &Repo, branch: &str) -> Result<String> {
         let source = format!("refs/heads/{branch}");
@@ -636,21 +656,13 @@ impl GithubCredentials {
             )
             .await?;
         }
+        let name = format!("user.name={}", self.user);
+        let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
         self.git(
             dir,
             &[
-                "-c",
-                "user.name=proofkin",
-                "-c",
-                "user.email=proofkin@localhost",
-                "notes",
-                "--ref",
-                &published,
-                "add",
-                "-f",
-                "-C",
-                &record,
-                &head,
+                "-c", &name, "-c", &email, "notes", "--ref", &published, "add", "-f", "-C",
+                &record, &head,
             ],
         )
         .await?;
@@ -674,8 +686,21 @@ impl GithubCredentials {
     }
 
     pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
+        Ok(self.collaborator_permission(slug, login).await?
+            == crate::repo_access::RepoPermission::Write)
+    }
+
+    /// What GitHub account `login` may do in repository `slug`, as GitHub counts it: as a
+    /// collaborator, through a team or through its organization's base permission. An
+    /// account GitHub doesn't know, or that can't see the repository, has none.
+    pub async fn collaborator_permission(
+        &self,
+        slug: &str,
+        login: &str,
+    ) -> Result<crate::repo_access::RepoPermission> {
+        use crate::repo_access::RepoPermission;
         if !login_ok(login) {
-            return Ok(false);
+            return Ok(RepoPermission::None);
         }
         let mut cmd = self.gh_command();
         cmd.args([
@@ -691,7 +716,7 @@ impl GithubCredentials {
         if !out.status.success() {
             let error = String::from_utf8_lossy(&out.stderr);
             if error.contains("(HTTP 404)") {
-                return Ok(false);
+                return Ok(RepoPermission::None);
             }
             bail!(
                 "couldn't check {login}'s repository permission: {}",
@@ -704,7 +729,7 @@ impl GithubCredentials {
             .as_str()
             .context("GitHub didn't report the collaborator's permission")?;
         // GitHub reports the effective base permission, including write for maintain.
-        Ok(matches!(permission, "write" | "maintain" | "admin"))
+        Ok(RepoPermission::from_github(permission))
     }
 
     /// Asks GitHub account `login` to review pull request `number` of the repository. GitHub
@@ -852,6 +877,7 @@ impl GithubCredentials {
             number: pull.number,
             url: pull.url.clone(),
             head: head.to_owned(),
+            without_ci: None,
         };
         Ok(UnattendedPull::Ready { id, ready })
     }
@@ -1002,7 +1028,10 @@ impl GithubCredentials {
     /// starts, so this asks GitHub again every `wait.every`, for up to `wait.up_to`, while
     /// the checks haven't started or finished. When `strict` (the merge queue), a head that
     /// doesn't contain its base branch's current commit is reported behind: its CI didn't
-    /// test what merging it would make.
+    /// test what merging it would make. When `ready` carries the signed record of the checks
+    /// its agent ran on the head without CI (which the caller verified), the head passes
+    /// without CI too, as long as no CI started on it and the repository has no CI workflow
+    /// (#1153).
     pub(crate) async fn check_plan_merge(
         &self,
         host: &str,
@@ -1053,7 +1082,12 @@ impl GithubCredentials {
             // GitHub may still be working out whether the pull request can be merged.
             let unknown = pr["mergeable"].as_str() == Some("UNKNOWN")
                 || pr["mergeStateStatus"].as_str() == Some("UNKNOWN");
-            if verdict == ChecksVerdict::Passed && !pending && !unknown {
+            let settled = !pending && !unknown;
+            let without_ci = settled
+                && verdict == ChecksVerdict::NotStarted
+                && ready.without_ci.is_some()
+                && self.workflow_files(slug).await?.is_empty();
+            if settled && (verdict == ChecksVerdict::Passed || without_ci) {
                 check_plan_pull_clean(pr)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
                 if strict {
@@ -1066,6 +1100,9 @@ impl GithubCredentials {
                             base: base.to_owned(),
                         });
                     }
+                }
+                if without_ci {
+                    return Ok(PlanMergeCheck::WithoutCi(id));
                 }
                 return Ok(PlanMergeCheck::Ready(id));
             }
@@ -1343,14 +1380,16 @@ impl GithubCredentials {
         })
     }
 
-    /// Why CI doesn't run on the repository's batch branches (`proofkin/queue/**`, #1174),
-    /// and what to add, as its GitHub Actions workflows on the default branch say; `None`
-    /// when a workflow runs on pushes to them.
-    pub(crate) async fn batch_trigger_missing(&self, slug: &str) -> Result<Option<String>> {
-        const DIR: &str = ".github/workflows";
+    /// The paths of the repository's GitHub Actions workflows on its default branch
+    /// (`.github/workflows/*.yml` and `*.yaml`); `None` when it has no workflows folder.
+    async fn workflow_listing(&self, slug: &str) -> Result<Option<Vec<String>>> {
         let api = GhApi::new(self.clone());
         let listing = match api
-            .rest("GET", &format!("repos/{slug}/contents/{DIR}"), None)
+            .rest(
+                "GET",
+                &format!("repos/{slug}/contents/{WORKFLOWS_DIR}"),
+                None,
+            )
             .await
         {
             Ok(listing) => listing,
@@ -1359,23 +1398,43 @@ impl GithubCredentials {
                     .to_ascii_lowercase()
                     .contains("not found") =>
             {
-                return Ok(Some(format!(
-                    "the repository has no GitHub Actions workflows in {DIR} to run CI on batch \
-                     branches"
-                )));
+                return Ok(None);
             }
             Err(error) => return Err(error.context("listing the repository's workflows")),
         };
-        let mut workflows = Vec::new();
+        let mut paths = Vec::new();
         for file in listing.as_array().into_iter().flatten() {
             let (Some(path), Some(name)) = (file["path"].as_str(), file["name"].as_str()) else {
                 continue;
             };
-            if file["type"].as_str() != Some("file")
-                || !(name.ends_with(".yml") || name.ends_with(".yaml"))
+            if file["type"].as_str() == Some("file")
+                && (name.ends_with(".yml") || name.ends_with(".yaml"))
             {
-                continue;
+                paths.push(path.to_owned());
             }
+        }
+        Ok(Some(paths))
+    }
+
+    /// The paths of the repository's GitHub Actions workflows on its default branch: none
+    /// when it has no CI workflow (#1153).
+    pub(crate) async fn workflow_files(&self, slug: &str) -> Result<Vec<String>> {
+        Ok(self.workflow_listing(slug).await?.unwrap_or_default())
+    }
+
+    /// Why CI doesn't run on the repository's batch branches (`proofkin/queue/**`, #1174),
+    /// and what to add, as its GitHub Actions workflows on the default branch say; `None`
+    /// when a workflow runs on pushes to them.
+    pub(crate) async fn batch_trigger_missing(&self, slug: &str) -> Result<Option<String>> {
+        let Some(paths) = self.workflow_listing(slug).await? else {
+            return Ok(Some(format!(
+                "the repository has no GitHub Actions workflows in {WORKFLOWS_DIR} to run CI on \
+                 batch branches"
+            )));
+        };
+        let api = GhApi::new(self.clone());
+        let mut workflows = Vec::new();
+        for path in paths {
             let answer = api
                 .rest("GET", &format!("repos/{slug}/contents/{path}"), None)
                 .await
@@ -1388,7 +1447,7 @@ impl GithubCredentials {
             let text = data_encoding::BASE64
                 .decode(encoded.as_bytes())
                 .with_context(|| format!("decoding {path}"))?;
-            workflows.push((path.to_owned(), String::from_utf8_lossy(&text).into_owned()));
+            workflows.push((path, String::from_utf8_lossy(&text).into_owned()));
         }
         Ok(batch_trigger_missing(&workflows))
     }
@@ -1744,6 +1803,9 @@ pub(crate) enum UnattendedPull {
 pub(crate) enum PlanMergeCheck {
     /// Its CI passed: the pull request's ID, to merge it.
     Ready(String),
+    /// Its repository has no CI, and the checks its folder's agent ran and signed passed
+    /// (#1153): the pull request's ID, to merge it.
+    WithoutCi(String),
     /// Its CI passed, but the head doesn't contain the base branch's current commit.
     Behind { base: String },
 }

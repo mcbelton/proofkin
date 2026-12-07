@@ -162,6 +162,8 @@ pub const DEFAULT_GITHUB_HOST: &str = "github.com";
 /// Secret store key of the integration token (see [`Profile::integration_token`]).
 const INTEGRATION_TOKEN: &str = "integration-token";
 const TELEMETRY_HEADER: &str = "telemetry-header";
+/// Secret store key of the audit sink's header value (see [`crate::audit_export`]).
+const AUDIT_SINK_HEADER: &str = "audit-sink-header";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "kebab-case")]
@@ -462,6 +464,14 @@ pub struct ProfileConfig {
     /// (`proofkin plans release-source`, [`crate::upgrade::ReleaseSource`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_source: Option<String>,
+    /// Where this agent sends its audit records as they're written, instead of
+    /// `PROOFKIN_AUDIT_SINK` (`proofkin audit --export`, [`crate::audit_export`]): a file, a
+    /// syslog server or an HTTPS endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_sink: Option<String>,
+    /// The name of the header sent to an HTTPS audit sink; its value is in the secret store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_sink_header: Option<String>,
     /// The newest release a boss may ask this agent to install (`proofkin plans upgrade-pin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_pin: Option<crate::upgrade::Version>,
@@ -850,6 +860,18 @@ impl Profile {
         profile.write_config()
     }
 
+    /// Uses GitHub CLI account `user@host` for this profile's repositories, as saved now
+    /// (unlike [`Profile::github_login`], without asking GitHub about its token).
+    pub fn set_github(&self, user: &str, host: &str) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.github = Some(GithubAuth::Gh {
+            user: user.to_owned(),
+            host: host.to_owned(),
+        });
+        profile.write_config()
+    }
+
     pub fn set_auto_resume(&self, enabled: bool) -> Result<()> {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
@@ -913,6 +935,20 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.release_source = source.map(ToString::to_string);
         profile.write_config()
+    }
+
+    /// Changes where this agent sends its audit records under the profile's lock: `change`
+    /// gets the sink and the name of its header (see [`crate::audit_export`]).
+    pub(crate) fn update_audit_sink<T>(
+        &self,
+        change: impl FnOnce(&mut Option<String>, &mut Option<String>) -> Result<T>,
+    ) -> Result<T> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let config = &mut profile.config;
+        let out = change(&mut config.audit_sink, &mut config.audit_sink_header)?;
+        profile.write_config()?;
+        Ok(out)
     }
 
     /// The newest release a boss may ask this agent to install; `None` lifts the pin.
@@ -1651,6 +1687,21 @@ impl Profile {
         self.secret_delete(TELEMETRY_HEADER)
     }
 
+    /// The secret value of the audit sink's HTTP header, if set (see [`crate::audit_export`]).
+    pub fn audit_sink_header(&self) -> Result<Option<String>> {
+        self.secret_get(AUDIT_SINK_HEADER)
+    }
+
+    /// Keeps the audit sink's header value in the profile's secret store.
+    pub fn set_audit_sink_header(&self, value: &str) -> Result<()> {
+        self.secret_set(AUDIT_SINK_HEADER, value)
+    }
+
+    /// Forgets the audit sink's header value when the sink changes or stops.
+    pub fn delete_audit_sink_header(&self) -> Result<()> {
+        self.secret_delete(AUDIT_SINK_HEADER)
+    }
+
     pub fn workiq_login_hint(&self) -> String {
         format!("proofkin auth login workiq --profile {}", self.name)
     }
@@ -1721,6 +1772,12 @@ impl Profile {
         self.dir.join("peers.json")
     }
 
+    /// What GitHub said other people's peers may do in the linked repositories shared with
+    /// them (see [`crate::repo_access`]).
+    pub fn repo_access_path(&self) -> PathBuf {
+        self.dir.join("repo-access.json")
+    }
+
     /// Live owner-pause reports for `proofkin peers list`, not part of the allowlist.
     pub fn peer_pause_reports_path(&self) -> PathBuf {
         self.dir.join("peer-pause-reports.json")
@@ -1740,6 +1797,11 @@ impl Profile {
     /// Log of tasks peers ran on this profile's agents (see [`crate::audit`]).
     pub fn audit_path(&self) -> PathBuf {
         self.dir.join("audit.jsonl")
+    }
+
+    /// How far each audit sink has been sent the audit log (see [`crate::audit_export`]).
+    pub fn audit_export_path(&self) -> PathBuf {
+        self.dir.join("audit-export.json")
     }
 
     /// What each peer's tasks used of this profile's accounts, by day, and the caps its
@@ -1998,6 +2060,7 @@ impl Profile {
         }
         self.delete_integration_token()?;
         self.delete_telemetry_header()?;
+        self.delete_audit_sink_header()?;
         self.delete_workiq_token()?;
         self.delete_identity()?;
         if self.dir.exists() {

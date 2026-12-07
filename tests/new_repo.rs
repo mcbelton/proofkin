@@ -6,14 +6,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use proofkin::github::RepoStore;
 use proofkin::idea::{Idea, Ideas, NewFlow};
 use proofkin::profile::GithubAuth;
+use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::repo_new::{self, CI_WORKFLOW, NewRepo, STARTERS, Starter};
+use proofkin::trust::ProvenGithub;
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{self, WorkerSpec};
-use proofkin::{Access, Agent, AgentConfig, EndpointAddr, Network, Profile, SecretKey};
+use proofkin::{
+    Access, Agent, AgentConfig, EndpointAddr, Network, Profile, SecretKey, TrustedPeer,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -402,11 +407,16 @@ fn the_idea_flow_can_choose_a_repository_made_for_a_digital_worker() {
     );
 }
 
-/// The owner's web UI page, on an agent of profile `owner`: its port and session token.
-async fn page(owner: Profile) -> (Agent, u16, String, ui::UiServer) {
+/// The owner's web UI page, on an agent of profile `owner` that checks other people's peers'
+/// GitHub access with `repo_access`, if given: its port and session token.
+async fn page(
+    owner: Profile,
+    repo_access: Option<Arc<RepoAccess>>,
+) -> (Agent, u16, String, ui::UiServer) {
     let mut config = AgentConfig::new("owner", SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.repo_access = repo_access;
     let (agent, events) = Agent::bind(config).await.unwrap();
     let workspace = owner.dir.clone();
     let info = UiInfo {
@@ -462,7 +472,7 @@ fn nothing_is_made_through_the_web_ui_before_the_owner_confirms() {
         async |dir| {
             let owner = owner(dir);
             worker(&owner, "builder");
-            let (agent, port, token, _server) = page(owner.clone()).await;
+            let (agent, port, token, _server) = page(owner.clone(), None).await;
             let wanted = json!({
                 "name": "notes",
                 "private": false,
@@ -518,6 +528,106 @@ fn nothing_is_made_through_the_web_ui_before_the_owner_confirms() {
             let checks = agent.shares().get("notes").map(|s| s.checks.clone());
             assert_eq!(checks, Some(Starter::Go.checks()));
             assert_eq!(requests(dir)[0]["private"], false);
+            agent.shutdown().await;
+        },
+    );
+}
+
+/// A fake GitHub's collaborator permissions on `octo/notes`: what each listed account may do
+/// there (an account not listed, nothing).
+struct Collaborators(Vec<(&'static str, RepoPermission)>);
+
+#[async_trait::async_trait]
+impl Permissions for Collaborators {
+    async fn permission(&self, _: &str, slug: &str, who: &str) -> anyhow::Result<RepoPermission> {
+        Ok(self
+            .0
+            .iter()
+            .find(|(login, _)| slug == "octo/notes" && *login == who)
+            .map_or(RepoPermission::None, |(_, permission)| *permission))
+    }
+}
+
+/// A repository made through the web UI's API for allowlisted peers (`grant`) goes, as a
+/// folder, only to those whose proven GitHub account a fake GitHub says can read it: a peer
+/// whose account can't is named with why and doesn't get it, one whose account can only
+/// read gets it read-only, and the owner's own machine isn't checked. Linking a repository
+/// for a peer whose account can't read it is refused, saying why.
+#[test]
+fn a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it() {
+    with_fake_github(
+        "a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it",
+        async |dir| {
+            let owner = owner(dir);
+            let [bob, carol, laptop] = [(); 3].map(|_| SecretKey::generate().public());
+            owner
+                .update_trust(|trust| {
+                    for (name, id) in [("bob", bob), ("carol", carol), ("laptop", laptop)] {
+                        trust.allow(TrustedPeer {
+                            name: name.into(),
+                            id,
+                            addrs: Default::default(),
+                            can_delegate: true,
+                            can_upgrade: false,
+                            can_control: false,
+                            paused: false,
+                            tasks_per_hour: 10,
+                            access: Access::Full,
+                            shares: vec!["data".into()],
+                            m365: None,
+                            github: None,
+                            agents: Vec::new(),
+                        });
+                    }
+                    for (id, login) in [(bob, "bob-gh"), (carol, "carol-gh")] {
+                        let account = ProvenGithub {
+                            login: login.into(),
+                            host: "github.com".into(),
+                        };
+                        trust.set_proven_github(&id, Some(account));
+                    }
+                    // A machine of the owner's own, as `proofkin join` records it.
+                    trust.own.insert(laptop);
+                    Ok(())
+                })
+                .unwrap();
+            let github = Arc::new(Collaborators(vec![("carol-gh", RepoPermission::Read)]));
+            let access = RepoAccess::new(owner.repo_access_path(), github, Own::default());
+            let (agent, port, token, _server) = page(owner.clone(), Some(Arc::new(access))).await;
+            let wanted = json!({
+                "name": "notes",
+                "grant": ["bob", "carol", "laptop"],
+                "confirm": true,
+            });
+            let (status, answer) = post(port, &token, "/api/new-repo", wanted).await;
+            assert_eq!(status, 200, "{answer}");
+            assert!(remote(dir, "octo/notes").exists());
+            let message = answer["message"].as_str().unwrap();
+            assert!(
+                message.ends_with(
+                    ". bob's GitHub account bob-gh can't read octo/notes, so it can't have \
+                     folder notes. carol's GitHub account carol-gh can only read octo/notes, \
+                     so it gets folder notes read-only, without pull request steps."
+                ),
+                "{message}"
+            );
+            let trust = owner.trust().unwrap();
+            let shares = |name: &str| trust.get_by_name(name).unwrap().shares.clone();
+            assert_eq!(shares("bob"), ["data"]);
+            assert_eq!(shares("carol"), ["data", "notes"]);
+            assert_eq!(shares("laptop"), ["data", "notes"]);
+
+            // Linking a repository for a peer whose account can't read it is refused before
+            // anything is linked.
+            let link = json!({ "repo": "octo/notes", "name": "notes-copy", "grant": ["bob"] });
+            let (status, answer) = post(port, &token, "/api/repos", link).await;
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(
+                answer["error"],
+                "bob's GitHub account bob-gh can't read octo/notes, so it can't have folder \
+                 notes-copy"
+            );
+            assert!(agent.shares().get("notes-copy").is_none());
             agent.shutdown().await;
         },
     );

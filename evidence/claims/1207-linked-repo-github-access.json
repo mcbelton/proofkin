@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "LINKED-REPO-SHARE-GITHUB-1207",
+      "area": "shared folders",
+      "claim": "Sharing a linked repository's folder with another person's peer (`proofkin peers allow --share`, the web UI and its API's changes to a peer's folders, and linking or making a repository for peers through the API) needs the GitHub account the peer proved (#1204) to have at least read access to the repository, as GitHub says (a fake GitHub in the tests): without access, or without a proven account, sharing is refused, saying why (\"bob's GitHub account bob-gh can't read acme/app, so it can't have folder app\", \"carol has proven no GitHub account to read acme/app with, so it can't have folder app\"), and the allowlist stays as it was. A new repository made for peers is still made and linked, but its folder goes only to the peers whose account can read it, and the answer names the others with why. Folders that hold no linked repository aren't checked, nor are the owner's own peers (its digital workers, the boss a machine invite set it up for, peers that proved the owner's own GitHub account), and GitHub isn't asked about them; a peer the owner marks as another person's (#1211) is checked whoever it is.",
+      "tests": [
+        "lib::repo_access::sharing_a_linked_repository_with_a_peer_whose_account_can_read_it_succeeds",
+        "lib::repo_access::sharing_is_refused_without_access_or_a_proven_account_and_says_why",
+        "lib::repo_access::the_owners_own_peers_are_not_checked",
+        "ui::the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it",
+        "new_repo::a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it"
+      ]
+    },
+    {
+      "id": "LINKED-REPO-RECHECK-1207",
+      "area": "shared folders",
+      "claim": "Before a task or pull request step from another person's peer runs in a linked repository's folder, its agent asks GitHub again when the last check is more than an hour old (within the hour it doesn't ask): a peer whose account lost access gets \"bob's GitHub account can no longer read acme/app\", the task doesn't run, and the folder is suspended for it with a feed item that says why, so the peer no longer sees it and its later tasks there are refused the same way. An old key a successor statement replaced (#1211) is checked as its successor, with the account the successor proved, while it works as it.",
+      "tests": [
+        "lib::repo_access::a_peer_that_lost_access_is_refused_before_work_once_the_check_is_an_hour_old",
+        "lib::repo_access::an_old_key_working_as_its_successor_is_checked_as_the_successor",
+        "agents::a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_it_runs"
+      ]
+    },
+    {
+      "id": "LINKED-REPO-READ-ONLY-1207",
+      "area": "shared folders",
+      "claim": "A peer whose GitHub account can read but not write a linked repository gets its folder at most read-only, whatever its grant: it sees the folder read-only and without pull request steps, its tasks there run read-only, and a pull request step there is refused (\"bob's GitHub account can only read acme/app, so it gets no pull request steps there\"). Sharing the folder says so.",
+      "tests": [
+        "lib::repo_access::an_account_that_can_only_read_gets_read_only_access_and_no_pull_request_steps",
+        "agents::a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps"
+      ]
+    },
+    {
+      "id": "LINKED-REPO-UPGRADE-CHECK-1207",
+      "area": "shared folders",
+      "claim": "After the upgrade, an agent checks once the linked repositories' folders it already shared with other people's peers: each one whose check fails is suspended with a feed item that says why (\"Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app\"), the peer no longer sees the folder, and its tasks there are refused before they run. Starting again doesn't check them again.",
+      "tests": [
+        "lib::repo_access::existing_shares_failing_the_check_after_the_upgrade_are_suspended_with_a_feed_item",
+        "agents::an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item"
+      ]
+    }
+  ]
+}

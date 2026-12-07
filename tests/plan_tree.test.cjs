@@ -188,7 +188,60 @@ function draft() {
   assert.equal(lines[150], "… and 51 more issues");
 }
 
-const sections = { steps, notes, limits, draft };
+function units() {
+  // How an issue's open sub-issues split into units of work by what they need, as Board
+  // items offers Plan it on the issue only when they are one.
+  const of = (root, all = [root], claimed = null) =>
+    JSON.parse(JSON.stringify(planTree.units(root, all, { repo, claimed })));
+  // One open sub-issue (a closed one doesn't count) is one unit; none, no units.
+  const single = item(1, "One", { children: [sub(2, "Only"), sub(3, "Done", [], 0, "closed")] });
+  assert.deepEqual(of(single), [["#2"]]);
+  assert.deepEqual(of(item(1, "Leaf")), []);
+  // Unconnected ones are several, in tree order, and needing the same issue outside them
+  // connects nothing.
+  const apart = item(10, "Apart", { children: [sub(11, "A"), sub(12, "B"), sub(13, "C")] });
+  assert.deepEqual(of(apart, [apart, item(11, "A", { needs: [need(99)] }), item(13, "C", { needs: [need(99)] })]),
+    [["#11"], ["#12"], ["#13"]]);
+  // Those that need one another are one, in either direction; the rest stay apart.
+  const pair = item(10, "Pair", { children: [sub(11, "A"), sub(12, "B"), sub(13, "C")] });
+  assert.deepEqual(of(pair, [pair, item(13, "C", { needs: [need(11, { source: "blocked_by" })] })]), [["#11", "#13"], ["#12"]]);
+  // A chain through a third issue is one unit: #13 needs #12, which needs #11.
+  const chain = item(10, "Chain", { children: [sub(11, "A"), sub(12, "B"), sub(13, "C")] });
+  assert.deepEqual(of(chain, [chain, item(12, "B", { needs: [need(11)] }), item(13, "C", { needs: [need(12)] })]),
+    [["#11", "#12", "#13"]]);
+  // So is one through the sub-issues under them: #12's sub-issue #20 needs #11's #21.
+  const deep = item(10, "Deep", { children: [sub(11, "A", [sub(21, "A1")]), sub(12, "B", [sub(20, "B1")])] });
+  assert.deepEqual(of(deep, [deep, item(20, "B1", { needs: [need(21)] })]), [["#11", "#12"]]);
+
+  // What plans have (planTree.claims, from the steps in Tasks) is left out: an issue a
+  // running plan works on, and one a run made for its step, even if it connected others.
+  const url = (n) => `https://github.com/acme/app/issues/${n}`;
+  const claimed = planTree.claims([
+    { plan: 408, status: "failed", issue: { number: 11, url: url(11) }, shape: { named_issue: true } },
+    { plan: 443, status: "running", issue: { number: 11, url: url(11) }, shape: { named_issue: true } },
+    { plan: 443, status: "done", issue: { number: 12, url: url(12) } },
+    { plan: 450, status: "failed", issue: { number: 13, url: url(13) }, shape: { named_issue: true } },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify([...claimed])), [
+    ["acme/app#11", { plan: 443, state: "active", step: false }],
+    ["acme/app#12", { plan: 443, state: "active", step: true }],
+    ["acme/app#13", { plan: 450, state: "failed", step: false }],
+  ]);
+  const held = item(10, "Held", { children: [sub(11, "A"), sub(12, "B"), sub(13, "C"), sub(14, "D")] });
+  const all = [held, item(13, "C", { needs: [need(12)] }), item(14, "D", { needs: [need(12)] })];
+  assert.deepEqual(of(held, all), [["#11"], ["#12", "#13", "#14"]]);
+  assert.deepEqual(of(held, all, claimed), [["#13"], ["#14"]], "a failed plan's issue is planned again");
+  // As is a step issue by its title, though no plan in Tasks has it.
+  const titled = item(10, "Titled", { children: [sub(11, "Pull request: Fix it"), sub(12, "Sign-off: Approve it"), sub(13, "C")] });
+  assert.deepEqual(of(titled), [["#13"]]);
+  // A plan of the parent says what it left out, and one with nothing left is refused.
+  assert.equal(plan(held, all, { claimed }).notes.at(-1), "Left out: #11: plan 443 works on it; #12: plan 443 works on it");
+  const taken = item(10, "Taken", { children: [sub(11, "A"), sub(12, "B")] });
+  assert.deepEqual(plan(taken, [taken], { claimed }).error,
+    "Nothing to plan in #10: plans have all its open sub-issues (#11 and #12).");
+}
+
+const sections = { steps, notes, limits, draft, units };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 for (const name of chosen) {
   if (!sections[name]) throw new Error(`no section ${name}`);

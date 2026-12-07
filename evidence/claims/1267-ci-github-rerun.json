@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CI-GITHUB-RERUN-1267",
+      "area": "pull-requests",
+      "claim": "Before a pull request step's CI-fix round gives a failed job to the model (issue #1267), it checks whether the job failed for GitHub's reasons: the first error GitHub Actions marked in its log is a GitHub server error (an HTTP 5xx, Server Error, Internal Server Error), a runner that lost contact or shut down, or an action or tool download that failed. Then it re-runs the run's failed jobs once instead, without a model round, its card says why (re-ran `<job>`: it failed for GitHub's reasons (<error>)), and the step goes on to merge when the re-run passes. If the re-run fails again, the round gives the model the re-run's log, its comment and report say a re-run was tried, and the job isn't re-run again on that head (nor when its run was re-run before). A failure of the code, such as a failed test whose step's marked error is its exit code, goes to the model at once without a re-run.",
+      "tests": [
+        "lib::pulls::ci::only_a_first_marked_error_of_github_or_its_runner_is_a_failure_for_githubs_reasons",
+        "pull_reviews::a_job_that_failed_for_githubs_reasons_is_rerun_once_without_a_model_and_then_merges",
+        "pull_reviews::a_rerun_that_fails_again_goes_to_the_model_with_its_new_log_and_is_not_rerun_again",
+        "pull_reviews::a_failed_test_goes_to_the_model_at_once_without_a_rerun"
+      ]
+    }
+  ]
+}

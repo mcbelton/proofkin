@@ -112,7 +112,7 @@ fn report(ok: bool, what: &str, detail: impl AsRef<str>) -> bool {
     ok
 }
 
-fn report_line(ok: bool, what: &str, detail: &str) -> String {
+pub(crate) fn report_line(ok: bool, what: &str, detail: &str) -> String {
     format!("  {} {what:<22} {detail}", if ok { "OK  " } else { "MISS" })
 }
 
@@ -139,6 +139,44 @@ async fn github_policy_lines(
     (ready, lines)
 }
 
+/// Doctor's lines for those of `repos` whose base branch requires signed commits, as `hub`
+/// reads its rules (#1208): MISS when git isn't set to sign in the repository's clone, so
+/// GitHub would refuse the commits of its tasks and rounds; OK when it is. Repositories
+/// that don't require them, or whose rules can't be read, get no line. Returns them with
+/// whether none was MISS.
+async fn signing_lines(
+    repos: &[crate::github::Repo],
+    hub: &dyn crate::pulls::approvals::Hub,
+) -> (bool, Vec<String>) {
+    let mut ready = true;
+    let mut lines = Vec::new();
+    for repo in repos {
+        let required =
+            crate::pulls::approvals::signatures_required(hub, &repo.slug, &repo.branch).await;
+        if !required.unwrap_or(false) {
+            continue;
+        }
+        let signs = crate::authorship::git_settings(&repo.path).await.signs();
+        ready &= signs;
+        let what = format!("github {} (signed commits)", repo.name);
+        let said = if signs {
+            format!(
+                "{}'s rules require signed commits on {}, and git signs them in its clone",
+                repo.slug, repo.branch
+            )
+        } else {
+            format!(
+                "{}'s rules require signed commits on {}, and git isn't set to sign in its \
+                 clone, so GitHub would refuse its pull requests' commits: set \
+                 commit.gpgsign=true with your GPG key, or gpg.format=ssh with user.signingkey",
+                repo.slug, repo.branch
+            )
+        };
+        lines.push(report_line(signs, &what, &said));
+    }
+    (ready, lines)
+}
+
 /// Prints the GitHub checks of `profile`'s linked repositories; returns whether all passed.
 async fn github_policy_ready(profile: &Profile) -> Result<bool> {
     let repos = crate::github::RepoStore::load(&profile.repos_path())?.repos;
@@ -154,12 +192,14 @@ async fn github_policy_ready(profile: &Profile) -> Result<bool> {
         Err(error) => return Ok(report(false, "github account", format!("{error:#}"))),
     };
     let user = creds.user.clone();
+    let api = crate::tracker::GhApi::new(creds.clone());
     let probe = crate::github_policy::GhProbe(creds);
     let (ready, lines) = github_policy_lines(&repos, &user, &probe).await;
-    for line in lines {
+    let (signed, signing) = signing_lines(&repos, &api).await;
+    for line in lines.into_iter().chain(signing) {
         println!("{line}");
     }
-    Ok(ready)
+    Ok(ready && signed)
 }
 
 /// Reports whether the built-in Azure Data Explorer MCP server can start here: Node.js 18+
@@ -850,6 +890,28 @@ fn rust_toolchains_ready(profile: &Profile, tools: &dyn RustTools) -> Result<boo
     Ok(ready)
 }
 
+/// Prints the checks of the tools besides Rust's that `profile`'s shared folders' checks
+/// need (Node and its package managers, Python, Go, the .NET SDK, Java, make), as `path` (a
+/// PATH) finds them, each problem with its fix (#1154); returns whether all passed.
+fn check_tools_ready(profile: &Profile, path: &std::ffi::OsStr) -> Result<bool> {
+    let shares = profile.shares()?;
+    let (mut ready, mut checked) = (true, false);
+    for share in &shares.shares {
+        let found = crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
+        for check in found {
+            checked = true;
+            ready &= report(check.ok(), &check.what, check.detail());
+        }
+    }
+    if !checked {
+        println!(
+            "  tools   {:<14} no shared folder's checks run Node, Python, Go, .NET, Java or make",
+            profile.name
+        );
+    }
+    Ok(ready)
+}
+
 /// Where Playwright keeps its browsers, with `var` reading the environment:
 /// PLAYWRIGHT_BROWSERS_PATH, else its cache folder for this system. `None`: inside each
 /// project's node_modules (PLAYWRIGHT_BROWSERS_PATH=0), or no home folder.
@@ -1096,6 +1158,12 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         );
         ready &= rust_toolchains_ready(profile, &SystemRust)?;
         println!(
+            "  Tools of profile {}'s folders' checks, as this shell's PATH finds them:",
+            profile.name
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        ready &= check_tools_ready(profile, &path)?;
+        println!(
             "  GitHub's answers about profile {}'s linked repositories:",
             profile.name
         );
@@ -1184,6 +1252,89 @@ mod tests {
         );
 
         let (ready, _) = github_policy_lines(&repos[..1], "mona_acme", &github).await;
+        assert!(ready);
+    }
+
+    /// A fake GitHub for doctor's signed-commit check: REST answers by endpoint; any other
+    /// branch isn't protected.
+    struct Rules(BTreeMap<String, serde_json::Value>);
+
+    #[async_trait::async_trait]
+    impl crate::pulls::approvals::Hub for Rules {
+        async fn get(&self, endpoint: &str) -> Result<serde_json::Value> {
+            match self.0.get(endpoint) {
+                Some(answer) => Ok(answer.clone()),
+                None => bail!("GET {endpoint}: Branch not protected (HTTP 404)"),
+            }
+        }
+
+        async fn graphql(
+            &self,
+            _query: &str,
+            _variables: serde_json::Value,
+        ) -> Result<crate::tracker::Reply> {
+            bail!("no GraphQL here")
+        }
+
+        async fn post(&self, _endpoint: &str, _body: serde_json::Value) -> Result<()> {
+            bail!("no posts here")
+        }
+    }
+
+    /// #1208: `proofkin doctor --profile` warns (MISS) when a linked repository's base
+    /// branch requires signed commits and git isn't set to sign in its clone, says OK when
+    /// it is, and says nothing of a repository that doesn't require them.
+    #[tokio::test]
+    async fn doctor_warns_when_rules_require_signed_commits_and_git_doesnt_sign() {
+        use crate::github_policy::tests::repo;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |path: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let clone = |name: &str, sign: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            git(&path, &["init", "-q"]);
+            git(&path, &["config", "commit.gpgsign", sign]);
+            path
+        };
+        let mut repos = ["acme/app", "acme/signed", "oss/lib"].map(repo);
+        repos[0].path = clone("app", "false");
+        repos[1].path = clone("signed", "true");
+        repos[2].path = clone("lib", "false");
+        let required = serde_json::json!([{"type": "required_signatures"}]);
+        let hub = Rules(BTreeMap::from([
+            (
+                "repos/acme/app/rules/branches/main".to_owned(),
+                required.clone(),
+            ),
+            ("repos/acme/signed/rules/branches/main".to_owned(), required),
+            (
+                "repos/oss/lib/rules/branches/main".to_owned(),
+                serde_json::json!([]),
+            ),
+        ]));
+
+        let (ready, lines) = signing_lines(&repos, &hub).await;
+        assert!(!ready);
+        assert_eq!(
+            lines,
+            [
+                "  MISS github app (signed commits) acme/app's rules require signed commits on \
+                 main, and git isn't set to sign in its clone, so GitHub would refuse its pull \
+                 requests' commits: set commit.gpgsign=true with your GPG key, or \
+                 gpg.format=ssh with user.signingkey",
+                "  OK   github signed (signed commits) acme/signed's rules require signed \
+                 commits on main, and git signs them in its clone",
+            ]
+        );
+        let (ready, _) = signing_lines(&repos[1..], &hub).await;
         assert!(ready);
     }
     #[test]
@@ -1524,6 +1675,7 @@ rustfmt-x86_64-unknown-linux-gnu
             pull_request_checks: Vec::new(),
             ci_checks: Vec::new(),
             review_from: Vec::new(),
+            merge_without_ci: false,
             skill: None,
         }
     }
