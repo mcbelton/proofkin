@@ -181,7 +181,7 @@ pub struct PullRequestAsk {
 
 /// The first release whose pull request steps ask Copilot on their boss's switch
 /// ([`PullRequestAsk::copilot_review`]).
-pub const COPILOT_ASK_SINCE: &str = "0.56.0";
+pub const COPILOT_ASK_SINCE: &str = "0.55.2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullTakeover {
