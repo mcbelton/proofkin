@@ -1020,10 +1020,12 @@ pub struct AgentConfig {
     pub shares: ShareStore,
     /// The profile's repository links, if any, to describe those folders to peers.
     pub repos_path: Option<PathBuf>,
-    /// The owner's GitHub account: a peer is another person's unless marked as the owner's
-    /// own or on this account, and gets the owner's MCP servers only where an offer names it
-    /// (see [`crate::shares::mcp_usable_by`]).
-    pub owner_login: Option<String>,
+    /// The owner's own besides the allowlist's marks (see [`crate::trust::TrustStore::owns`]):
+    /// its digital workers, for a digital worker its owner's agent, and its GitHub account. A
+    /// peer that isn't the owner's own gets the owner's MCP servers only where an offer names
+    /// it (see [`crate::shares::mcp_usable_by`]). With [`Self::repo_access`], read from the
+    /// profile instead.
+    pub own: crate::trust::Own,
     /// The owner's squads, for MCP offers that name a `#squad`.
     pub squads_path: Option<PathBuf>,
     /// The Proofkin home shared by check slots and machine load reports. None for agents
@@ -1140,7 +1142,7 @@ impl AgentConfig {
             audit: None,
             shares: ShareStore::default(),
             repos_path: None,
-            owner_login: None,
+            own: Default::default(),
             squads_path: None,
             machine_home: None,
             owner: None,
@@ -2540,7 +2542,8 @@ struct Inner {
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
     repos_path: Option<PathBuf>,
-    owner_login: Option<String>,
+    /// The owner's own besides the allowlist's marks (see [`AgentConfig::own`]).
+    owners_own: crate::trust::Own,
     squads_path: Option<PathBuf>,
     /// What other people's peers may do in its linked repositories (see
     /// [`AgentConfig::repo_access`]).
@@ -2778,7 +2781,7 @@ impl Agent {
             audit: config.audit,
             shares: Mutex::new(config.shares),
             repos_path: config.repos_path,
-            owner_login: config.owner_login,
+            owners_own: config.own,
             squads_path: config.squads_path,
             repo_access: config.repo_access,
             commit_author: config.commit_author,
@@ -5129,6 +5132,7 @@ impl Inner {
             return Vec::new();
         }
         let squads = self.squads();
+        let own = self.own();
         let trust = self.trust.lock().unwrap();
         let Some(p) = trust
             .get(peer)
@@ -5136,6 +5140,8 @@ impl Inner {
         else {
             return Vec::new();
         };
+        // The allowlist the one rule of the owner's own reads, with the marks saved now.
+        let now = self.trust_now(&trust);
         let repos = self
             .repos_path
             .as_deref()
@@ -5150,31 +5156,26 @@ impl Inner {
             &p.shares,
             p.access,
             &repos.repos,
-            |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
+            |server| crate::shares::mcp_usable_by(server, p, &now, &own, &squads),
         );
         // Another person's peer gets a linked repository's folder only as far as its GitHub
         // account may read and write the repository.
         if let Some(access) = &self.repo_access {
-            let trust = access.trust_now(&trust);
+            let trust = &now;
             let checks = access.checks();
             let folders = self.shares.lock().unwrap();
             shares.retain_mut(|info| {
                 let Some(share) = folders.get(&info.name) else {
                     return true;
                 };
-                match access.standing(&checks, &trust, peer, share, &repos.repos) {
+                match access.standing(&checks, trust, peer, share, &repos.repos) {
                     crate::repo_access::Standing::Suspended(_) => false,
                     crate::repo_access::Standing::ReadOnly => {
                         let read = p.access.min(Access::ReadOnly);
                         let name = std::slice::from_ref(&info.name);
                         if let Some(capped) = folders
                             .visible_with_repos(name, read, &repos.repos, |server| {
-                                crate::shares::mcp_usable_by(
-                                    server,
-                                    p,
-                                    self.owner_login.as_deref(),
-                                    &squads,
-                                )
+                                crate::shares::mcp_usable_by(server, p, trust, &own, &squads)
                             })
                             .pop()
                         {
@@ -5236,14 +5237,36 @@ impl Inner {
             .repos)
     }
 
-    /// Whether peer `id` is this agent's owner's own (see
-    /// [`crate::repo_access::RepoAccess::owns`]: among them peers that proved the owner's
-    /// GitHub account, #1204), not another person's. Without those checks, none is.
+    /// The owner's own besides the allowlist's marks (see
+    /// [`crate::trust::TrustStore::owns`]): as the profile has them now when this agent
+    /// checks repository access, else as configured; for a digital worker, with its owner's
+    /// agent.
+    fn own(&self) -> crate::trust::Own {
+        let mut own = self
+            .repo_access
+            .as_ref()
+            .map_or_else(|| self.owners_own.clone(), |access| access.own());
+        own.peers.extend(self.owner_id);
+        own
+    }
+
+    /// The allowlist the one rule of the owner's own reads: `live`, with the marks and proofs
+    /// the profile has saved now when this agent checks repository access (another process,
+    /// like `proofkin peers own`, may have saved one since; see
+    /// [`crate::repo_access::RepoAccess::trust_now`]).
+    fn trust_now(&self, live: &TrustStore) -> TrustStore {
+        match &self.repo_access {
+            Some(access) => access.trust_now(live),
+            None => live.clone(),
+        }
+    }
+
+    /// Whether peer `id` is this agent's owner's own, not another person's: the one rule
+    /// [`crate::trust::TrustStore::owns`] tells (#1325).
     fn owns_peer(&self, id: &EndpointId) -> bool {
-        self.repo_access.as_ref().is_some_and(|access| {
-            let trust = access.trust_now(&self.trust.lock().unwrap());
-            access.owns(&trust, id)
-        })
+        let own = self.own();
+        let trust = self.trust_now(&self.trust.lock().unwrap());
+        trust.owns(&own, id)
     }
 
     /// Before a task or pull request step from `id` runs in a folder shared with it that
@@ -5256,13 +5279,13 @@ impl Inner {
         let Some(access) = &self.repo_access else {
             return Ok(());
         };
-        let trust = access.trust_now(&self.trust.lock().unwrap());
+        let trust = self.trust_now(&self.trust.lock().unwrap());
         let share_name = task.share.as_deref().unwrap_or(DATA_SHARE);
         // A folder not shared with it is refused when the task is admitted.
         let granted = trust
             .get(id)
             .is_some_and(|p| p.can_delegate && p.shares.iter().any(|s| s == share_name));
-        if !granted || access.owns(&trust, id) {
+        if !granted || trust.owns(&self.own(), id) {
             return Ok(());
         }
         let Some(share) = self.shares.lock().unwrap().get(share_name).cloned() else {
@@ -6536,14 +6559,16 @@ impl Inner {
         })
     }
 
-    /// The known GitHub account of the person behind peer `id`, if it is another person's
-    /// peer (see [`crate::trust::TrustedPeer::other_person`]).
+    /// The GitHub login typed for peer `id`, which is only shown, if it is another person's
+    /// peer (see [`Inner::owns_peer`]).
     fn other_person(&self, id: &EndpointId) -> Option<String> {
+        if self.owns_peer(id) {
+            return None;
+        }
         self.trust
             .lock()
             .unwrap()
             .get(id)
-            .filter(|p| p.other_person(self.owner_login.as_deref()).is_some())
             .and_then(|p| p.github.clone())
     }
 
@@ -6648,32 +6673,34 @@ impl Inner {
                 )
             })?;
         let mut access = effective_access(grant, share.max_access);
+        let own = self.own();
+        // The allowlist the one rule of the owner's own reads, with the marks saved now.
+        let trust = self.trust_now(&self.trust.lock().unwrap());
         // Another person's peer: only as far as its GitHub account may read and write the
         // linked repositories the folder holds (checked before work by `check_repo_access`).
-        if let Some(repo_access) = &self.repo_access {
-            let trust = repo_access.trust_now(&self.trust.lock().unwrap());
-            if !repo_access.owns(&trust, &entry_id) {
-                let repos = self.read_linked_repos().map_err(|e| {
-                    anyhow!("{} couldn't read its linked repositories: {e:#}", self.name)
-                })?;
-                let checks = repo_access.checks();
-                match repo_access.standing(&checks, &trust, &entry_id, &share, &repos) {
-                    crate::repo_access::Standing::Granted => {}
-                    crate::repo_access::Standing::ReadOnly if task.pull_request.is_some() => {
-                        bail!(
-                            "{name}'s GitHub account can only read the repository in folder \
-                             '{share_name}', so it gets no pull request steps there"
-                        );
-                    }
-                    crate::repo_access::Standing::ReadOnly => {
-                        access = access.min(Access::ReadOnly);
-                    }
-                    crate::repo_access::Standing::Suspended(why) => bail!("{why}"),
-                    crate::repo_access::Standing::Unchecked => bail!(
-                        "{name}'s GitHub access to folder '{share_name}' on {} isn't checked yet",
-                        self.name
-                    ),
+        if let Some(repo_access) = &self.repo_access
+            && !trust.owns(&own, &entry_id)
+        {
+            let repos = self.read_linked_repos().map_err(|e| {
+                anyhow!("{} couldn't read its linked repositories: {e:#}", self.name)
+            })?;
+            let checks = repo_access.checks();
+            match repo_access.standing(&checks, &trust, &entry_id, &share, &repos) {
+                crate::repo_access::Standing::Granted => {}
+                crate::repo_access::Standing::ReadOnly if task.pull_request.is_some() => {
+                    bail!(
+                        "{name}'s GitHub account can only read the repository in folder \
+                         '{share_name}', so it gets no pull request steps there"
+                    );
                 }
+                crate::repo_access::Standing::ReadOnly => {
+                    access = access.min(Access::ReadOnly);
+                }
+                crate::repo_access::Standing::Suspended(why) => bail!("{why}"),
+                crate::repo_access::Standing::Unchecked => bail!(
+                    "{name}'s GitHub access to folder '{share_name}' on {} isn't checked yet",
+                    self.name
+                ),
             }
         }
         // Unlike the read-only built-ins, deps invokes Cargo and writes to the worktree.
@@ -6756,15 +6783,15 @@ impl Inner {
                 );
             };
             // It runs with the owner's credentials: another person's peer must be named.
-            if !crate::shares::mcp_usable_by(def, &entry, self.owner_login.as_deref(), &squads) {
+            if !crate::shares::mcp_usable_by(def, &entry, &trust, &own, &squads) {
                 bail!(
                     "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
                      owner hasn't named {} among the peers that may use it: they can \
                      with `proofkin mcp peers {} {server} {name} --add`",
                     share.name,
                     self.name,
-                    entry
-                        .other_person_label(self.owner_login.as_deref())
+                    trust
+                        .other_person_label(&own, &entry_id)
                         .unwrap_or_else(|| name.to_owned()),
                     share.name
                 );
@@ -7306,8 +7333,8 @@ impl Inner {
             let github = {
                 let live = self.trust.lock().unwrap();
                 match &self.repo_access {
-                    Some(access) => access.trust_now(&live).proven_github(id).cloned(),
-                    None => live.proven_github(id).cloned(),
+                    Some(access) => access.trust_now(&live).proven_github(id),
+                    None => live.proven_github(id),
                 }
             };
             let model = authorship::commit_model(&share.path, &ask.commit).await;

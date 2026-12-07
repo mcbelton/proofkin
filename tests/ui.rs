@@ -18,7 +18,7 @@ use proofkin::invite::{self, Invite};
 use proofkin::models::Offered;
 use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::shares::ShareStore;
-use proofkin::trust::ProvenGithub;
+use proofkin::trust::GithubAccount;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -20313,13 +20313,14 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
     let [bob, carol, laptop] = [(); 3].map(|_| SecretKey::generate().public().to_string());
     profile
         .update_trust(|trust| {
-            let bob_gh = ProvenGithub {
-                login: "bob-gh".into(),
-                host: "github.com".into(),
-            };
-            trust.set_proven_github(&bob.parse::<proofkin::EndpointId>()?, Some(bob_gh));
+            // Bob, allowlisted for chat only, proved bob-gh when it connected (#1204).
+            trust.allow(serde_json::from_value(json!({ "name": "bob", "id": bob }))?);
+            let bob_gh = GithubAccount::parse("bob-gh").unwrap();
+            assert!(trust.prove(&bob.parse::<proofkin::EndpointId>()?, &bob_gh, 1));
             // A machine of the owner's own, as `proofkin join` records it.
-            trust.own.insert(laptop.parse::<proofkin::EndpointId>()?);
+            trust.allow(serde_json::from_value(json!({
+                "name": "laptop", "id": laptop, "own": true,
+            }))?);
             Ok(())
         })
         .unwrap();
@@ -20381,7 +20382,10 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
     let refused = allow(&carol, "carol", &["data", "app"]).await;
     assert_eq!(refused.status, 400, "{}", refused.body);
     assert_eq!(refused.json()["error"], no_account);
-    assert!(profile.trust().unwrap().peers.is_empty());
+    let trust = profile.trust().unwrap();
+    let names: Vec<&str> = trust.peers.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["bob", "laptop"], "the allowlist stays as it was");
+    assert!(!trust.get_by_name("bob").unwrap().can_delegate);
 
     // A folder that holds no linked repository isn't checked; changing Carol's folders to
     // add one is refused the same way.

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "OWN-PEERS-1325",
+      "area": "security",
+      "claim": "One rule says whether a peer is the owner's own (issue #1325), and linked repositories' folders, MCP servers, Microsoft 365 content, automatic approvals and plan recipients all follow it (TrustStore::owns): a peer is the owner's own when it is one of the owner's digital workers (or, for a digital worker, its owner's agent), when it is marked as the owner's own (TrustedPeer::own), or when it proved one of the owner's GitHub accounts (#1204); a peer marked as another person's (#1211) never is, whatever it proved. A GitHub login typed for a peer makes no peer the owner's own: it is only shown, and flagged when it disagrees with the proof. A peer that proved one of the owner's accounts gets a linked repository's folder without a GitHub check, an MCP server whose offer names no peer, a Microsoft 365 grant without a confirmation and automatic approvals without naming its person; a peer with only the owner's login typed, and one marked as another person's, gets none of them. Once, on upgrade, each peer whose typed login is the owner's, and each boss v0.55.1's proofkin join recorded in a list of its own (TrustStore::own, which an allowlist saved before still loads and which is never saved again), is marked as the owner's own, unless marked as another person's, so nothing that worked stops; the feed names them and how to take the mark back. The migration records that it ran: a login typed later marks no peer, and proofkin join sets TrustedPeer::own.",
+      "tests": [
+        "lib::repo_access::one_rule_says_whether_a_peer_is_the_owners_own_for_folders_mcp_m365_and_approvals",
+        "lib::trust::the_one_time_migration_marks_typed_owner_logins_and_joined_bosses_as_own_and_names_them",
+        "lib::trust::the_profiles_own_marks_migration_runs_once_and_returns_the_feed_item",
+        "lib::trust::a_peer_proven_as_one_of_the_owners_accounts_counts_as_the_owners_own",
+        "lib::shares::an_mcp_offer_naming_no_peers_is_used_by_the_owners_own_peers_only",
+        "lib::pulls::peer_approve::auto_for_another_persons_agent_needs_a_confirmation_naming_them",
+        "lib::plan::a_peer_is_another_persons_unless_it_is_a_digital_worker_or_on_the_owners_github",
+        "lib::repo_access::the_owners_own_peers_are_not_checked",
+        "agents::peers_own_marks_a_peer_as_the_owners_own_and_back"
+      ]
+    }
+  ]
+}

@@ -13,7 +13,7 @@ use proofkin::idea::{Idea, Ideas, NewFlow};
 use proofkin::profile::GithubAuth;
 use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::repo_new::{self, CI_WORKFLOW, NewRepo, STARTERS, Starter};
-use proofkin::trust::ProvenGithub;
+use proofkin::trust::GithubAccount;
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{self, WorkerSpec};
 use proofkin::{
@@ -575,20 +575,16 @@ fn a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it()
                             access: Access::Full,
                             shares: vec!["data".into()],
                             m365: None,
-                            own: false,
+                            // A machine of the owner's own, as `proofkin join` records it.
+                            own: id == laptop,
                             github: None,
                             agents: Vec::new(),
                         });
                     }
                     for (id, login) in [(bob, "bob-gh"), (carol, "carol-gh")] {
-                        let account = ProvenGithub {
-                            login: login.into(),
-                            host: "github.com".into(),
-                        };
-                        trust.set_proven_github(&id, Some(account));
+                        let account = GithubAccount::parse(login).unwrap();
+                        assert!(trust.prove(&id, &account, 1));
                     }
-                    // A machine of the owner's own, as `proofkin join` records it.
-                    trust.own.insert(laptop);
                     Ok(())
                 })
                 .unwrap();

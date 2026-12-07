@@ -118,14 +118,14 @@ pub struct TrustedPeer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m365: Option<M365Grant>,
     /// The owner explicitly marked this as one of their own peers, rather than a peer
-    /// belonging to another person. A missing GitHub account does not imply this.
+    /// belonging to another person (see [`TrustStore::owns`]). A missing GitHub account does
+    /// not imply this, nor does a typed one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
-    /// The peer's GitHub account, as this agent's owner knows it. It isn't checked: pull request
-    /// steps ask the account the peer proved (see [`TrustStore::review_login`]), and a typed account
-    /// that disagrees is flagged. A peer on an account different from the owner's, or on none
-    /// known, is another person's unless `own`: a plan this agent's model makes for it waits for
-    /// the owner (see [`crate::plan::Recipients::others_peers`]). Absent: not known.
+    /// The peer's GitHub account, as this agent's owner typed it. It isn't checked, so it is only
+    /// shown: pull request steps ask the account the peer proved (see
+    /// [`TrustStore::review_login`]), a typed account that disagrees is flagged, and it never
+    /// makes the peer the owner's own (see [`TrustStore::owns`]). Absent: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
     /// The factory agents this peer may see in its catalog and import, as their owner
@@ -247,65 +247,98 @@ fn default_shares() -> Vec<String> {
     vec![crate::shares::DATA_SHARE.to_owned()]
 }
 
+/// A GitHub login as typed: without blanks or a leading `@`.
+fn bare_login(login: &str) -> &str {
+    login.trim().trim_start_matches('@')
+}
+
+/// What makes a peer the owner's own besides its allowlist (see [`TrustStore::owns`]): the
+/// GitHub account the owner's profile signs in with, and the endpoint IDs of the owner's
+/// digital workers and, for a digital worker, of its owner's agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Own {
+    pub account: Option<ProvenGithub>,
+    pub peers: Vec<EndpointId>,
+}
+
+impl Own {
+    /// `profile`'s owner's (the profile's, or a digital worker's owner's): its GitHub
+    /// account, its digital workers and, for a digital worker, the owner's own agent.
+    /// What can't be read counts as nobody's.
+    pub fn of(profile: &crate::profile::Profile) -> Self {
+        let profile = profile.reload().unwrap_or_else(|_| profile.clone());
+        let Ok(owner) = profile.account_profile() else {
+            return Self::default();
+        };
+        let account =
+            owner
+                .config
+                .github
+                .as_ref()
+                .map(
+                    |crate::profile::GithubAuth::Gh { user, host }| ProvenGithub {
+                        login: user.clone(),
+                        host: host.clone(),
+                    },
+                );
+        // A worker whose key can't be read counts as nobody's; the others stay the owner's.
+        let mut peers: Vec<EndpointId> = crate::workers::workers_of(&owner)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|w| w.identity().ok().map(|key| key.public()))
+            .collect();
+        if owner.name != profile.name
+            && let Ok(key) = owner.identity()
+        {
+            peers.push(key.public());
+        }
+        Self { account, peers }
+    }
+}
+
 impl TrustedPeer {
     pub fn addr(&self) -> EndpointAddr {
         EndpointAddr::from_parts(self.id, self.addrs.iter().cloned())
     }
 
-    /// Who this other person's peer is, if it belongs to another person: its GitHub account,
-    /// or its local name when the allowlist has no account for it. The peer is the owner's own
-    /// only when `own` says so or its account is `own_login` (regardless of case). The peer
-    /// itself is proven by its key in the connection's handshake.
-    pub fn other_person(&self, own_login: Option<&str>) -> Option<String> {
-        if self.own {
-            return None;
-        }
-        let login = self
-            .github
+    /// The GitHub login typed for this peer (see [`Self::github`]), without blanks or a leading
+    /// `@`: only shown, never checked.
+    pub fn typed_login(&self) -> Option<&str> {
+        self.github
             .as_deref()
-            .map(str::trim)
-            .map(|login| login.trim_start_matches('@'))
-            .filter(|login| !login.is_empty());
-        let own = login.is_some_and(|login| {
-            own_login.is_some_and(|own| {
-                own.trim()
-                    .trim_start_matches('@')
-                    .eq_ignore_ascii_case(login)
-            })
-        });
-        (!own).then(|| login.unwrap_or_default().to_owned())
+            .map(bare_login)
+            .filter(|login| !login.is_empty())
     }
 
-    /// How an owner-facing sentence names this other person's peer: its local name and, when
-    /// known, the GitHub account on its allowlist entry.
-    pub fn other_person_label(&self, own_login: Option<&str>) -> Option<String> {
-        self.other_person(own_login)?;
-        Some(match self.github.as_deref() {
+    /// How an owner-facing sentence names this peer when it is another person's: its local
+    /// name and, when typed, the GitHub account on its allowlist entry.
+    pub fn label(&self) -> String {
+        match self.github.as_deref() {
             Some(login) => format!("{} ({login})", self.name),
             None => self.name.clone(),
-        })
+        }
     }
 
     /// What the owner confirms before this entry is saved in place of `before` (the entry it
     /// replaces, if any): when it is another person's peer and gets a Microsoft 365 grant it
     /// didn't have (a new grant, other labels or tools, or the peer became another person's),
-    /// says what the peer gets as the owner. Its account is named when known. None: nothing
-    /// new reaches another person.
-    pub fn m365_as_you(
-        &self,
-        before: Option<&TrustedPeer>,
-        own_login: Option<&str>,
-    ) -> Option<String> {
+    /// says what the peer gets as the owner. Its account is named when typed. `own`, and the
+    /// flag that goes with `before`, say whether each is the owner's own, as
+    /// [`TrustStore::owns_entry`] tells it. None: nothing new reaches another person.
+    pub fn m365_as_you(&self, own: bool, before: Option<(&TrustedPeer, bool)>) -> Option<String> {
         let grant = self.m365.as_ref()?;
-        let login = self.other_person(own_login)?;
-        let had = before.filter(|b| b.other_person(own_login).as_deref() == Some(login.as_str()));
+        if own {
+            return None;
+        }
+        let had = before
+            .filter(|(b, own_before)| !own_before && b.typed_login() == self.typed_login())
+            .map(|(b, _)| b);
         if had.and_then(|b| b.m365.as_ref()) == Some(grant) {
             return None;
         }
         Some(format!(
             "{} can receive your Microsoft 365 content labeled {}{}",
-            self.other_person_label(own_login)
-                .expect("the peer is another person's"),
+            self.label(),
             grant.labels.join(", "),
             if grant.tools {
                 ", and use Work IQ as you"
@@ -478,7 +511,9 @@ pub struct TrustStore {
     /// new stores. `None` is a legacy store, to be migrated once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_owners_migrated: Option<bool>,
-    /// The GitHub accounts peers proved to this agent, by endpoint ID.
+    /// The GitHub accounts peers proved to this agent, by endpoint ID (#1204): the one record
+    /// of them, which reviews, the owner's own peers (see [`TrustStore::owns`]) and linked
+    /// repositories' folders (see [`crate::repo_access`]) all go by.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proven: BTreeMap<String, ProvenAccount>,
     /// Peers paused until they prove their GitHub account again, by endpoint ID. Their
@@ -506,17 +541,41 @@ pub struct TrustStore {
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retiring: BTreeMap<String, Retiring>,
-    /// The GitHub account each peer proved it signs in with, by its endpoint ID (#1204).
-    /// Sharing a linked repository's folder with another person's peer needs one (see
-    /// [`crate::repo_access`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub github_proven: BTreeMap<String, ProvenGithub>,
+    /// Where the one-time migration of the marks of the owner's own stands (see
+    /// [`Self::upgrade_own_marks`]).
+    #[serde(flatten)]
+    pub own_marks: OwnMarks,
+}
+
+/// What the one-time migration of the marks of the owner's own keeps (#1325, see
+/// [`TrustStore::upgrade_own_marks`]), in the allowlist's file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnMarks {
     /// Peers v0.55.1's `proofkin join` recorded as this profile's owner's own (the boss a
-    /// machine invite set it up for), before that mark became [`TrustedPeer::own`]: still
-    /// counted as the owner's own (see [`crate::repo_access`]), unless marked as another
-    /// person's (see [`Self::others`]). [`Self::set_own`] sets the one mark now.
+    /// machine invite set it up for), in a list of their own, before that mark became
+    /// [`TrustedPeer::own`]: read from an allowlist saved before, moved to that mark as it is
+    /// loaded (see [`TrustStore::load`]), and never saved again.
+    #[serde(default, rename = "own", skip_serializing)]
+    joined: BTreeSet<EndpointId>,
+    /// The peers [`TrustStore::load`] marked as the owner's own from `joined`, until
+    /// [`TrustStore::upgrade_own_marks`] names them in the feed.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub own: BTreeSet<EndpointId>,
+    own_moved: BTreeSet<EndpointId>,
+    /// Distinguishes allowlists saved before a typed GitHub login stopped making a peer the
+    /// owner's own from new stores. `None` is such a store, whose peers typed with the
+    /// owner's login [`TrustStore::upgrade_own_marks`] marks as the owner's own, once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_marks_migrated: Option<bool>,
+}
+
+impl Default for OwnMarks {
+    fn default() -> Self {
+        Self {
+            joined: BTreeSet::new(),
+            own_moved: BTreeSet::new(),
+            own_marks_migrated: Some(true),
+        }
+    }
 }
 
 impl Default for TrustStore {
@@ -533,8 +592,7 @@ impl Default for TrustStore {
             machine_readings: BTreeSet::new(),
             recovery: BTreeMap::new(),
             retiring: BTreeMap::new(),
-            github_proven: BTreeMap::new(),
-            own: BTreeSet::new(),
+            own_marks: OwnMarks::default(),
         }
     }
 }
@@ -551,21 +609,37 @@ fn default_github_host() -> String {
     crate::profile::DEFAULT_GITHUB_HOST.to_owned()
 }
 
-impl ProvenGithub {
-    /// Whether this is the same account as `other` (GitHub logins and hosts ignore case).
-    pub fn same(&self, other: &ProvenGithub) -> bool {
-        self.login.eq_ignore_ascii_case(&other.login) && self.host.eq_ignore_ascii_case(&other.host)
-    }
-}
-
 impl TrustStore {
+    /// Reads the allowlist at `path` (empty when there is none). Peers v0.55.1's `proofkin
+    /// join` recorded as the owner's own in a list of their own get the one mark
+    /// [`TrustedPeer::own`] (see [`OwnMarks`]).
     pub fn load(path: &Path) -> Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let mut trust: Self =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        trust.move_joined();
+        Ok(trust)
+    }
+
+    /// Marks each peer v0.55.1's `proofkin join` recorded as the owner's own, unless the
+    /// owner marked it as another person's (#1211), and remembers those it marked for the
+    /// feed.
+    fn move_joined(&mut self) {
+        for id in std::mem::take(&mut self.own_marks.joined) {
+            if self.others.contains(&id) {
+                continue;
+            }
+            if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id)
+                && !peer.own
+            {
+                peer.own = true;
+                self.own_marks.own_moved.insert(id);
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -665,9 +739,8 @@ impl TrustStore {
     }
 
     /// Marks the allowlisted peer `id` as one of the owner's own ([`TrustedPeer::own`]), which
-    /// also takes back a mark that it is another person's, or as not the owner's own, which
-    /// also forgets the mark v0.55.1's `proofkin join` kept in [`Self::own`]. Gives its entry's
-    /// name; None when it isn't on the allowlist.
+    /// also takes back a mark that it is another person's, or as not the owner's own. Gives its
+    /// entry's name; None when it isn't on the allowlist.
     pub fn set_own(&mut self, id: &EndpointId, own: bool) -> Option<String> {
         let peer = self.peers.iter_mut().find(|p| &p.id == id)?;
         peer.own = own;
@@ -675,7 +748,7 @@ impl TrustStore {
         if own {
             self.others.remove(id);
         } else {
-            self.own.remove(id);
+            self.own_marks.own_moved.remove(id);
         }
         Some(name)
     }
@@ -761,8 +834,9 @@ impl TrustStore {
             let scope = self.control_scopes.remove(&old_key);
             let recovery = self.recovery.remove(&old_key);
             let other_person = self.others.remove(&old);
-            let proven = self.github_proven.remove(&old_key);
-            let own = self.own.remove(&old);
+            let proven = self.proven.remove(&old_key);
+            let hold = self.held.remove(&old_key);
+            let moved_own = self.own_marks.own_moved.remove(&old);
             let readings = self.machine_readings.remove(&old);
             if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
                 // The new key's own entry stays as its owner set it.
@@ -781,13 +855,21 @@ impl TrustStore {
                     None => self.recovery.remove(&new_key),
                 };
                 self.set_other_person(new, other_person);
-                // The old key signed for the new one: the account it proved, and whether it
-                // is the owner's own, go with it (see `crate::repo_access`).
-                self.set_proven_github(&new, proven);
-                if own {
-                    self.own.insert(new);
+                // The old key signed for the new one: the account it proved goes with it, as
+                // its entry's mark of the owner's own does (see `TrustStore::owns`), and so
+                // does a hold, so the new key gets its grants back only once it proves it.
+                match proven {
+                    Some(proven) => self.proven.insert(new_key.clone(), proven),
+                    None => self.proven.remove(&new_key),
+                };
+                match hold {
+                    Some(hold) => self.held.insert(new_key.clone(), hold),
+                    None => self.held.remove(&new_key),
+                };
+                if moved_own {
+                    self.own_marks.own_moved.insert(new);
                 } else {
-                    self.own.remove(&new);
+                    self.own_marks.own_moved.remove(&new);
                 }
                 self.set_machine_readings(new, readings);
             }
@@ -860,17 +942,13 @@ impl TrustStore {
         }
     }
 
-    /// The GitHub account `id` proved it signs in with, if any (#1204).
-    pub fn proven_github(&self, id: &EndpointId) -> Option<&ProvenGithub> {
-        self.github_proven.get(&id.to_string())
-    }
-
-    /// Records the GitHub account `id` proved it signs in with; `None` forgets it.
-    pub fn set_proven_github(&mut self, id: &EndpointId, account: Option<ProvenGithub>) {
-        match account {
-            Some(account) => self.github_proven.insert(id.to_string(), account),
-            None => self.github_proven.remove(&id.to_string()),
-        };
+    /// The GitHub account `id` proved it signs in with, if any (#1204): its
+    /// [`Self::proven_account`], also while it is held.
+    pub fn proven_github(&self, id: &EndpointId) -> Option<ProvenGithub> {
+        self.proven_account(id).map(|proven| ProvenGithub {
+            login: proven.login.clone(),
+            host: proven.host.clone(),
+        })
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<&TrustedPeer> {
@@ -1014,8 +1092,7 @@ impl TrustStore {
         self.retiring.remove(&key);
         self.retiring.retain(|_, r| &r.successor != id);
         self.others.remove(id);
-        self.github_proven.remove(&key);
-        self.own.remove(id);
+        self.own_marks.own_moved.remove(id);
         self.machine_readings.remove(id);
     }
 
@@ -1173,16 +1250,153 @@ impl TrustStore {
             })
     }
 
-    /// Whether `id` proved one of the owner's own accounts ([`TrustStore::own_accounts`]),
-    /// so it is the owner's own machine. A held peer isn't, until it proves its account again.
-    pub fn is_owners_own(&self, id: &EndpointId) -> bool {
-        !self.is_held(id)
-            && self.proven_account(id).is_some_and(|proven| {
-                self.own_accounts
-                    .iter()
-                    .any(|own| own.is(&proven.host, &proven.login))
-            })
+    /// Whether peer `id` is the owner's own, not another person's (#1325): the one rule
+    /// linked repositories' folders, MCP servers, Microsoft 365, automatic approvals and plan
+    /// recipients all go by. A key a successor statement replaced counts as its successor
+    /// while it works as it (see [`Self::get`]). See [`Self::owns_entry`].
+    pub fn owns(&self, own: &Own, id: &EndpointId) -> bool {
+        let (id, marked) = self.get(id).map_or((*id, false), |p| (p.id, p.own));
+        self.is_own(own, &id, marked, self.is_other_person(&id))
     }
+
+    /// [`Self::owns`] for `peer`, an entry this allowlist has or is about to have, marked as
+    /// another person's or not (`other_person`) as the change leaves it.
+    pub fn owns_entry(&self, own: &Own, peer: &TrustedPeer, other_person: bool) -> bool {
+        self.is_own(own, &peer.id, peer.own, other_person)
+    }
+
+    /// The rule [`Self::owns`] tells: a peer marked as another person's (#1211) never is the
+    /// owner's own; any other is when it is one of `own`'s peers (the owner's digital workers
+    /// and, for a digital worker, its owner's agent), when its entry is marked as the owner's
+    /// own (`marked`), or when it proved one of the owner's GitHub accounts (#1204). A typed
+    /// GitHub login ([`TrustedPeer::github`]) plays no part.
+    fn is_own(&self, own: &Own, id: &EndpointId, marked: bool, other_person: bool) -> bool {
+        !other_person && (marked || own.peers.contains(id) || self.proved_own_account(own, id))
+    }
+
+    /// Whether `id` proved one of the owner's GitHub accounts (#1204), as it proved it to this
+    /// agent ([`Self::proven_account`]): the account `own`'s profile signs in with, or one
+    /// listed with `proofkin peers mine` ([`Self::own_accounts`]). Not while it is held until
+    /// it proves its account again. It decides nothing alone (see [`Self::owns`]).
+    pub fn proved_own_account(&self, own: &Own, id: &EndpointId) -> bool {
+        if self.is_held(id) {
+            return false;
+        }
+        let Some(proven) = self.proven_account(id).map(ProvenAccount::account) else {
+            return false;
+        };
+        own.account
+            .iter()
+            .any(|account| proven.is(&account.host, &account.login))
+            || self
+                .own_accounts
+                .iter()
+                .any(|account| proven.is(&account.host, &account.login))
+    }
+
+    /// Who is behind peer `id` when it isn't the owner's own (see [`Self::owns`]): the GitHub
+    /// login typed for it, which is only shown, or empty when none is. None: the owner's own.
+    pub fn other_person(&self, own: &Own, id: &EndpointId) -> Option<String> {
+        if self.owns(own, id) {
+            return None;
+        }
+        Some(
+            self.get(id)
+                .and_then(TrustedPeer::typed_login)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    /// How an owner-facing sentence names peer `id` when it isn't the owner's own (see
+    /// [`TrustedPeer::label`]). None: the owner's own.
+    pub fn other_person_label(&self, own: &Own, id: &EndpointId) -> Option<String> {
+        if self.owns(own, id) {
+            return None;
+        }
+        Some(
+            self.get(id)
+                .map_or_else(|| id.fmt_short().to_string(), TrustedPeer::label),
+        )
+    }
+
+    /// Once, for an allowlist saved before a typed GitHub login stopped making a peer the
+    /// owner's own (#1325): marks as the owner's own each peer whose typed login is
+    /// `own_login` (regardless of case or a leading `@`), unless it is marked so already or
+    /// as another person's (#1211), so nothing that worked stops. Records that it ran, even
+    /// when it marked none: a login typed later marks no peer. Returns the names of the peers
+    /// it marked, with those [`Self::load`] marked as v0.55.1's `proofkin join` recorded
+    /// them, sorted.
+    pub fn upgrade_own_marks(&mut self, own_login: Option<&str>) -> Vec<String> {
+        let mut marked = std::mem::take(&mut self.own_marks.own_moved);
+        if self.own_marks.own_marks_migrated != Some(true) {
+            self.own_marks.own_marks_migrated = Some(true);
+            let own_login = own_login.map(bare_login).filter(|login| !login.is_empty());
+            if let Some(own_login) = own_login {
+                for peer in &mut self.peers {
+                    if peer.own || self.others.contains(&peer.id) {
+                        continue;
+                    }
+                    if peer
+                        .typed_login()
+                        .is_some_and(|typed| typed.eq_ignore_ascii_case(own_login))
+                    {
+                        peer.own = true;
+                        marked.insert(peer.id);
+                    }
+                }
+            }
+        }
+        let mut names: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|p| p.own && marked.contains(&p.id) && !self.others.contains(&p.id))
+            .map(|p| p.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Whether [`Self::upgrade_own_marks`] has anything to do.
+    fn own_marks_pending(&self) -> bool {
+        self.own_marks.own_marks_migrated != Some(true) || !self.own_marks.own_moved.is_empty()
+    }
+}
+
+/// Runs the one-time migration of the marks of the owner's own (see
+/// [`TrustStore::upgrade_own_marks`]) with `profile`'s GitHub login, and saves it. The
+/// returned peers can be applied to a running agent, and the text is one feed/terminal item
+/// naming every peer it marked.
+pub fn upgrade_profile_own_marks(
+    profile: &crate::profile::Profile,
+) -> Result<Option<(String, Vec<TrustedPeer>)>> {
+    if !profile.trust_path().exists() || !profile.trust()?.own_marks_pending() {
+        return Ok(None);
+    }
+    let own_login = profile.github_user();
+    let (names, trust) =
+        profile.update_trust(|trust| Ok(trust.upgrade_own_marks(own_login.as_deref())))?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let peers = names
+        .iter()
+        .filter_map(|name| trust.get_by_name(name).cloned())
+        .collect();
+    Ok(Some((own_marks_text(&names, &profile.name), peers)))
+}
+
+/// The feed item that names the peers [`TrustStore::upgrade_own_marks`] marked as the
+/// owner's own in profile `profile`, and how to take that back.
+fn own_marks_text(names: &[String], profile: &str) -> String {
+    format!(
+        "A GitHub login typed for a peer no longer makes it your own: only peers marked as your \
+         own, your digital workers and peers that proved one of your GitHub accounts are. These \
+         peers had your login typed for them, or were your boss as proofkin join recorded it, \
+         and are now marked as your own: {}. If one is another person's, take that back: \
+         proofkin peers own NAME off --profile {profile} (in the web UI: its Change…)",
+        names.join(", ")
+    )
 }
 
 /// Runs the one-time accountless-peer migration and persists it. The returned peers can be
@@ -1284,42 +1498,59 @@ mod tests {
     #[test]
     fn a_microsoft_365_grant_to_another_persons_peer_says_whose_account_gets_what() {
         let grant = M365Grant::from_labels(["General", "Public"], true).unwrap();
-        let mut own = peer("laptop");
-        own.m365 = Some(grant.clone());
+        let store = TrustStore::default();
+        let own = Own::default();
+        // As the CLI and web UI ask: each entry is the owner's own as the one rule says.
+        let as_you = |peer: &TrustedPeer, before: Option<&TrustedPeer>| {
+            peer.m365_as_you(
+                store.owns_entry(&own, peer, false),
+                before.map(|b| (b, store.owns_entry(&own, b, false))),
+            )
+        };
+        let mut laptop = peer("laptop");
+        laptop.m365 = Some(grant.clone());
         let no_account = "laptop can receive your Microsoft 365 content labeled General, Public, and use \
              Work IQ as you";
         assert_eq!(
-            own.m365_as_you(None, Some("alice")).as_deref(),
+            as_you(&laptop, None).as_deref(),
             Some(no_account),
             "a missing account is not the owner's own"
         );
-        own.own = true;
-        assert_eq!(own.m365_as_you(None, Some("alice")), None);
-        own.own = false;
-        own.github = Some("Alice".into());
-        assert_eq!(own.m365_as_you(None, Some("alice")), None);
+        laptop.own = true;
+        assert_eq!(as_you(&laptop, None), None);
+        laptop.own = false;
+        // A typed login, even the owner's, isn't checked: it makes no peer the owner's own.
+        laptop.github = Some("Alice".into());
+        assert_eq!(
+            as_you(&laptop, None).as_deref(),
+            Some(
+                "laptop (Alice) can receive your Microsoft 365 content labeled General, Public, \
+                 and use Work IQ as you"
+            )
+        );
 
         let mut bob = peer("bob-laptop");
         bob.github = Some("bob".into());
-        assert_eq!(bob.m365_as_you(None, Some("alice")), None, "no grant");
+        assert_eq!(as_you(&bob, None), None, "no grant");
         bob.m365 = Some(grant.clone());
         let said = "bob-laptop (bob) can receive your Microsoft 365 content labeled General, \
                     Public, and use Work IQ as you";
-        assert_eq!(bob.m365_as_you(None, Some("alice")).as_deref(), Some(said));
+        assert_eq!(as_you(&bob, None).as_deref(), Some(said));
         // The same grant again isn't asked again; other labels, or a new person, are.
-        assert_eq!(bob.m365_as_you(Some(&bob.clone()), Some("alice")), None);
+        assert_eq!(as_you(&bob, Some(&bob.clone())), None);
         let mut narrower = bob.clone();
         narrower.m365 = Some(M365Grant::from_labels(["General"], false).unwrap());
         assert_eq!(
-            narrower.m365_as_you(Some(&bob), Some("alice")).as_deref(),
+            as_you(&narrower, Some(&bob)).as_deref(),
             Some("bob-laptop (bob) can receive your Microsoft 365 content labeled General")
         );
         let mut before = bob.clone();
         before.github = None;
-        assert_eq!(
-            bob.m365_as_you(Some(&before), Some("alice")).as_deref(),
-            Some(said)
-        );
+        assert_eq!(as_you(&bob, Some(&before)).as_deref(), Some(said));
+        // A peer that was the owner's own, and isn't any more, is asked about.
+        let mut was_own = bob.clone();
+        was_own.own = true;
+        assert_eq!(as_you(&bob, Some(&was_own)).as_deref(), Some(said));
     }
 
     #[test]
@@ -1493,6 +1724,136 @@ mod tests {
         assert!(store.upgrade_peer_owners(&shares, &[known.id]).is_empty());
     }
 
+    /// Issue #1325: an allowlist v0.55.2 saved counts peers typed with the owner's login, and
+    /// the boss v0.55.1's `proofkin join` recorded in a list of its own, as the owner's own.
+    /// Once, on upgrade, those get the one mark, unless marked as another person's, and the
+    /// feed names them; the list is gone once saved, and a login typed later marks no peer.
+    #[test]
+    fn the_one_time_migration_marks_typed_owner_logins_and_joined_bosses_as_own_and_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let typed = TrustedPeer {
+            github: Some(" @Alice ".into()),
+            ..peer("desk")
+        };
+        let carols = TrustedPeer {
+            github: Some("alice".into()),
+            ..peer("carols")
+        };
+        let bob = TrustedPeer {
+            github: Some("bob".into()),
+            ..peer("bob")
+        };
+        let (boss, stranger, marked) = (peer("boss"), peer("stranger"), peer("laptop"));
+        let marked = TrustedPeer {
+            own: true,
+            github: Some("alice".into()),
+            ..marked
+        };
+        // As v0.55.2 saved it: no record of this migration, the joined boss in `own`, and
+        // carols typed with the owner's login but marked as another person's.
+        let mut saved = serde_json::to_value(TrustStore {
+            peers: vec![
+                typed.clone(),
+                carols.clone(),
+                bob.clone(),
+                boss.clone(),
+                stranger.clone(),
+                marked.clone(),
+            ],
+            others: BTreeSet::from([carols.id, stranger.id]),
+            ..Default::default()
+        })
+        .unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        assert_eq!(fields.remove("own_marks_migrated"), Some(true.into()));
+        fields.insert("own".into(), serde_json::json!([boss.id, stranger.id]));
+        std::fs::write(&path, saved.to_string()).unwrap();
+
+        // Loading it moves the joined boss to the one mark, but not a peer marked as
+        // another person's.
+        let mut store = TrustStore::load(&path).unwrap();
+        assert!(store.get(&boss.id).unwrap().own);
+        assert!(!store.get(&stranger.id).unwrap().own);
+        assert!(!store.get(&typed.id).unwrap().own);
+        assert_eq!(
+            store.upgrade_own_marks(Some("ALICE")),
+            ["boss", "desk"],
+            "only the peers it marked, not one marked before"
+        );
+        for (p, own) in [
+            (&typed, true),
+            (&boss, true),
+            (&marked, true),
+            (&carols, false),
+            (&bob, false),
+            (&stranger, false),
+        ] {
+            assert_eq!(store.get(&p.id).unwrap().own, own, "{}", p.name);
+        }
+        store.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file.get("own"), None, "the list of v0.55.1 is gone");
+        assert_eq!(file["own_marks_migrated"], true);
+
+        // Once: a login typed later marks no peer, and a store that never needed it neither.
+        let mut store = TrustStore::load(&path).unwrap();
+        let later = TrustedPeer {
+            github: Some("alice".into()),
+            ..peer("later")
+        };
+        store.allow(later.clone());
+        assert!(store.upgrade_own_marks(Some("alice")).is_empty());
+        assert!(!store.get(&later.id).unwrap().own);
+        let mut new = TrustStore::default();
+        new.allow(later.clone());
+        assert!(new.upgrade_own_marks(Some("alice")).is_empty());
+        assert!(!new.get(&later.id).unwrap().own);
+
+        // The feed item names them and says how to take one back.
+        let text = own_marks_text(&["boss".into(), "desk".into()], "work");
+        assert!(
+            text.starts_with("A GitHub login typed for a peer no longer makes it your own")
+                && text.contains("are now marked as your own: boss, desk.")
+                && text.contains("proofkin peers own NAME off --profile work"),
+            "{text}"
+        );
+    }
+
+    /// Issue #1325: the profile's migration runs once, saves the marks and returns the feed
+    /// item with the entries a running agent applies; then it has nothing to say.
+    #[test]
+    fn the_profiles_own_marks_migration_runs_once_and_returns_the_feed_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = crate::profile::Profile::open_in(dir.path(), "alice").unwrap();
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        profile.config.github = Some(crate::profile::GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let desk = TrustedPeer {
+            github: Some("alice".into()),
+            ..peer("desk")
+        };
+        let mut saved = serde_json::to_value(TrustStore {
+            peers: vec![desk.clone(), peer("bob")],
+            ..Default::default()
+        })
+        .unwrap();
+        saved.as_object_mut().unwrap().remove("own_marks_migrated");
+        std::fs::write(profile.trust_path(), saved.to_string()).unwrap();
+
+        let (text, peers) = upgrade_profile_own_marks(&profile).unwrap().unwrap();
+        assert!(text.contains("are now marked as your own: desk."), "{text}");
+        assert!(text.contains("--profile alice"), "{text}");
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].own && peers[0].id == desk.id);
+        assert!(profile.trust().unwrap().get(&desk.id).unwrap().own);
+        assert_eq!(upgrade_profile_own_marks(&profile).unwrap(), None);
+    }
+
     #[test]
     fn ticket_round_trips_and_bare_ids_parse() {
         let id = SecretKey::generate().public();
@@ -1549,31 +1910,83 @@ mod tests {
         for p in [&laptop, &desktop, &carol, &typed] {
             store.allow(p.clone());
         }
+        // The profile signs in as alice too: a typed login still proves nothing.
+        let own = Own {
+            account: Some(ProvenGithub {
+                login: "alice".into(),
+                host: "github.com".into(),
+            }),
+            peers: Vec::new(),
+        };
         // A personal and an enterprise account.
         store.own_accounts = vec![account("alice"), account("ACME.ghe.com/alice_acme")];
         assert_eq!(store.own_accounts[1].host, "acme.ghe.com");
         // GitHub may spell a login in another case.
         assert!(store.prove(&laptop.id, &account("Alice"), 1));
         assert!(store.prove(&desktop.id, &account("acme.ghe.com/Alice_ACME"), 1));
-        assert!(store.is_owners_own(&laptop.id));
-        assert!(store.is_owners_own(&desktop.id));
+        assert!(store.owns(&own, &laptop.id));
+        assert!(store.owns(&own, &desktop.id));
         // The same login at another host is someone else's; a typed account proves nothing.
         store.prove(&carol.id, &account("acme.ghe.com/alice"), 1);
-        assert!(!store.is_owners_own(&carol.id));
-        assert!(!store.is_owners_own(&typed.id));
+        assert!(!store.owns(&own, &carol.id));
+        assert!(!store.owns(&own, &typed.id));
+        assert_eq!(
+            store.other_person(&own, &typed.id).as_deref(),
+            Some("alice")
+        );
         // A key that isn't allowlisted proves nothing.
         let stranger = peer("stranger");
         assert!(!store.prove(&stranger.id, &account("alice"), 1));
-        assert!(!store.is_owners_own(&stranger.id));
+        assert!(!store.owns(&own, &stranger.id));
         // A held peer isn't the owner's own until it proves its account again.
         assert!(store.hold(&laptop.id, "GitHub reports alice suspended", 2));
-        assert!(!store.is_owners_own(&laptop.id));
+        assert!(!store.owns(&own, &laptop.id));
         assert!(store.release(&laptop.id));
-        assert!(store.is_owners_own(&laptop.id));
+        assert!(store.owns(&own, &laptop.id));
+        // Marked as another person's (#1211), it isn't, whatever it proved.
+        store.set_other_person(laptop.id, true);
+        assert!(store.proved_own_account(&own, &laptop.id));
+        assert!(!store.owns(&own, &laptop.id));
+        assert_eq!(store.other_person(&own, &laptop.id).as_deref(), Some(""));
+        store.set_other_person(laptop.id, false);
         // Proving the same account again isn't news; another one is.
         assert!(!store.prove(&laptop.id, &account("alice"), 3));
         assert!(store.prove(&laptop.id, &account("bob"), 4));
-        assert!(!store.is_owners_own(&laptop.id));
+        assert!(!store.owns(&own, &laptop.id));
+    }
+
+    /// The account the owner's profile signs in with is one of the owner's GitHub accounts
+    /// (#1325): a peer that proved it to this agent (#1204) is the owner's own with no account
+    /// listed by `proofkin peers mine`, unless it is held until it proves it again.
+    #[test]
+    fn a_peer_that_proved_the_profiles_own_account_is_the_owners_own() {
+        let (laptop, carol) = (peer("laptop"), peer("carol"));
+        let mut store = TrustStore::default();
+        store.allow(laptop.clone());
+        store.allow(carol.clone());
+        let own = Own {
+            account: Some(ProvenGithub {
+                login: "alice".into(),
+                host: "github.com".into(),
+            }),
+            peers: Vec::new(),
+        };
+        assert!(store.own_accounts.is_empty());
+        assert!(!store.owns(&own, &laptop.id), "it proved nothing yet");
+        // GitHub may spell a login in another case; the same login at another host is
+        // someone else's.
+        assert!(store.prove(&laptop.id, &account("Alice"), 1));
+        assert!(store.prove(&carol.id, &account("acme.ghe.com/alice"), 1));
+        assert!(store.owns(&own, &laptop.id));
+        assert_eq!(store.other_person(&own, &laptop.id), None);
+        assert!(!store.owns(&own, &carol.id));
+        // Held, it isn't, until it proves its account again.
+        assert!(store.hold(&laptop.id, "GitHub reports alice suspended", 2));
+        assert!(!store.owns(&own, &laptop.id));
+        assert!(store.release(&laptop.id));
+        assert!(store.owns(&own, &laptop.id));
+        // A profile that signs in to no GitHub account has no such account to prove.
+        assert!(!store.owns(&Own::default(), &laptop.id));
     }
 
     #[test]
@@ -1811,13 +2224,7 @@ mod tests {
         };
         store.set_control_scope(&boss.id, scope);
         store.set_other_person(boss.id, true);
-        store.set_proven_github(
-            &boss.id,
-            Some(ProvenGithub {
-                login: "octocat".into(),
-                host: "github.com".into(),
-            }),
-        );
+        assert!(store.prove(&boss.id, &account("octocat"), 1));
         assert!(store.remember_recovery(&boss.id, SecretKey::generate().public()));
         let statement =
             crate::keys::KeySuccessor::sign(old, new.public(), now, crate::keys::DEFAULT_GRACE)
@@ -1852,10 +2259,12 @@ mod tests {
         assert!(store.is_other_person(&new.public()));
         // So does the GitHub account it proved (#1207).
         assert_eq!(
-            store.proven_github(&new.public()).map(|a| a.login.as_str()),
+            store
+                .proven_account(&new.public())
+                .map(|a| a.login.as_str()),
             Some("octocat")
         );
-        assert_eq!(store.proven_github(&old.public()), None);
+        assert_eq!(store.proven_account(&old.public()), None);
         assert_eq!(store.peers.len(), 2, "one entry for the boss, and carol's");
         assert!(store.peers.iter().all(|p| p.id != old.public()));
         // Applying it again changes nothing; a later rotation follows on from it.
@@ -1875,9 +2284,22 @@ mod tests {
             crate::keys::DEFAULT_GRACE,
         )
         .unwrap();
+        // A hold until it proves its account again goes with it too: the newest key gets the
+        // entry's grants back, and counts as having proved the account, once it proves it.
+        assert!(store.hold(&new.public(), "GitHub reports octocat suspended", 2));
         store
             .apply_successors(&[statement, next], now + 60)
             .unwrap();
+        assert!(store.is_held(&newer.public()) && !store.is_held(&new.public()));
+        assert!(store.get_at(&newer.public(), now + 60).unwrap().paused);
+        let mine = Own::default();
+        store.own_accounts = vec![account("octocat")];
+        assert!(!store.proved_own_account(&mine, &newer.public()));
+        assert!(store.release(&newer.public()));
+        assert!(store.proved_own_account(&mine, &newer.public()));
+        let back = store.get_at(&newer.public(), now + 60).unwrap();
+        assert!(back.can_delegate && !back.paused);
+        assert_eq!(back.shares, ["data", "repo"]);
         assert_eq!(
             store.get_at(&newer.public(), now + 60).unwrap().name,
             "boss"

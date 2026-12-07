@@ -36,7 +36,7 @@ use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
 use proofkin::runs::{self, RunRecord};
-use proofkin::trust::ProvenGithub;
+use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::ui::{self, UiInfo};
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
@@ -6561,9 +6561,8 @@ fn boss_proved(boss_login: &'static str) -> impl FnOnce(&mut AgentConfig, iroh::
             login: login.into(),
             host: "github.com".into(),
         };
-        worker
-            .trust
-            .set_proven_github(&boss, Some(account(boss_login)));
+        let proof = GithubAccount::parse(boss_login).unwrap();
+        assert!(worker.trust.prove(&boss, &proof, 1));
         let path = worker.worktrees_dir.with_file_name("repo-access.json");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -3,7 +3,7 @@
     {
       "id": "PEER-OWNERSHIP-FAIL-CLOSED-1210",
       "area": "security",
-      "claim": "Accountless peers fail closed across people (issue #1210): a peer is the owner's only when explicitly marked as theirs or on the owner's GitHub account. A one-time trust migration marks only legacy accountless peers that already used an offered MCP server or Microsoft 365 grant (plus a peer proven by a known owner connection), persists that mark, and reports their names in one activity item; future and unrelated accountless peers remain another person's and need an explicit MCP offer and Microsoft 365 confirmation. The CLI and web UI can set and clear the owner's mark, and invite-created machines and digital workers get it explicitly.",
+      "claim": "Accountless peers fail closed across people (issue #1210): a peer is the owner's only when explicitly marked as theirs, one of their digital workers, or proven to be on one of the owner's GitHub accounts (#1325; a typed login doesn't count). A one-time trust migration marks only legacy accountless peers that already used an offered MCP server or Microsoft 365 grant (plus a peer proven by a known owner connection), persists that mark, and reports their names in one activity item; future and unrelated accountless peers remain another person's and need an explicit MCP offer and Microsoft 365 confirmation. The CLI and web UI can set and clear the owner's mark, and invite-created machines and digital workers get it explicitly.",
       "tests": [
         "lib::trust::a_legacy_accountless_peer_is_marked_own_only_when_it_already_used_account_access",
         "lib::trust::a_microsoft_365_grant_to_another_persons_peer_says_whose_account_gets_what",

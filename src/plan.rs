@@ -1496,6 +1496,10 @@ pub struct Recipients {
     pub trust: TrustStore,
     /// The endpoint ids of the owner's digital workers.
     pub workers: Vec<EndpointId>,
+    /// The owner's own besides the allowlist's marks (see [`TrustStore::owns`]): a plan this
+    /// agent's model makes for a peer that isn't waits for the owner (see
+    /// [`Recipients::others_peers`]).
+    pub own: crate::trust::Own,
     /// The profile the grants are made in, for the command that adds one.
     pub profile: Option<String>,
     /// Whether the profile has a Work IQ account for `workiq=` steps.
@@ -1519,6 +1523,10 @@ impl Recipients {
     pub fn new(trust: TrustStore, workers: Vec<EndpointId>) -> Self {
         Self {
             trust,
+            own: crate::trust::Own {
+                account: None,
+                peers: workers.clone(),
+            },
             workers,
             profile: None,
             workiq_account: false,
@@ -1540,6 +1548,7 @@ impl Recipients {
         Self {
             trust,
             workers: crate::workers::worker_ids(profile).unwrap_or_default(),
+            own: crate::trust::Own::of(profile),
             profile: Some(profile.name.clone()),
             workiq_account: profile.workiq_account().is_ok(),
             workiq_changes: profile.config.workiq_changes.is_some(),
@@ -1564,10 +1573,10 @@ impl Recipients {
 
     /// The peers `steps` would run on that are another person's (#1213), by their allowlist
     /// names, sorted: a peer a step names, or a member of a squad one names (`#any`: every
-    /// peer on the allowlist), unless it is one of the owner's digital workers, is explicitly
-    /// marked as the owner's own or the allowlist gives it the owner's own GitHub account
-    /// (`github`). A peer the allowlist gives no GitHub account counts as another person's
-    /// unless marked. A name not on the allowlist runs nothing here, and `@me` is this agent.
+    /// peer on the allowlist), unless it is the owner's own as [`TrustStore::owns`] tells it
+    /// (one of the owner's digital workers, marked as the owner's own, or proven to be on one
+    /// of the owner's GitHub accounts). A GitHub login typed for a peer plays no part. A name
+    /// not on the allowlist runs nothing here, and `@me` is this agent.
     pub fn others_peers<'a>(
         &self,
         steps: impl IntoIterator<Item = &'a Step>,
@@ -1593,10 +1602,9 @@ impl Recipients {
         names
             .into_iter()
             .filter(|name| {
-                self.trust.get_by_name(name).is_some_and(|peer| {
-                    !self.workers.contains(&peer.id)
-                        && peer.other_person(self.github.as_deref()).is_some()
-                })
+                self.trust
+                    .get_by_name(name)
+                    .is_some_and(|peer| !self.trust.owns(&self.own, &peer.id))
             })
             .collect()
     }
@@ -16705,7 +16713,8 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
         let mut desk = peer("desk", None);
         desk.own = true;
         for p in [
-            peer("laptop", Some("Alice")),
+            peer("laptop", None),
+            peer("typed", Some("Alice")),
             peer("carol", Some("carol")),
             peer("dave", None),
             peer("helper", None),
@@ -16713,6 +16722,11 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
         ] {
             trust.allow(p);
         }
+        // Laptop proved one of the owner's GitHub accounts (`proofkin peers mine`).
+        trust.own_accounts = vec![crate::trust::GithubAccount::parse("alice").unwrap()];
+        let laptop = trust.get_by_name("laptop").unwrap().id;
+        let proof = crate::trust::GithubAccount::parse("Alice").unwrap();
+        assert!(trust.prove(&laptop, &proof, 1));
         let helper = trust.get_by_name("helper").unwrap().id;
         let mut recipients = Recipients::new(trust, vec![helper]);
         recipients.github = Some("alice".into());
@@ -16728,9 +16742,9 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
             recipients.others_peers(&plan.steps, &squads)
         };
 
-        // The owner's own: this agent, a peer marked as theirs, one on their GitHub account
-        // (without case), their digital worker and a squad of those; a peer not on the
-        // allowlist runs nothing here.
+        // The owner's own: this agent, a peer marked as theirs, one that proved their GitHub
+        // account (without case), their digital worker and a squad of those; a peer not on
+        // the allowlist runs nothing here.
         assert!(
             others(
                 &recipients,
@@ -16739,11 +16753,13 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
             )
             .is_empty()
         );
-        // Another person's: on another GitHub account, or on none the allowlist knows.
+        // Another person's: on another GitHub account, on none the allowlist knows, or with
+        // only the owner's login typed for it, which isn't checked (#1325).
         assert_eq!(others(&recipients, "a @carol do\nb @laptop do"), ["carol"]);
         assert_eq!(others(&recipients, "a #mixed do"), ["dave"]);
-        assert_eq!(others(&recipients, "a #any do"), ["carol", "dave"]);
-        recipients.github = None;
+        assert_eq!(others(&recipients, "a #any do"), ["carol", "dave", "typed"]);
+        // Marked as another person's (#1211), even a peer that proved the owner's account.
+        recipients.trust.set_other_person(laptop, true);
         assert_eq!(others(&recipients, "a @laptop do"), ["laptop"]);
     }
 }

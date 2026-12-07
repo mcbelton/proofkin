@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "OWN-PEERS-PROVEN-ACCOUNT-1325",
+      "area": "security",
+      "claim": "A peer that proved to this agent (#1204) the GitHub account the owner's profile signs in with is the owner's own (#1325) with no account listed by proofkin peers mine, as is one that proved a listed account; the same login at another host isn't, a profile signed in to no GitHub account has none for it to prove, and a peer paused until it proves its account again isn't until it does. The accounts peers proved are kept in one place, which the owner's own peers, linked repositories' GitHub checks, a pull request's requester and the audit export all read; a key rotation moves a peer's proven account to the new key, with a pause until it proves it again.",
+      "tests": [
+        "lib::trust::a_peer_that_proved_the_profiles_own_account_is_the_owners_own",
+        "lib::trust::rotation_moves_trust_and_grants_to_the_new_key",
+        "lib::repo_access::sharing_a_linked_repository_with_a_peer_whose_account_can_read_it_succeeds",
+        "lib::audit_export::a_peers_account_proof_and_pause_go_with_that_peer_as_the_requester",
+        "agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged"
+      ]
+    }
+  ]
+}

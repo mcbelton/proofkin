@@ -17,7 +17,7 @@ use crate::llm::Access;
 use crate::mcp::{ArgRule, McpServer};
 use crate::plan::SquadStore;
 use crate::profile::validate_name;
-use crate::trust::{TrustStore, TrustedPeer};
+use crate::trust::{Own, TrustStore, TrustedPeer};
 
 /// Name of the built-in share (the profile's `.proofkin-data` folder).
 pub const DATA_SHARE: &str = "data";
@@ -806,13 +806,10 @@ impl ShareStore {
     }
 
     /// The first time it runs since MCP offers became per peer (#1210): marks the shares as
-    /// told, and says which offers stopped for other people's peers, one line each
-    /// (`share/server: peer (login, when known), …`). Afterwards, or when none stopped, nothing.
-    pub fn upgrade_mcp_offers(
-        &mut self,
-        trust: &TrustStore,
-        own_login: Option<&str>,
-    ) -> Vec<String> {
+    /// told, and says which offers stopped for other people's peers (not the owner's own, as
+    /// [`TrustStore::owns`] tells it with `own`), one line each (`share/server: peer (login,
+    /// when typed), …`). Afterwards, or when none stopped, nothing.
+    pub fn upgrade_mcp_offers(&mut self, trust: &TrustStore, own: &Own) -> Vec<String> {
         if self.mcp_per_peer {
             return Vec::new();
         }
@@ -825,7 +822,7 @@ impl ShareStore {
                     .iter()
                     .filter(|p| p.can_delegate && p.shares.contains(&share.name))
                     .filter(|p| server.offered(effective_access(p.access, share.max_access)))
-                    .filter_map(|p| p.other_person_label(own_login))
+                    .filter_map(|p| trust.other_person_label(own, &p.id))
                     .collect();
                 if !people.is_empty() {
                     stopped.push(format!("{}/{name}: {}", share.name, people.join(", ")));
@@ -931,7 +928,7 @@ impl ShareStore {
     }
 }
 
-/// [`mcp_as_you`] with `profile`'s allowlist, squads and GitHub account.
+/// [`mcp_as_you`] with `profile`'s allowlist, squads and owner's own (see [`Own::of`]).
 pub fn profile_mcp_as_you(
     profile: &crate::profile::Profile,
     server: &str,
@@ -939,13 +936,12 @@ pub fn profile_mcp_as_you(
     before: &[String],
 ) -> Result<Vec<String>> {
     let squads = SquadStore::load(&profile.squads_path())?;
-    let own = profile.github_user();
     mcp_as_you(
         server,
         peers,
         before,
         &profile.trust()?,
-        own.as_deref(),
+        &Own::of(profile),
         &squads,
     )
 }
@@ -957,9 +953,9 @@ pub fn upgrade_profile_mcp_offers(profile: &crate::profile::Profile) -> Result<O
         return Ok(None);
     }
     let trust = profile.trust()?;
-    let own = profile.github_user();
+    let own = Own::of(profile);
     let (stopped, _) =
-        profile.update_shares(|shares| Ok(shares.upgrade_mcp_offers(&trust, own.as_deref())))?;
+        profile.update_shares(|shares| Ok(shares.upgrade_mcp_offers(&trust, &own)))?;
     if stopped.is_empty() {
         return Ok(None);
     }
@@ -1018,28 +1014,29 @@ fn names_peer(names: &[String], peer: &str, squads: &SquadStore) -> bool {
 }
 
 /// Whether `peer`'s tasks may use MCP server `server`, which runs with its owner's
-/// credentials: the owner's own peers (explicitly marked or on `own_login`) may; another
-/// person's peer only when the offer names it, or a squad it is in.
+/// credentials: the owner's own peers (as [`TrustStore::owns`] tells it on allowlist `trust`
+/// with `own`) may; another person's peer only when the offer names it, or a squad it is in.
 pub fn mcp_usable_by(
     server: &McpServer,
     peer: &TrustedPeer,
-    own_login: Option<&str>,
+    trust: &TrustStore,
+    own: &Own,
     squads: &SquadStore,
 ) -> bool {
-    peer.other_person(own_login).is_none() || names_peer(&server.peers, &peer.name, squads)
+    trust.owns(own, &peer.id) || names_peer(&server.peers, &peer.name, squads)
 }
 
 /// What the owner confirms before MCP server `server` names `peers` (as [`parse_mcp_peers`]
 /// takes them) in place of `before`: one sentence for each other person's peer it would newly
-/// reach, `<peer> (<login>, when known) can use <server> as you`. None: it reaches no one new
-/// but the owner's own peers. A newly named name that is neither a peer on the allowlist nor a
-/// squad is refused.
+/// reach, `<peer> (<login>, when typed) can use <server> as you`. None: it reaches no one new
+/// but the owner's own peers (see [`TrustStore::owns`]). A newly named name that is neither a
+/// peer on the allowlist nor a squad is refused.
 pub fn mcp_as_you(
     server: &str,
     peers: &[String],
     before: &[String],
     trust: &TrustStore,
-    own_login: Option<&str>,
+    own: &Own,
     squads: &SquadStore,
 ) -> Result<Vec<String>> {
     let peers = parse_mcp_peers(peers)?;
@@ -1059,7 +1056,8 @@ pub fn mcp_as_you(
         .iter()
         .filter(|p| names_peer(&peers, &p.name, squads) && !names_peer(before, &p.name, squads))
         .filter_map(|p| {
-            p.other_person_label(own_login)
+            trust
+                .other_person_label(own, &p.id)
                 .map(|person| format!("{person} can use {server} as you"))
         })
         .collect())
@@ -1666,21 +1664,29 @@ mod tests {
         assert!(store.mcp_per_peer);
 
         let squads = squads("carols", &["carol-laptop"]);
-        let own = Some("alice");
+        // Desktop proved one of the owner's GitHub accounts (`proofkin peers mine`).
+        let mut trust = TrustStore::default();
+        trust.own_accounts = vec![crate::trust::GithubAccount::parse("alice").unwrap()];
+        let desktop = person_peer("desktop", None);
+        trust.allow(desktop.clone());
+        let proof = crate::trust::GithubAccount::parse("Alice").unwrap();
+        assert!(trust.prove(&desktop.id, &proof, 1));
+        // Laptop is marked as the owner's own.
+        let mut laptop = person_peer("laptop", None);
+        laptop.own = true;
+        trust.allow(laptop.clone());
+        let own = Own::default();
         let uses = |store: &ShareStore, peer: &TrustedPeer| {
             let visible = store.visible_with_repos(&["repo".into()], Access::Full, &[], |server| {
-                mcp_usable_by(server, peer, own, &squads)
+                mcp_usable_by(server, peer, &trust, &own, &squads)
             });
             visible[0].mcp.clone()
         };
-        // The owner's own peers: explicitly marked, or on the owner's GitHub account.
-        let mut laptop = person_peer("laptop", None);
-        laptop.own = true;
+        // The owner's own peers: explicitly marked, or that proved one of the owner's accounts.
         assert_eq!(uses(&store, &laptop), ["tickets", "wiki"]);
-        assert_eq!(
-            uses(&store, &person_peer("desk", Some("ALICE"))),
-            ["tickets", "wiki"]
-        );
+        assert_eq!(uses(&store, &desktop), ["tickets", "wiki"]);
+        // A typed login, even the owner's, isn't checked: it makes no peer the owner's own.
+        assert!(uses(&store, &person_peer("desk", Some("ALICE"))).is_empty());
         // Another person's peer, named itself or through a squad: only what names it.
         assert_eq!(
             uses(&store, &person_peer("bob-laptop", Some("bob"))),
@@ -1745,7 +1751,7 @@ mod tests {
                 &owned(peers),
                 &owned(before),
                 &trust,
-                Some("alice"),
+                &Own::default(),
                 &squads,
             )
         };
@@ -1800,7 +1806,7 @@ mod tests {
         assert_eq!(trust.upgrade_peer_owners(&store, &[]), ["laptop"]);
         // What stopped: only what another person's peer could use before.
         assert_eq!(
-            store.upgrade_mcp_offers(&trust, Some("alice")),
+            store.upgrade_mcp_offers(&trust, &Own::default()),
             [
                 "repo/shell: bob-laptop (bob)",
                 "repo/tickets: bob-laptop (bob), carol-laptop (carol)",
@@ -1810,6 +1816,10 @@ mod tests {
         store.save(&file).unwrap();
         let mut loaded = ShareStore::load(&file, dir.path().join("data")).unwrap();
         assert!(loaded.mcp_per_peer);
-        assert!(loaded.upgrade_mcp_offers(&trust, Some("alice")).is_empty());
+        assert!(
+            loaded
+                .upgrade_mcp_offers(&trust, &Own::default())
+                .is_empty()
+        );
     }
 }
