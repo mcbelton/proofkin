@@ -1646,7 +1646,7 @@ allow, in **Machine limits…** only once you share the readings with it.
 `agents::another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in`
 connects a worker to another person's boss. The boss gets slots and room but no machine or
 history, and `proofkin machines` says why, until the worker's owner opts it in; then it gets
-both. `lib::agent::a_load_without_the_machine_says_its_slots_and_whether_there_is_room`,
+both. `lib::agent::slots::a_load_without_the_machine_says_its_slots_and_whether_there_is_room`,
 `lib::capacity::a_peer_withholding_its_machine_has_room_by_what_it_says` and
 `lib::plan::forecast::a_member_withholding_its_machine_readings_is_placed_by_its_room` check what such a
 peer sends and how the boss places work by it.

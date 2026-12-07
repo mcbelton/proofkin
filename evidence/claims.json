@@ -228,7 +228,7 @@
       "claim": "Allowlisted peers discover each other by gossip. All Peers chat goes to the currently connected, allowlisted peers, without replay to peers that join later. Removing a peer from the saved allowlist stops All Peers chat both ways without a restart.",
       "tests": [
         "agents::peers_discover_each_other_via_gossip_and_chat",
-        "lib::agent::removing_a_connected_peer_from_the_saved_allowlist_stops_chat_both_ways",
+        "lib::agent::chat::removing_a_connected_peer_from_the_saved_allowlist_stops_chat_both_ways",
         "lib::protocol::uses_tagged_json"
       ],
       "live": ["worker1 got chat", "worker2 got chat"]
@@ -249,8 +249,8 @@
       "claim": "Only the owner token can send or read private chat in the UI. An unavailable, revoked, or older recipient never downgrades a private message to a broadcast or changes its group. A removal saved by the CLI stops private chat both ways and removes the peer from new recipient options without a restart; the removed peer is also no longer offered to answer questions, asked for context, or sent a question. Unrelated web allowlist edits preserve CLI removals.",
       "tests": [
         "ui::private_chat_requires_the_owner_and_refuses_unavailable_recipients",
-        "lib::agent::removing_a_connected_peer_from_the_saved_allowlist_stops_chat_both_ways",
-        "lib::agent::a_peer_removed_from_the_saved_allowlist_gets_no_questions_or_lookups",
+        "lib::agent::chat::removing_a_connected_peer_from_the_saved_allowlist_stops_chat_both_ways",
+        "lib::agent::chat::a_peer_removed_from_the_saved_allowlist_gets_no_questions_or_lookups",
         "ui::cli_peer_removal_updates_private_recipients_and_survives_a_web_allowlist_edit"
       ]
     },
@@ -278,10 +278,10 @@
         "ui::chat_context_is_relevant_and_stays_out_of_dispatch_and_history",
         "ui::chat_context_requires_all_grants_and_never_replays_when_revoked_or_offline",
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
-        "lib::agent::chat_context_stops_release_when_the_requesters_saved_grant_is_revoked",
-        "lib::agent::chat_context_stops_release_when_the_responders_saved_grant_is_revoked",
-        "lib::agent::chat_context_stops_release_when_its_saved_share_is_removed",
-        "lib::agent::chat_context_stops_release_when_a_saved_grant_file_cannot_be_read"
+        "lib::agent::chat::chat_context_stops_release_when_the_requesters_saved_grant_is_revoked",
+        "lib::agent::chat::chat_context_stops_release_when_the_responders_saved_grant_is_revoked",
+        "lib::agent::chat::chat_context_stops_release_when_its_saved_share_is_removed",
+        "lib::agent::chat::chat_context_stops_release_when_a_saved_grant_file_cannot_be_read"
       ]
     },
     {
@@ -975,7 +975,7 @@
       "tests": [
         "ui::a_plan_goes_on_after_its_agent_restarts",
         "agents::a_restarted_requester_gets_the_same_plan_steps_progress_and_result",
-        "lib::agent::only_plan_steps_get_the_longer_awake_reconnect_grace",
+        "lib::agent::connections::only_plan_steps_get_the_longer_awake_reconnect_grace",
         "lib::tracker::a_run_that_goes_on_after_a_restart_keeps_its_issues_as_they_are"
       ]
     },
@@ -2092,8 +2092,8 @@
         "lib::awake::time_the_machine_was_suspended_doesnt_count",
         "lib::awake::a_timeout_counts_only_awake_time_and_lets_work_that_ends_in_time_finish",
         "lib::awake::a_timeout_leaves_out_the_time_its_condition_holds_and_work_that_ends_first_wins",
-        "lib::agent::an_old_disconnect_cannot_report_or_expire_a_newer_disconnect",
-        "lib::agent::only_plan_steps_get_the_longer_awake_reconnect_grace",
+        "lib::agent::connections::an_old_disconnect_cannot_report_or_expire_a_newer_disconnect",
+        "lib::agent::connections::only_plan_steps_get_the_longer_awake_reconnect_grace",
         "agents::a_requester_gone_past_the_task_grace_stops_its_tasks_with_a_reason"
       ]
     },
@@ -2105,9 +2105,9 @@
         "agents::a_restarted_requester_gets_the_same_plan_steps_progress_and_result",
         "agents::reconnecting_stops_only_the_plan_steps_the_requester_does_not_send_again",
         "agents::a_plan_step_stops_when_its_requester_does_not_come_back",
-        "lib::agent::a_replaced_connection_cannot_renew_a_plan_step",
-        "lib::agent::only_plan_steps_get_the_longer_awake_reconnect_grace",
-        "lib::agent::plan_step_results_outlast_the_ordinary_cache_and_expire_after_a_day"
+        "lib::agent::connections::a_replaced_connection_cannot_renew_a_plan_step",
+        "lib::agent::connections::only_plan_steps_get_the_longer_awake_reconnect_grace",
+        "lib::agent::connections::plan_step_results_outlast_the_ordinary_cache_and_expire_after_a_day"
       ]
     },
     {
@@ -2137,7 +2137,7 @@
         "lib::plan::forecast::peers_without_machine_reports_keep_the_task_count_order",
         "lib::check_slots::machine_ids_are_random_and_scoped_to_the_proofkin_home",
         "lib::check_slots::machine_load_counts_only_live_tasks_check_slots_and_waiters",
-        "lib::agent::peers_report_check_pressure_even_without_a_task_change",
+        "lib::agent::slots::peers_report_check_pressure_even_without_a_task_change",
         "ui::peers_api_shows_which_peers_share_a_machine_and_its_load"
       ]
     },
@@ -4656,8 +4656,8 @@
         "lib::protocol::machine_resources_keep_older_agents_working",
         "lib::check_slots::the_machine_report_carries_its_resources_and_holds_tasks_when_short",
         "lib::check_slots::a_check_waits_for_resources_saying_why_and_starts_when_they_clear",
-        "lib::agent::a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears",
-        "lib::agent::waits_outside_a_slot_are_not_held_back_by_resources",
+        "lib::agent::slots::a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears",
+        "lib::agent::slots::waits_outside_a_slot_are_not_held_back_by_resources",
         "ui::peer_cards_show_machine_resources_or_that_none_are_reported"
       ]
     },
@@ -4667,7 +4667,7 @@
       "claim": "PROOFKIN_MACHINE_TASKS (or an agent's --machine-tasks limit) caps the tasks the agents using one Proofkin home run at once, all together, through file locks in that home as check slots do; without it each agent runs as many as its own slots allow. A task past the budget waits next in line saying 'waiting for a free slot on this machine: 3 of 3 in use', and starts when a task on any agent there ends. `proofkin agent limits [--memory-floor 4GiB] [--disk-floor 20GiB] [--cpu-ceiling 85] [--machine-tasks 3] [--reset]` keeps an agent's floors, processor ceiling and budget in its profile (sizes in binary or decimal units; a ceiling outside 1 to 100% or a budget of 0 is refused and changes nothing), and a running agent applies them to its tasks and checks. `proofkin peers limits PEER ...` asks a connected peer that grants control to set or show its limits: the peer keeps them in its own profile and answers with what it applied, or refuses a peer without control permission on the wire. The web UI's Machine limits… on a controlled peer's card does the same through POST /api/peers/{id}/limits: the dialog shows the limits the peer reports, sends them with each empty field at its default and names a wrong field before sending, and the API refuses a size it can't read, a ceiling outside 1 to 100% or a peer off the allowlist, saying why, leaving the peer's limits as they were. Under the disk floor, an agent removes the build caches of its idle numbered worktrees, the least recently used first and never one a task works in, until the floor plus 5 GiB is free, and says so in its log and feed; `proofkin worktrees` lists the worktrees with their state, size and last use (issue #977).",
       "tests": [
         "lib::check_slots::agents_on_one_machine_share_its_task_budget",
-        "lib::agent::a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent",
+        "lib::agent::slots::a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent",
         "lib::profile::agent_limits_are_kept_in_the_profile_merged_reset_and_validated",
         "lib::resources::an_agents_limits_set_the_floors_and_ceiling_in_place_of_the_defaults",
         "lib::resources::sizes_are_read_in_binary_and_decimal_units",
@@ -4697,7 +4697,7 @@
       "claim": "Each peer reports each folder's task limit and how many editing tasks it runs or queues there, and how many of those are the receiving agent's; a folder without a limit runs any number. An older peer that reports neither counts as one task at a time per folder, the boss's own (issue #1286).",
       "tests": [
         "lib::shares::peers_report_each_folders_task_limit_and_tasks_and_older_ones_count_as_one",
-        "lib::agent::an_agent_reports_each_folders_tasks_and_how_many_are_the_peers",
+        "lib::agent::slots::an_agent_reports_each_folders_tasks_and_how_many_are_the_peers",
         "lib::plan::placement::a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task"
       ]
     },

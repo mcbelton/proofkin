@@ -1,0 +1,755 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use iroh::EndpointId;
+use tokio::sync::{oneshot, watch};
+
+use super::delegation::{CancelOnDrop, reply_result};
+use super::{Agent, Delivered, Event, Inner, PeerGone, PendingTask, peer_control};
+use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
+use crate::llm::{Executor, LlmTask};
+use crate::protocol::{Message, Origin};
+
+/// An approval request waiting for this agent's user.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ApprovalInfo {
+    pub id: u64,
+    pub from: String,
+    pub title: String,
+    pub text: String,
+    /// It comes with something to preview: "prototype" or "review pack" (see
+    /// [`Agent::approval_preview`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<&'static str>,
+    /// The owner's own plan sign-off can show the work it was asked to approve.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_signoff: bool,
+    /// It may also be answered by asking for changes (see [`Answer::Changes`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub changes: bool,
+    /// Why the boss left a delegated sign-off for the owner to answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_error: Option<String>,
+    /// A peer asks this agent to approve this pull request with its GitHub account (#1128):
+    /// approving posts the APPROVE review; declining needs no note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+}
+
+/// A local sign-off's snapshot of the earlier work it covers, in plan order.
+pub(crate) type ApprovalSteps = Arc<[(String, crate::plan::StepState)]>;
+
+/// How a person answers an approval request (see [`Agent::answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Approve,
+    Reject,
+    /// Not yet: the work is done again with their note, then they are asked again. Only
+    /// for a request that offers it ([`ApprovalInfo::changes`]).
+    Changes,
+}
+
+/// How the signed answer to an approval request that asks for changes starts; the
+/// approver's name and note follow (see [`Agent::answer`]).
+pub const CHANGES_ASKED: &str = "Changes asked for by ";
+
+/// An approval request: what the approver sees, and how they may answer it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalAsk {
+    pub title: String,
+    pub text: String,
+    /// What they can look at before answering, by path in the project: the UX prototype,
+    /// review decks and design documents (see [`crate::preview`]).
+    pub preview: BTreeMap<String, String>,
+    /// They may also ask for changes (see [`Answer::Changes`]).
+    pub changes: bool,
+}
+
+/// Has a digital worker's owner sign off each Microsoft 365 change of their task (see
+/// [`crate::workiq::gateway::ChangeApprover`]): a signed approval request to the owner's
+/// agent, as an `approve @peer` step's is, that counts only as the owner's signed approval of
+/// exactly its text.
+struct OwnerSignOff {
+    agent: Agent,
+    owner: EndpointId,
+}
+
+#[async_trait::async_trait]
+impl crate::workiq::gateway::ChangeApprover for OwnerSignOff {
+    async fn approve(
+        &self,
+        title: &str,
+        text: &str,
+        wait: Duration,
+    ) -> crate::workiq::gateway::Approval {
+        use crate::workiq::gateway::Approval;
+        // An approver signs what it shows: a longer text would be cut, and its sign-off
+        // wouldn't be of this change.
+        if text.chars().count() > MAX_APPROVAL_TEXT {
+            return Approval::Failed(format!(
+                "the change is too long to show for a sign-off (over {MAX_APPROVAL_TEXT} \
+                 characters)"
+            ));
+        }
+        let ask = ApprovalAsk {
+            title: title.to_owned(),
+            text: text.to_owned(),
+            // They may also ask for it to be done otherwise: the model gets their note.
+            changes: true,
+            ..Default::default()
+        };
+        let id = self.agent.new_task_id();
+        let asked = self.agent.request_approval_as(Some(self.owner), id, &ask);
+        // Not answered in time: dropping the request withdraws it on the owner's agent.
+        let delivered = match crate::awake::timeout(wait, asked).await {
+            None => return Approval::TimedOut,
+            Some(Err(e)) => {
+                return Approval::Failed(format!("the sign-off couldn't be asked for: {e:#}"));
+            }
+            Some(Ok(delivered)) => delivered,
+        };
+        let Some(evidence) = &delivered.evidence else {
+            return Approval::Failed(format!(
+                "the sign-off couldn't be asked for: {}",
+                delivered.output
+            ));
+        };
+        let signed = delivered.verified
+            && evidence.kind == EvidenceKind::Approval
+            && evidence.signer_id == self.owner.to_string()
+            && evidence.prompt_sha256 == sha256_hex(text.as_bytes());
+        if !signed {
+            return Approval::Failed("the answer isn't the owner's sign-off of this change".into());
+        }
+        match evidence.approved {
+            Some(true) => Approval::Approved,
+            _ => Approval::Declined(
+                delivered
+                    .output
+                    .split_once(": ")
+                    .map(|(_, note)| note.trim().to_owned())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    fn notice_failed(&self, title: &str, error: &str) {
+        self.agent.notice_failed(title, error);
+    }
+}
+
+pub(super) struct IncomingApproval {
+    pub(super) info: ApprovalInfo,
+    pub(super) requester: EndpointId,
+    pub(super) task_id: u64,
+    preview: crate::preview::Sources,
+    steps: Option<ApprovalSteps>,
+}
+
+/// Most open approval requests one peer may have with this agent.
+pub(super) const MAX_OPEN_APPROVALS: usize = 20;
+/// The most of a request's text an approver is shown and signs, in characters.
+pub(super) const MAX_APPROVAL_TEXT: usize = 20_000;
+
+impl Agent {
+    /// Reads the setting and subscribes from that same version, so an enable that
+    /// races with opening a sign-off can't be missed.
+    pub(crate) fn reload_delegate_setting(
+        &self,
+        profile: &crate::profile::Profile,
+    ) -> Result<(crate::profile::Profile, watch::Receiver<bool>)> {
+        let setting = self.inner.delegate_signoffs.lock().unwrap();
+        let fresh = profile.reload()?;
+        if setting.send_if_modified(|enabled| {
+            let changed = *enabled != fresh.config.delegate_signoffs;
+            *enabled = fresh.config.delegate_signoffs;
+            changed
+        }) {
+            let _ = self.inner.events.send(Event::DelegateSettingChanged);
+        }
+        Ok((fresh, setting.subscribe()))
+    }
+
+    /// Asks a team member (a connected peer, or with `None` this agent's own user) to
+    /// approve something, and waits for the signed answer (`ok` = approved).
+    pub async fn request_approval(
+        &self,
+        peer: Option<EndpointId>,
+        title: &str,
+        text: &str,
+    ) -> Result<Delivered> {
+        self.request_approval_with(peer, title, text, BTreeMap::new())
+            .await
+    }
+
+    /// Like [`Agent::request_approval`], with what the approver can preview before
+    /// answering: the UX prototype, review decks and design documents, by path in the
+    /// project (see [`crate::preview`]).
+    pub async fn request_approval_with(
+        &self,
+        peer: Option<EndpointId>,
+        title: &str,
+        text: &str,
+        preview: BTreeMap<String, String>,
+    ) -> Result<Delivered> {
+        let task_id = self.inner.new_task_id();
+        let ask = ApprovalAsk {
+            title: title.to_owned(),
+            text: text.to_owned(),
+            preview,
+            changes: false,
+        };
+        self.request_approval_as(peer, task_id, &ask).await
+    }
+
+    /// Asks for approval `ask` as request `task_id` (see [`Agent::new_task_id`]): a plan
+    /// run keeps it, to wait for the same request again after a restart (the approver
+    /// keeps one request per id, so it isn't asked twice).
+    pub async fn request_approval_as(
+        &self,
+        peer: Option<EndpointId>,
+        task_id: u64,
+        ask: &ApprovalAsk,
+    ) -> Result<Delivered> {
+        self.ask_approval(peer, task_id, ask, false, None, None)
+            .await
+    }
+
+    /// Waits again for approval request `task_id`, which a plan run of this agent sent
+    /// before it restarted (see [`crate::plan::Resume`]): it is asked again, of an
+    /// approver not connected yet when it connects; it fails if the approver isn't back
+    /// within the task grace.
+    pub async fn rejoin_approval(
+        &self,
+        peer: Option<EndpointId>,
+        task_id: u64,
+        ask: &ApprovalAsk,
+    ) -> Result<Delivered> {
+        self.ask_approval(peer, task_id, ask, true, None, None)
+            .await
+    }
+
+    pub(crate) async fn ask_approval(
+        &self,
+        peer: Option<EndpointId>,
+        task_id: u64,
+        ask: &ApprovalAsk,
+        rejoin: bool,
+        steps: Option<ApprovalSteps>,
+        review: Option<crate::signoff::Review>,
+    ) -> Result<Delivered> {
+        ensure!(!self.standby(), "{}", peer_control::STANDBY);
+        self.inner.reserve_task_id(task_id);
+        let (reply, rx) = oneshot::channel();
+        let me = self.id();
+        let target = peer.unwrap_or(me);
+        let request = (target != me).then(|| Message::ApprovalRequest {
+            task_id,
+            title: ask.title.clone(),
+            text: ask.text.clone(),
+            preview: ask.preview.clone(),
+            prototype: BTreeMap::new(),
+            changes: ask.changes,
+        });
+        self.inner.pending.lock().unwrap().insert(
+            task_id,
+            PendingTask {
+                peer: target,
+                _work: None,
+                reply,
+                request: request.clone(),
+                progress: None,
+                rejoining: false,
+            },
+        );
+        let local = if target == me {
+            let id = self.inner.add_approval(
+                me,
+                self.inner.name.clone(),
+                task_id,
+                ask.clone(),
+                steps.clone(),
+            );
+            if id.is_none() {
+                self.inner.pending.lock().unwrap().remove(&task_id);
+                bail!("there are already {MAX_OPEN_APPROVALS} open approval requests");
+            }
+            id
+        } else {
+            let sent = self
+                .inner
+                .peers
+                .lock()
+                .unwrap()
+                .get(&target)
+                .map(|h| request.clone().is_some_and(|r| h.tx.send(r).is_ok()));
+            if rejoin {
+                // Not connected yet: it goes out when the approver connects.
+                self.inner.give_up_unless_back(target, task_id, false);
+            } else if sent != Some(true) {
+                self.inner.pending.lock().unwrap().remove(&task_id);
+                return Err(PeerGone(format!("not connected to {}", target.fmt_short())).into());
+            }
+            None
+        };
+        let reply = self.await_reply(target, task_id, rx);
+        if let (Some(id), Some(steps), Some(review)) = (local, steps, review) {
+            self.await_plan_approval(id, &review, ask, &steps, reply)
+                .await
+        } else {
+            reply.await
+        }
+    }
+
+    async fn await_plan_approval(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        ask: &ApprovalAsk,
+        steps: &ApprovalSteps,
+        reply: impl Future<Output = Result<Delivered>>,
+    ) -> Result<Delivered> {
+        tokio::pin!(reply);
+        let mut setting = self.inner.delegate_signoffs.lock().unwrap().subscribe();
+        let mut just_asked = true;
+        loop {
+            match self.reload_delegate_setting(&review.profile) {
+                Ok((profile, observed)) => {
+                    setting = observed;
+                    if profile.config.delegate_signoffs {
+                        tokio::select! {
+                            biased;
+                            result = &mut reply => return result,
+                            result = self.review_approval(id, review, ask, steps, profile) => {
+                                match result {
+                                    Ok(()) => return reply.await,
+                                    Err(error) => self.approval_review_failed(id, review, &error),
+                                }
+                            }
+                        }
+                    } else if just_asked {
+                        self.set_approval_review_reason(
+                            id,
+                            Some("delegated sign-offs were off when this was asked".to_owned()),
+                        );
+                    }
+                }
+                Err(error) => self.approval_review_failed(id, review, &error),
+            }
+            just_asked = false;
+            // An answer ends this wait; withdrawing the request drops both futures.
+            tokio::select! {
+                biased;
+                result = &mut reply => return result,
+                changed = setting.changed() => {
+                    if changed.is_err() {
+                        return reply.await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn review_approval(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        ask: &ApprovalAsk,
+        steps: &ApprovalSteps,
+        profile: crate::profile::Profile,
+    ) -> Result<()> {
+        if !self.set_approval_review_reason(id, None) {
+            // The owner took the request before the review could start.
+            return Ok(());
+        }
+        let input = review.prepare(ask, steps)?;
+        let verdict = review
+            .verdict(profile, self.review_executor(), input, ask.changes)
+            .await?;
+        let (fresh, _) = self.reload_delegate_setting(&review.profile)?;
+        if !fresh.config.delegate_signoffs {
+            bail!("delegated sign-offs were turned off during the review");
+        }
+        self.answer_as(id, verdict.answer, &verdict.note, Some((review, &verdict)))
+            .await
+    }
+
+    pub(crate) fn review_executor(&self) -> Option<&dyn Executor> {
+        self.inner.executor.as_deref()
+    }
+
+    fn approval_review_failed(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        error: &anyhow::Error,
+    ) {
+        let task_id = self
+            .inner
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|approval| approval.task_id);
+        let Some(task_id) = task_id else {
+            return;
+        };
+        let reason = review
+            .record_failure(error, self.name(), &self.id(), task_id)
+            .unwrap_or_else(|| {
+                let reason = crate::redact::redact(&format!("{error:#}")).0;
+                crate::plan::cut_text(&crate::runs::one_line(&reason), 300)
+            });
+        self.set_approval_review_reason(id, Some(reason));
+    }
+
+    fn set_approval_review_reason(&self, id: u64, reason: Option<String>) -> bool {
+        let mut approvals = self.inner.approvals.lock().unwrap();
+        let Some(approval) = approvals.get_mut(&id) else {
+            return false;
+        };
+        if approval.info.delegation_error != reason {
+            approval.info.delegation_error = reason.clone();
+            let _ = self
+                .inner
+                .events
+                .send(Event::ApprovalReviewChanged { id, reason });
+        }
+        true
+    }
+
+    /// Approval requests waiting for this agent's user.
+    pub fn approvals(&self) -> Vec<ApprovalInfo> {
+        let mut approvals: Vec<ApprovalInfo> = self
+            .inner
+            .approvals
+            .lock()
+            .unwrap()
+            .values()
+            .map(|a| a.info.clone())
+            .collect();
+        approvals.extend(
+            self.inner
+                .pull_approvals
+                .lock()
+                .unwrap()
+                .values()
+                .map(|p| p.info.clone()),
+        );
+        approvals.sort_by_key(|a| a.id);
+        approvals
+    }
+
+    /// Says in the activity ([`Event::NoticeFailed`]) that the notice of the sign-off titled
+    /// `title` couldn't be sent, and why.
+    pub fn notice_failed(&self, title: &str, error: &str) {
+        let _ = self.inner.events.send(Event::NoticeFailed {
+            title: title.to_owned(),
+            error: error.to_owned(),
+        });
+    }
+
+    /// The preview site of what came with open approval request `id`, if anything.
+    pub fn approval_preview(&self, id: u64) -> Option<crate::preview::Files> {
+        let sources = self
+            .inner
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|a| a.preview.clone())?;
+        crate::preview::label(&sources).map(|_| crate::preview::site(&sources))
+    }
+
+    /// The earlier work shown only for an open, local plan sign-off.
+    pub(crate) fn approval_steps(&self, id: u64) -> Option<ApprovalSteps> {
+        self.inner
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|a| a.steps.clone())
+    }
+
+    /// Approves or rejects request `id`; the answer is signed with this agent's key.
+    pub async fn answer_approval(&self, id: u64, approved: bool, note: &str) -> Result<()> {
+        let answer = if approved {
+            Answer::Approve
+        } else {
+            Answer::Reject
+        };
+        self.answer(id, answer, note).await
+    }
+
+    /// Answers approval request `id` (see [`Answer`]); the answer is signed with this
+    /// agent's key. Asking for changes needs a note saying what to change, and a request
+    /// that offers it.
+    pub async fn answer(&self, id: u64, answer: Answer, note: &str) -> Result<()> {
+        self.answer_as(id, answer, note, None).await
+    }
+
+    async fn answer_as(
+        &self,
+        id: u64,
+        answer: Answer,
+        note: &str,
+        delegated: Option<(&crate::signoff::Review, &crate::signoff::Verdict)>,
+    ) -> Result<()> {
+        let note = note.trim();
+        if let Some(answered) = self.answer_pull_approval(id, answer, note, delegated.is_some()) {
+            return answered;
+        }
+        let request = {
+            let mut approvals = self.inner.approvals.lock().unwrap();
+            let request = approvals
+                .get(&id)
+                .ok_or_else(|| anyhow!("there is no open approval request {id}"))?;
+            if delegated.is_some()
+                && (request.requester != self.id()
+                    || request.steps.is_none()
+                    || answer == Answer::Reject)
+            {
+                bail!("the boss can't answer this sign-off for the owner");
+            }
+            if answer == Answer::Changes {
+                if !request.info.changes {
+                    bail!("request {id} can only be approved or rejected");
+                }
+                if note.is_empty() {
+                    bail!("say what to change");
+                }
+            }
+            approvals.remove(&id).expect("the request is still open")
+        };
+        let _ = self.inner.events.send(Event::ApprovalClosed { id });
+        let approved = answer == Answer::Approve;
+        let by = if delegated.is_some() {
+            crate::signoff::DELEGATE
+        } else {
+            &self.inner.name
+        };
+        let output = format!(
+            "{}{}{}",
+            match answer {
+                Answer::Approve => "Approved by ",
+                Answer::Reject => "Rejected by ",
+                Answer::Changes => CHANGES_ASKED,
+            },
+            by,
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!(": {note}")
+            }
+        );
+        let mut evidence = Evidence::new(
+            EvidenceKind::Approval,
+            &self.inner.name,
+            self.id(),
+            request.requester,
+            request.task_id,
+        );
+        evidence.prompt_sha256 = sha256_hex(request.info.text.as_bytes());
+        evidence.approved = Some(approved);
+        let model = if let Some((review, verdict)) = delegated {
+            evidence.delegated = true;
+            evidence.provider = Some(verdict.task.provider);
+            evidence.model = Some(verdict.model.clone());
+            verdict.record(review, self.name(), &self.id(), request.task_id);
+            let _ = self.inner.events.send(Event::ApprovalDelegated {
+                title: request.info.title,
+                provider: verdict.task.provider,
+                model: verdict.model.clone(),
+                output: output.clone(),
+            });
+            Some(verdict.model.clone())
+        } else {
+            None
+        };
+        let evidence = evidence.sign(&output, self.inner.endpoint.secret_key());
+        if request.requester == self.id() {
+            self.inner.complete_pending(
+                &request.requester,
+                request.task_id,
+                Ok(Delivered {
+                    ok: approved,
+                    output,
+                    evidence: Some(evidence),
+                    patch: None,
+                    verified: true,
+                    refused: false,
+                    stopped: None,
+                    model,
+                    usage: None,
+                }),
+            );
+        } else {
+            let msg = Message::TaskResult {
+                task_id: request.task_id,
+                ok: approved,
+                output,
+                evidence: Some(Box::new(evidence)),
+                patch: None,
+                refused: false,
+                stopped: None,
+                model: None,
+                usage: None,
+            };
+            self.inner.deliver(request.requester, msg).await;
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// Queues approval request `ask` for this agent's user; no id if `requester` has too
+    /// many open requests. A preview over the limits, or of files that aren't
+    /// previewable, is left out.
+    pub(super) fn add_approval(
+        &self,
+        requester: EndpointId,
+        from: String,
+        task_id: u64,
+        ask: ApprovalAsk,
+        steps: Option<ApprovalSteps>,
+    ) -> Option<u64> {
+        let ApprovalAsk {
+            title,
+            text,
+            preview,
+            changes,
+        } = ask;
+        let id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
+        let size: usize = preview.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let preview: crate::preview::Sources =
+            if size <= crate::preview::MAX_BYTES && preview.len() <= crate::preview::MAX_FILES {
+                preview
+                    .into_iter()
+                    .filter(|(path, _)| crate::preview::previewable(path))
+                    .map(|(path, text)| (path, text.into_bytes()))
+                    .collect()
+            } else {
+                crate::preview::Sources::new()
+            };
+        {
+            let mut approvals = self.approvals.lock().unwrap();
+            if self.controls.is_standby() {
+                return None;
+            }
+            // A re-sent request (after a connection was replaced) is already queued.
+            if let Some(existing) = approvals
+                .values()
+                .find(|a| a.requester == requester && a.task_id == task_id)
+            {
+                return Some(existing.info.id);
+            }
+            if approvals
+                .values()
+                .filter(|a| a.requester == requester)
+                .count()
+                >= MAX_OPEN_APPROVALS
+            {
+                return None;
+            }
+            approvals.insert(
+                id,
+                IncomingApproval {
+                    info: ApprovalInfo {
+                        id,
+                        from: from.clone(),
+                        title: title.chars().take(200).collect(),
+                        text: text.chars().take(MAX_APPROVAL_TEXT).collect(),
+                        preview: crate::preview::label(&preview),
+                        plan_signoff: steps.is_some(),
+                        changes,
+                        delegation_error: None,
+                        pull_request: None,
+                    },
+                    requester,
+                    task_id,
+                    preview,
+                    steps,
+                },
+            );
+        }
+        let _ = self.events.send(Event::ApprovalRequested {
+            id,
+            from,
+            title: title.chars().take(200).collect(),
+        });
+        Some(id)
+    }
+
+    /// Drops `requester`'s approval request for its `task_id` (withdrawn).
+    pub(super) fn withdraw_approval(&self, requester: &EndpointId, task_id: u64) {
+        let ids: Vec<u64> = {
+            let mut approvals = self.approvals.lock().unwrap();
+            let ids: Vec<u64> = approvals
+                .iter()
+                .filter(|(_, a)| &a.requester == requester && a.task_id == task_id)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &ids {
+                approvals.remove(id);
+            }
+            ids
+        };
+        for id in ids {
+            let _ = self.events.send(Event::ApprovalClosed { id });
+        }
+    }
+
+    /// Who signs off the Microsoft 365 changes of `owner`'s task `task`: `owner`, asked by this
+    /// digital worker (see [`OwnerSignOff`]).
+    pub(super) fn owner_sign_off(
+        self: &Arc<Self>,
+        owner: &EndpointId,
+        origin: Option<&Origin>,
+        task: &LlmTask,
+    ) -> crate::workiq::gateway::ChangeSignOff {
+        let agent = Agent {
+            inner: self.clone(),
+        };
+        crate::workiq::gateway::ChangeSignOff {
+            approver: Arc::new(OwnerSignOff {
+                agent,
+                owner: *owner,
+            }),
+            worker: self.name.clone(),
+            task: origin.and_then(|o| o.task),
+            prompt: task.prompt.clone(),
+        }
+    }
+
+    /// Asks this agent's own user to approve `ask` and waits for the signed answer (`ok` =
+    /// approved). Dropping the wait withdraws the request.
+    pub(super) async fn ask_own_user(self: &Arc<Self>, ask: ApprovalAsk) -> Result<Delivered> {
+        let task_id = self.new_task_id();
+        let me = self.endpoint.id();
+        let (reply, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            task_id,
+            PendingTask {
+                peer: me,
+                _work: None,
+                reply,
+                request: None,
+                progress: None,
+                rejoining: false,
+            },
+        );
+        self.add_approval(me, self.name.clone(), task_id, ask, None);
+        let mut guard = CancelOnDrop {
+            inner: self.clone(),
+            peer: me,
+            task_id,
+            armed: true,
+        };
+        let result = rx.await;
+        guard.armed = false;
+        reply_result(result)
+    }
+}

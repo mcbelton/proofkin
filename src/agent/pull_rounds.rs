@@ -1,0 +1,2849 @@
+use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::EndpointId;
+
+use super::tasks::with_task_notes;
+use super::{Inner, workspace};
+use crate::authorship;
+use crate::evidence::{
+    CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind,
+    GitCommit, retry_prompt_with_ci, run_check_baseline,
+};
+use crate::github::{GithubCredentials, Repo};
+use crate::llm::{Access, ActivityReporter, LlmTask, Provider, TaskContext};
+use crate::protocol::{Phase, Progress, Waiting};
+use crate::pulls::ci::CiRerun;
+use crate::pulls::maintenance::{MachineStop, RetryRound, failed_checks};
+use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
+use crate::pulls::{
+    CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests, Updated,
+};
+use crate::shares::{Share, effective_access};
+use crate::worktree::{PendingMerge, Worktree, conflicts_named, markers_named};
+
+#[derive(Clone, Copy)]
+pub(super) enum PullTask<'a> {
+    /// The failed check it fixes, its job's log, why its failing tests plainly fail
+    /// because of the pull request's change, if they do (see [`plainly_caused`]), and the
+    /// pull request's head that CI ran on.
+    Ci(&'a FailedCheck, &'a str, Option<&'a str>, &'a str),
+    Conflicts(&'a PendingMerge),
+    /// A fix commit after the merge of the named base, whose resolution failed its checks.
+    Fix(&'a str, &'a UnverifiedMerge),
+    Reviews(&'a [&'a ReviewThread]),
+}
+
+/// A merge whose conflicts were resolved, but whose result needs a fix commit: its checks
+/// failed, or the model changed files outside the conflicts, which the merge commit leaves out.
+pub(super) struct UnverifiedMerge {
+    checks: Vec<CheckResult>,
+    outside: Vec<String>,
+}
+
+/// What a CI-fix round did.
+pub(super) enum CiRound {
+    /// The model's round ran, and pushed its fix if it has one.
+    Fixed(Option<String>),
+    /// The job failed for GitHub's reasons, so its run's failed jobs run again instead.
+    Reran(CiRerun),
+}
+
+/// What a CI-fix round's work ended with, before its report.
+enum CiWork {
+    /// The pushed fix and the round's summary.
+    Fixed(String, String),
+    Reran(CiRerun),
+}
+
+/// What a pull request task's model changed, staged for its commit.
+struct Staged {
+    changed: bool,
+    markers: Vec<crate::worktree::Markers>,
+    /// Files a merge resolution changed outside its conflicts, left out of the merge commit.
+    outside: Vec<String>,
+}
+
+impl PullTask<'_> {
+    async fn stage(
+        self,
+        wt: &Worktree,
+        workspace: &crate::llm::policy::Workspace,
+    ) -> Result<Staged> {
+        let (changed, markers, outside) = match self {
+            Self::Conflicts(merge) => {
+                let (markers, outside) = wt.stage_resolution(merge).await?;
+                (false, markers, outside)
+            }
+            Self::Ci(..) | Self::Fix(..) | Self::Reviews(_) => {
+                let (changed, markers) = wt.stage_pull_changes(workspace).await?;
+                (changed, markers, Vec::new())
+            }
+        };
+        Ok(Staged {
+            changed,
+            markers,
+            outside,
+        })
+    }
+
+    fn answers(self, output: &str, changed: bool) -> Result<Vec<ReviewAnswer>> {
+        if matches!(self, Self::Ci(..)) && !changed {
+            bail!("the model didn't change any files to fix CI");
+        }
+        if matches!(self, Self::Fix(..)) && !changed {
+            bail!("the model didn't change any files to fix the merge");
+        }
+        let Self::Reviews(threads) = self else {
+            return Ok(Vec::new());
+        };
+        let answers = reviews::answers(output, threads)?;
+        let fixed = answers.iter().any(|a| a.answer == Decision::Fixed);
+        match (fixed, changed) {
+            (true, false) => bail!("the model said it fixed review comments but changed no files"),
+            (false, true) => bail!("the model changed files but declined all review comments"),
+            _ => Ok(answers),
+        }
+    }
+}
+
+pub(super) struct VerifiedPullTask {
+    pub(super) tree: String,
+    pub(super) details: String,
+    ci_reason: Option<String>,
+    pub(super) answers: Vec<ReviewAnswer>,
+    /// A merge resolution that needs a fix commit: `tree` is the merge commit's.
+    unverified: Option<UnverifiedMerge>,
+    /// The trailers that say which AI agent and model made the change (#1208).
+    pub(super) ai: Vec<String>,
+}
+
+pub(super) struct CheckBaseline<'a> {
+    pub(super) share: &'a Share,
+    pub(super) start: Option<(&'a str, &'a Path)>,
+    pub(super) defer_to_ci: bool,
+    pub(super) comparisons: &'a mut CheckComparisons,
+    /// In a CI fix's round: the checks of the tests CI's log names, and why they plainly fail
+    /// because of the pull request's change (see [`plainly_caused`]). The round doesn't run
+    /// those without its change.
+    pub(super) caused: Option<(Vec<String>, String)>,
+    /// The run without the change stops at a time limit from the check's recorded times on
+    /// this worker (see [`baseline_limit`]), not the round's check timeout.
+    pub(super) limit_from_history: bool,
+}
+
+impl CheckBaseline<'_> {
+    pub(super) async fn compare(
+        &mut self,
+        worktrees_dir: &Path,
+        name: &str,
+        command: &str,
+        timeout: Duration,
+        checking: impl Fn(String),
+    ) -> &CheckComparison {
+        let key = (
+            name.to_owned(),
+            self.start.map(|(commit, _)| commit.to_owned()),
+        );
+        let entry = match self.comparisons.entry(key) {
+            Entry::Occupied(entry) => return entry.into_mut(),
+            Entry::Vacant(entry) => entry,
+        };
+        if let Some((_, why)) = self
+            .caused
+            .as_ref()
+            .filter(|(names, _)| names.iter().any(|n| n == name))
+        {
+            return entry.insert(CheckComparison {
+                fails_without_change: false,
+                note: format!("{name} wasn't run without the change: {why}"),
+            });
+        }
+        let timeout = if self.limit_from_history {
+            baseline_limit(worker_check_millis(name, command), timeout)
+        } else {
+            timeout
+        };
+        let checked = async {
+            let (commit, prefix) = self.start.context("no Git starting commit")?;
+            let comparison = format!("checking whether {name} fails without the change");
+            checking(comparison.clone());
+            let root = worktrees_dir.join(&self.share.name);
+            let wt = Worktree::for_check(&self.share.path, &root, commit).await?;
+            let dir = wt.path.join(prefix);
+            let report = |state| match state {
+                CheckProgress::Waiting(n) => checking(format!(
+                    "{comparison}; {}",
+                    crate::check_slots::waiting_text(n)
+                )),
+                CheckProgress::Held(why) => checking(format!("{comparison}; {why}")),
+                _ => checking(comparison.clone()),
+            };
+            Ok::<_, anyhow::Error>(run_check_baseline(name, command, &dir, timeout, report).await)
+        }
+        .await;
+        let (fails_without_change, note) = match checked {
+            Ok(check) if check.passed => (
+                false,
+                format!("{name} passes on this worker without the change"),
+            ),
+            Ok(check) if self.limit_from_history && check.exit_code.is_none() => (
+                false,
+                format!(
+                    "could not check whether {name} fails without the change: it didn't finish \
+                     in {}, the limit its recorded times on this worker give",
+                    crate::check_history::span(u64::try_from(timeout.as_millis()).unwrap_or(0))
+                ),
+            ),
+            Ok(check) => {
+                let ci = if self.defer_to_ci {
+                    "; the pull request's CI checks it"
+                } else {
+                    ""
+                };
+                (
+                    true,
+                    format!(
+                        "{name} fails on this worker without the change too: {}{ci}",
+                        check.output
+                    ),
+                )
+            }
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                let why = crate::runs::one_line(&why);
+                (
+                    false,
+                    format!("could not check whether {name} fails without the change: {why}"),
+                )
+            }
+        };
+        entry.insert(CheckComparison {
+            fails_without_change,
+            note,
+        })
+    }
+}
+
+pub(super) enum ReviewPoll {
+    NoChange,
+    NeedsPerson,
+    Pushed(String),
+    RefreshHead,
+}
+
+pub(super) fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
+    Progress::new(
+        Phase::PullRequest,
+        format!("pull request #{}: {note} ({})", opened.number, opened.url),
+    )
+}
+
+/// A pull request step waiting for `waiting`, outside this agent: no model or check runs.
+pub(super) fn pull_request_wait(opened: &Opened, note: &str, waiting: Waiting) -> Progress {
+    Progress {
+        waiting: Some(waiting),
+        ..pull_request_progress(opened, note)
+    }
+}
+
+/// The wait after a maintenance round pushed `commit` (`what` it was): for its checks.
+pub(super) fn pushed_wait(commit: &str, what: &str) -> String {
+    let short: String = commit.chars().take(7).collect();
+    format!("waiting for GitHub checks on `{short}` ({what})")
+}
+
+/// GitHub's merge wait `why` and its kind. A wait for checks names the head they run on
+/// and, when a maintenance round here `pushed` that head, what the round was. Conflicts and
+/// a branch behind its base need a person: the step doesn't update either then.
+pub(super) fn merge_wait_on(
+    why: &str,
+    head: &str,
+    pushed: Option<&(String, String)>,
+) -> (String, Waiting) {
+    let kind = match why {
+        "merge conflicts to be resolved" | "the branch to be brought up to date" => Waiting::Person,
+        _ => Waiting::Github,
+    };
+    if !why.contains("checks") {
+        return (why.to_owned(), kind);
+    }
+    let short: String = head.chars().take(7).collect();
+    let why = match pushed.filter(|(commit, _)| commit == head) {
+        Some((_, what)) => format!("{why} on `{short}` ({what})"),
+        None => format!("{why} on `{short}`"),
+    };
+    (why, kind)
+}
+
+pub(super) fn pull_work_basis(
+    original: &str,
+    head: &str,
+    pushed: Option<&str>,
+    merger: Option<&str>,
+) -> String {
+    let mut basis = format!("Based on commit `{head}`.");
+    if let Some(commit) = pushed {
+        basis += &format!(" Pushed commit `{commit}`.");
+    }
+    if head != original || pushed.is_some() {
+        basis += &format!(
+            concat!(
+                " The signed work is the earlier commit `{}`. Later commits came after the ",
+                "sign-offs and are not covered by them. {}"
+            ),
+            original,
+            reviews::who_merges(merger)
+        );
+    }
+    basis
+}
+
+/// A pull request round's failure when its model ended without finishing.
+const MODEL_UNFINISHED: &str = "the model didn't finish";
+
+/// A merge or its resolution changed files other than the conflicts, which a conflict
+/// round may not change.
+#[derive(Debug)]
+struct OutsideConflicts {
+    /// The model's resolution, not the merge itself, changed them.
+    resolution: bool,
+    files: Vec<String>,
+}
+
+impl std::fmt::Display for OutsideConflicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.resolution {
+            "the merge resolution"
+        } else {
+            "the merge"
+        };
+        write!(
+            f,
+            "{what} changed files other than the conflicts: {}",
+            conflicts_named(&self.files)
+        )
+    }
+}
+
+impl std::error::Error for OutsideConflicts {}
+
+/// Why a conflict round left its conflicts to a person, as a sentence, redacted and cut, and
+/// whether another round can help: it can when the model failed or the machine stopped it.
+fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, bool) {
+    if let Some(outside) = error.downcast_ref::<OutsideConflicts>() {
+        let who = if outside.resolution {
+            "The model's resolution"
+        } else {
+            "The merge"
+        };
+        let named = crate::plan::cut_text(&conflicts_named(&outside.files), 300);
+        let why = format!("{who} also changed {named}, which a conflict round may not change.");
+        return (crate::redact::redact(&why).0, false);
+    }
+    let reason = crate::redact::redact(&format!("{error:#}")).0;
+    let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+    let reason = reason.trim_end_matches('.');
+    let stopped = error.is::<MachineStop>();
+    let why = if model_failed && !stopped {
+        format!("The round gave up because the model didn't finish: {reason}.")
+    } else {
+        format!("The round gave up because {reason}.")
+    };
+    (why, stopped || model_failed)
+}
+
+/// The folder's check `name` that formats or lints Rust code and runs no tests: it is named
+/// `fmt` or `clippy`, or each part of its `command` runs `cargo fmt` or `cargo clippy`.
+fn lints_only(name: &str, command: &str) -> bool {
+    matches!(name, "fmt" | "clippy")
+        || command.split("&&").all(|part| {
+            let mut words = part.split_whitespace();
+            words.next() == Some("cargo")
+                && matches!(
+                    words.find(|word| !word.starts_with('+')),
+                    Some("fmt" | "clippy")
+                )
+        })
+}
+
+/// The checks a merge round (a conflict round, and the fix commit after its merge) runs, and
+/// those it leaves to the pull request's CI (issue #1319). When its checks include the
+/// folder's lint checks ([`lints_only`]), it runs only those, the built-in checks that run
+/// no tests and the folder's pull request checks, which every round runs, and pushes once
+/// they accept the merge: CI judges the rest, as it judges a CI fix (#1301). It never runs
+/// `changed`: a merge's changes are its base's.
+fn merge_round_checks(names: Vec<String>, share: &Share) -> (Vec<String>, Vec<String>) {
+    let lints = |name: &str| {
+        share
+            .checks
+            .get(name)
+            .is_some_and(|command| lints_only(name, command))
+    };
+    let linted = names.iter().any(|name| lints(name));
+    names.into_iter().partition(|name| {
+        name != crate::spec::CHANGED
+            && (!linted
+                || lints(name)
+                || crate::spec::is_built_in(name)
+                || share.pull_request_checks.contains(name))
+    })
+}
+
+/// What a merge round's model is told of its checks when it leaves some to the pull request's
+/// CI (see [`merge_round_checks`]): not to run the tests itself.
+fn merge_round_note(run: &[String], left: &[String]) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    let checked = if run.is_empty() {
+        "The worker runs no checks on the merge".to_owned()
+    } else {
+        format!(
+            "After you finish, the worker checks the merge with {}",
+            conflicts_named(run)
+        )
+    };
+    Some(format!(
+        "{checked}, and the pull request's CI runs the tests. Don't build or run the tests \
+         yourself, and don't try other toolchains or other ways to run them."
+    ))
+}
+
+/// The checks a round runs: the signed work's checks plus the folder's pull request
+/// checks, each once. Without pull request checks, a CI fix also runs the folder's check
+/// named like the failed CI check, when the requester may run it. A CI fix leaves the checks
+/// in `ci` to the pull request's CI, which runs them on its push: they come second in the
+/// answer. It runs the tests its log names instead (see [`failing_tests_check`]).
+fn pull_round_checks(
+    signed: &Evidence,
+    share: &Share,
+    access: Access,
+    failed: Option<&str>,
+    ci: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut names: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if failed.is_some() && ci.iter().any(|c| c == name) {
+            if !left.iter().any(|n| n == name) {
+                left.push(name.to_owned());
+            }
+        } else if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    };
+    for check in &signed.checks {
+        add(&check.name);
+    }
+    if share.pull_request_checks.is_empty() {
+        if let Some(name) = failed
+            .and_then(|name| folder_check_for(share, name))
+            .filter(|_| access >= Access::Full)
+        {
+            add(name);
+        }
+    } else {
+        for name in &share.pull_request_checks {
+            add(name);
+        }
+    }
+    (names, left)
+}
+
+/// The folder's check named like failed CI check `failed`. GitHub can name an Actions check
+/// `workflow / job`.
+fn folder_check_for<'s>(share: &'s Share, failed: &str) -> Option<&'s str> {
+    let job = failed.rsplit_once(" / ").map_or(failed, |(_, job)| job);
+    [failed, job]
+        .into_iter()
+        .find_map(|name| share.checks.get_key_value(name))
+        .map(|(name, _)| name.as_str())
+}
+
+/// The checks a CI fix's round leaves to the pull request's CI, and why: the folder's CI
+/// checks, and the folder's check named like the failed one when CI ran it in less time than
+/// this worker's recorded time for it (`worker_millis`, by check name and command, see
+/// [`worker_check_millis`]). CI's run on the round's push then verifies the fix.
+fn round_ci_checks(
+    share: &Share,
+    check: &FailedCheck,
+    worker_millis: impl Fn(&str, &str) -> Option<u64>,
+) -> (Vec<String>, Option<String>) {
+    let mut ci = share.ci_checks.clone();
+    let mut why = None;
+    if let Some(name) = folder_check_for(share, &check.name)
+        && !ci.iter().any(|c| c == name)
+        && let Some(ci_millis) = check.millis
+        && let Some(worker) = worker_millis(name, &share.checks[name])
+        && ci_millis < worker
+    {
+        ci.push(name.to_owned());
+        why = Some(format!(
+            "CI ran `{name}` in {}; this worker usually takes {}",
+            crate::check_history::span(ci_millis),
+            crate::check_history::span(worker),
+        ));
+    }
+    (ci, why)
+}
+
+/// This machine's recorded time for check `name` running `command` (see
+/// [`crate::check_slots::CheckSlots::history`]).
+fn worker_check_millis(name: &str, command: &str) -> Option<u64> {
+    crate::check_slots::CheckSlots::for_user()
+        .ok()?
+        .history(name, command)
+        .typical_millis()
+}
+
+/// What a CI fix's round says about the checks it left to CI (see [`round_ci_checks`]).
+fn ci_verifies_note(left: &[String], faster: Option<&str>) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    let mut note = format!(
+        "CI verifies the fix: it runs {} on the new head, which this round left to it",
+        conflicts_named(left)
+    );
+    if let Some(faster) = faster {
+        note += &format!(" ({faster})");
+    }
+    Some(note + ".")
+}
+
+/// What a merge round says about the checks it left to the pull request's CI (see
+/// [`merge_round_checks`]).
+fn merge_verifies_note(left: &[String]) -> Option<String> {
+    (!left.is_empty()).then(|| {
+        format!(
+            "CI verifies the merge: this round left {} to the pull request's CI, which runs \
+             the tests on the new head.",
+            conflicts_named(left)
+        )
+    })
+}
+
+/// How long a CI fix's round lets a check run without its change: twice the check's
+/// recorded time on this worker, at least [`BASELINE_MIN`], at most the round's `timeout`.
+fn baseline_limit(typical: Option<u64>, timeout: Duration) -> Duration {
+    typical.map_or(timeout, |millis| {
+        Duration::from_millis(millis.saturating_mul(2))
+            .max(BASELINE_MIN)
+            .min(timeout)
+    })
+}
+
+const BASELINE_MIN: Duration = Duration::from_secs(5 * 60);
+
+/// Why CI's failing tests plainly fail because of the pull request's change, if they do:
+/// CI's `log` names a symbol the change's `added` lines declare, or every failing test it
+/// names is in a file the change adds or changes (`files`; Rust tests by their function in
+/// one of those files' `sources`). A CI fix's round then doesn't check whether they fail
+/// without its fix.
+fn plainly_caused(log: &str, files: &[String], added: &str, sources: &[String]) -> Option<String> {
+    let failing = failing_tests(log);
+    if failing.cargo.is_empty() && failing.node.is_empty() {
+        return None;
+    }
+    let words: HashSet<&str> = log
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .collect();
+    let mut named: Vec<String> = declared_symbols(added)
+        .into_iter()
+        .filter(|symbol| symbol.len() >= 6 && words.contains(symbol.as_str()))
+        .collect();
+    if !named.is_empty() {
+        named.sort();
+        named.truncate(5);
+        return Some(format!(
+            "CI's log names {}, which the pull request adds",
+            conflicts_named(&named)
+        ));
+    }
+    let defined: HashSet<String> = sources.iter().flat_map(|s| declared_symbols(s)).collect();
+    let in_change = failing.node.iter().all(|file| files.contains(file))
+        && failing.cargo.iter().all(|test| {
+            let function = test.rsplit("::").next().unwrap_or(test);
+            defined.contains(function)
+        });
+    in_change.then(|| "the failing tests are in files the pull request adds or changes".into())
+}
+
+/// The names `text` declares: each word after `fn`, `function`, `struct`, `enum`, `trait`,
+/// `type`, `class`, `const`, `static`, `mod` or `def`.
+fn declared_symbols(text: &str) -> HashSet<String> {
+    const DECLARE: [&str; 11] = [
+        "fn", "function", "struct", "enum", "trait", "type", "class", "const", "static", "mod",
+        "def",
+    ];
+    let mut symbols = HashSet::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        for pair in words.windows(2) {
+            if DECLARE.contains(&pair[0])
+                && pair[1]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            {
+                symbols.insert(pair[1].to_owned());
+            }
+        }
+    }
+    symbols
+}
+
+/// The name a CI fix gives the run of the tests CI's log says failed.
+const FAILING_TESTS: &str = "failing tests";
+
+/// The tests a CI log says failed: Rust tests (from cargo's `test <name> ... FAILED` and the
+/// claims check's `TEST FAILED <id>`) and Node test files (`not ok N - <file>`, `✖ <file>`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FailingTests {
+    cargo: Vec<String>,
+    node: Vec<String>,
+}
+
+/// At most this many failing tests of each kind run in a CI fix's round.
+const MAX_FAILING_TESTS: usize = 30;
+
+/// At most this many review threads no round acts on are listed on a step's card (#1213).
+pub(super) const MAX_HELD_LISTED: usize = 20;
+
+fn failing_tests(log: &str) -> FailingTests {
+    fn add(list: &mut Vec<String>, name: &str) {
+        if list.len() < MAX_FAILING_TESTS && !list.iter().any(|n| n == name) {
+            list.push(name.to_owned());
+        }
+    }
+    let node_file = |file: &str| {
+        [".js", ".cjs", ".mjs", ".ts"]
+            .iter()
+            .any(|ext| file.ends_with(ext))
+            && !file.starts_with(['-', '/'])
+            && !file.split('/').any(|part| part == "..")
+            && file
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
+    };
+    let mut found = FailingTests::default();
+    for line in log.lines() {
+        let line = strip_ansi(line);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for (i, word) in words.iter().enumerate() {
+            let next = |n: usize| words.get(i + n).copied().unwrap_or("");
+            match *word {
+                "test" if next(2) == "..." && next(3) == "FAILED" && rust_test_name(next(1)) => {
+                    add(&mut found.cargo, next(1));
+                }
+                // The claims check names a test by its target, then its path.
+                "TEST" if next(1) == "FAILED" && rust_test_name(next(2)) => {
+                    let id = next(2);
+                    add(&mut found.cargo, id.rsplit("::").next().unwrap_or(id));
+                }
+                "not" if next(1) == "ok" && next(3) == "-" && node_file(next(4)) => {
+                    add(&mut found.node, next(4));
+                }
+                "✖" if node_file(next(1)) => add(&mut found.node, next(1)),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether `name` is a plain Rust test path, such as `shares::tests::keeps_ci_checks`.
+fn rust_test_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(':')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+
+/// A Rust test path's function: `keeps_ci_checks` of `shares::tests::keeps_ci_checks`.
+fn test_function(test: &str) -> &str {
+    test.rsplit("::").next().unwrap_or(test)
+}
+
+/// The tests a `cargo test` check's `output` (its end, as a check keeps it) says failed, when
+/// it accounts for every failure it reports: the `failures:` lists name as many tests as its
+/// `test result: FAILED. … N failed` lines count, and cargo's closing error (`test failed, to
+/// rerun pass …` or `N targets failed:`) counts as many failed targets as those lines. None
+/// for any other output, such as a build error or one cut before a target's failures.
+fn cargo_test_failures(output: &str) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    let mut counted = 0;
+    let mut failed_results = 0;
+    let mut rerun_errors = 0;
+    let mut targets_failed = None;
+    let mut listing = false;
+    for line in output.lines().map(strip_ansi) {
+        let trimmed = line.trim();
+        if listing {
+            if line.starts_with(char::is_whitespace) && rust_test_name(trimmed) {
+                if !names.iter().any(|name| name == trimmed) {
+                    names.push(trimmed.to_owned());
+                }
+                continue;
+            }
+            listing = false;
+        }
+        if trimmed == "failures:" {
+            listing = true;
+        } else if let Some(counts) = trimmed.strip_prefix("test result: FAILED.") {
+            failed_results += 1;
+            counted += counts
+                .split(';')
+                .find_map(|part| part.trim().strip_suffix(" failed")?.parse::<usize>().ok())?;
+        } else if trimmed.starts_with("error: test failed, to rerun pass") {
+            rerun_errors += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("error: ") {
+            let count = rest
+                .strip_suffix(" targets failed:")
+                .or_else(|| rest.strip_suffix(" target failed:"));
+            if let Some(count) = count {
+                targets_failed = Some(count.parse::<usize>().ok()?);
+            }
+        }
+    }
+    let targets = targets_failed.unwrap_or(rerun_errors);
+    (failed_results > 0 && failed_results == targets && counted == names.len()).then_some(names)
+}
+
+/// Whether CI's `log` shows that its run went through all of its Rust tests instead of
+/// stopping at the first target that failed: the claims gate's closing `N/M tests passed`,
+/// nextest's `Summary … M tests run:` (not `N/M tests run:`, a run it cut short), or cargo's
+/// `--no-fail-fast` closing `error: N targets failed:`.
+fn ci_ran_every_test(log: &str) -> bool {
+    let count = |word: &str| word.parse::<u64>().is_ok_and(|n| n > 0);
+    log.lines().map(strip_ansi).any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(3)
+            .any(|w| match (w[1], w[2].trim_end_matches(['.', ','])) {
+                ("tests" | "test", "passed") => w[0]
+                    .split_once('/')
+                    .is_some_and(|(passed, all)| passed.parse::<u64>().is_ok() && count(all)),
+                ("tests" | "test", "run:") | ("targets" | "target", "failed:") => count(w[0]),
+                _ => false,
+            })
+    })
+}
+
+/// At most this many tests are named in a CI fix's warning about a check that fails only on
+/// this worker.
+const MAX_WARNED_TESTS: usize = 10;
+
+/// What a CI fix's report says of a check that failed on this worker only in tests CI's own
+/// run passed (see [`passed_in_ci`]), as a warning.
+fn passed_in_ci_warning(check: &str, tests: &[String]) -> String {
+    let listed = tests.len().min(MAX_WARNED_TESTS);
+    let mut named = conflicts_named(&tests[..listed]);
+    if tests.len() > listed {
+        named += &format!(", and {} more", tests.len() - listed);
+    }
+    format!(
+        "Warning: {} fails on this worker, passed in CI: {named}. CI verifies the fix on the \
+         new head.",
+        conflicts_named(&[check.to_owned()])
+    )
+}
+
+/// The checks of a CI fix's round that failed only in tests CI's own run passed, with those
+/// tests (issue #1301). A CI fix is judged by the tests CI's `log` names: once they pass here
+/// (its `failing tests` check passed), a check whose `cargo test` output names every failure
+/// it reports (see [`cargo_test_failures`]) doesn't stop the round when none of those tests is
+/// one CI's log names, the log shows CI ran all its tests (see [`ci_ran_every_test`]), and
+/// the pull request's `head`, which CI ran on, has each test's function. Empty unless every
+/// failed check is such a check: a round with any other failure stops as before.
+async fn passed_in_ci(
+    wt: &Worktree,
+    head: &str,
+    log: &str,
+    results: &[CheckResult],
+) -> Vec<(String, Vec<String>)> {
+    let failing_passed = results.iter().any(|r| r.name == FAILING_TESTS && r.passed);
+    if !failing_passed || !ci_ran_every_test(log) {
+        return Vec::new();
+    }
+    let ci_failing = failing_tests(log).cargo;
+    let mut waived = Vec::new();
+    for result in results.iter().filter(|r| !r.passed) {
+        if result.name == FAILING_TESTS || result.stop_reason().is_some() {
+            return Vec::new();
+        }
+        let Some(tests) = cargo_test_failures(&result.output) else {
+            return Vec::new();
+        };
+        for test in &tests {
+            let function = test_function(test);
+            let ci_failed = ci_failing.iter().any(|t| test_function(t) == function);
+            if ci_failed || !wt.declares_rust_fn(head, function).await {
+                return Vec::new();
+            }
+        }
+        waived.push((result.name.clone(), tests));
+    }
+    waived
+}
+
+/// The command a CI fix's round runs first, for the tests CI's log says failed, when it
+/// `narrows` a check: one the round leaves to the pull request's CI, or the folder's check
+/// named like the failed CI check. It is the folder's `cargo test` check (or plain
+/// `cargo test` where CI runs some checks) filtered to those tests, and `node --test` with
+/// the failing files.
+fn failing_tests_check(log: &str, share: &Share, narrows: bool) -> Option<String> {
+    if !narrows {
+        return None;
+    }
+    let failing = failing_tests(log);
+    let mut commands = Vec::new();
+    let cargo_test = share
+        .checks
+        .values()
+        .find(|command| command.trim_start().starts_with("cargo test"))
+        .map(|command| command.trim())
+        .or_else(|| (!share.ci_checks.is_empty()).then_some("cargo test"));
+    if let Some(cargo_test) = cargo_test.filter(|_| !failing.cargo.is_empty()) {
+        let mut command = cargo_test.to_owned();
+        if !command.split_whitespace().any(|word| word == "--") {
+            command += " --";
+        }
+        commands.push(format!("{command} {}", failing.cargo.join(" ")));
+    }
+    if !failing.node.is_empty() {
+        commands.push(format!("node --test {}", failing.node.join(" ")));
+    }
+    (!commands.is_empty()).then(|| commands.join(" && "))
+}
+
+/// Splits a step's checks into those it leaves to the pull request's CI and those it runs.
+/// A check the boss left to CI is left only in work for a pull request of a folder whose CI
+/// runs it; otherwise it runs here like the step's other checks.
+pub(super) fn checks_to_run<'a>(
+    task: &'a LlmTask,
+    share: &Share,
+    use_worktree: bool,
+) -> (Vec<String>, Vec<&'a String>) {
+    let to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+    let mut left: Vec<String> = Vec::new();
+    let mut run: Vec<&String> = task.checks.iter().collect();
+    for name in &task.left_to_ci {
+        if run.contains(&name) || left.contains(name) {
+            continue;
+        }
+        if to_ci && share.ci_checks.contains(name) {
+            left.push(name.clone());
+        } else {
+            run.push(name);
+        }
+    }
+    (left, run)
+}
+
+/// Says that a round merged its base first, as CI builds the pull request.
+pub(super) fn merged_base_note(base: Option<&str>, merge: &str) -> String {
+    let short: String = merge.chars().take(7).collect();
+    let base = base.unwrap_or("the base");
+    format!(" Merged {base} first in `{short}`, as CI builds the pull request merged with it.")
+}
+
+pub(super) struct FetchedPullBranch {
+    repo: Repo,
+    creds: GithubCredentials,
+    pub(super) commit: String,
+}
+
+pub(super) struct PullStatuses<'a> {
+    pub(super) pulls: &'a dyn PullRequests,
+    pub(super) share: &'a str,
+    pub(super) report: &'a (dyn Fn(&str) + Sync),
+    pub(super) leftovers: &'a workspace::Leftovers,
+    pub(super) warned: bool,
+}
+
+impl PullStatuses<'_> {
+    pub(super) async fn set(&mut self, head: &str, state: CommitStatus, description: &str) {
+        if let Err(error) = self
+            .pulls
+            .set_commit_status(self.share, head, state, description)
+            .await
+            && !self.warned
+        {
+            self.warned = true;
+            let note = format!("couldn't set the proofkin commit status: {error:#}");
+            (self.report)(&crate::redact::redact(&note).0);
+        }
+    }
+}
+
+impl Inner {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn fix_pull_ci(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        tip: &PullHead,
+        base: Option<&str>,
+        original: &str,
+        signed: &Evidence,
+        check: &FailedCheck,
+        rerun: Option<&CiRerun>,
+        round: &str,
+        merger: Option<&str>,
+        retry: &mut RetryRound,
+        statuses: &mut PullStatuses<'_>,
+    ) -> CiRound {
+        let report = |note: &str| self.pull_progress(id, task_id, opened, note);
+        let redact = |text: &str| crate::redact::redact(text).0;
+        let job = &check.name;
+        report(&format!("{round}: fixing failed check `{job}`"));
+        statuses
+            .set(
+                &tip.commit,
+                CommitStatus::Pending,
+                &format!("Fixing CI: {job}"),
+            )
+            .await;
+        // What the round's report says of a re-run, when the job failed for GitHub's reasons.
+        let mut reran = rerun.map(|rerun| rerun.tried(job));
+        let result = async {
+            self.pull_update_access(id, share)?;
+            let (repo, creds) = pulls.merge_repository(&share.name).await?;
+            if repo.path.canonicalize()? != share.path.canonicalize()? {
+                bail!("the linked clone isn't the shared folder");
+            }
+            // Read the log before taking a model slot: it can wait up to 10 minutes for it.
+            let log = check.log(&repo, &creds).await?;
+            report(&format!("{round}: {} for failed check `{job}`", log.source));
+            // No change fixes a failure of GitHub's: its jobs run again once instead.
+            if rerun.is_none()
+                && let Some(why) = crate::pulls::ci::github_failure(&log.text)
+            {
+                match check.rerun(&repo, &creds, why.clone()).await? {
+                    Some(rerun) => return Ok(CiWork::Reran(rerun)),
+                    None => {
+                        reran = Some(format!(
+                            "It failed for GitHub's reasons ({why}), but its run was re-run \
+                             before, so it wasn't re-run again."
+                        ));
+                    }
+                }
+            }
+            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let (access, active) = self.pull_update_access(id, share)?;
+            let mut wt = Worktree::for_pull_request(
+                &repo.path,
+                &self.worktrees_dir.join(&share.name),
+                &tip.branch,
+                &tip.commit,
+            )
+            .await?;
+            wt.commit_as_owner(self.commit_author.as_deref()).await;
+            let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+            let (merged, base_commit) =
+                Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
+            let caused = match &base_commit {
+                Some(commit) => Self::ci_failure_caused(&wt, commit, &log.text).await,
+                None => None,
+            };
+            let fixed = self
+                .run_pull_task(
+                    id,
+                    task_id,
+                    access,
+                    &active,
+                    &wt,
+                    PullTask::Ci(check, &log.text, caused.as_deref(), &tip.commit),
+                    round,
+                    signed,
+                    retry,
+                    pulls.maintenance_check_timeout(),
+                )
+                .await?;
+            let current = pulls.status(&share.name, opened.number).await?;
+            if current.head.as_ref() != Some(tip) {
+                bail!("the pull request closed or its head changed while fixing CI");
+            }
+            if self.pull_update_access(id, share)?.0 < access {
+                bail!("the requester's access changed while fixing CI");
+            }
+            let message = authorship::with_trailers(&format!("Fix CI: {job}"), &fixed.ai);
+            let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
+            let paths = wt
+                .pull_changed_files(&commit)
+                .await
+                .context("listing the files changed by the CI fix")?;
+            const MAX_FILES: usize = 30;
+            let listed = paths.len().min(MAX_FILES);
+            let mut files = conflicts_named(&paths[..listed]);
+            if paths.len() > listed {
+                files += &format!(", and {} more", paths.len() - listed);
+            }
+            creds
+                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
+                .await?;
+            let reason = fixed.ci_reason.map_or_else(
+                || "The model gave no reason.".to_owned(),
+                |reason| format!("Reason: {reason}"),
+            );
+            let mut source = log.source;
+            source[..1].make_ascii_uppercase();
+            let mut details = format!("{source}. ");
+            if let Some(reran) = &reran {
+                details += &format!("{reran} ");
+            }
+            details += &fixed.details;
+            if let Some(merge) = &merged {
+                details += &merged_base_note(base, merge);
+            }
+            if let Err(error) =
+                Self::record_pull_update(&wt, opened.number, original, &commit).await
+            {
+                details += &format!(" Couldn't advance the local branch: {error:#}");
+            }
+            let summary = format!(
+                "{}
+
+{reason}
+
+{}",
+                redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
+                redact(&details),
+            );
+            Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary))
+        }
+        .await;
+        let result = match result {
+            Ok(CiWork::Reran(rerun)) => {
+                let note = rerun.note(job);
+                statuses
+                    .set(
+                        &tip.commit,
+                        CommitStatus::Success,
+                        &format!("Re-ran CI: {job}"),
+                    )
+                    .await;
+                self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
+                return CiRound::Reran(rerun);
+            }
+            Ok(CiWork::Fixed(commit, summary)) => Ok((commit, summary)),
+            Err(error) => Err(error),
+        };
+        if result
+            .as_ref()
+            .is_err_and(|error| retry.defer(error, pulls))
+        {
+            return CiRound::Fixed(None);
+        }
+        retry.done = true;
+        let (head, summary) = match result {
+            Ok((commit, summary)) => {
+                statuses
+                    .set(&commit, CommitStatus::Success, &format!("Fixed CI: {job}"))
+                    .await;
+                (Some(commit), summary)
+            }
+            Err(error) => {
+                let mut summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                if let Some(reran) = &reran {
+                    summary += &format!("\n\n{}", redact(reran));
+                }
+                // Keep the baseline note in the round report, not the commit status.
+                let description = summary.lines().next().unwrap_or(&summary);
+                statuses
+                    .set(&tip.commit, CommitStatus::Failure, description)
+                    .await;
+                (None, summary)
+            }
+        };
+        retry.needs_person = head.is_none();
+        let marker = reviews::ci_marker(&tip.commit);
+        let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
+        let summary = format!("{summary}\n\n{basis}");
+        let body = format!("{summary}\n\n{marker}");
+        let comment = if retry.machine_exhausted() {
+            &summary
+        } else {
+            &body
+        };
+        let posted = match pulls.comment(&share.name, &tip.id, comment).await {
+            Ok(()) => summary.clone(),
+            Err(error) => {
+                let why = redact(&format!("{error:#}"));
+                format!("{summary}; couldn't comment on GitHub: {why}")
+            }
+        };
+        // The round's report goes with the step's wait: for the pushed fix's checks, or a person.
+        let (note, waiting) = match &head {
+            Some(commit) => (
+                pushed_wait(commit, &format!("Fix CI: `{job}`")),
+                Waiting::Github,
+            ),
+            None => (format!("CI needs a person: `{job}`"), Waiting::Person),
+        };
+        let round = crate::retro::PullRound::ci(job, head.is_some());
+        self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round);
+        CiRound::Fixed(head)
+    }
+
+    pub(super) async fn record_pull_update(
+        wt: &Worktree,
+        number: u64,
+        original: &str,
+        commit: &str,
+    ) -> Result<()> {
+        let record = serde_json::to_string(&Updated {
+            branch: wt.branch.clone(),
+            signed: original.to_owned(),
+            number,
+        })?;
+        wt.note_under(crate::worktree::PR_UPDATES_REF, commit, &record)
+            .await?;
+        wt.record_pull_commit(commit).await
+    }
+
+    pub(super) async fn adopt_pull_request(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        ask: &PullRequestAsk,
+        takeover: &crate::pulls::PullTakeover,
+    ) -> Result<(Opened, String)> {
+        let (repo, _) = pulls.merge_repository(&share.name).await?;
+        if !takeover.pull.in_repo(&repo.host, &repo.slug) {
+            bail!("the pull request isn't in the folder's linked repository");
+        }
+        let number = takeover.pull.number;
+        let status = pulls.status(&share.name, number).await?;
+        let tip = status
+            .head
+            .context("GitHub didn't report this pull request's head")?;
+        if tip.branch != ask.branch {
+            bail!("the pull request isn't for this step's branch");
+        }
+        let opened = Opened {
+            number,
+            url: takeover.pull.url.clone(),
+            state: status.state,
+            existed: true,
+            proof: false,
+        };
+        if opened.state == "OPEN" {
+            self.send_progress(
+                id,
+                task_id,
+                Progress {
+                    pull: Some((&opened).into()),
+                    ..pull_request_progress(&opened, "checking the signed work before taking over")
+                },
+            );
+            if self
+                .inspect_pull_head(pulls, id, share, &tip, &ask.commit)
+                .await?
+                .is_none()
+            {
+                bail!(
+                    "the branch no longer contains the signed work; cannot adopt pull request #{number}"
+                );
+            }
+            let note = takeover.note(&self.name);
+            self.pull_progress(id, task_id, &opened, &note);
+            if takeover.from != self.name
+                && let Err(error) = pulls
+                    .comment(
+                        &share.name,
+                        &tip.id,
+                        &format!("Proofkin {} {note}.", self.name),
+                    )
+                    .await
+            {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                self.pull_progress(
+                    id,
+                    task_id,
+                    &opened,
+                    &format!("{note}; couldn't comment on GitHub: {why}"),
+                );
+            }
+        } else if !matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
+            bail!("GitHub didn't report whether pull request #{number} is open");
+        }
+        Ok((opened, tip.commit))
+    }
+
+    pub(super) async fn inspect_pull_head(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        tip: &PullHead,
+        signed: &str,
+    ) -> Result<Option<String>> {
+        let fetched = self
+            .fetch_pull_branch(pulls, id, share, &tip.branch)
+            .await?;
+        if fetched.commit != tip.commit {
+            bail!(
+                "the fetched branch is at `{}`, not GitHub's reported head",
+                fetched.commit
+            );
+        }
+        crate::github::pull_head_author(&fetched.repo.path, signed, &fetched.commit).await
+    }
+
+    pub(super) async fn fetch_pull_branch(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        branch: &str,
+    ) -> Result<FetchedPullBranch> {
+        self.pull_update_access(id, share)?;
+        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+        if repo.path.canonicalize()? != share.path.canonicalize()? {
+            bail!("the linked clone isn't the shared folder");
+        }
+        let commit = creds.fetch_pr_branch(&repo, branch).await?;
+        Ok(FetchedPullBranch {
+            repo,
+            creds,
+            commit,
+        })
+    }
+
+    /// Merges the pull request's current base into a review or CI-fix round's worktree when
+    /// the head lacks some of it, so the round works on and checks what CI builds. A base
+    /// that conflicts is left to the conflict update.
+    pub(super) async fn merge_pull_base(
+        repo: &Repo,
+        creds: &GithubCredentials,
+        wt: &mut Worktree,
+        base: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(Self::merge_pull_base_at(repo, creds, wt, base).await?.0)
+    }
+
+    /// [`Self::merge_pull_base`], also answering the fetched base commit.
+    async fn merge_pull_base_at(
+        repo: &Repo,
+        creds: &GithubCredentials,
+        wt: &mut Worktree,
+        base: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let Some(base) = base else {
+            return Ok((None, None));
+        };
+        let commit = creds.fetch_pr_branch(repo, base).await?;
+        let subject = format!("Merge {base} into {}", wt.branch);
+        let merged = wt.merge_base_first(&commit, &subject).await?;
+        Ok((merged, Some(commit)))
+    }
+
+    /// Why the tests CI's `log` names plainly fail because of the pull request's change since
+    /// `base`, the fetched base commit, if they do (see [`plainly_caused`]). It reads the
+    /// change before the round's model runs.
+    async fn ci_failure_caused(wt: &Worktree, base: &str, log: &str) -> Option<String> {
+        const MAX_SOURCES: usize = 200;
+        const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+        let (files, added) = match wt.pull_request_change(base).await {
+            Ok(change) => change,
+            Err(error) => {
+                eprintln!("could not read the pull request's change: {error:#}");
+                return None;
+            }
+        };
+        let mut sources = Vec::new();
+        for file in files
+            .iter()
+            .filter(|f| f.ends_with(".rs"))
+            .take(MAX_SOURCES)
+        {
+            let path = wt.path.join(file);
+            let small = tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_SOURCE_BYTES);
+            if small && let Ok(text) = tokio::fs::read_to_string(&path).await {
+                sources.push(text);
+            }
+        }
+        plainly_caused(log, &files, &added, &sources)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn update_pull_branch(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        conflict: &Conflict,
+        requested: bool,
+        fetched: FetchedPullBranch,
+        original: &str,
+        signed: &Evidence,
+        retry: &mut RetryRound,
+        boss: &str,
+        merger: Option<&str>,
+        statuses: &mut PullStatuses<'_>,
+    ) -> Option<String> {
+        let FetchedPullBranch {
+            repo,
+            creds,
+            commit: fetched,
+        } = fetched;
+        let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
+        let base = &conflict.base;
+        let target = format!("{base} at `{fetched}`");
+        let branch = &conflict.branch;
+        let short: String = fetched.chars().take(7).collect();
+        // A requested update brings the base in for the boss's merge queue, without a conflict.
+        let kind = if requested {
+            "update"
+        } else {
+            "conflict update"
+        };
+        let round = format!("{kind} with {base} at `{short}`");
+        retry.done = true;
+        progress(&format!("{kind}: merging {target} into {branch}"));
+        statuses
+            .set(
+                &conflict.head_commit,
+                CommitStatus::Pending,
+                &format!("Merging {base}"),
+            )
+            .await;
+        let mut files = String::new();
+        // A round whose merge needs a fix commit: the resolution's failed attempts.
+        let mut merge_failures: Vec<String> = Vec::new();
+        let result = async {
+            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let (access, active) = self.pull_update_access(id, share)?;
+            let mut wt = Worktree::for_pull_request(
+                &repo.path,
+                &self.worktrees_dir.join(&share.name),
+                branch,
+                &conflict.head_commit,
+            )
+            .await?;
+            wt.commit_as_owner(self.commit_author.as_deref()).await;
+            let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+            let Some(mut merge) = wt.merge_base(&fetched).await? else {
+                return Ok(None);
+            };
+            let message = wt.commit_message(original).await.unwrap_or_default();
+            let stem = crate::pulls::claims::file_stem(&message, opened.number);
+            let moved = wt.settle_claims(&mut merge, &fetched, &stem).await?;
+            let moved_note = moved.as_ref().map(|moved| moved.summary(base));
+            files = conflicts_named(&merge.conflicts);
+            let subject = format!("Merge {base} into {branch}");
+            let round_checks = pull_round_checks(signed, &active, access, None, &[]).0;
+            let checks = merge_round_checks(round_checks, &active).0.join(", ");
+            // The merge commit a fix commit was made on, when the merge needed one.
+            let mut fixed_merge = None;
+            let resolved;
+            // The merge commit's message: with the AI trailers when the model resolved its
+            // conflicts (#1208).
+            let mut merge_message = subject.clone();
+            let (tree, note, finished, unverified) = if merge.conflicts.is_empty() {
+                let (markers, outside) = wt.stage_resolution(&merge).await?;
+                if !markers.is_empty() {
+                    bail!("the merge adds conflict markers");
+                }
+                if !outside.is_empty() {
+                    return Err(OutsideConflicts {
+                        resolution: false,
+                        files: outside,
+                    }
+                    .into());
+                }
+                let tree = wt.resolution_tree().await?;
+                // The merge queue merges what CI tests next: check that it still builds.
+                let unverified = if requested {
+                    self.check_clean_merge(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                resolved = format!("Merged {target} into {branch} cleanly and pushed.");
+                if moved.is_some() {
+                    (
+                        tree,
+                        format!("Merged {target} into {branch} and pushed."),
+                        format!("Merged {base}; claims moved to a file of their own"),
+                        unverified,
+                    )
+                } else {
+                    (
+                        tree,
+                        resolved.clone(),
+                        format!("Merged {base} cleanly"),
+                        unverified,
+                    )
+                }
+            } else {
+                let paths = merge.conflicts.join(", ");
+                let mut pending = format!("Merging {base}: resolving conflicts in {paths}");
+                if !checks.is_empty() {
+                    pending += &format!(", then {checks}");
+                }
+                statuses
+                    .set(&conflict.head_commit, CommitStatus::Pending, &pending)
+                    .await;
+                let resolution = self
+                    .run_pull_task(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        PullTask::Conflicts(&merge),
+                        &round,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                    )
+                    .await?;
+                merge_message = authorship::with_trailers(&subject, &resolution.ai);
+                resolved =
+                    format!("Merged {target} into {branch} and pushed after resolving {files}.");
+                (
+                    resolution.tree,
+                    format!("{resolved} {}", resolution.details),
+                    if checks.is_empty() {
+                        format!("Merged {base}; conflicts resolved")
+                    } else {
+                        format!("Merged {base}; {checks} passed")
+                    },
+                    resolution.unverified,
+                )
+            };
+            let (tree, mut note, finished) = match unverified {
+                None => (tree, note, finished),
+                Some(unverified) => {
+                    // The merge commit keeps only the resolution; a fix commit on it may
+                    // change any file, as a CI fix does.
+                    let merge_commit = wt.commit_merge(&tree, &fetched, &merge_message).await?;
+                    wt.continue_from(&merge_commit).await?;
+                    merge_failures = std::mem::take(&mut retry.failures);
+                    let fix = self
+                        .run_pull_task(
+                            id,
+                            task_id,
+                            access,
+                            &active,
+                            &wt,
+                            PullTask::Fix(base, &unverified),
+                            &round,
+                            signed,
+                            retry,
+                            pulls.maintenance_check_timeout(),
+                        )
+                        .await;
+                    let fixed = match fix {
+                        Ok(fixed) => fixed,
+                        Err(error) if error.is::<MachineStop>() => return Err(error),
+                        Err(error) => {
+                            let outside: Vec<String> = wt
+                                .staged_changes()
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|path| !merge.conflicts.contains(path))
+                                .collect();
+                            let changed = if outside.is_empty() {
+                                "no files".to_owned()
+                            } else {
+                                conflicts_named(&outside)
+                            };
+                            let where_ = if merge.conflicts.is_empty() {
+                                ""
+                            } else {
+                                " outside the conflicts"
+                            };
+                            bail!(
+                                "the fix after the merge changed {changed}{where_}, and {error:#}"
+                            );
+                        }
+                    };
+                    let message = authorship::with_trailers(
+                        &format!("Fix the merge of {base} into {branch}"),
+                        &fixed.ai,
+                    );
+                    let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
+                    let paths = wt
+                        .pull_changed_files(&commit)
+                        .await
+                        .context("listing the files changed by the merge's fix commit")?;
+                    const MAX_FILES: usize = 30;
+                    let listed = paths.len().min(MAX_FILES);
+                    let mut changed = conflicts_named(&paths[..listed]);
+                    if paths.len() > listed {
+                        changed += &format!(", and {} more", paths.len() - listed);
+                    }
+                    let why = merge_failures
+                        .last()
+                        .and_then(|why| why.lines().next())
+                        .unwrap_or("its checks failed")
+                        .trim()
+                        .to_owned();
+                    let reason = fixed.ci_reason.map_or_else(
+                        || "The model gave no reason.".to_owned(),
+                        |reason| format!("Reason: {reason}"),
+                    );
+                    let short: String = commit.chars().take(7).collect();
+                    fixed_merge = Some(merge_commit);
+                    (
+                        commit,
+                        format!(
+                            "{resolved} The merge alone didn't pass ({why}), so a fix commit \
+                             follows it.\n\nFix commit `{short}` changed: {changed}. \
+                             {reason}\n\n{}",
+                            fixed.details
+                        ),
+                        format!("Merged {base}; {checks} passed after a fix commit"),
+                    )
+                }
+            };
+            if let Some(moved) = moved_note {
+                note += &format!("\n\n{moved}");
+            }
+            // Recheck that the same branches and head still conflict, or for a requested
+            // update that the head and base are still the same. The push lease only protects
+            // the head, not a closed or retargeted pull request.
+            let current = pulls.status(&share.name, opened.number).await?;
+            let current_ok = if requested {
+                current.state == "OPEN"
+                    && current.base.as_deref() == Some(conflict.base.as_str())
+                    && current.head.is_some_and(|now| {
+                        now.id == conflict.id
+                            && now.branch == conflict.branch
+                            && now.commit == conflict.head_commit
+                    })
+            } else {
+                current.conflict.is_some_and(|now| {
+                    now.id == conflict.id
+                        && now.base == conflict.base
+                        && now.branch == conflict.branch
+                        && now.head_commit == conflict.head_commit
+                })
+            };
+            if !current_ok {
+                return Ok(None);
+            }
+            // After a fix commit, `tree` is that commit, made on the merge commit.
+            let commit = if fixed_merge.is_some() {
+                tree
+            } else {
+                wt.commit_merge(&tree, &fetched, &merge_message).await?
+            };
+            self.pull_update_access(id, share)?;
+            creds
+                .push_pr_commit(
+                    &repo,
+                    branch,
+                    &conflict.head_commit,
+                    fixed_merge.as_deref(),
+                    &commit,
+                )
+                .await?;
+            let local = Self::record_pull_update(&wt, opened.number, original, &commit)
+                .await
+                .err();
+            statuses
+                .set(&commit, CommitStatus::Success, &finished)
+                .await;
+            Ok::<_, anyhow::Error>(Some((commit, note, local)))
+        }
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| retry.defer(error, pulls))
+        {
+            // The next try starts again from the merge, after the resolution's attempts.
+            if !merge_failures.is_empty() {
+                retry.failures = merge_failures;
+            }
+            return None;
+        }
+        let failures = std::mem::take(&mut retry.failures);
+        let (head, note, report) = match result {
+            Ok(Some((commit, note, local))) => {
+                let report = match local {
+                    Some(error) => format!("{note} Couldn't advance the local branch: {error:#}"),
+                    None => note.clone(),
+                };
+                (Some(commit), note, report)
+            }
+            Ok(None) if requested => {
+                self.pull_wait(
+                    id,
+                    task_id,
+                    opened,
+                    &format!(
+                        "the branch already contains {target}, or its head moved; waiting for \
+                         GitHub"
+                    ),
+                    Waiting::Github,
+                );
+                return None;
+            }
+            Ok(None) => {
+                statuses
+                    .set(
+                        &conflict.head_commit,
+                        CommitStatus::Failure,
+                        "Merge stopped: the reported conflict is out of date",
+                    )
+                    .await;
+                self.pull_wait(
+                    id,
+                    task_id,
+                    opened,
+                    &format!(
+                        "the reported conflict is out of date; waiting for GitHub (tried {target})"
+                    ),
+                    Waiting::Github,
+                );
+                return None;
+            }
+            Err(error) => {
+                let where_ = if files.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in {files}")
+                };
+                let what = if files.is_empty() && requested {
+                    format!("merging {base}")
+                } else {
+                    format!("conflicts with {base}{where_}")
+                };
+                statuses
+                    .set(
+                        &conflict.head_commit,
+                        CommitStatus::Failure,
+                        &format!("Merge needs a person: {what}. {error:#}"),
+                    )
+                    .await;
+                let note = if files.is_empty() && requested {
+                    format!("merging {target} needs a person")
+                } else {
+                    format!("conflicts with {target}{where_}: they need resolving by hand")
+                };
+                let model_failed = failures.last().is_some_and(|why| why == MODEL_UNFINISHED);
+                let (why, again) = conflict_round_why(&error, model_failed);
+                let help = if again {
+                    let boss = if crate::profile::name_ok(boss) {
+                        boss
+                    } else {
+                        "<boss>"
+                    };
+                    format!(
+                        "Another round can help: `proofkin pr retry {} --profile {boss}`, or \
+                         **Try another round** on the step's card.",
+                        opened.number
+                    )
+                } else {
+                    "Another round would give up the same way: resolve it by hand, then \
+                     **Try again**."
+                        .to_owned()
+                };
+                let note = format!("{note}. {why} {help}");
+                let mut comment = note.clone();
+                let fix_failures = !merge_failures.is_empty();
+                for (index, failure) in merge_failures.iter().enumerate() {
+                    comment += &format!("\n\nAttempt {}: {failure}.", index + 1);
+                }
+                let label = if fix_failures {
+                    "Fix attempt"
+                } else {
+                    "Attempt"
+                };
+                for (index, failure) in failures.into_iter().enumerate() {
+                    comment += &format!(
+                        "
+
+{label} {}: {failure}.",
+                        index + 1
+                    );
+                }
+                if error.is::<MachineStop>() {
+                    comment += &format!(
+                        "
+
+All three machine tries stopped. The last stopped because {}.",
+                        crate::runs::one_line(&format!("{error:#}")),
+                    );
+                }
+                (None, comment, note)
+            }
+        };
+        retry.needs_person = head.is_none();
+        let report = crate::redact::redact(&report).0;
+        let mut basis = pull_work_basis(original, &conflict.head_commit, head.as_deref(), merger);
+        if head.is_none() {
+            let boss = if crate::profile::name_ok(boss) {
+                boss
+            } else {
+                "<boss>"
+            };
+            basis += &format!(
+                "
+
+Try again: `proofkin pr retry {} --profile {boss}`",
+                opened.number
+            );
+        }
+        let comment = crate::redact::redact(&format!("{note}\n\n{basis}")).0;
+        let posted = match pulls.comment(&share.name, &conflict.id, &comment).await {
+            Ok(()) => report,
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                format!("{report}; couldn't comment on GitHub: {why}")
+            }
+        };
+        // The round's report goes with the step's wait: for the merge's checks, or a person.
+        let (wait, kind) = match &head {
+            Some(commit) => (
+                pushed_wait(commit, &format!("Merge {base} into {branch}")),
+                Waiting::Github,
+            ),
+            None => (
+                posted.lines().next().unwrap_or_default().to_owned(),
+                Waiting::Person,
+            ),
+        };
+        let round = crate::retro::PullRound::conflict(head.is_some());
+        self.pull_round_ended(id, task_id, opened, &wait, kind, &posted, round);
+        head
+    }
+
+    /// Runs a pull request round's checks on a merge of the base without conflicts, which the
+    /// boss's merge queue asked for: what CI tests next must still build. Returns the failed
+    /// checks for a fix commit, as a resolution whose checks failed does.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_clean_merge(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        access: Access,
+        share: &Share,
+        wt: &Worktree,
+        signed: &Evidence,
+        retry: &mut RetryRound,
+        timeout: Duration,
+    ) -> Result<Option<UnverifiedMerge>> {
+        let names: Vec<String> = pull_round_checks(signed, share, access, None, &[])
+            .0
+            .into_iter()
+            .filter(|name| name != crate::spec::DEPS && name != crate::spec::CHANGED)
+            .collect();
+        let mut checks = Vec::new();
+        for name in &names {
+            if crate::spec::is_built_in(name) {
+                checks.push((name, None));
+            } else if access >= Access::Full
+                && let Some(command) = share.checks.get(name)
+            {
+                checks.push((name, Some(command)));
+            }
+        }
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        let ctx = TaskContext::new(access, &wt.path);
+        let (results, notes) = self
+            .run_task_checks(
+                id,
+                task_id,
+                &ctx.workspace,
+                &checks,
+                (1, 1),
+                timeout,
+                None,
+                None,
+            )
+            .await;
+        if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+            return Err(MachineStop(why).into());
+        }
+        if !results.iter().any(|result| result.blocks(false)) {
+            return Ok(None);
+        }
+        retry
+            .failures
+            .push(with_task_notes(failed_checks(&results, false), &notes));
+        Ok(Some(UnverifiedMerge {
+            checks: results,
+            outside: Vec::new(),
+        }))
+    }
+
+    /// Runs the folder's pull request checks on head `tip` merged with its `base` branch, in
+    /// a repository without CI whose folder lets `boss` merge on them (#1153), and attaches
+    /// their signed record to the pull request: the record, once they all passed; else why
+    /// they didn't.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn check_without_ci(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        tip: &PullHead,
+        base: Option<&str>,
+        signed: &Evidence,
+        boss: &str,
+        leftovers: &workspace::Leftovers,
+    ) -> Result<Evidence> {
+        let base = base.context("GitHub didn't report the pull request's base branch")?;
+        let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+        let (access, active) = self.pull_update_access(id, share)?;
+        let names = pull_round_checks(signed, &active, access, None, &[]).0;
+        let mut checks = Vec::new();
+        // A merge's changes are its base's, so the merged head runs no `changed` check.
+        let runs_here = |name: &&String| {
+            name.as_str() != crate::spec::DEPS && name.as_str() != crate::spec::CHANGED
+        };
+        for name in names.iter().filter(runs_here) {
+            if crate::spec::is_built_in(name) {
+                checks.push((name, None));
+            } else if access >= Access::Full
+                && let Some(command) = active.checks.get(name)
+            {
+                checks.push((name, Some(command)));
+            }
+        }
+        if checks.is_empty() {
+            bail!("the folder has no pull request checks this agent may run");
+        }
+        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+        if repo.path.canonicalize()? != share.path.canonicalize()? {
+            bail!("the linked clone isn't the shared folder");
+        }
+        let mut wt = Worktree::for_pull_request(
+            &repo.path,
+            &self.worktrees_dir.join(&share.name),
+            &tip.branch,
+            &tip.commit,
+        )
+        .await?;
+        let _workspace = self.workspaces.worktree(&wt.path, leftovers);
+        let (merged, fetched) =
+            Self::merge_pull_base_at(&repo, &creds, &mut wt, Some(base)).await?;
+        let fetched = fetched.context("the base branch wasn't fetched")?;
+        if merged.is_none() && !wt.contains(&fetched).await? {
+            bail!("it conflicts with {base}");
+        }
+        let ctx = TaskContext::new(access, &wt.path);
+        let timeout = pulls.maintenance_check_timeout();
+        let (mut results, _) = self
+            .run_task_checks(
+                id,
+                task_id,
+                &ctx.workspace,
+                &checks,
+                (1, 1),
+                timeout,
+                None,
+                None,
+            )
+            .await;
+        if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+            bail!("{why}");
+        }
+        let failed: Vec<String> = results
+            .iter()
+            .filter(|result| !result.passed)
+            .map(|result| result.line(false))
+            .collect();
+        if !failed.is_empty() {
+            bail!("{}", failed.join(", "));
+        }
+        // Their output stays here: the record goes to GitHub.
+        for result in &mut results {
+            result.output.clear();
+        }
+        let mut record = Evidence::new(
+            EvidenceKind::Task,
+            &self.name,
+            self.endpoint.id(),
+            *id,
+            task_id,
+        );
+        record.share = Some(share.name.clone());
+        record.attempts = 1;
+        record.checks = results;
+        record.git = Some(GitCommit {
+            branch: tip.branch.clone(),
+            base: fetched,
+            commit: Some(tip.commit.clone()),
+            files: Vec::new(),
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let text = format!(
+            "This repository has no CI, and its folder lets {boss}, the Proofkin boss, merge \
+             it on {}.",
+            crate::pulls::checks_without_ci(&record, &self.name)
+        );
+        let record = record.sign(&text, self.endpoint.secret_key());
+        let json = serde_json::to_string_pretty(&record)?;
+        let body = format!(
+            "{text}\n\n<details><summary>Their signed record</summary>\n\n```json\n{json}\n```\n\n\
+             </details>\n\n{}{} -->",
+            crate::pulls::WITHOUT_CI_MARKER,
+            tip.commit
+        );
+        pulls
+            .comment(&share.name, &tip.id, &body)
+            .await
+            .context("attaching the checks' signed record to the pull request")?;
+        Ok(record)
+    }
+
+    pub(super) fn pull_update_access(
+        &self,
+        id: &EndpointId,
+        share: &Share,
+    ) -> Result<(Access, Share)> {
+        let trust = self.trust.lock().unwrap();
+        let granted = trust
+            .get(id)
+            .filter(|peer| peer.can_delegate && peer.shares.contains(&share.name))
+            .context("the requester no longer has access to the folder")?;
+        let active = self
+            .shares
+            .lock()
+            .unwrap()
+            .get(&share.name)
+            .cloned()
+            .filter(|s| s.path == share.path && s.worktrees && s.pull_requests)
+            .context("the folder no longer takes pull request steps")?;
+        let access = effective_access(granted.access, active.max_access);
+        if access < Access::WorkspaceWrite {
+            bail!("the requester no longer has edit access to the folder");
+        }
+        Ok((access, active))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_pull_task(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        access: Access,
+        share: &Share,
+        wt: &Worktree,
+        work: PullTask<'_>,
+        round: &str,
+        signed: &Evidence,
+        retry: &mut RetryRound,
+        check_timeout: Duration,
+    ) -> Result<VerifiedPullTask> {
+        let executor = self
+            .executor
+            .as_deref()
+            .context("this agent serves no model provider")?;
+        let providers = executor.providers();
+        let provider = signed
+            .provider
+            .filter(|p| providers.contains(p))
+            .or_else(|| providers.first().copied())
+            .context("this agent serves no model provider")?;
+        let workspace = crate::llm::policy::Workspace::new(&wt.path)?;
+        if let PullTask::Conflicts(merge) = work {
+            for path in &merge.conflicts {
+                if let Some(reason) = workspace.check_write(path) {
+                    bail!("the model cannot change {path}: {reason}");
+                }
+            }
+        }
+        let failed = match work {
+            PullTask::Ci(check, ..) => Some(check.name.as_str()),
+            _ => None,
+        };
+        // A CI fix leaves to CI the checks it runs whole, and those it ran faster than this
+        // worker does.
+        let (ci, faster) = match work {
+            PullTask::Ci(check, ..) if access >= Access::Full => {
+                round_ci_checks(share, check, worker_check_millis)
+            }
+            _ => (share.ci_checks.clone(), None),
+        };
+        let (names, left_to_ci) = pull_round_checks(signed, share, access, failed, &ci);
+        // A merge round pushes once the folder's lint checks accept the merge (#1319).
+        let merging = matches!(work, PullTask::Conflicts(_) | PullTask::Fix(..));
+        let (names, left_to_ci) = if merging {
+            let (run, mut left) = merge_round_checks(names, share);
+            left.extend(left_to_ci);
+            (run, left)
+        } else {
+            (names, left_to_ci)
+        };
+        let merge_note = merge_round_note(&names, &left_to_ci).filter(|_| merging);
+        let ci_verifies = match work {
+            PullTask::Ci(..) => ci_verifies_note(&left_to_ci, faster.as_deref()),
+            PullTask::Conflicts(_) | PullTask::Fix(..) => merge_verifies_note(&left_to_ci),
+            PullTask::Reviews(_) => None,
+        };
+        // The folder's check named like the failed CI check, which the round runs whole.
+        let broad = failed
+            .and_then(|name| folder_check_for(share, name))
+            .filter(|name| names.iter().any(|n| n == name));
+        // A CI fix runs the tests CI's log names first, before any check that runs them too.
+        let failing_command = match work {
+            PullTask::Ci(_, log, ..) if access >= Access::Full => {
+                failing_tests_check(log, share, !left_to_ci.is_empty() || broad.is_some())
+            }
+            _ => None,
+        };
+        let failing_name = FAILING_TESTS.to_owned();
+        let mut checks = names
+            .iter()
+            .map(|name| {
+                if name == crate::spec::DEPS && access < Access::Full {
+                    bail!("check {name} needs full access");
+                } else if crate::spec::is_built_in(name) {
+                    Ok((name, None))
+                } else if access < Access::Full {
+                    bail!("check {name} needs full access");
+                } else {
+                    let command = share
+                        .checks
+                        .get(name)
+                        .with_context(|| format!("check {name} is no longer available"))?;
+                    Ok((name, Some(command)))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(command) = &failing_command {
+            checks.insert(0, (&failing_name, Some(command)));
+        }
+        // The round doesn't check whether the tests CI names fail without its fix when they
+        // plainly fail because of the pull request's change.
+        let caused = match work {
+            PullTask::Ci(_, _, Some(why), _) => {
+                let mut names = vec![failing_name.clone()];
+                names.extend(broad.map(str::to_owned));
+                Some((names, why.to_owned()))
+            }
+            _ => None,
+        };
+        let ctx = TaskContext::new(access, &wt.path);
+        // Tests added late must be named in a claim too, or the pull request's claims gate fails.
+        let claims_offered = ctx.mcp.contains_key(crate::checks_mcp::SERVER)
+            && checks.iter().any(|(name, command)| {
+                name.as_str() == crate::pulls::CLAIMS_CHECK && command.is_some()
+            });
+        let guidance = crate::pulls::check_guidance(
+            crate::pulls::has_claims_gate(&wt.path, &share.checks),
+            claims_offered,
+        );
+        let failed_check;
+        let (asked, action, label) = match work {
+            PullTask::Conflicts(merge) => {
+                let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
+                let mut ask = String::from(
+                    "Resolve each of these conflicts, keeping both sides' intent. Change nothing \
+                     else. If the merge breaks files without conflicts, leave them: a separate \
+                     fix commit after the merge can change those. Do not commit or push.",
+                );
+                if let Some(note) = &merge_note {
+                    ask += &format!(" {note}");
+                }
+                let prompt = crate::evidence::merge_prompt(&ask, &named);
+                (
+                    prompt,
+                    "resolving pull request conflicts",
+                    "merge resolution",
+                )
+            }
+            PullTask::Fix(base, merge) => {
+                let mut prompt = crate::pulls::maintenance::merge_fix_prompt(
+                    base,
+                    &merge.checks,
+                    &merge.outside,
+                    &guidance,
+                );
+                if let Some(note) = &merge_note {
+                    prompt = format!("{}\n\n{note}", prompt.trim_end());
+                }
+                (prompt, "fixing what the merge broke", "merge fix")
+            }
+            PullTask::Ci(check, log, ..) => {
+                failed_check = format!("fixing failed check `{}`", check.name);
+                (
+                    check.prompt(log, &guidance),
+                    failed_check.as_str(),
+                    "CI fix",
+                )
+            }
+            PullTask::Reviews(threads) => (
+                reviews::prompt(threads, &guidance),
+                "addressing pull request review comments",
+                "review changes",
+            ),
+        };
+        let attempts = 2;
+        let mut task = LlmTask::new(provider, asked.clone())
+            .in_share(&share.name)
+            .with_checks(
+                checks.iter().map(|(name, _)| (*name).clone()).collect(),
+                Some(attempts),
+            );
+        let deps = checks
+            .iter()
+            .position(|(name, _)| name.as_str() == crate::spec::DEPS)
+            .map(|i| checks.remove(i));
+        let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
+        task.model = choice.pick(None)?;
+        task.effort = choice.pick_effort(None)?;
+        let pinned = if let Some(deployed) = &self.deployed {
+            deployed
+                .admit(&task, false)
+                .map_err(|(_, message)| anyhow!("{message}"))?;
+            Some(deployed.current().map_err(|why| anyhow!("{why}"))?)
+        } else {
+            None
+        };
+        // A CI fix starts from a failing head, so the baseline only helps explain the failure.
+        let defer_to_ci = matches!(work, PullTask::Reviews(_));
+        let first = (1 + u32::try_from(retry.failures.len()).unwrap_or(attempts)).min(attempts);
+        if let Some(failure) = retry.failures.last() {
+            task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
+        }
+        let work = async {
+            for used in first..=attempts {
+                let progress = Progress {
+                    attempt: Some(used),
+                    attempts: Some(attempts),
+                    ..Progress::new(
+                        Phase::Running,
+                        format!("{round} · attempt {used} of {attempts}: the model is {action}"),
+                    )
+                };
+                self.send_progress(id, task_id, progress.clone());
+                let activity = (provider == Provider::Copilot).then(ActivityReporter::default);
+                let ran = if let Some(activity) = &activity {
+                    activity
+                        .during(
+                            executor.execute_with_activity(&task, &ctx, Some(activity)),
+                            |activity| {
+                                self.send_progress(
+                                    id,
+                                    task_id,
+                                    Progress {
+                                        activity: Some(activity),
+                                        ..progress.clone()
+                                    },
+                                );
+                            },
+                        )
+                        .await
+                } else {
+                    executor.execute(&task, &ctx).await
+                };
+                let ran = match ran {
+                    Ok(ran) => ran,
+                    Err(error)
+                        if error.is::<crate::llm::ModelTimeout>()
+                            || error.is::<tokio::time::error::Elapsed>() =>
+                    {
+                        return Err(MachineStop(format!("the model timed out: {error:#}")).into());
+                    }
+                    Err(error) if used < attempts => {
+                        retry.failures.push(MODEL_UNFINISHED.to_owned());
+                        let changes = if activity.is_some() {
+                            match wt.diff_stat().await {
+                                Ok(stat) => Some(stat),
+                                Err(error) => {
+                                    eprintln!(
+                                        "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                                        self.name
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let (checks, notes) = activity
+                            .as_ref()
+                            .map_or_else(Default::default, ActivityReporter::handoff);
+                        task.prompt = crate::evidence::resume_prompt(
+                            &asked,
+                            &format!("{error:#}"),
+                            changes.as_deref(),
+                            &checks,
+                            &notes,
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        retry.failures.push(MODEL_UNFINISHED.to_owned());
+                        return Err(error);
+                    }
+                };
+                let ai = authorship::ai_trailers(provider, ran.model.as_deref());
+                let staged = work.stage(wt, &workspace).await?;
+                let changed = staged.changed;
+                if !staged.markers.is_empty() {
+                    let named = markers_named(&staged.markers);
+                    let why = format!("conflict markers are left in {named}");
+                    retry.failures.push(why.clone());
+                    if used == attempts {
+                        bail!("{why}");
+                    }
+                    task.prompt = crate::evidence::markers_prompt(&asked, &named, false);
+                    continue;
+                }
+                // The merge commit holds only the conflicts' resolution. Other changes wait
+                // for a fix commit after it, which only checks can call for.
+                if !staged.outside.is_empty() {
+                    let named = conflicts_named(&staged.outside);
+                    let why = format!(
+                        "the merge resolution changed files other than the conflicts: {named}"
+                    );
+                    if checks.is_empty() {
+                        retry.failures.push(why);
+                        return Err(OutsideConflicts {
+                            resolution: true,
+                            files: staged.outside,
+                        }
+                        .into());
+                    }
+                    retry.failures.push(why);
+                    return Ok(VerifiedPullTask {
+                        tree: wt.resolution_tree().await?,
+                        details: String::new(),
+                        ci_reason: None,
+                        answers: Vec::new(),
+                        unverified: Some(UnverifiedMerge {
+                            checks: Vec::new(),
+                            outside: staged.outside,
+                        }),
+                        ai,
+                    });
+                }
+                let answers = match work.answers(&ran.output, changed) {
+                    Ok(answers) => answers,
+                    Err(error) if used < attempts => {
+                        retry.failures.push(format!("{error:#}"));
+                        task.prompt = crate::evidence::resume_prompt(
+                            &asked,
+                            &format!("{error:#}"),
+                            None,
+                            &[],
+                            &[],
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        retry.failures.push(format!("{error:#}"));
+                        return Err(error);
+                    }
+                };
+                let mut tree = wt.resolution_tree().await?;
+                let mut results = Vec::new();
+                if let Some(deps) = &deps {
+                    // The lockfile update is part of the tree to verify. Other checks
+                    // must still leave that tree unchanged.
+                    (results, _) = self
+                        .run_task_checks(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            std::slice::from_ref(deps),
+                            (used, attempts),
+                            check_timeout,
+                            None,
+                            None,
+                        )
+                        .await;
+                    if results[0].passed {
+                        let staged = work.stage(wt, &workspace).await?;
+                        let updated = wt.resolution_tree().await?;
+                        if !staged.markers.is_empty()
+                            || !staged.outside.is_empty()
+                            || wt.changed_outside_cargo_lock(&tree, &updated).await?
+                        {
+                            bail!("the deps check made changes other than updating Cargo.lock");
+                        }
+                        tree = updated;
+                    }
+                }
+                if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+                    return Err(MachineStop(why).into());
+                }
+                let is_ci = matches!(work, PullTask::Ci(..));
+                let compares = is_ci || matches!(work, PullTask::Reviews(_));
+                let start = Some((wt.base.as_str(), Path::new("")));
+                // The tests CI's log names run first: while they fail, the folder's check
+                // named like the failed CI check, which runs them too, doesn't run.
+                let failing_first = usize::from(
+                    checks
+                        .first()
+                        .is_some_and(|(name, _)| name.as_str() == FAILING_TESTS),
+                );
+                let (first, rest) = checks.split_at(failing_first);
+                let (checked, mut notes) = self
+                    .run_task_checks(
+                        id,
+                        task_id,
+                        &ctx.workspace,
+                        first,
+                        (used, attempts),
+                        check_timeout,
+                        None,
+                        compares.then(|| CheckBaseline {
+                            share,
+                            start,
+                            defer_to_ci,
+                            comparisons: &mut retry.check_comparisons,
+                            caused: caused.clone(),
+                            limit_from_history: is_ci,
+                        }),
+                    )
+                    .await;
+                let failing_failed = checked.iter().any(|r| r.blocks(defer_to_ci));
+                let stopped = checked
+                    .iter()
+                    .any(|r| r.blocks(defer_to_ci) && r.stop_reason().is_some());
+                results.extend(checked);
+                let rest: Vec<_> = rest
+                    .iter()
+                    .filter(|(name, _)| !(failing_failed && Some(name.as_str()) == broad))
+                    .copied()
+                    .collect();
+                if !stopped {
+                    let (checked, more) = self
+                        .run_task_checks(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            &rest,
+                            (used, attempts),
+                            check_timeout,
+                            None,
+                            compares.then(|| CheckBaseline {
+                                share,
+                                start,
+                                defer_to_ci,
+                                comparisons: &mut retry.check_comparisons,
+                                caused: caused.clone(),
+                                limit_from_history: is_ci,
+                            }),
+                        )
+                        .await;
+                    results.extend(checked);
+                    notes.extend(more);
+                }
+                if let Some(why) = results
+                    .iter()
+                    .filter(|r| r.blocks(defer_to_ci))
+                    .find_map(CheckResult::stop_reason)
+                {
+                    return Err(MachineStop(why).into());
+                }
+                // A CI fix is judged by CI's failing tests: a check that fails here only in
+                // tests CI's own run passed is left to CI, as a warning (issue #1301).
+                let waived = match work {
+                    PullTask::Ci(_, log, _, head) => passed_in_ci(wt, head, log, &results).await,
+                    _ => Vec::new(),
+                };
+                let blocks = |r: &CheckResult| {
+                    r.blocks(defer_to_ci) && !waived.iter().any(|(name, _)| *name == r.name)
+                };
+                if results.iter().any(blocks) {
+                    let why = with_task_notes(failed_checks(&results, defer_to_ci), &notes);
+                    retry.failures.push(why.clone());
+                    // Retrying the resolution can't fix a file outside the conflicts that the
+                    // merge broke; a fix commit after the merge, which may change any file, can.
+                    if matches!(work, PullTask::Conflicts(_)) {
+                        if !work.stage(wt, &workspace).await?.outside.is_empty()
+                            || wt.resolution_tree().await? != tree
+                        {
+                            bail!("the checks changed the {label}");
+                        }
+                        return Ok(VerifiedPullTask {
+                            tree,
+                            details: String::new(),
+                            ci_reason: None,
+                            answers: Vec::new(),
+                            unverified: Some(UnverifiedMerge {
+                                checks: results,
+                                outside: Vec::new(),
+                            }),
+                            ai,
+                        });
+                    }
+                    if used == attempts {
+                        bail!("{why}");
+                    }
+                    task.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
+                    continue;
+                }
+                let staged = work.stage(wt, &workspace).await?;
+                if !staged.markers.is_empty()
+                    || !staged.outside.is_empty()
+                    || wt.resolution_tree().await? != tree
+                {
+                    bail!("the checks changed the {label}");
+                }
+                let model = ran.model.map_or_else(
+                    || format!("{provider} (model not reported)"),
+                    |model| format!("{} ({provider})", conflicts_named(&[model])),
+                );
+                let mut details = format!("Model: {model}.");
+                let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
+                let passed: Vec<_> = results
+                    .iter()
+                    .filter(|r| r.passed)
+                    .map(|r| r.name.clone())
+                    .collect();
+                if task.checks.is_empty() {
+                    details += " No checks were requested.";
+                } else if passed.len() == ran_checks.len() {
+                    details += &format!(" Checks passed: {}.", conflicts_named(&passed));
+                } else {
+                    let passed = if passed.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        conflicts_named(&passed)
+                    };
+                    details += &format!(
+                        " Checks run: {}; passed: {passed}.",
+                        conflicts_named(&ran_checks)
+                    );
+                }
+                if let Some(note) = &ci_verifies {
+                    details += &format!(" {note}");
+                }
+                for (check, tests) in &waived {
+                    details += &format!(" {}", passed_in_ci_warning(check, tests));
+                }
+                let ci_reason = match work {
+                    PullTask::Ci(..) | PullTask::Fix(..) => FailedCheck::fix_reason(&ran.output),
+                    _ => None,
+                };
+                return Ok(VerifiedPullTask {
+                    tree,
+                    details: with_task_notes(details, &notes),
+                    ci_reason,
+                    answers,
+                    unverified: None,
+                    ai,
+                });
+            }
+            unreachable!("both attempts return or retry")
+        };
+        if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
+            tokio::time::timeout(Duration::from_secs(limit), work)
+                .await
+                .map_err(|_| {
+                    MachineStop(format!(
+                        "the model's {label} task reached the agent's time limit"
+                    ))
+                })?
+        } else {
+            work.await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use iroh::SecretKey;
+
+    use crate::evidence::CHECK_TIMEOUT;
+
+    fn ci_share(ci_checks: &[&str]) -> Share {
+        Share {
+            name: "app".into(),
+            path: PathBuf::from("app"),
+            max_access: Access::Full,
+            checks: [
+                ("fmt", "cargo fmt --check"),
+                ("clippy", "cargo clippy -- -D warnings"),
+                ("test", "cargo test --locked"),
+                ("claims", "python scripts/evidence.py"),
+            ]
+            .into_iter()
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .collect(),
+            worktrees: true,
+            task_limit: None,
+            mcp: BTreeMap::new(),
+            team: None,
+            team_model: false,
+            team_approval: false,
+            pull_requests: true,
+            pull_request_approval: false,
+            pull_request_checks: Vec::new(),
+            ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
+            review_from: Vec::new(),
+            merge_without_ci: false,
+            skill: None,
+        }
+    }
+
+    /// Issue #1049: a CI fix in a folder whose pull requests' CI also runs some checks runs
+    /// the work's quick checks, and just the tests CI's log names as failing (cargo's and
+    /// the claims check's Rust tests through the folder's `cargo test`, Node test files
+    /// through `node --test`), not the whole suite. Names that aren't plain test names or
+    /// files in the repository are left out. Review rounds, and folders that name no such
+    /// checks, run what they did.
+    #[test]
+    fn a_ci_fix_round_runs_only_the_failing_tests_its_log_names_and_the_quick_checks() {
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w", key, key, 1);
+        signed.checks = ["fmt", "clippy", "claims"]
+            .into_iter()
+            .map(|name| CheckResult {
+                name: name.into(),
+                command: format!("run {name}"),
+                exit_code: Some(0),
+                passed: true,
+                fails_without_change: false,
+                millis: 1,
+                output: String::new(),
+                cost: None,
+            })
+            .collect();
+        let share = ci_share(&["claims", "test"]);
+        let round = |share: &Share, failed| {
+            pull_round_checks(&signed, share, Access::Full, failed, &share.ci_checks).0
+        };
+        assert_eq!(round(&share, Some("CI / test")), ["fmt", "clippy"]);
+        assert_eq!(round(&share, None), ["fmt", "clippy", "claims"]);
+        let plain = ci_share(&[]);
+        assert_eq!(
+            round(&plain, Some("CI / test")),
+            ["fmt", "clippy", "claims", "test"]
+        );
+
+        let log = concat!(
+            "2026-05-01T10:00:00.0Z test shares::tests::keeps_ci_checks ... FAILED\n",
+            "\u{1b}[31mtest plan::tests::parses ... FAILED\u{1b}[0m\n",
+            "test plan::tests::fine ... ok\n",
+            "  TEST FAILED            ui::the_tasks_checks_setting_persists\n",
+            "not ok 3 - tests/plan_text.test.cjs\n",
+            "\u{2716} tests/menu.test.cjs (12ms)\n",
+            "test evil;rm ... FAILED\n",
+            "not ok 4 - ../outside.js\n",
+            "\u{2716} -r.js\n",
+            "test shares::tests::keeps_ci_checks ... FAILED\n",
+        );
+        assert_eq!(
+            failing_tests(log),
+            FailingTests {
+                cargo: vec![
+                    "shares::tests::keeps_ci_checks".into(),
+                    "plan::tests::parses".into(),
+                    "the_tasks_checks_setting_persists".into(),
+                ],
+                node: vec![
+                    "tests/plan_text.test.cjs".into(),
+                    "tests/menu.test.cjs".into()
+                ],
+            }
+        );
+        assert_eq!(
+            failing_tests_check(log, &share, true).as_deref(),
+            Some(concat!(
+                "cargo test --locked -- shares::tests::keeps_ci_checks plan::tests::parses ",
+                "the_tasks_checks_setting_persists && node --test tests/plan_text.test.cjs ",
+                "tests/menu.test.cjs"
+            ))
+        );
+        assert_eq!(failing_tests_check(log, &plain, false), None);
+        assert_eq!(
+            failing_tests_check("error: could not compile", &share, true),
+            None
+        );
+        let mut bare = ci_share(&["claims"]);
+        bare.checks.remove("test");
+        assert_eq!(
+            failing_tests_check("test a::b ... FAILED", &bare, true).as_deref(),
+            Some("cargo test -- a::b")
+        );
+    }
+
+    /// Issue #1188: a CI fix's round leaves the folder's check named like the failed CI check
+    /// to the pull request's CI when CI ran it in less time than this worker's recorded time
+    /// for it, even in a folder that names no CI checks: the round runs the quick checks and
+    /// the failing tests CI's log names, and says CI verifies the fix. Without either time,
+    /// or when the worker is as fast, the round runs the check here as before.
+    #[test]
+    fn a_ci_fix_round_leaves_the_check_to_ci_when_ci_ran_it_faster_than_this_worker() {
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w", key, key, 1);
+        signed.checks = ["fmt", "clippy"]
+            .into_iter()
+            .map(|name| CheckResult {
+                name: name.into(),
+                command: format!("run {name}"),
+                exit_code: Some(0),
+                passed: true,
+                fails_without_change: false,
+                millis: 1,
+                output: String::new(),
+                cost: None,
+            })
+            .collect();
+        let share = ci_share(&[]);
+        let mut check = FailedCheck::named("CI / test");
+        check.millis = Some(9 * 60_000);
+        let worker = |name: &str, command: &str| {
+            assert_eq!((name, command), ("test", "cargo test --locked"));
+            Some(30 * 60_000)
+        };
+        let (ci, faster) = round_ci_checks(&share, &check, worker);
+        assert_eq!(ci, ["test"]);
+        assert_eq!(
+            faster.as_deref(),
+            Some("CI ran `test` in 9 min; this worker usually takes 30 min")
+        );
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, Some(&check.name), &ci);
+        assert_eq!(run, ["fmt", "clippy"]);
+        assert_eq!(left, ["test"]);
+        assert_eq!(
+            ci_verifies_note(&left, faster.as_deref()).as_deref(),
+            Some(concat!(
+                "CI verifies the fix: it runs `test` on the new head, which this round left to ",
+                "it (CI ran `test` in 9 min; this worker usually takes 30 min)."
+            ))
+        );
+        let log = "test peer_cards_show_the_sign_in_service ... FAILED";
+        assert_eq!(
+            failing_tests_check(log, &share, !left.is_empty()).as_deref(),
+            Some("cargo test --locked -- peer_cards_show_the_sign_in_service")
+        );
+
+        let runs_here = (Vec::<String>::new(), None);
+        check.millis = Some(30 * 60_000);
+        assert_eq!(round_ci_checks(&share, &check, worker), runs_here);
+        check.millis = None;
+        assert_eq!(round_ci_checks(&share, &check, worker), runs_here);
+        check.millis = Some(1);
+        assert_eq!(round_ci_checks(&share, &check, |_, _| None), runs_here);
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, Some("CI / test"), &[]);
+        assert_eq!(run, ["fmt", "clippy", "test"]);
+        assert!(left.is_empty());
+        assert_eq!(ci_verifies_note(&left, None), None);
+    }
+
+    /// Issue #1188: when every test CI's log names is in a file the pull request adds or
+    /// changes, or the log names a symbol its diff adds, a CI fix's round doesn't run the
+    /// failing tests or the check named like the failed one without its change. Otherwise it
+    /// runs them once without the change, stopped at twice the check's recorded time here (at
+    /// least 5 minutes), not the round's check timeout.
+    #[tokio::test]
+    async fn a_failure_in_tests_the_pull_request_changed_skips_the_run_without_the_change() {
+        let files = [
+            "src/shares.rs".to_owned(),
+            "tests/peer-service.test.cjs".to_owned(),
+            "ui/app.js".to_owned(),
+        ];
+        let sources = ["#[test]\nfn keeps_ci_checks() {}\n".to_owned()];
+        let in_files = "the failing tests are in files the pull request adds or changes";
+        assert_eq!(
+            plainly_caused(
+                "test shares::tests::keeps_ci_checks ... FAILED",
+                &files,
+                "",
+                &sources
+            )
+            .as_deref(),
+            Some(in_files)
+        );
+        assert_eq!(
+            plainly_caused("not ok 1 - tests/peer-service.test.cjs", &files, "", &[]).as_deref(),
+            Some(in_files)
+        );
+        let added = "function peerUpgradeWaitText(peer) {\n  return peer.text;\n}";
+        let log = concat!(
+            "test peer_cards_show_the_sign_in_service ... FAILED\n",
+            "ReferenceError: peerUpgradeWaitText is not defined\n",
+        );
+        assert_eq!(
+            plainly_caused(log, &files, added, &[]).as_deref(),
+            Some("CI's log names `peerUpgradeWaitText`, which the pull request adds")
+        );
+        let elsewhere = "test peer_cards ... FAILED\nReferenceError: shownText is not defined";
+        assert_eq!(plainly_caused(elsewhere, &files, added, &sources), None);
+        assert_eq!(
+            plainly_caused("not ok 1 - tests/menu.test.cjs", &files, added, &sources),
+            None
+        );
+        assert_eq!(
+            plainly_caused("error: could not compile", &files, added, &sources),
+            None
+        );
+
+        let share = ci_share(&[]);
+        let mut comparisons = CheckComparisons::default();
+        let mut baseline = CheckBaseline {
+            share: &share,
+            start: Some(("0123abc", Path::new(""))),
+            defer_to_ci: false,
+            comparisons: &mut comparisons,
+            caused: Some((
+                vec![FAILING_TESTS.to_owned(), "test".to_owned()],
+                in_files.to_owned(),
+            )),
+            limit_from_history: true,
+        };
+        let ran = AtomicBool::new(false);
+        let worktrees = tempfile::tempdir().unwrap();
+        for name in [FAILING_TESTS, "test"] {
+            let comparison = baseline
+                .compare(worktrees.path(), name, "cargo test", CHECK_TIMEOUT, |_| {
+                    ran.store(true, Ordering::SeqCst);
+                })
+                .await;
+            assert!(!comparison.fails_without_change);
+            assert_eq!(
+                comparison.note,
+                format!("{name} wasn't run without the change: {in_files}")
+            );
+        }
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "nothing ran without the change"
+        );
+
+        let timeout = Duration::from_secs(30 * 60);
+        assert_eq!(
+            baseline_limit(Some(10 * 60_000), timeout),
+            Duration::from_secs(20 * 60)
+        );
+        assert_eq!(baseline_limit(Some(1_000), timeout), BASELINE_MIN);
+        assert_eq!(baseline_limit(Some(40 * 60_000), timeout), timeout);
+        assert_eq!(baseline_limit(None, timeout), timeout);
+    }
+
+    /// Issue #1301: a CI fix reads which tests a `cargo test` check failed only from output
+    /// that accounts for every failure it reports, and counts a test CI didn't name as passed
+    /// in CI only when CI's log shows its run went through all its tests.
+    #[test]
+    fn a_ci_fix_reads_local_test_failures_and_whether_ci_ran_every_test() {
+        let lib = concat!(
+            "test tests::steady ... ok\n",
+            "test tests::flaky ... FAILED\n\n",
+            "failures:\n\n---- tests::flaky stdout ----\nassertion failed\n\n",
+            "failures:\n    tests::flaky\n\n",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; ",
+            "finished in 0.04s\n\n",
+        );
+        let api = concat!(
+            "failures:\n    calls_back\n    times_out\n\n",
+            "test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; ",
+            "finished in 1.20s\n\n",
+        );
+        let stopped = format!("{lib}error: test failed, to rerun pass `--lib`\n");
+        assert_eq!(
+            cargo_test_failures(&stopped),
+            Some(vec!["tests::flaky".to_owned()])
+        );
+        let all = format!("{lib}{api}error: 2 targets failed:\n    `--lib`\n    `--test api`\n");
+        assert_eq!(
+            cargo_test_failures(&all),
+            Some(vec![
+                "tests::flaky".to_owned(),
+                "calls_back".to_owned(),
+                "times_out".to_owned(),
+            ])
+        );
+        // Cut before the first target's failures, or before part of a list: unknown.
+        let cut = format!("{api}error: 2 targets failed:\n    `--lib`\n    `--test api`\n");
+        assert_eq!(cargo_test_failures(&cut), None);
+        let short = stopped.replace("1 failed", "2 failed");
+        assert_eq!(cargo_test_failures(&short), None);
+        let build = "error[E0425]: cannot find value `x` in this scope\nerror: could not compile";
+        assert_eq!(cargo_test_failures(build), None);
+
+        for log in [
+            "FAIL: 40/41 claims proven, 998/1000 tests passed. Report: target/evidence/report.md",
+            "     Summary [  12.000s] 1000 tests run: 998 passed, 2 failed, 0 skipped",
+            "error: 2 targets failed:",
+        ] {
+            assert!(ci_ran_every_test(log), "{log}");
+        }
+        for log in [
+            "     Summary [  12.000s] 10/1000 tests run: 9 passed, 1 failed, 0 skipped",
+            "error: test failed, to rerun pass `--test api`",
+            "FAIL: 0/41 claims proven, 0/0 tests passed.",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored",
+        ] {
+            assert!(!ci_ran_every_test(log), "{log}");
+        }
+    }
+
+    /// Issue #1049: the worker leaves to the pull request's CI only the checks the boss
+    /// left there that its folder names as run by that CI, in work for a pull request; it
+    /// runs any other the boss named, like the step's own checks.
+    #[test]
+    fn the_worker_leaves_only_its_folders_ci_checks_to_ci_in_work_for_a_pull_request() {
+        let mut task =
+            LlmTask::new(Provider::Copilot, "Do it").with_checks(vec!["fmt".into()], None);
+        task.left_to_ci = vec!["claims".into(), "clippy".into(), "fmt".into()];
+        task.for_pull_request = true;
+        let share = ci_share(&["claims"]);
+        let (left, run) = checks_to_run(&task, &share, true);
+        assert_eq!(left, ["claims"]);
+        assert_eq!(run, ["fmt", "clippy"]);
+        let (left, run) = checks_to_run(&task, &share, false);
+        assert!(left.is_empty());
+        assert_eq!(run, ["fmt", "claims", "clippy"]);
+        task.for_pull_request = false;
+        assert!(checks_to_run(&task, &share, true).0.is_empty());
+    }
+}

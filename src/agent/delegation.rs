@@ -1,0 +1,491 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use iroh::EndpointId;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::chat::live_context;
+use super::{
+    Agent, Delivered, Inner, LeadCall, PeerGone, PendingTask, is_plan_step, pause, peer_control,
+    peer_upgrade,
+};
+use crate::llm::LlmTask;
+use crate::protocol::{Message, Origin, Progress};
+use crate::shares::ShareInfo;
+
+/// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
+/// the result arrives (and withdraws a local approval request).
+pub(super) struct CancelOnDrop {
+    pub(super) inner: Arc<Inner>,
+    pub(super) peer: EndpointId,
+    pub(super) task_id: u64,
+    pub(super) armed: bool,
+}
+
+impl CancelOnDrop {
+    fn pull_run(&self) -> Option<(PathBuf, String, String, crate::pulls::retry::PullWork)> {
+        let profile = self.inner.pull_retries.as_ref()?;
+        let peer = self
+            .inner
+            .trust
+            .lock()
+            .unwrap()
+            .get(&self.peer)?
+            .name
+            .clone();
+        let pending = self.inner.pending.lock().unwrap();
+        let request = pending.get(&self.task_id)?.request.as_ref()?;
+        if let Message::TaskRequest {
+            task_id: _,
+            task,
+            origin: Some(origin),
+        } = request
+            && let Some(ask) = &task.pull_request
+        {
+            let run = origin.run.clone()?;
+            let step = origin.step.clone()?;
+            let folder = task.share.clone();
+            let branch = ask.branch.clone();
+            let commit = ask.commit.clone();
+            drop(pending);
+            let repo = self
+                .inner
+                .peers
+                .lock()
+                .unwrap()
+                .get(&self.peer)
+                .and_then(|p| p.shares.iter().find(|s| Some(&s.name) == folder.as_ref()))
+                .and_then(ShareInfo::repo_parts)
+                .map(|(host, slug)| crate::pulls::retry::PullRepo {
+                    host: host.to_owned(),
+                    slug: slug.to_owned(),
+                });
+            return Some((
+                profile.pull_retries_dir(),
+                run,
+                step,
+                crate::pulls::retry::PullWork {
+                    peer,
+                    branch,
+                    commit,
+                    repo,
+                },
+            ));
+        }
+        None
+    }
+
+    fn send_pull_retry(&self) -> bool {
+        self.send_to_peer(Message::PullRetry {
+            task_id: self.task_id,
+        })
+    }
+
+    /// Tells the peer whether this pull request step is paused (#1035).
+    fn send_pull_pause(&self, paused: bool) -> bool {
+        self.send_to_peer(Message::PullPause {
+            task_id: self.task_id,
+            paused,
+        })
+    }
+
+    fn send_to_peer(&self, message: Message) -> bool {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.peer)
+            .is_some_and(|peer| peer.tx.send(message).is_ok())
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        // A lead turn's peer may call its tools no more, whatever ended it.
+        self.inner.lead.end(self.task_id);
+        if !self.armed {
+            return;
+        }
+        // A run's step this agent leaves running while it stops (see
+        // [`Agent::keep_on_exit`]): the run waits for it again after the restart.
+        let kept = self.inner.kept.lock().unwrap().remove(&self.task_id);
+        if kept && *self.inner.shutdown.borrow() {
+            return;
+        }
+        self.inner.pending.lock().unwrap().remove(&self.task_id);
+        if self.peer == self.inner.endpoint.id() {
+            self.inner.withdraw_approval(&self.peer, self.task_id);
+        } else if let Some(handle) = self.inner.peers.lock().unwrap().get(&self.peer) {
+            let _ = handle.tx.send(Message::TaskCancel {
+                task_id: self.task_id,
+            });
+        }
+    }
+}
+
+/// A task sent to a peer, whose result (and progress) is still to come; dropping it
+/// tells the peer to stop. See [`Agent::send_task`].
+pub struct Delegation {
+    guard: CancelOnDrop,
+    pub(super) reply: oneshot::Receiver<Result<Delivered, String>>,
+    pub(super) progress: mpsc::UnboundedReceiver<Progress>,
+    pause: Option<watch::Receiver<bool>>,
+}
+
+/// How often a paused pull request step tells its peer again that it is paused (or, once
+/// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
+const PULL_PAUSE_RESEND: Duration = Duration::from_secs(10);
+
+impl Delegation {
+    /// The task's id on the wire (what the peer's log calls it).
+    pub fn task_id(&self) -> u64 {
+        self.guard.task_id
+    }
+
+    /// A pull request step whose peer makes no review, conflict or CI round, and doesn't
+    /// merge, while `paused` is true (#1035).
+    #[must_use]
+    pub fn pause_with(mut self, paused: watch::Receiver<bool>) -> Self {
+        self.pause = Some(paused);
+        self
+    }
+
+    /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
+    pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
+        let mut run = self.guard.pull_run();
+        let task = self.guard.task_id;
+        let mut keep = |progress: &Progress| {
+            let pull = progress.pull.as_ref()?;
+            let (dir, run, step, mut work) = run.take()?;
+            // A rejoined task may have started waiting before its peer connected.
+            if work.repo.is_none()
+                && let Some((_, _, _, latest)) = self.guard.pull_run()
+            {
+                work.repo = latest.repo;
+            }
+            match crate::pulls::retry::Watching::keep(&dir, &run, &step, task, pull, work) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    eprintln!(
+                        "could not keep the pull request for run {run}, step {step}: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        let mut watch: Option<crate::pulls::retry::Watching> = None;
+        let mut retry = tokio::time::interval(Duration::from_secs(1));
+        let mut pause = self.pause.take();
+        let mut paused_ever = false;
+        let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
+        let result = loop {
+            tokio::select! {
+                result = &mut self.reply => break result,
+                Some(progress) = self.progress.recv() => {
+                    watch = watch.or_else(|| keep(&progress));
+                    on_progress(progress);
+                }
+                _ = retry.tick(), if watch.is_some() => {
+                    if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
+                        watch.clear();
+                    }
+                }
+                changed = async { pause.as_mut().unwrap().changed().await },
+                    if pause.is_some() => {
+                    if changed.is_err() {
+                        pause = None;
+                        continue;
+                    }
+                    let paused = *pause.as_mut().unwrap().borrow_and_update();
+                    paused_ever |= paused;
+                    if paused_ever {
+                        self.guard.send_pull_pause(paused);
+                    }
+                }
+                _ = resend.tick(), if pause.is_some() => {
+                    let paused = *pause.as_ref().unwrap().borrow();
+                    paused_ever |= paused;
+                    if paused_ever {
+                        self.guard.send_pull_pause(paused);
+                    }
+                }
+            }
+        };
+        // The reply and progress use separate channels. Deliver facts already queued
+        // for this task even when the reply was selected first.
+        while let Ok(progress) = self.progress.try_recv() {
+            watch = watch.or_else(|| keep(&progress));
+            on_progress(progress);
+        }
+        self.guard.armed = false;
+        reply_result(result)
+    }
+}
+
+/// A pending task's reply as the caller sees it: failures from the channel mean the
+/// peer is gone ([`PeerGone`]).
+pub(super) fn reply_result(
+    result: Result<Result<Delivered, String>, oneshot::error::RecvError>,
+) -> Result<Delivered> {
+    match result {
+        Ok(Ok(delivered)) => Ok(delivered),
+        Ok(Err(error)) => Err(anyhow::Error::new(PeerGone(error))),
+        Err(_) => Err(anyhow!("delegated task was dropped")),
+    }
+}
+
+impl Agent {
+    /// Delegates an LLM task to a connected peer and waits for its result.
+    /// Fails if the peer doesn't serve the provider, refuses the task, its checks
+    /// fail, or it disconnects.
+    pub async fn delegate(&self, peer: EndpointId, task: LlmTask) -> Result<String> {
+        let delivered = self.delegate_verified(peer, task).await?;
+        if delivered.ok {
+            Ok(delivered.output)
+        } else {
+            Err(anyhow!("{}", delivered.output))
+        }
+    }
+
+    /// Delegates a task and returns everything the peer sent back, including its
+    /// signed evidence, whether the task succeeded or not. Errs only if there is no
+    /// result (not connected, refused before running, disconnected).
+    pub async fn delegate_verified(&self, peer: EndpointId, task: LlmTask) -> Result<Delivered> {
+        self.send_task(peer, task, None)?.finish(|_| {}).await
+    }
+
+    /// Sends `peer` a task now (so it counts as this agent's work for it at once) and
+    /// returns its [`Delegation`], to wait for the result and progress. `origin` says
+    /// what it is part of. Fails if not connected, or the peer doesn't serve the
+    /// task's provider (a team step needs none).
+    pub fn send_task(
+        &self,
+        peer: EndpointId,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Result<Delegation> {
+        self.send_task_with(peer, task, origin, None)
+    }
+
+    /// Sends `peer` a turn of a lead session (`task.lead`), as [`Agent::send_task`] does, and
+    /// returns with its [`Delegation`] the calls its model makes to the lead tools: this agent
+    /// runs each under the session's rules and answers it. Calls stop when the delegation
+    /// ends or is dropped. Fails if `peer` doesn't run lead turns.
+    pub fn send_lead_turn(
+        &self,
+        peer: EndpointId,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Result<(Delegation, mpsc::UnboundedReceiver<LeadCall>)> {
+        ensure!(task.lead.is_some(), "a lead turn names its session");
+        let (calls, received) = mpsc::unbounded_channel();
+        let delegation = self.send_task_with(peer, task, origin, Some(calls))?;
+        Ok((delegation, received))
+    }
+
+    fn send_task_with(
+        &self,
+        peer: EndpointId,
+        mut task: LlmTask,
+        origin: Option<Origin>,
+        lead: Option<mpsc::UnboundedSender<LeadCall>>,
+    ) -> Result<Delegation> {
+        let work = self
+            .inner
+            .upgrades
+            .work
+            .clone()
+            .try_read_owned()
+            .map_err(|_| anyhow!("{}", peer_upgrade::UPGRADING))?;
+        ensure!(!self.standby(), "{}", peer_control::STANDBY);
+        if !is_plan_step(origin.as_ref()) {
+            self.inner.controls.admit_new_work()?;
+        }
+        let task_id = self.inner.new_task_id();
+        let (reply, rx) = oneshot::channel();
+        let (progress_tx, progress) = mpsc::unbounded_channel();
+        // A question follows the saved allowlist too, as chat does; the live one stays
+        // locked through the send.
+        if task.question_only && !self.inner.with_chat_allowlist(|allowed| allowed(&peer)) {
+            bail!("That responder is unavailable. Context is unavailable.");
+        }
+        let trust = self.inner.trust.lock().unwrap();
+        let entry = trust.get(&peer);
+        if task.question_only && entry.is_none() {
+            bail!("That responder is unavailable. Context is unavailable.");
+        }
+        let peers = self.inner.peers.lock().unwrap();
+        if self.standby() {
+            return Err(self.work_stopped());
+        }
+        let Some(handle) = peers.get(&peer) else {
+            if let Some(paused) =
+                entry.and_then(|p| pause::peer_pause(&p.name, p.paused, None, false, None))
+            {
+                return Err(paused.into());
+            }
+            return Err(PeerGone(format!("not connected to {}", peer.fmt_short())).into());
+        };
+        if let Some(paused) = handle.pause(entry.is_some_and(|p| p.paused)) {
+            return Err(paused.into());
+        }
+        if task.runs_model() && !handle.capabilities.contains(&task.provider) {
+            bail!("{} does not serve {}", handle.name, task.provider);
+        }
+        if task.question_only && !live_context(handle) {
+            bail!("This responder cannot answer chat questions safely. Context is unavailable.");
+        }
+        if task.exact_effort && !handle.exact_effort {
+            bail!(
+                "{} can't take an exact reasoning effort. Use its default or update it.",
+                handle.name
+            );
+        }
+        if task.lead.is_some() && !handle.lead_turns {
+            bail!(
+                "{} doesn't run lead turns: update it to a newer Proofkin",
+                handle.name
+            );
+        }
+        if task.check_run.is_some() && !handle.check_runs {
+            bail!(
+                "{} doesn't run checks on demand: update it to a newer Proofkin",
+                handle.name
+            );
+        }
+        self.name_pull_retry_profile(&mut task);
+        let request = Message::TaskRequest {
+            task_id,
+            task: Box::new(task),
+            origin,
+        };
+        if let Some(calls) = lead {
+            self.inner.lead.expect(task_id, peer, calls);
+        }
+        self.inner.pending.lock().unwrap().insert(
+            task_id,
+            PendingTask {
+                peer,
+                _work: Some(work),
+                reply,
+                request: Some(request.clone()),
+                progress: Some(progress_tx),
+                rejoining: false,
+            },
+        );
+        if handle.tx.send(request).is_err() {
+            self.inner.pending.lock().unwrap().remove(&task_id);
+            self.inner.lead.end(task_id);
+            return Err(PeerGone(format!("connection to {} closed", handle.name)).into());
+        }
+        Ok(Delegation {
+            guard: CancelOnDrop {
+                inner: self.inner.clone(),
+                peer,
+                task_id,
+                armed: true,
+            },
+            reply: rx,
+            progress,
+            pause: None,
+        })
+    }
+
+    /// Waits for the reply to `task_id`; dropping this future withdraws the request.
+    pub(super) async fn await_reply(
+        &self,
+        peer: EndpointId,
+        task_id: u64,
+        rx: oneshot::Receiver<Result<Delivered, String>>,
+    ) -> Result<Delivered> {
+        // Dropping this future (e.g. the user cancels) tells the peer to stop the task.
+        let mut guard = CancelOnDrop {
+            inner: self.inner.clone(),
+            peer,
+            task_id,
+            armed: true,
+        };
+        let result = rx.await;
+        guard.armed = false;
+        reply_result(result)
+    }
+
+    fn name_pull_retry_profile(&self, task: &mut LlmTask) {
+        if let Some(ask) = &mut task.pull_request
+            && let Some(profile) = &self.inner.pull_retries
+        {
+            ask.retry_profile = Some(profile.name.clone());
+        }
+    }
+
+    /// Waits again for task `task_id`, which this agent gave `peer` before it restarted
+    /// (see [`crate::plan::Resume`]): the same request goes to `peer` again, now or when
+    /// it connects, and `peer` answers it as a re-sent request: it goes on with the task
+    /// if it is still running it, sends the result it kept if it is done, or runs it if
+    /// it has neither. Plan steps wait for the peer for the longer, awake-time grace.
+    pub fn rejoin_task(
+        &self,
+        peer: EndpointId,
+        task_id: u64,
+        mut task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Delegation {
+        self.name_pull_retry_profile(&mut task);
+        self.inner.reserve_task_id(task_id);
+        let (reply, rx) = oneshot::channel();
+        let (progress_tx, progress) = mpsc::unbounded_channel();
+        let mut delegation = Delegation {
+            guard: CancelOnDrop {
+                inner: self.inner.clone(),
+                peer,
+                task_id,
+                armed: false,
+            },
+            reply: rx,
+            progress,
+            pause: None,
+        };
+        let work = match self.try_work_in_progress() {
+            Ok(work) => work,
+            Err(error) => {
+                let _ = reply.send(Err(error.to_string()));
+                return delegation;
+            }
+        };
+        let plan_step = is_plan_step(origin.as_ref());
+        let request = Message::TaskRequest {
+            task_id,
+            task: Box::new(task),
+            origin,
+        };
+        let peers = self.inner.peers.lock().unwrap();
+        if self.standby() {
+            let _ = reply.send(Err(self.work_stopped().to_string()));
+            return delegation;
+        }
+        let handle = peers.get(&peer);
+        let rejoining = plan_step && handle.is_none();
+        self.inner.pending.lock().unwrap().insert(
+            task_id,
+            PendingTask {
+                peer,
+                _work: Some(work),
+                reply,
+                request: Some(request.clone()),
+                progress: Some(progress_tx),
+                rejoining,
+            },
+        );
+        if let Some(handle) = handle {
+            let _ = handle.tx.send(request);
+        }
+        drop(peers);
+        if rejoining || !plan_step {
+            self.inner.give_up_unless_back(peer, task_id, plan_step);
+        }
+        delegation.guard.armed = true;
+        delegation
+    }
+}
