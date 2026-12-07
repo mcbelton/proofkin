@@ -4514,7 +4514,8 @@ impl GithubShare {
         Checks::load(&self.dir.path().join("repo-access.json")).unwrap()
     }
 
-    /// Alice's and Bob's agents, not started yet.
+    /// Alice's and Bob's agents, not started yet. Alice marks bob as another person's peer,
+    /// so its GitHub access is checked.
     fn nodes(&self) -> (Node, Node) {
         let mut alice = Node::new("alice").serving(vec![Provider::Copilot]);
         let mut bob = Node::new("bob");
@@ -4541,6 +4542,7 @@ impl GithubShare {
             host: "github.com".into(),
         };
         alice.trust.set_proven_github(&bob.id(), Some(bob_gh));
+        alice.trust.set_other_person(bob.id(), true);
         (alice, bob)
     }
 
@@ -4644,7 +4646,8 @@ async fn a_task_from_a_peer_whose_github_account_lost_access_is_refused_before_i
     // The folder is suspended for bob: the feed says why, and bob no longer sees it.
     assert_eq!(
         share_suspended(&mut events).await,
-        "Suspended folder app for bob: bob's GitHub account can no longer read acme/app"
+        "Suspended folder app for bob: bob's GitHub account can no longer read acme/app. If bob \
+         is yours, mark it as your own: proofkin peers own bob on (in the web UI: its Change…)"
     );
     timeout(wait(), async {
         while bob.peers()[0].shares.iter().any(|s| s.name == "app") {
@@ -4734,7 +4737,8 @@ async fn an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_wi
     let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
     assert_eq!(
         share_suspended(&mut events).await,
-        "Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app"
+        "Suspended folder app for bob: bob's GitHub account bob-gh can't read acme/app. If bob \
+         is yours, mark it as your own: proofkin peers own bob on (in the web UI: its Change…)"
     );
     assert!(bob.peers()[0].shares.iter().all(|s| s.name != "app"));
     let late = create_in_app("late.txt");
@@ -4748,6 +4752,102 @@ async fn an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_wi
         "the task didn't run"
     );
     assert_eq!(setup.github.asked(), 1, "checked once");
+}
+
+/// A worker set up before v0.55.1 (#1308): its saved allowlist gives its boss `bob` folder
+/// app, a linked repository's clone, with no mark that bob is the owner's own, and gives
+/// `carol` the folder too, marked as another person's, with no proven GitHub account. Started
+/// on this release, it counts bob as the owner's own, with a feed item that says how to take
+/// that back: bob keeps the folder, and its task and a pull request step there pass without
+/// asking GitHub. Carol is still checked: her folder is suspended with a feed item that says
+/// how to mark her as the owner's own.
+#[tokio::test]
+async fn a_boss_that_had_a_linked_repositorys_folder_before_the_checks_keeps_it_after_the_upgrade()
+{
+    let setup = GithubShare::new();
+    let (mut alice, bob) = setup.nodes();
+    // As the allowlist was saved before the checks: no mark either way.
+    alice.trust.set_other_person(bob.id(), false);
+    let carol = SecretKey::generate().public();
+    alice.trust.allow(TrustedPeer {
+        name: "carol".into(),
+        id: carol,
+        addrs: BTreeSet::new(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 5,
+        access: Access::WorkspaceWrite,
+        shares: vec!["app".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    alice.trust.set_other_person(carol, true);
+    assert!(!alice.trust.get(&bob.id()).unwrap().own);
+    let ((alice, mut events), (bob, _be)) = setup.start(alice, bob).await;
+
+    let counted = next_matching(&mut events, |e| matches!(e, Event::PeersCountedOwn { .. })).await;
+    let Event::PeersCountedOwn { text } = counted else {
+        unreachable!()
+    };
+    assert_eq!(
+        text,
+        "Counted as your own the peers that had a linked repository's folder before Proofkin \
+         checked other people's peers' GitHub access: bob. They keep their folders without a \
+         GitHub check. If one is another person's, take that back: proofkin peers own NAME off \
+         (in the web UI: its Change…)"
+    );
+    assert_eq!(
+        share_suspended(&mut events).await,
+        "Suspended folder app for carol: carol has proven no GitHub account to read acme/app \
+         with. If carol is yours, mark it as your own: proofkin peers own carol on (in the web \
+         UI: its Change…)"
+    );
+    let trusted = alice.trusted();
+    assert!(
+        trusted.get(&bob.id()).unwrap().own,
+        "bob is the owner's own"
+    );
+    assert!(!trusted.get(&carol).unwrap().own);
+
+    // Bob keeps the folder, and its task runs there.
+    timeout(wait(), async {
+        while !bob.peers()[0].shares.iter().any(|s| s.name == "app") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bob still sees app");
+    bob.delegate(alice.id(), create_in_app("kept.txt"))
+        .await
+        .unwrap();
+    assert!(setup.app().join("kept.txt").is_file());
+
+    // A pull request step from bob passes too; carol's tasks are refused, saying how to mark
+    // her as the owner's own.
+    let app = alice.shares().get("app").cloned().unwrap();
+    let repos = proofkin::github::RepoStore::load(&setup.repos_path())
+        .unwrap()
+        .repos;
+    setup
+        .access
+        .gate(&trusted, &bob.id(), &app, &repos, true)
+        .await
+        .unwrap();
+    let refused = setup
+        .access
+        .gate(&trusted, &carol, &app, &repos, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.reason,
+        "carol has proven no GitHub account to read acme/app with. If carol is yours, mark it \
+         as your own: proofkin peers own carol on (in the web UI: its Change…)"
+    );
+    assert_eq!(setup.github.asked(), 0, "GitHub wasn't asked about either");
 }
 
 #[derive(Clone, Copy)]
@@ -13538,6 +13638,90 @@ fn the_cli_asks_to_confirm_before_another_persons_peer_acts_as_the_owner() {
     ));
     assert!(ok, "{error}");
     assert!(!profile.trust().unwrap().get_by_name("mine").unwrap().own);
+}
+
+/// `proofkin peers own NAME on|off` marks an allowlisted peer as the owner's own and back
+/// (#1308): on also takes back a mark that it is another person's, and `peers list` says it
+/// is yours; off also forgets the mark v0.55.1's `proofkin join` kept. A peer that isn't on
+/// the allowlist is refused.
+#[test]
+fn peers_own_marks_a_peer_as_the_owners_own_and_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let boss = SecretKey::generate().public();
+    let mut trust = TrustStore::default();
+    trust.allow(TrustedPeer {
+        name: "boss".into(),
+        id: boss,
+        addrs: BTreeSet::new(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 5,
+        access: Access::WorkspaceWrite,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    trust.set_other_person(boss, true);
+    trust.save(&profile.trust_path()).unwrap();
+    let cli = |args: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args.split_whitespace())
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (out.status.success(), said(&out.stdout), said(&out.stderr))
+    };
+
+    let (ok, said, error) = cli("peers own boss on --profile worker");
+    assert!(ok, "{error}");
+    assert!(
+        said.starts_with(
+            "profile 'worker': boss is one of your own peers: it gets your linked \
+             repositories' folders without a GitHub check\n"
+        ),
+        "{said}"
+    );
+    let saved = profile.trust().unwrap();
+    assert!(saved.get(&boss).unwrap().own);
+    assert!(!saved.is_other_person(&boss), "no longer another person's");
+    let (ok, listed, error) = cli("peers list --profile worker");
+    assert!(ok, "{error}");
+    assert!(listed.contains("; your own"), "{listed}");
+
+    // As v0.55.1's `proofkin join` recorded its boss, too.
+    profile
+        .update_trust(|trust| {
+            trust.own.insert(boss);
+            Ok(())
+        })
+        .unwrap();
+    let (ok, said, error) = cli(&format!("peers own {boss} off --profile worker"));
+    assert!(ok, "{error}");
+    assert!(
+        said.starts_with("profile 'worker': boss isn't marked as one of your own peers"),
+        "{said}"
+    );
+    let saved = profile.trust().unwrap();
+    assert!(!saved.get(&boss).unwrap().own);
+    assert!(!saved.own.contains(&boss));
+    let (ok, listed, _) = cli("peers list --profile worker");
+    assert!(ok && !listed.contains("; your own"), "{listed}");
+
+    let (ok, _, error) = cli("peers own nobody on --profile worker");
+    assert!(!ok);
+    assert!(
+        error.contains("no allowlisted peer nobody in profile 'worker'"),
+        "{error}"
+    );
 }
 
 /// `proofkin peers caps` sets the caps on what a peer's tasks may use of a profile's model

@@ -1096,10 +1096,10 @@
         <span class="muted small" id="github-hint">The login its owner says it has, shown on the allowlist. Pull request steps ask the account this peer proves when it connects, and flag this one when it disagrees. Without an account, this is another person's peer unless you mark it as your own below.</span>
       </label>
       <label class="check">
-        <input id="add-own" type="checkbox">
+        <input id="add-own" type="checkbox" aria-describedby="own-hint">
         <span>This is one of my own machines or agents</span>
       </label>
-      <span class="muted small">Your own peers may use account-backed MCP offers without being named on each one. Leave this unticked for another person, including when you do not know their GitHub account.</span>
+      <span class="muted small" id="own-hint">Your own peers may use account-backed MCP offers without being named on each one, and get your linked repositories' folders without a GitHub check, also one a check suspended. Leave this unticked for another person, including when you do not know their GitHub account.</span>
       <label class="check">
         <input id="add-delegate" type="checkbox">
         <span>Allow this peer to run tasks on this agent's accounts</span>

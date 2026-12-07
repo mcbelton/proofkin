@@ -20427,6 +20427,155 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
     agent.shutdown().await;
 }
 
+/// The web UI's switch for a peer (#1308), "This is one of my own machines or agents" in its
+/// Change…, marks it as the owner's own through the API: it gets a linked repository's folder
+/// without a GitHub check, also after a check refused it, and is no longer another person's.
+/// Switched off, it is checked again. A change that marks a peer both as the owner's own and
+/// as another person's is refused.
+#[tokio::test]
+async fn the_web_uis_own_switch_marks_a_peer_as_the_owners_own_and_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    std::fs::create_dir(home.path().join("app")).unwrap();
+    let path = shares
+        .add("app", &home.path().join("app"), Access::Full)
+        .unwrap()
+        .path
+        .clone();
+    let repo = proofkin::github::Repo {
+        name: "app".into(),
+        slug: "acme/app".into(),
+        host: "github.com".into(),
+        path,
+        branch: "main".into(),
+    };
+    proofkin::github::RepoStore {
+        repos: vec![repo.clone()],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let github = Arc::new(FixedGithub(Mutex::new(RepoPermission::None)));
+    let mut config = AgentConfig::new("alice", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    config.repos_path = Some(profile.repos_path());
+    let access = Arc::new(RepoAccess::new(
+        profile.repo_access_path(),
+        github,
+        Own::default(),
+    ));
+    config.repo_access = Some(access.clone());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        workspace: home.path().to_path_buf(),
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        providers: vec![Provider::Copilot],
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let call = |method: &'static str, path: String, body: Value| {
+        let token = token.to_owned();
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let boss = SecretKey::generate().public();
+    let added = call(
+        "POST",
+        "/api/trust".to_owned(),
+        json!({
+            "ticket": boss.to_string(),
+            "name": "boss",
+            "delegate": true,
+            "access": "workspace-write",
+            "shares": ["data"],
+            "other_person": true,
+        }),
+    )
+    .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let change = |own: Option<bool>, other: Option<bool>| {
+        let mut body = json!({
+            "delegate": true,
+            "access": "workspace-write",
+            "shares": ["data", "app"],
+        });
+        if let Some(own) = own {
+            body["own"] = json!(own);
+        }
+        if let Some(other) = other {
+            body["other_person"] = json!(other);
+        }
+        call("PUT", format!("/api/trust/{boss}"), body)
+    };
+    let no_account = "boss has proven no GitHub account to read acme/app with, so it can't \
+                      have folder app";
+    let refused = change(None, None).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"], no_account);
+    let both = change(Some(true), Some(true)).await;
+    assert_eq!(both.status, 400, "{}", both.body);
+    assert_eq!(
+        both.json()["error"],
+        "a peer can't be both one of your own and another person's: untick one"
+    );
+
+    // Switched on: the owner's own, with the folder, and its pull request steps pass.
+    let marked = change(Some(true), None).await;
+    assert_eq!(marked.status, 200, "{}", marked.body);
+    let saved = profile.trust().unwrap();
+    let entry = saved.get(&boss).unwrap();
+    assert!(entry.own && entry.shares.contains(&"app".to_owned()));
+    assert!(!saved.is_other_person(&boss));
+    let live = agent.trusted();
+    assert!(live.get(&boss).unwrap().own && !live.is_other_person(&boss));
+    let app = agent.shares().get("app").cloned().unwrap();
+    let repos = [repo];
+    access.gate(&live, &boss, &app, &repos, true).await.unwrap();
+    let state = call("GET", "/api/state".to_owned(), Value::Null)
+        .await
+        .json();
+    let listed = state["trusted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "boss")
+        .unwrap()
+        .clone();
+    assert_eq!(listed["own"], true, "{listed}");
+
+    // Switched off, it is checked again: without an account it can't keep the folder.
+    let unmarked = change(Some(false), None).await;
+    assert_eq!(unmarked.status, 400, "{}", unmarked.body);
+    assert_eq!(unmarked.json()["error"], no_account);
+    let data_only = json!({
+        "delegate": true,
+        "access": "workspace-write",
+        "shares": ["data"],
+        "own": false,
+    });
+    let data_only = call("PUT", format!("/api/trust/{boss}"), data_only).await;
+    assert_eq!(data_only.status, 200, "{}", data_only.body);
+    assert!(!profile.trust().unwrap().get(&boss).unwrap().own);
+    assert!(!agent.trusted().get(&boss).unwrap().own);
+    agent.shutdown().await;
+}
+
 /// The allowlist dialog offers a peer's Microsoft 365 grant after its folders: receiving
 /// Microsoft 365 content, the sensitivity labels it may receive (what `unlabeled` means, and
 /// that content without label information never goes to a peer) and Work IQ tools; each of

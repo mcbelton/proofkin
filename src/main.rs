@@ -3865,6 +3865,23 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Mark an allowlisted peer as one of your own machines or agents, or not. Your own peers
+    /// get your linked repositories' folders without a GitHub check: marking one gives it
+    /// back a folder a check suspended, and takes back a mark that it is another person's.
+    #[command(after_help = "\
+examples:
+  proofkin peers own boss on --profile worker
+  proofkin peers own boss off --profile worker
+A running agent checks the peer's next task with it at once; the peer sees a folder it gets
+back once it reconnects or the agent restarts (the web UI's Change… does both at once).")]
+    Own {
+        /// Peer name or endpoint id.
+        peer: String,
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Share this machine's readings with another person's peer, or stop (default: off).
     /// Your own peers always get them: processor, memory and disk readings and their last
     /// hour, which can show when someone is at this machine. Another person's peer gets only
@@ -10692,6 +10709,43 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 profile.name
             );
         }
+        PeersCommand::Own {
+            peer,
+            setting,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let own = setting == Switch::On;
+            let (name, _) = profile.update_trust(|trust| {
+                let id = trust
+                    .peers
+                    .iter()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                    .map(|p| p.id);
+                id.and_then(|id| trust.set_own(&id, own)).with_context(|| {
+                    format!("no allowlisted peer {peer} in profile '{}'", profile.name)
+                })
+            })?;
+            if own {
+                println!(
+                    "profile '{}': {name} is one of your own peers: it gets your linked \
+                     repositories' folders without a GitHub check",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "profile '{}': {name} isn't marked as one of your own peers: unless it \
+                     proved your GitHub account, it gets a linked repository's folder only if \
+                     the GitHub account it proved can read the repository",
+                    profile.name
+                );
+            }
+            println!(
+                "A running agent checks {name}'s next task with it at once; {name} sees a folder \
+                 it gets back once it reconnects or the agent restarts (the web UI's Change… \
+                 does both at once)."
+            );
+        }
         PeersCommand::MachineReadings {
             peer,
             setting,
@@ -11942,7 +11996,9 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PeerKey { warn, text } => {
                     println!("{}{text}", if warn { "! " } else { "" })
                 }
-                Event::ShareSuspended { text } => println!("! {text}"),
+                Event::ShareSuspended { text } | Event::PeersCountedOwn { text } => {
+                    println!("! {text}")
+                }
             }
         }
     });

@@ -2283,6 +2283,10 @@ async fn start_inner(
                     pump.broadcast_peers();
                 }
                 Event::ShareSuspended { text } => pump.system("warn", text),
+                Event::PeersCountedOwn { text } => {
+                    pump.system("warn", text);
+                    pump.broadcast_peers();
+                }
             }
         }
     });
@@ -10270,11 +10274,13 @@ async fn allow_peer(
         return Err(bad_request("that is this agent's own ticket"));
     }
     let shares = granted_shares(&s, body.delegate, body.shares)?;
+    let other_person = other_person_of_change(body.own, body.other_person)?;
     let repo_notes = check_repo_grant(
         &s,
         &ticket.addr.id,
         Some(name.as_str()),
-        body.other_person,
+        other_person,
+        body.own,
         body.delegate,
         &shares,
     )
@@ -10286,9 +10292,8 @@ async fn allow_peer(
     let (peer, other, readings) = s
         .edit_trust(
             |trust| {
-                let other = body
-                    .other_person
-                    .unwrap_or_else(|| trust.other_person_of(&ticket.addr.id, &name));
+                let other =
+                    other_person.unwrap_or_else(|| trust.other_person_of(&ticket.addr.id, &name));
                 let readings = other
                     && body
                         .machine_readings
@@ -10330,6 +10335,9 @@ async fn allow_peer(
                 trust.allow(peer.clone());
                 trust.set_other_person(peer.id, other);
                 trust.set_machine_readings(peer.id, readings);
+                if body.own == Some(false) {
+                    trust.own.remove(&peer.id);
+                }
                 Ok((peer, other, readings))
             },
             |agent, (peer, other, readings)| {
@@ -10398,25 +10406,49 @@ fn granted_shares(
     Ok(shares)
 }
 
+/// Whether a change makes the peer another person's: marking it as the owner's own says it
+/// isn't. A change that says both is refused.
+fn other_person_of_change(
+    own: Option<bool>,
+    other_person: Option<bool>,
+) -> Result<Option<bool>, ApiError> {
+    match (own, other_person) {
+        (Some(true), Some(true)) => Err(bad_request(
+            "a peer can't be both one of your own and another person's: untick one",
+        )),
+        (Some(true), _) => Ok(Some(false)),
+        (_, other) => Ok(other),
+    }
+}
+
 /// Before peer `peer` (named `name`, or as the allowlist names it) may delegate tasks in
 /// `folders`: when this agent checks other people's peers' GitHub access (see
 /// [`crate::repo_access`]), that the GitHub account it proved may read each linked
 /// repository they hold. `other_person` is whether the change marks it as another person's
-/// peer (absent: as marked now), which is checked whoever it is. Ok: notes on the folders it
-/// gets read-only; Err: why it can't have one.
+/// peer (absent: as marked now), which is checked whoever it is, and `own` whether it marks
+/// it as the owner's own (absent: as marked now), which isn't checked. Ok: notes on the
+/// folders it gets read-only; Err: why it can't have one.
 async fn check_repo_grant(
     s: &AppState,
     peer: &iroh::EndpointId,
     name: Option<&str>,
     other_person: Option<bool>,
+    own: Option<bool>,
     delegate: bool,
     folders: &[String],
 ) -> Result<Vec<String>, ApiError> {
     let Some(access) = s.agent.repo_access().filter(|_| delegate) else {
         return Ok(Vec::new());
     };
+    if own == Some(true) {
+        return Ok(Vec::new());
+    }
     let profile = s.info.profile.reload().map_err(internal)?;
     let mut trust = profile.trust().map_err(internal)?;
+    if own == Some(false) {
+        trust.set_own(peer, false);
+        trust.own.remove(peer);
+    }
     let known = trust.get(peer);
     let Some(name) = name
         .map(str::to_owned)
@@ -10528,10 +10560,12 @@ async fn change_peer(
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
     let own_login = s.profile_now().github_user();
+    let other_person = other_person_of_change(body.own, body.other_person)?;
     // Unknown peers are refused below, as not on the allowlist.
     let repo_notes = match id.parse::<iroh::EndpointId>() {
         Ok(peer) => {
-            check_repo_grant(&s, &peer, None, body.other_person, body.delegate, &shares).await?
+            let (own, delegate) = (body.own, body.delegate);
+            check_repo_grant(&s, &peer, None, other_person, own, delegate, &shares).await?
         }
         Err(_) => Vec::new(),
     };
@@ -10544,9 +10578,7 @@ async fn change_peer(
                     .find(|peer| peer.id.to_string() == id)
                     .ok_or(PeerNotAllowed)?
                     .id;
-                let other = body
-                    .other_person
-                    .unwrap_or_else(|| trust.is_other_person(&found));
+                let other = other_person.unwrap_or_else(|| trust.is_other_person(&found));
                 let readings = other
                     && body
                         .machine_readings
@@ -10559,6 +10591,10 @@ async fn change_peer(
                 }
                 trust.set_other_person(found, other);
                 trust.set_machine_readings(found, readings);
+                if body.own == Some(false) {
+                    // Also the mark v0.55.1's `proofkin join` kept (see `TrustStore::own`).
+                    trust.own.remove(&found);
+                }
                 let peer = trust
                     .peers
                     .iter_mut()

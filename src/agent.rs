@@ -1300,8 +1300,15 @@ pub enum Event {
         text: String,
     },
     /// A linked repository's folder was suspended for another person's peer, because its
-    /// GitHub account can't read the repository (see [`crate::repo_access`]): why.
+    /// GitHub account can't read the repository (see [`crate::repo_access`]): why, and how to
+    /// mark the peer as the owner's own if it is.
     ShareSuspended {
+        text: String,
+    },
+    /// Once, after the upgrade that brought GitHub access checks, peers that already had a
+    /// linked repository's folder were counted as the owner's own, so they keep it (see
+    /// [`crate::repo_access::RepoAccess::upgrade`]): which, and how to take that back.
+    PeersCountedOwn {
         text: String,
     },
 }
@@ -5206,9 +5213,12 @@ impl Inner {
         Ok(())
     }
 
-    /// Once, after the upgrade that brought GitHub access checks: checks the folders already
-    /// shared with other people's peers that hold a linked repository, and suspends those
-    /// that fail with a feed item each (see [`crate::repo_access::RepoAccess::upgrade`]).
+    /// Once, after the upgrade that brought GitHub access checks: counts as the owner's own
+    /// the peers that already had a linked repository's folder and that the owner hadn't
+    /// marked as another person's, with a feed item that names them; then checks the folders
+    /// already shared with other people's peers that hold a linked repository, and suspends
+    /// those that fail with a feed item each (see
+    /// [`crate::repo_access::RepoAccess::upgrade`]).
     async fn check_shares_after_upgrade(self: Arc<Self>) {
         let Some(access) = self.repo_access.clone() else {
             return;
@@ -5223,11 +5233,20 @@ impl Inner {
         let trust = access.trust_now(&self.trust.lock().unwrap());
         let shares = self.shares.lock().unwrap().clone();
         match access.upgrade(&trust, &shares, &repos).await {
-            Ok(suspended) => {
+            Ok(upgraded) => {
+                {
+                    let mut trust = self.trust.lock().unwrap();
+                    for id in &upgraded.own {
+                        trust.set_own(id, true);
+                    }
+                }
                 // Peers that connected meanwhile learn what the checks left them: a folder
-                // suspended, or read-only.
+                // kept, suspended, or read-only.
                 self.send_shares();
-                for text in suspended {
+                if let Some(text) = upgraded.counted {
+                    let _ = self.events.send(Event::PeersCountedOwn { text });
+                }
+                for text in upgraded.suspended {
                     let _ = self.events.send(Event::ShareSuspended { text });
                 }
             }

@@ -10616,6 +10616,18 @@ function syncOtherPerson() {
   syncDelegateFields();
 }
 
+/** A peer is one of yours or another person's, not both: ticking one unticks the other. */
+function syncOwnOrOther(e) {
+  const own = $("#add-own");
+  const other = $("#add-other");
+  if (e.currentTarget === own && own.checked && other.checked) {
+    other.checked = false;
+    syncOtherPerson();
+  } else if (e.currentTarget === other && other.checked) {
+    own.checked = false;
+  }
+}
+
 /** Ticks the folders in `selected` (default: the data folder). */
 function renderShareChecks(selected = ["data"]) {
   const box = $("#add-shares");
@@ -11688,6 +11700,8 @@ function init() {
   $("#add-delegate").addEventListener("change", syncDelegateFields);
   $("#add-access").addEventListener("change", syncDelegateFields);
   $("#add-other").addEventListener("change", syncOtherPerson);
+  $("#add-other").addEventListener("change", syncOwnOrOther);
+  $("#add-own").addEventListener("change", syncOwnOrOther);
   $("#add-m365").addEventListener("change", syncM365Fields);
   $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
   $("#invite-open").addEventListener("click", () => {
