@@ -18,7 +18,7 @@
         "agents::another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in",
         "lib::agent::a_load_without_the_machine_says_its_slots_and_whether_there_is_room",
         "lib::capacity::a_peer_withholding_its_machine_has_room_by_what_it_says",
-        "lib::plan::a_member_withholding_its_machine_readings_is_placed_by_its_room",
+        "lib::plan::forecast::a_member_withholding_its_machine_readings_is_placed_by_its_room",
         "lib::trust::machine_readings_go_to_own_peers_and_to_another_persons_only_once_opted_in",
         "lib::trust::a_rotated_key_keeps_the_machine_readings_choice",
         "ui::machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes"

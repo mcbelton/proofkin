@@ -251,7 +251,7 @@ status), not every update.
   Tab and Esc are its own (a chat's Enter doesn't send). In a plan, Ctrl+Space opens it
   at the caret (named in `aria-keyshortcuts`), and each choice says what it means.
 - What a plan's words mean is said once, in `planText.GRAMMAR.meanings` next to the
-  parser's word lists (a test in `src/plan.rs` keeps them equal): the suggestions show it
+  parser's word lists (a test in `src/plan/parsing.rs` keeps them equal): the suggestions show it
   beside each choice and the plan's colors show it on hover and, in `.pc-meaning` under
   the box (named in its `aria-describedby`, not a live region), for the part at the caret.
   Don't write a meaning anywhere else.

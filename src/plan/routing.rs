@@ -1,0 +1,664 @@
+//! A running step's way to a peer: picking the peer, waiting on it, taking work back to move
+//! it, and its timeout and pauses.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::{Result, anyhow, bail};
+use iroh::EndpointId;
+
+use super::checking::{admits_step, checked_step, unable};
+use super::controls::{Moves, RunPauses, StepStopped};
+use super::forecast::HeavyWork;
+use super::parsing::timeout_text;
+use super::placement::{Choice, FolderUse, FolderWait, choose_peer_with, folder_use, origin_name};
+use super::pull_requests::pr_branch_sources;
+use super::{
+    Plan, Recipients, RunContext, SentStep, SentWork, SquadStore, Step, StepRoute, StepState,
+    Target,
+};
+use crate::agent::{Agent, ApprovalSteps, Delivered, PeerGone, PeerInfo, PeerPaused};
+use crate::check_history::CheckHistory;
+use crate::llm::LlmTask;
+use crate::protocol::{Phase, Progress};
+
+#[cfg(doc)]
+use super::Resume;
+
+#[derive(Default)]
+struct Loads {
+    by_peer: HashMap<String, usize>,
+    pending_by_machine: HashMap<String, u64>,
+}
+
+fn loads(agent: &Agent, peers: &[PeerInfo]) -> Loads {
+    let mut loads = Loads::default();
+    for peer in peers {
+        let pending = agent.pending_to(peer.id);
+        let others = peer.load.map_or(0, |load| {
+            (load.running as usize)
+                .saturating_add(load.queued as usize)
+                .saturating_sub(load.yours as usize)
+        });
+        loads
+            .by_peer
+            .insert(peer.name.clone(), others.saturating_add(pending));
+        if pending > 0
+            && let Some(machine) = &peer.machine
+        {
+            // Count dispatches as soon as we send them, before another report can arrive.
+            *loads
+                .pending_by_machine
+                .entry(machine.id.clone())
+                .or_default() += pending as u64;
+        }
+    }
+    loads
+}
+
+/// Why a squad step may move to another member: it never ran on its peer (refused,
+/// or the peer stopped first), or the peer dropped and didn't come back.
+pub fn movable(result: &Result<Delivered>) -> Option<String> {
+    match result {
+        Ok(d) if d.refused => Some(
+            d.output
+                .lines()
+                .next()
+                .unwrap_or("it refused the step")
+                .to_owned(),
+        ),
+        Err(error) if error.is::<PeerGone>() || error.is::<PeerPaused>() => {
+            Some(format!("{error:#}"))
+        }
+        _ => None,
+    }
+}
+
+/// Why step `step`'s peer `peer` is gone on purpose (#1309), when the step goes to its squad
+/// at once and, if no member can take it, waits at the boss for one rather than for that
+/// peer: a step a model runs (a pull request step is resumed and taken over as before) on a
+/// squad, or pinned with a fallback squad. One pinned without waits at the boss too once its
+/// peer was removed from the allowlist; when its peer stopped it fails as before, and the boss
+/// resumes it once the peer is back.
+pub(super) fn gone_peer(agent: &Agent, step: &Step, peer: &str) -> Option<String> {
+    if !step.runs_model() {
+        return None;
+    }
+    let departure = agent.departure(peer)?;
+    let squad = matches!(step.target, Target::Squad(_)) || step.fallback.is_some();
+    (squad || departure.removed).then_some(departure.why)
+}
+
+/// What a step whose peer is gone on purpose (`why`) says while it waits at the boss
+/// (#1309): for a member of its squad, with why none can take it now (`error`), or, pinned,
+/// for its peer to be allowed again or its owner to move it.
+pub(super) fn gone_wait(why: &str, step: &Step, error: Option<&anyhow::Error>) -> String {
+    match (&step.target, error) {
+        (Target::Peer(name), _) => format!(
+            "{why}: it waits here until {name} is allowed again and connects, or you move it \
+             (Move to…)"
+        ),
+        (target, Some(error)) => {
+            format!("waiting for a member of {target} to take it: {why}; {error:#}")
+        }
+        (target, None) => format!("waiting for a member of {target} to take it: {why}"),
+    }
+}
+
+/// The wait of a step `peer` refused for its full queue: "waiting: bob's queue is full, 10 of
+/// 10". It goes when the queue has room.
+pub(super) fn queue_full_wait(peer: &str, output: &str) -> Option<String> {
+    let (queued, limit) = crate::agent::queue_full_in(output)?;
+    Some(format!(
+        "waiting: {peer}'s queue is full, {queued} of {limit}"
+    ))
+}
+
+pub(super) enum StepMove<'a> {
+    Unstarted(String),
+    Stopped { result: &'a Delivered, why: &'a str },
+}
+
+pub(super) fn step_move<'a>(
+    step: &Step,
+    result: &'a Result<Delivered>,
+    handed_on: bool,
+) -> Option<StepMove<'a>> {
+    if !matches!(step.target, Target::Squad(_)) || handed_on {
+        return None;
+    }
+    if let Ok(result) = result
+        && !result.ok
+        && !result.refused
+        && (result.evidence.is_none() || result.verified)
+        && let Some(why) = result.stopped.as_deref()
+    {
+        return Some(StepMove::Stopped { result, why });
+    }
+    movable(result).map(StepMove::Unstarted)
+}
+
+/// A step's work: its result, to come.
+pub(super) type Work = std::pin::Pin<Box<dyn Future<Output = Result<Delivered>> + Send>>;
+
+/// Whether a member's progress says the step waits for its machine: its resources (see
+/// [`crate::resources::is_wait`]) or a free slot in the machine's task budget.
+pub(super) fn held_by_machine(progress: &Progress) -> bool {
+    progress.phase == Phase::Queued
+        && (crate::resources::is_wait(&progress.text)
+            || progress.text.contains(crate::check_slots::MACHINE_FULL))
+}
+
+/// Whether `peer` can start a step now (#1286): it says how busy it is, it isn't paused, it
+/// has room and a free task slot. Placement already left out members whose folder is busy.
+fn starts_now(peer: &PeerInfo) -> bool {
+    peer.pause().is_none()
+        && peer.load.is_some_and(|load| {
+            !load.paused && load.room != Some(false) && load.slots > load.running + load.queued
+        })
+}
+
+/// Why a squad step sent to a member of `#squad`, whose model hasn't started there, moves
+/// (#1286), given where it would go next (`next`): its member left the squad (`member` is
+/// false), or the step is queued there (`queued`, what its card says) while another member
+/// can start it now. None: it stays.
+pub(super) fn shift_reason(
+    squad: &str,
+    member: bool,
+    queued: Option<&str>,
+    next: &Result<Choice>,
+) -> Option<String> {
+    match next {
+        Ok(_) if !member => Some(format!("it left #{squad}")),
+        Err(error) if !member && error.is::<FolderWait>() => Some(format!("it left #{squad}")),
+        Ok(choice) if starts_now(&choice.peer) => queued.map(|text| {
+            format!(
+                "{}; {} can start it now",
+                crate::runs::one_line(text),
+                choice.peer.name
+            )
+        }),
+        _ => None,
+    }
+}
+
+/// Where steps that haven't started go (#1050): `@peer` or `#squad` (see [`Moves`]), and
+/// for a pull request step, where it was moved to take over its pull request (#1309), else
+/// the peer that made a moved step's branch.
+pub(super) fn routed<'a>(
+    plan: &Plan,
+    step: &'a Step,
+    moved: &Moves,
+    states: &BTreeMap<String, StepState>,
+) -> std::borrow::Cow<'a, Step> {
+    let to = if step.pr {
+        moved.get(&step.id).cloned().or_else(|| {
+            pr_branch_sources(plan, step)
+                .iter()
+                .filter(|source| moved.contains_key(&source.id))
+                .find_map(|source| match states.get(&source.id) {
+                    Some(StepState::Done { peer, .. }) => Some(Target::Peer(peer.clone())),
+                    _ => None,
+                })
+        })
+    } else {
+        moved.get(&step.id).cloned()
+    };
+    match to {
+        Some(target) if target != step.target => std::borrow::Cow::Owned(Step {
+            target,
+            ..step.clone()
+        }),
+        _ => std::borrow::Cow::Borrowed(step),
+    }
+}
+
+/// `work`, unless it is taken back to move before it ends: then the peer is treated as gone
+/// (see [`movable`]), and dropping `work` cancels its task there.
+pub(super) async fn unless_moved(
+    work: Work,
+    moved: tokio::sync::oneshot::Receiver<String>,
+) -> Result<Delivered> {
+    tokio::select! {
+        result = work => result,
+        Ok(why) = moved => Err(PeerGone(why).into()),
+    }
+}
+
+/// The work of `step`, sent before this agent restarted, waited for again (see
+/// [`Resume`]): who it went to, and its result to come. It is left running if this
+/// agent stops again.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rejoin(
+    agent: &Agent,
+    sent: SentStep,
+    progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
+    retro: &crate::retro::Trace,
+    step: &str,
+    approval_steps: Option<ApprovalSteps>,
+    review: Option<crate::signoff::Review>,
+    pull_pauses: Option<&RunPauses>,
+) -> (String, Work) {
+    let peer = sent
+        .peer_id
+        .as_deref()
+        .and_then(|id| id.parse::<EndpointId>().ok());
+    agent.keep_on_exit(sent.task_id);
+    let work: Work = match (sent.work, peer) {
+        (SentWork::Task { task, origin, .. }, Some(peer)) => {
+            let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
+            let report = retro.clone().reporting(step.to_owned(), progress.clone());
+            match pull_pauses {
+                Some(pauses) => pausing_rounds(delegation, pauses, step, report),
+                None => Box::pin(delegation.finish(report)),
+            }
+        }
+        (SentWork::Task { .. }, None) => {
+            Box::pin(async { Err(anyhow!("it isn't known which peer has its task")) })
+        }
+        (
+            SentWork::Approval {
+                title,
+                text,
+                changes,
+                ..
+            },
+            approver,
+        ) => {
+            let (agent, task_id) = (agent.clone(), sent.task_id);
+            let ask = crate::agent::ApprovalAsk {
+                title,
+                text,
+                preview: BTreeMap::new(),
+                changes,
+            };
+            Box::pin(async move {
+                agent
+                    .ask_approval(approver, task_id, &ask, true, approval_steps, review)
+                    .await
+            })
+        }
+        (SentWork::Changes, _) => Box::pin(async {
+            Err(anyhow!(
+                "this agent stopped while the step made Microsoft 365 changes: none is made again; check in Microsoft 365 which were made"
+            ))
+        }),
+        (SentWork::PullWatch, _) => Box::pin(async {
+            Err(anyhow!(
+                "the run didn't keep the pull request the boss was watching"
+            ))
+        }),
+    };
+    (sent.peer, work)
+}
+
+/// `work`, cancelled (by dropping it) once `secs` of awake time have passed (time the
+/// machine sleeps doesn't count, see [`crate::awake`]).
+pub(super) async fn within<T>(
+    secs: Option<u64>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match secs {
+        None => work.await,
+        Some(secs) => crate::awake::timeout(std::time::Duration::from_secs(secs), work)
+            .await
+            .unwrap_or_else(|| {
+                Err(anyhow!(
+                    "cancelled: it took longer than its timeout={}",
+                    timeout_text(secs)
+                ))
+            }),
+    }
+}
+
+/// [`within`] for step `id` of a run with `pauses`: time the plan or the step is paused
+/// doesn't count toward its timeout, and when `stoppable`, pausing the step stops its work
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
+pub(super) async fn within_pauses<T>(
+    secs: Option<u64>,
+    pauses: RunPauses,
+    id: String,
+    stoppable: bool,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let stopped = async {
+        let mut changes = pauses.subscribe();
+        if !stoppable
+            || changes
+                .wait_for(|p| p.steps.contains_key(&id))
+                .await
+                .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    };
+    let timed = async {
+        match secs {
+            None => work.await,
+            Some(secs) => crate::awake::timeout_except(
+                std::time::Duration::from_secs(secs),
+                || pauses.holds(&id),
+                work,
+            )
+            .await
+            .unwrap_or_else(|| {
+                Err(anyhow!(
+                    "cancelled: it took longer than its timeout={}",
+                    timeout_text(secs)
+                ))
+            }),
+        }
+    };
+    tokio::select! {
+        result = timed => result,
+        () = stopped => Err(StepStopped.into()),
+    }
+}
+
+/// A pull request step's delegated work, whose peer makes no round and doesn't merge while
+/// the plan or the step is paused (see [`crate::agent::Delegation::pause_with`]).
+pub(super) fn pausing_rounds(
+    delegation: crate::agent::Delegation,
+    pauses: &RunPauses,
+    step: &str,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Work {
+    let (held, forward) = pauses.hold_flag(step);
+    Box::pin(async move {
+        tokio::select! {
+            result = delegation.pause_with(held).finish(progress) => result,
+            () = forward => Err(anyhow!("the plan's pauses ended")),
+        }
+    })
+}
+
+/// The owner's allowlist as it is at this moment, for a check at send time.
+pub(super) fn fresh_recipients(agent: &Agent, ctx: &RunContext) -> Recipients {
+    Recipients {
+        trust: agent.trusted(),
+        ..ctx.recipients.clone()
+    }
+}
+
+/// A stopped squad step needs another member, not merely a connected squad.
+pub(crate) fn check_resume_members(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    avoid: &BTreeMap<String, String>,
+) -> Result<()> {
+    for step in &plan.steps {
+        if let (Target::Squad(squad), Some(stopped)) = (&step.target, avoid.get(&step.id)) {
+            let able = squads.online(squad, peers).is_some_and(|members| {
+                members.into_iter().any(|peer| {
+                    &peer.name != stopped && admits_step(peer, step) && unable(step, peer).is_none()
+                })
+            });
+            if !able {
+                bail!(
+                    "step {}: no other online member of #{squad} can run it",
+                    step.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Picks from connected peers, except those that handed this work down or already tried it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_peer(
+    agent: &Agent,
+    step: &Step,
+    squads: &SquadStore,
+    ctx: &RunContext,
+    route: Option<&StepRoute>,
+    maker: Option<&str>,
+    history: &CheckHistory,
+    heavy: &[HeavyWork],
+    holder: Option<&str>,
+    gate_folders: bool,
+    route_refusal: impl Fn(&PeerInfo) -> Option<String>,
+) -> Result<Choice> {
+    // Not to a peer gone on purpose that is still closing its connection (#1309).
+    let all: Vec<PeerInfo> = agent
+        .peers()
+        .into_iter()
+        .filter(|peer| agent.departure(&peer.name).is_none())
+        .collect();
+    if let Target::Peer(name) = &step.target
+        && !all.iter().any(|peer| &peer.name == name)
+        && let Some(pause) = agent.local_peer_pause(name)
+    {
+        return Err(pause.into());
+    }
+    if let Target::Peer(name) = &step.target
+        && let Some(peer) = all.iter().find(|p| &p.name == name)
+        && ctx.chain.contains(&peer.id)
+    {
+        bail!("{name} handed this work down, so it isn't given back to it");
+    }
+    // Pending tasks on a machine count even if their peer can't take this step.
+    let loads = loads(agent, &all);
+    let kept = route.and_then(|route| route.kept.as_ref());
+    let recipients = kept
+        .filter(|work| !work.labels.is_empty())
+        .map(|_| fresh_recipients(agent, ctx));
+    let peers: Vec<PeerInfo> = all
+        .into_iter()
+        .filter(|p| !ctx.chain.contains(&p.id))
+        .filter(|p| !route.is_some_and(|route| route.tried.contains(&p.name)))
+        .filter(|p| {
+            ctx.resume
+                .avoid
+                .get(&step.id)
+                .is_none_or(|avoid| &p.name != avoid && admits_step(p, step))
+        })
+        .filter(|p| {
+            kept.is_none_or(|work| {
+                let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+                admits_step(p, step)
+                    && (work.patch.is_none()
+                        || p.shares.iter().any(|share| {
+                            share.name == folder
+                                && share.worktrees
+                                && share.access >= crate::llm::Access::WorkspaceWrite
+                        }))
+                    && recipients.as_ref().is_none_or(|r| {
+                        r.refusal_for_labels(step, &work.labels, &p.name, &p.id)
+                            .is_none()
+                    })
+            })
+        })
+        .collect();
+    // A plan step goes only where its folder can start it now (#1286).
+    let folders = gate_folders.then(|| folder_uses(agent, step, ctx, &peers));
+    choose_peer_with(
+        step,
+        &peers,
+        squads,
+        &loads.by_peer,
+        &loads.pending_by_machine,
+        heavy,
+        maker,
+        history,
+        agent.machine_id().as_deref(),
+        agent.work_off(),
+        &agent.upgrade_drains(),
+        holder,
+        folders.as_ref(),
+        route_refusal,
+    )
+}
+
+/// How busy each of `peers`' folder for `step` is (#1286), by peer: the boss's own tasks
+/// there besides `step`'s own count, by name.
+fn folder_uses(
+    agent: &Agent,
+    step: &Step,
+    ctx: &RunContext,
+    peers: &[PeerInfo],
+) -> HashMap<String, FolderUse> {
+    let Some(folder) = step.share.as_deref() else {
+        return HashMap::new();
+    };
+    peers
+        .iter()
+        .filter_map(|peer| {
+            let own = own_tasks_in(agent, peer.id, folder, ctx, &step.id);
+            Some((peer.name.clone(), folder_use(step, peer, &own)?))
+        })
+        .collect()
+}
+
+/// The boss's tasks in `peer`'s folder `folder` (#1286), by name, but for step `step` of
+/// this run.
+pub(super) fn own_tasks_in(
+    agent: &Agent,
+    peer: EndpointId,
+    folder: &str,
+    ctx: &RunContext,
+    step: &str,
+) -> Vec<String> {
+    agent
+        .tasks_in_folder(peer, folder)
+        .iter()
+        .filter(|origin| origin.run != ctx.run_id || origin.step.as_deref() != Some(step))
+        .map(origin_name)
+        .collect()
+}
+
+pub(super) fn checked_work_maker<'a>(
+    plan: &Plan,
+    step: &Step,
+    states: &'a BTreeMap<String, StepState>,
+) -> Option<&'a str> {
+    checked_step(plan, step)?;
+    made_by(step, states)
+}
+
+/// The peer that made the work `step` applies, as that step's finished state
+/// in `states` says.
+pub fn made_by<'a>(step: &Step, states: &'a BTreeMap<String, StepState>) -> Option<&'a str> {
+    match states.get(step.apply.as_ref()?)? {
+        StepState::Done { peer, .. } => Some(peer),
+        _ => None,
+    }
+}
+
+/// The member of squad `squad` a task on its own goes to, as a plan step on `#squad`
+/// would: the least busy online member that can run it (its provider, folder, checks
+/// and MCP servers; those that allow its model first), none of those in `tried`. Unlike
+/// a plan step, it doesn't weigh how the members' checks did in the boss's evidence runs.
+pub fn squad_member(
+    agent: &Agent,
+    squads: &SquadStore,
+    squad: &str,
+    task: &LlmTask,
+    tried: &HashSet<String>,
+) -> Result<PeerInfo> {
+    Ok(squad_choice(agent, squads, squad, task, tried)?.peer)
+}
+
+/// A standalone squad task's member and the reason when machine load changes the pick.
+pub fn squad_choice(
+    agent: &Agent,
+    squads: &SquadStore,
+    squad: &str,
+    task: &LlmTask,
+    tried: &HashSet<String>,
+) -> Result<Choice> {
+    let mut step = Plan::parse(&format!("task #{squad} using {} the task", task.provider))?
+        .steps
+        .remove(0);
+    step.share = task.share.clone();
+    step.checks = task.checks.clone();
+    step.mcp = task.mcp.clone();
+    step.model = task.model.clone();
+    step.effort = task.effort.clone();
+    let ctx = RunContext::default();
+    let history = CheckHistory::default();
+    let route = StepRoute {
+        tried: tried.clone(),
+        ..StepRoute::default()
+    };
+    pick_peer(
+        agent,
+        &step,
+        squads,
+        &ctx,
+        Some(&route),
+        None,
+        &history,
+        &[],
+        None,
+        false,
+        |_| None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_squad_step_that_has_not_been_handed_on_can_continue_stopped_work() {
+        let stopped = Ok(Delivered {
+            stopped: Some("the model ran out of time".into()),
+            patch: Some("kept diff".into()),
+            ..Delivered::default()
+        });
+        let failed_check = Ok(Delivered {
+            output: "check failed: assertion failed".into(),
+            patch: Some("kept diff".into()),
+            ..Delivered::default()
+        });
+        for squad in ["devs", "any"] {
+            let plan = Plan::parse(&format!("work #{squad} do it")).unwrap();
+            let step = &plan.steps[0];
+            assert!(matches!(
+                step_move(step, &stopped, false),
+                Some(StepMove::Stopped { result, why: "the model ran out of time" })
+                    if result.patch.as_deref() == Some("kept diff")
+            ));
+            assert!(step_move(step, &stopped, true).is_none());
+            assert!(step_move(step, &failed_check, false).is_none());
+        }
+        let named = Plan::parse("work @worker do it").unwrap();
+        assert!(step_move(&named.steps[0], &stopped, false).is_none());
+    }
+
+    /// Move to… (#1050): a moved step goes where it was moved, and the pull request step that
+    /// opens its branch goes to the peer that made it, once it has; a step that wasn't moved
+    /// keeps its own target.
+    #[test]
+    fn a_moved_steps_pull_request_step_follows_the_peer_that_made_its_branch() {
+        let plan = Plan::parse("build @w1:app Build it\nship after build pr @w1:app").unwrap();
+        let (build, ship) = (&plan.steps[0], &plan.steps[1]);
+        let done = |peer: &str| StepState::Done {
+            peer: peer.into(),
+            output: "built".into(),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let w = |name: &str| Target::Peer(name.into());
+        let mut states = BTreeMap::new();
+        let none = Moves::new();
+        assert_eq!(routed(&plan, build, &none, &states).target, w("w1"));
+        let to_w2 = Moves::from([("build".to_owned(), w("w2"))]);
+        assert_eq!(routed(&plan, build, &to_w2, &states).target, w("w2"));
+        assert_eq!(
+            routed(&plan, ship, &to_w2, &states).target,
+            w("w1"),
+            "not made yet"
+        );
+        states.insert("build".to_owned(), done("w2"));
+        assert_eq!(routed(&plan, ship, &to_w2, &states).target, w("w2"));
+        let to_squad = Moves::from([("build".to_owned(), Target::Squad("any".into()))]);
+        states.insert("build".to_owned(), done("w3"));
+        assert_eq!(routed(&plan, ship, &to_squad, &states).target, w("w3"));
+        assert_eq!(routed(&plan, ship, &none, &states).target, w("w1"));
+    }
+}

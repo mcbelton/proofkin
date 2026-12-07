@@ -5,10 +5,10 @@
       "area": "squads",
       "claim": "When every member a squad or #any step with checks could go to reports its machine's resources and has a recent passing run of the step's checks in its folder, the boss forecasts each one from the check history and check costs, with no model call: a model allowance for each round of tasks ahead of the step and its own, then its checks' typical time there, stretched while they want more of the machine's processors than are idle, starting no sooner than the plan's heavy steps already running on that machine should end (what is left of a running check's usual time). The step goes where it should finish soonest; not where its checks' typical peak memory would leave less available than the machine's memory floor or whose processors are past its ceiling (the owner's limits) while another member has room; and a heavy step (checks typically 5 minutes or more) not on a machine already running one while another machine has room. The choice says why when it isn't the least busy member first by name (\"on w3: 90% CPU free, test usually 15 min there, expected to finish in 20 min; w1 skipped: 2 builds running on its machine\"). The gates (a timed-out check, a machine under a floor, a full queue, the boss's own machine) still leave members out first, and without telemetry for each member the order is today's (issue #1113).",
       "tests": [
-        "lib::plan::the_forecast_sends_a_squad_step_where_it_should_finish_first_and_says_why",
-        "lib::plan::heavy_steps_are_not_put_on_one_machine_while_another_has_room",
-        "lib::plan::floors_limits_and_gates_still_win_over_the_forecast",
-        "lib::plan::without_telemetry_squad_members_keep_todays_order"
+        "lib::plan::forecast::the_forecast_sends_a_squad_step_where_it_should_finish_first_and_says_why",
+        "lib::plan::forecast::heavy_steps_are_not_put_on_one_machine_while_another_has_room",
+        "lib::plan::forecast::floors_limits_and_gates_still_win_over_the_forecast",
+        "lib::plan::forecast::without_telemetry_squad_members_keep_todays_order"
       ]
     }
   ]

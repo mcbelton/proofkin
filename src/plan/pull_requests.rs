@@ -1,0 +1,1040 @@
+//! Pull request steps: the work each opens, where it runs, and who is asked to review and
+//! approve it.
+
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Result, bail};
+use iroh::EndpointId;
+
+use super::checking::unable;
+use super::{
+    MAX_REVIEWERS, Plan, Recipients, RunContext, SquadStore, Step, StepState, Target, ancestors,
+};
+use crate::agent::{ApprovalSteps, PeerInfo};
+use crate::check_history::CheckHistory;
+
+/// Earlier results and the work the approval was asked about, in plan order.
+pub(super) fn signoff_steps(
+    plan: &Plan,
+    earlier: &std::collections::BTreeSet<String>,
+    states: &BTreeMap<String, StepState>,
+) -> ApprovalSteps {
+    plan.steps
+        .iter()
+        .filter(|s| earlier.contains(&s.id))
+        .filter_map(|s| match &states[&s.id] {
+            state @ StepState::Done { .. } => Some((s.id.clone(), state.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Keeps the review criteria for every eligible sign-off, even when delegation is
+/// off: the boss can take it up later while the same approval request is open.
+pub(super) fn delegated_review(
+    plan: &Plan,
+    step: &Step,
+    earlier: &std::collections::BTreeSet<String>,
+    ctx: &RunContext,
+) -> Option<crate::signoff::Review> {
+    let profile = ctx.owner_profile.as_ref()?;
+    if plan.delegate_off
+        || step.delegate_off
+        || !step.approve
+        || !matches!(&step.target, Target::Peer(name) if name == "me")
+        || plan.steps.iter().any(|maker| {
+            let signoff = &step.id;
+            maker.applies_changes().is_some_and(|proposer| {
+                earlier.contains(&maker.id)
+                    || (earlier.contains(proposer) && ancestors(plan, &maker.id).contains(signoff))
+            })
+        })
+    {
+        return None;
+    }
+    let origin = match &ctx.run_id {
+        Some(run) => format!("Delegated sign-off {} of run {run}", step.id),
+        None => format!("Delegated sign-off {}", step.id),
+    };
+    let pull_request_ci = plan
+        .steps
+        .iter()
+        .any(|pr| pr.pr && ancestors(plan, &pr.id).contains(&step.id));
+    Some(crate::signoff::Review {
+        profile: profile.clone(),
+        origin,
+        criteria: step.own_text().to_owned(),
+        interrupted: false,
+        pull_request_ci,
+        earlier: plan
+            .steps
+            .iter()
+            .filter(|s| earlier.contains(&s.id))
+            .map(|s| crate::signoff::ReviewStep {
+                id: s.id.clone(),
+                description: s.own_text().to_owned(),
+                checks: s.runs_model().then(|| s.checks.clone()),
+            })
+            .collect(),
+    })
+}
+
+/// A squad's member may be the peer that holds this folder.
+pub(super) fn same_pr_folder(left: &Step, right: &Step) -> bool {
+    left.share == right.share
+        && (left.target == right.target
+            || matches!(left.target, Target::Squad(_))
+            || matches!(right.target, Target::Squad(_)))
+}
+
+/// Where a run's checks that a folder's pull request CI also runs go: as the plan's
+/// `checks:` says, else as its owner's profile does (`proofkin plan checks`), else on the
+/// worker.
+pub(super) fn plan_checks(plan: &Plan, ctx: &RunContext) -> crate::profile::PlanChecks {
+    plan.checks.unwrap_or_else(|| {
+        ctx.owner_profile
+            .as_ref()
+            .and_then(|profile| profile.reload().ok())
+            .map(|profile| profile.config.plan_checks)
+            .unwrap_or_default()
+    })
+}
+
+/// The checks of `step`, whose work goes to a pull request, that the boss leaves to that
+/// pull request's CI in `mode`: those `peer`'s folder says its pull requests' CI also runs,
+/// where the mode (for `auto`, the checks' recorded times) puts them (see
+/// [`crate::check_history::place`]).
+pub(super) fn left_to_ci(
+    mode: crate::profile::PlanChecks,
+    peer: &PeerInfo,
+    step: &Step,
+    history: &CheckHistory,
+) -> Vec<String> {
+    let Some(folder) = step.share.as_deref() else {
+        return Vec::new();
+    };
+    let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
+        return Vec::new();
+    };
+    step.checks
+        .iter()
+        .filter(|name| share.ci_checks.contains(name))
+        .filter(|name| {
+            history.place(mode, &peer.name, folder, name).0 == crate::check_history::Place::Ci
+        })
+        .cloned()
+        .collect()
+}
+
+pub(super) fn previous_prs<'a>(
+    plan: &'a Plan,
+    pr: &Step,
+    before: &std::collections::BTreeSet<String>,
+) -> impl Iterator<Item = &'a Step> {
+    plan.steps
+        .iter()
+        .filter(move |s| s.pr && before.contains(&s.id) && same_pr_folder(s, pr))
+}
+
+/// The model work this pull request waits for in its folder, minus work already covered
+/// by an earlier pull request it waits for in that folder.
+pub(super) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
+    let before = ancestors(plan, &pr.id);
+    let covered: Vec<_> = previous_prs(plan, pr, &before)
+        .map(|earlier| (earlier, ancestors(plan, &earlier.id)))
+        .collect();
+    plan.steps
+        .iter()
+        .filter(|s| before.contains(&s.id) && s.runs_model() && same_pr_folder(s, pr))
+        .filter(|s| {
+            !covered
+                .iter()
+                .any(|(earlier, work)| work.contains(&s.id) && same_pr_folder(s, earlier))
+        })
+        .collect()
+}
+
+/// Whether the work of `step` starts from that of step `id`: its `apply=` chain reaches it.
+fn applies(plan: &Plan, step: &Step, id: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut at = step.apply.as_deref();
+    while let Some(applied) = at {
+        if applied == id {
+            return true;
+        }
+        if !seen.insert(applied) {
+            break;
+        }
+        at = plan
+            .steps
+            .iter()
+            .find(|s| s.id == applied)
+            .and_then(|s| s.apply.as_deref());
+    }
+    false
+}
+
+/// Those of `steps` whose work none of the others starts from: one means its branch has
+/// the work of all of them (they are on its `apply=` chain).
+pub(super) fn chain_ends<'a>(plan: &Plan, steps: &[&'a Step]) -> Vec<&'a Step> {
+    steps
+        .iter()
+        .copied()
+        .filter(|s| {
+            !steps
+                .iter()
+                .any(|other| other.id != s.id && applies(plan, other, &s.id))
+        })
+        .collect()
+}
+
+/// The candidate steps whose branch a pull request step opens.
+pub(crate) fn pr_branch_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
+    chain_ends(plan, &pr_sources(plan, pr))
+}
+
+/// A squad's pull request needs the peer that made its signed branch. Route the
+/// step making the branch to a member that can also take the pull request.
+pub(super) struct PullRequestRoutes<'a> {
+    squads: &'a SquadStore,
+    sources: Vec<(&'a Step, &'a Step)>,
+}
+
+impl<'a> PullRequestRoutes<'a> {
+    pub(super) fn new(plan: &'a Plan, squads: &'a SquadStore) -> Self {
+        let sources = plan
+            .steps
+            .iter()
+            .filter(|step| step.pr && matches!(step.target, Target::Squad(_)))
+            .filter_map(|pr| match pr_branch_sources(plan, pr).as_slice() {
+                [source] => Some((pr, *source)),
+                _ => None,
+            })
+            .collect();
+        Self { squads, sources }
+    }
+
+    pub(super) fn includes(&self, target: &Target, peer: &PeerInfo) -> bool {
+        match target {
+            Target::Peer(name) => *name == peer.name,
+            Target::Squad(name) => {
+                self.squads.is_any(name)
+                    || self
+                        .squads
+                        .get(name)
+                        .is_some_and(|squad| squad.members.contains(&peer.name))
+            }
+            Target::Workiq => false,
+        }
+    }
+
+    pub(super) fn refusal(
+        &self,
+        step: &Step,
+        peer: &PeerInfo,
+        states: Option<&BTreeMap<String, StepState>>,
+    ) -> Option<String> {
+        for &(pr, source) in &self.sources {
+            if pr.id == step.id {
+                if let Some(states) = states {
+                    if pr_commit(states.get(&source.id), &peer.name).is_none() {
+                        return Some(format!(
+                            "{} has no committed branch from step {}",
+                            peer.name, source.id
+                        ));
+                    }
+                } else if !self.includes(&source.target, peer) || unable(source, peer).is_some() {
+                    return Some(format!(
+                        "{} can't make the branch in step {}",
+                        peer.name, source.id
+                    ));
+                }
+            } else if source.id == step.id && matches!(step.target, Target::Squad(_)) {
+                if !self.includes(&pr.target, peer) {
+                    return Some(format!(
+                        "{} isn't in {} for pull request step {}",
+                        peer.name, pr.target, pr.id
+                    ));
+                }
+                if let Some(why) = unable(pr, peer) {
+                    return Some(format!("for pull request step {} ({why})", pr.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// The member that committed the work pull request step `step` opens its pull request
+    /// from, as `states` says.
+    fn holder<'s>(&self, step: &Step, states: &'s BTreeMap<String, StepState>) -> Option<&'s str> {
+        let (_, source) = self.sources.iter().find(|(pr, _)| pr.id == step.id)?;
+        let state = states.get(&source.id);
+        let Some(StepState::Done { peer, .. }) = state else {
+            return None;
+        };
+        pr_commit(state, peer).map(|_| peer.as_str())
+    }
+}
+
+/// The member that holds the branch of pull request step `step`, which takes the step even
+/// while it drains to upgrade (#1249): the one whose open pull request it follows again
+/// (`pull`), else the one that committed the work it opens one from.
+pub(super) fn branch_holder<'a>(
+    routes: &PullRequestRoutes,
+    pull: Option<&'a crate::resume::ContinuedPull>,
+    step: &Step,
+    states: &'a BTreeMap<String, StepState>,
+) -> Option<&'a str> {
+    if !step.pr {
+        return None;
+    }
+    match pull {
+        Some(pull) => Some(&pull.request.from),
+        None => routes.holder(step, states),
+    }
+}
+
+fn pr_commit<'a>(
+    state: Option<&'a StepState>,
+    peer: &str,
+) -> Option<&'a crate::evidence::GitCommit> {
+    match state? {
+        StepState::Done {
+            peer: by,
+            evidence: Some(evidence),
+            ..
+        } if by == peer => evidence.git.as_ref().filter(|git| git.commit.is_some()),
+        _ => None,
+    }
+}
+
+/// What pull request step `step` asks its peer for: to open it from the branch of the work
+/// before it in its folder there (that of the step whose branch has all of it), titled
+/// with the step's own words, else that step's.
+/// Use the step as defined in `plan` to find its sources, and `peer` to find their commits.
+pub(crate) fn pr_ask(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+    peer: &str,
+) -> Result<crate::pulls::PullRequestAsk> {
+    let folder = step.share.as_deref().unwrap_or_default();
+    let made: Vec<(&Step, &crate::evidence::GitCommit)> = pr_sources(plan, step)
+        .into_iter()
+        .filter_map(|s| pr_commit(states.get(&s.id), peer).map(|git| (s, git)))
+        .collect();
+    let steps: Vec<&Step> = made.iter().map(|(s, _)| *s).collect();
+    let ends = chain_ends(plan, &steps);
+    let tip = match ends.as_slice() {
+        [] => bail!(
+            "no step before it committed work to '{folder}' on {peer}: there is nothing to open a pull request with"
+        ),
+        [tip] => *tip,
+        many => bail!(
+            "steps {} committed to '{folder}' on {peer} on separate branches: a step has another's work only with apply=",
+            many.iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+    };
+    let git = made
+        .iter()
+        .find(|(s, _)| s.id == tip.id)
+        .map(|(_, g)| *g)
+        .expect("a step with a commit");
+    // Without words of its own, the title is that of the step that started the work.
+    let first = std::iter::successors(Some(tip), |s| {
+        s.apply
+            .as_ref()
+            .and_then(|a| plan.steps.iter().find(|x| &x.id == a))
+    })
+    .take(plan.steps.len())
+    .last()
+    .unwrap_or(tip);
+    let words = if step.own_text().trim().is_empty() {
+        first.own_text()
+    } else {
+        step.own_text()
+    };
+    // The sign-offs before it, as their approvers signed them: the pull request lists them.
+    let before = ancestors(plan, &step.id);
+    let signoffs = plan
+        .steps
+        .iter()
+        .filter(|s| s.approve && before.contains(&s.id))
+        .filter_map(|s| match &states[&s.id] {
+            StepState::Done {
+                output,
+                evidence: Some(evidence),
+                verified: true,
+                ..
+            } if evidence.kind == crate::evidence::EvidenceKind::Approval
+                && evidence.approved == Some(true) =>
+            {
+                Some(crate::pulls::SignOff {
+                    step: s.id.clone(),
+                    output: output.clone(),
+                    evidence: evidence.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(crate::pulls::PullRequestAsk {
+        branch: git.branch.clone(),
+        commit: git.commit.clone().unwrap_or_default(),
+        title: crate::llm::title_of(words),
+        signoffs,
+        reviewers: Vec::new(),
+        update_off: step.update_off,
+        comments_off: step.comments_off,
+        ci_off: step.ci_off,
+        ci_cancel_off: false,
+        draft: step.draft,
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: crate::pulls::approvals::PeopleAsk::Now,
+        requester_github: None,
+        copilot_review: false,
+    })
+}
+
+/// The GitHub accounts a pull request asks to review (see [`Step::reviewers`]): those
+/// `names` says, else those of the people whose sign-offs it carries (`signoffs`), as this
+/// agent (`own`) knows them and its peers proved them (see [`Recipients::peer_login`]). A
+/// name without a known account is left out; the plan check warned about it.
+pub(super) fn reviewers_for(
+    names: Option<&[String]>,
+    signoffs: &[crate::pulls::SignOff],
+    own: &EndpointId,
+    recipients: &Recipients,
+) -> Vec<String> {
+    let account_of = |id: &EndpointId| {
+        if id == own {
+            recipients.github.clone()
+        } else {
+            recipients.peer_login(id)
+        }
+    };
+    let found: Vec<Option<String>> = match names {
+        Some(names) => names
+            .iter()
+            .map(|name| {
+                if name == "me" {
+                    recipients.github.clone()
+                } else if let Some(peer) = recipients.trust.get_by_name(name) {
+                    recipients.peer_login(&peer.id)
+                } else {
+                    Some(name.clone()).filter(|n| crate::github::login_ok(n))
+                }
+            })
+            .collect(),
+        None => signoffs
+            .iter()
+            .map(|s| {
+                s.evidence
+                    .signer_id
+                    .parse::<EndpointId>()
+                    .ok()
+                    .and_then(|id| account_of(&id))
+            })
+            .collect(),
+    };
+    let mut logins: Vec<String> = Vec::new();
+    for login in found.into_iter().flatten() {
+        if !logins.iter().any(|l| l.eq_ignore_ascii_case(&login)) {
+            logins.push(login);
+        }
+    }
+    logins.truncate(MAX_REVIEWERS);
+    logins
+}
+
+/// What the plan check says about who pull request step `step` asks to review, each with
+/// whether it is an error: a name in its `reviewers=` (or a person signing off before it,
+/// when it names none) whose GitHub account isn't known isn't asked; a name that can't be
+/// anyone is an error.
+pub(super) fn reviewer_problems(
+    plan: &Plan,
+    step: &Step,
+    recipients: &Recipients,
+) -> Vec<(bool, String)> {
+    let profile = recipients
+        .profile
+        .as_ref()
+        .map(|p| format!(" --profile {p}"))
+        .unwrap_or_default();
+    let not_signed_in = |what: &str| {
+        format!(
+            "{what}, but this profile isn't signed in to GitHub, so you aren't asked to review the pull request; sign in with: proofkin github login --gh-user <login>{profile}"
+        )
+    };
+    let no_account = |what: &str, peer: &str| {
+        format!(
+            "{what}, but {peer} hasn't proven a GitHub account to this agent, so {peer} isn't asked to review the pull request; it proves one when it connects, or check with: proofkin peers verify {peer}{profile}"
+        )
+    };
+    let mut problems = Vec::new();
+    match &step.reviewers {
+        Some(names) => {
+            for name in names {
+                if name.starts_with('#') {
+                    // A squad: its members that review pull requests are asked (#1127).
+                    continue;
+                }
+                if name == "me" {
+                    if recipients.github.is_none() {
+                        problems.push((false, not_signed_in("reviewers= names me")));
+                    }
+                } else if let Some(peer) = recipients.trust.get_by_name(name) {
+                    if recipients.peer_login(&peer.id).is_none() {
+                        let what = format!("reviewers= names {name}");
+                        problems.push((false, no_account(&what, name)));
+                    }
+                } else if !crate::github::login_ok(name) {
+                    problems.push((
+                        true,
+                        format!(
+                            "reviewers= names {name:?}, who isn't on the allowlist and can't be a GitHub login"
+                        ),
+                    ));
+                }
+            }
+        }
+        None => {
+            let before = ancestors(plan, &step.id);
+            for s in plan
+                .steps
+                .iter()
+                .filter(|s| s.approve && before.contains(&s.id))
+            {
+                let Target::Peer(name) = &s.target else {
+                    continue;
+                };
+                let message = if name == "me" {
+                    if recipients.github.is_some() {
+                        continue;
+                    }
+                    not_signed_in(&format!("you sign off in step '{}'", s.id))
+                } else if recipients
+                    .trust
+                    .get_by_name(name)
+                    .is_some_and(|p| recipients.peer_login(&p.id).is_none())
+                {
+                    no_account(&format!("{name} signs off in step '{}'", s.id), name)
+                } else {
+                    continue;
+                };
+                problems.push((
+                    false,
+                    format!("{message}; or ask no one with reviewers=none"),
+                ));
+            }
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::Evidence;
+    use crate::llm::{Access, Provider};
+    use crate::plan::parse_reviewers;
+    use crate::plan::testing::any_peer;
+    use crate::shares::ShareInfo;
+    use crate::trust::{GithubAccount, TrustStore};
+
+    #[test]
+    fn pull_request_steps_cover_only_the_work_since_the_previous_pull_request() {
+        let plan = Plan::parse(concat!(
+            "add-pause @belton-devbox:proofkin Add pause\n",
+            "review after add-pause approve @me Sign off on pause\n",
+            "open-pr after review pr @belton-devbox:proofkin\n",
+            "control after open-pr @belton-devbox:proofkin Add control\n",
+            "review-control after control approve @me Sign off on control\n",
+            "open-pr-control after review-control pr @belton-devbox:proofkin",
+        ))
+        .unwrap();
+        for (pr, source) in [("open-pr", "add-pause"), ("open-pr-control", "control")] {
+            let step = plan.steps.iter().find(|step| step.id == pr).unwrap();
+            let sources = pr_sources(&plan, step);
+            assert_eq!(sources.len(), 1, "{pr}: {sources:?}");
+            assert_eq!(sources[0].id, source);
+        }
+    }
+
+    #[test]
+    fn pull_request_steps_open_the_work_before_them_in_their_folder() {
+        let text = "impl @bob:app Write the parser\n\
+                    check after impl @bob:app apply=impl verify=test Check it\n\
+                    ok after check approve @me Ship it?\n\
+                    ship after ok pr @bob:app";
+        let plan = Plan::parse(text).unwrap();
+        let pr = &plan.steps[3];
+        assert!(pr.pr && !pr.approve && pr.team.is_none(), "{pr:?}");
+        assert_eq!((pr.share.as_deref(), pr.prompt.as_str()), (Some("app"), ""));
+        let titled = Plan::parse("a @bob:app do\np after a pr @bob:app Add the parser").unwrap();
+        assert_eq!(titled.steps[1].prompt, "Add the parser");
+        // After who runs it, "pr" is a word of the task.
+        assert!(!Plan::parse("x @bob pr review").unwrap().steps[0].pr);
+
+        let err = |text: &str| Plan::parse(text).unwrap_err().to_string();
+        for (text, why) in [
+            ("a @bob:app do\np after a pr @bob Go", "needs @peer:folder"),
+            (
+                "a #devs:app do\np after a pr #devs Go",
+                "needs @peer:folder",
+            ),
+            (
+                "a @bob:app do\np after a pr @me:app Go",
+                "needs @peer:folder",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app verify=test Go",
+                "can't have verify=",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app model=x Go",
+                "can't have model=",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app using claude Go",
+                "can't have using",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app apply=a Go",
+                "can't have apply=",
+            ),
+            (
+                "a @bob:other do\np after a pr @bob:app Go",
+                "comes after no step that works in @bob:app",
+            ),
+            (
+                "a @alice:app do\np after a pr @bob:app Go",
+                "comes after no step",
+            ),
+            (
+                "a @bob:app do\nok after a approve @me Fine?\np pr @bob:app Go",
+                "comes after no step",
+            ),
+            (
+                "a @bob:app do\nb @bob:app do\np after a,b pr @bob:app Go",
+                "steps a and b that work in @bob:app on separate branches",
+            ),
+            (
+                "a @bob:app do\nb after a @bob:app do\np after b pr @bob:app Go",
+                "separate branches",
+            ),
+        ] {
+            assert!(err(text).contains(why), "{text}: {}", err(text));
+        }
+        // A squad's member may be its peer: the squad's work counts.
+        Plan::parse("a #devs:app do\np after a pr @bob:app Go").unwrap();
+
+        // Its peer must take pull request steps in the folder, with edit access for you.
+        let bob = |pull_requests: bool, access: Access| PeerInfo {
+            name: "bob".into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: Vec::new(),
+            shares: vec![ShareInfo {
+                name: "app".into(),
+                access,
+                worktrees: true,
+                pull_requests,
+                ..Default::default()
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        assert!(
+            unable(pr, &bob(false, Access::Full))
+                .unwrap()
+                .contains("doesn't take pull request steps")
+        );
+        assert!(
+            unable(pr, &bob(true, Access::ReadOnly))
+                .unwrap()
+                .contains("needs edit access")
+        );
+        // It runs no model: bob needn't serve a provider.
+        assert_eq!(unable(pr, &bob(true, Access::WorkspaceWrite)), None);
+
+        // It opens the branch that has all the work (check's: it applied impl's), titled
+        // with the words of the step that started it.
+        let key = iroh::SecretKey::generate();
+        let done = |peer: &str, branch: &str, commit: Option<&str>| {
+            let mut evidence = Evidence::new(
+                crate::evidence::EvidenceKind::Task,
+                peer,
+                key.public(),
+                key.public(),
+                1,
+            );
+            evidence.git = Some(crate::evidence::GitCommit {
+                branch: branch.into(),
+                base: "base".into(),
+                commit: commit.map(Into::into),
+                files: vec!["parser.rs".into()],
+                patch_sha256: None,
+                merged: None,
+                left_out: Vec::new(),
+            });
+            StepState::Done {
+                peer: peer.into(),
+                output: "did it".into(),
+                evidence: Some(evidence),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            }
+        };
+        let mut states: BTreeMap<String, StepState> = [
+            ("impl", done("bob", "p2p/boss/1-1", Some("c1"))),
+            ("check", done("bob", "p2p/boss/2-2", Some("c2"))),
+            ("ok", StepState::Waiting),
+            ("ship", StepState::Waiting),
+        ]
+        .into_iter()
+        .map(|(id, s)| (id.to_owned(), s))
+        .collect();
+        let ask = pr_ask(&plan, pr, &states, "bob").unwrap();
+        assert_eq!(
+            (ask.branch.as_str(), ask.commit.as_str(), ask.title.as_str()),
+            ("p2p/boss/2-2", "c2", "Write the parser")
+        );
+        let ask = pr_ask(
+            &titled,
+            &titled.steps[1],
+            &{
+                let mut s = BTreeMap::new();
+                s.insert("a".to_owned(), done("bob", "p2p/boss/3-3", Some("c3")));
+                s
+            },
+            "bob",
+        )
+        .unwrap();
+        assert_eq!(ask.title, "Add the parser");
+        // Work that ran elsewhere, or committed nothing, isn't there to open.
+        states.insert("check".into(), done("alice", "p2p/boss/2-2", Some("c2")));
+        assert_eq!(
+            pr_ask(&plan, pr, &states, "bob").unwrap().branch,
+            "p2p/boss/1-1"
+        );
+        states.insert("impl".into(), done("bob", "p2p/boss/1-1", None));
+        assert!(
+            pr_ask(&plan, pr, &states, "bob")
+                .unwrap_err()
+                .to_string()
+                .contains("no step before it committed work to 'app' on bob"),
+        );
+    }
+
+    #[test]
+    fn pull_request_steps_ask_who_signed_off_or_the_reviewers_they_name() {
+        let pr = |options: &str| {
+            Plan::parse(&format!(
+                "a @bob:app do\nok after a approve @carol Fine?\nme-ok after a approve @me Fine?\np after ok,me-ok pr @bob:app {options} Go"
+            ))
+            .unwrap()
+        };
+        assert_eq!(pr("").steps[3].reviewers, None);
+        assert_eq!(
+            pr("reviewers=me,carol reviewer=octocat,carol").steps[3].reviewers,
+            Some(vec!["me".into(), "carol".into(), "octocat".into()])
+        );
+        assert_eq!(pr("reviewers=None").steps[3].reviewers, Some(Vec::new()));
+        let err = |text: &str| Plan::parse(text).unwrap_err().to_string();
+        for (text, why) in [
+            (
+                "a @bob:app reviewers=me do",
+                "reviewers= is for pull request steps",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app reviewers=none,me Go",
+                "reviewers=none asks no one",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app reviewers=a/b Go",
+                "needs GitHub logins, peer names, me or none, got \"a/b\"",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app reviewers=, Go",
+                "reviewers= needs GitHub logins",
+            ),
+            (
+                "a @bob:app do\np after a pr @bob:app reviewers=a,b,c,d,e,f,g,h,i,j,k Go",
+                "at most 10 reviewers",
+            ),
+        ] {
+            assert!(err(text).contains(why), "{text}: {}", err(text));
+        }
+
+        // You are me-gh on GitHub; carol proved her account, dave proved none (the one typed
+        // for him isn't used).
+        let key = || iroh::SecretKey::generate().public();
+        let (own, carol, dave) = (key(), key(), key());
+        let mut trust = TrustStore::default();
+        for (name, id, github) in [("carol", carol, None), ("dave", dave, Some("dave-gh"))] {
+            trust.allow(crate::trust::TrustedPeer {
+                name: name.into(),
+                id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: Vec::new(),
+                m365: None,
+                own: false,
+                github: github.map(Into::into),
+                agents: Vec::new(),
+            });
+        }
+        trust.prove(&carol, &GithubAccount::parse("carol-gh").unwrap(), 1);
+        let mut recipients = Recipients::new(trust, Vec::new());
+        recipients.profile = Some("boss".into());
+        recipients.github = Some("me-gh".into());
+        let signed = |by: EndpointId| crate::pulls::SignOff {
+            step: "ok".into(),
+            output: "Approved".into(),
+            evidence: Evidence::new(crate::evidence::EvidenceKind::Approval, "x", by, own, 1),
+        };
+        // Naming no one, it asks those who signed off whose accounts are known, each once.
+        let signoffs = [signed(carol), signed(own), signed(dave), signed(carol)];
+        let asks = |plan: &Plan| {
+            reviewers_for(
+                plan.steps[3].reviewers.as_deref(),
+                &signoffs,
+                &own,
+                &recipients,
+            )
+        };
+        assert_eq!(asks(&pr("")), ["carol-gh", "me-gh"]);
+        assert_eq!(
+            asks(&pr("reviewers=me,carol,dave,octocat,ME-GH")),
+            ["me-gh", "carol-gh", "octocat"]
+        );
+        assert!(asks(&pr("reviewers=none")).is_empty());
+        assert_eq!(
+            parse_reviewers("@me, carol octocat").unwrap(),
+            ["me", "carol", "octocat"]
+        );
+        assert!(parse_reviewers(" none ").unwrap().is_empty());
+        assert!(parse_reviewers("me,none").is_err() && parse_reviewers("a/b").is_err());
+
+        // The plan check says who isn't asked, and why.
+        let check = |text: &str, recipients: &Recipients| {
+            let plan = Plan::parse(text).unwrap();
+            let step = plan.steps.iter().find(|s| s.pr).unwrap().clone();
+            reviewer_problems(&plan, &step, recipients)
+        };
+        let three = "a @bob:app do\nok after a approve @carol Fine?\nd-ok after a approve @dave Fine?\nme-ok after a approve @me Fine?\np after ok,d-ok,me-ok pr @bob:app";
+        assert_eq!(
+            check(three, &recipients),
+            [(
+                false,
+                "dave signs off in step 'd-ok', but dave hasn't proven a GitHub account to this agent, so dave isn't asked to review the pull request; it proves one when it connects, or check with: proofkin peers verify dave --profile boss; or ask no one with reviewers=none".to_owned()
+            )]
+        );
+        let mut signed_out = recipients.clone();
+        signed_out.github = None;
+        let found = check(three, &signed_out);
+        assert!(
+            found.len() == 2
+                && found[1].1.starts_with(
+                    "you sign off in step 'me-ok', but this profile isn't signed in to GitHub, so you aren't asked to review the pull request; sign in with: proofkin github login --gh-user <login> --profile boss"
+                ),
+            "{found:?}"
+        );
+        assert!(check(&format!("{three} reviewers=none"), &signed_out).is_empty());
+        let found = check(
+            "a @bob:app do\np after a pr @bob:app reviewers=me,carol,dave,octocat,x.y Go",
+            &signed_out,
+        );
+        let errors: Vec<bool> = found.iter().map(|(error, _)| *error).collect();
+        assert_eq!(errors, [false, false, true], "{found:?}");
+        assert!(
+            found[0]
+                .1
+                .starts_with("reviewers= names me, but this profile isn't signed in")
+        );
+        assert!(found[1].1.starts_with(
+            "reviewers= names dave, but dave hasn't proven a GitHub account to this agent"
+        ));
+        assert_eq!(
+            found[2].1,
+            "reviewers= names \"x.y\", who isn't on the allowlist and can't be a GitHub login"
+        );
+    }
+
+    #[test]
+    fn a_typed_github_that_disagrees_with_the_proof_is_flagged_and_not_asked_to_review() {
+        let key = || iroh::SecretKey::generate().public();
+        let (own, carol, dave, erin) = (key(), key(), key(), key());
+        let mut trust = TrustStore::default();
+        // The owner typed mallory-gh for carol, who proved carol-gh; dave proved dave-gh on an
+        // Enterprise Server; erin has only a typed account.
+        for (name, id, typed) in [
+            ("carol", carol, "mallory-gh"),
+            ("dave", dave, "ghe.example.com/dave-gh"),
+            ("erin", erin, "erin-gh"),
+        ] {
+            trust.allow(crate::trust::TrustedPeer {
+                name: name.into(),
+                id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: Vec::new(),
+                m365: None,
+                own: false,
+                github: Some(typed.into()),
+                agents: Vec::new(),
+            });
+        }
+        trust.prove(&carol, &GithubAccount::parse("carol-gh").unwrap(), 1);
+        let ghe = GithubAccount::parse("ghe.example.com/dave-gh").unwrap();
+        trust.prove(&dave, &ghe, 1);
+        assert!(trust.typed_disagrees(&carol));
+        assert!(!trust.typed_disagrees(&dave) && !trust.typed_disagrees(&erin));
+
+        let recipients = Recipients::new(trust, Vec::new());
+        let signed = |by: EndpointId| crate::pulls::SignOff {
+            step: "ok".into(),
+            output: "Approved".into(),
+            evidence: Evidence::new(crate::evidence::EvidenceKind::Approval, "x", by, own, 1),
+        };
+        let signoffs = [signed(carol), signed(dave), signed(erin)];
+        let asks = |names: Option<&[String]>, recipients: &Recipients| {
+            reviewers_for(names, &signoffs, &own, recipients)
+        };
+        assert_eq!(asks(None, &recipients), ["carol-gh", "dave-gh"]);
+        let named = ["carol".to_owned(), "erin".to_owned()];
+        assert_eq!(asks(Some(&named), &recipients), ["carol-gh"]);
+        // A profile signed in to github.com asks only accounts proven there.
+        let mut on_github = recipients.clone();
+        on_github.github_host = Some("github.com".into());
+        assert_eq!(asks(None, &on_github), ["carol-gh"]);
+
+        // The plan check says carol is asked with the account she proved, and erin isn't.
+        let plan = Plan::parse(
+            "a @bob:app do\nok after a approve @carol Fine?\ne-ok after a approve @erin Fine?\np after ok,e-ok pr @bob:app",
+        )
+        .unwrap();
+        let step = plan.steps.iter().find(|s| s.pr).unwrap().clone();
+        let found = reviewer_problems(&plan, &step, &recipients);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .1
+                .starts_with("erin signs off in step 'e-ok', but erin hasn't proven"),
+            "{found:?}"
+        );
+    }
+
+    /// Issue #1049: a plan's `checks:` line says where the checks a folder's pull request CI
+    /// also runs go, once, as local, ci or auto. A step whose work goes to a pull request
+    /// leaves to that CI those of its checks the peer's folder names (`share checks --ci`):
+    /// none in `local`, all in `ci`, and in `auto` those its recorded times put there, all
+    /// while a time is unknown.
+    #[test]
+    fn the_checks_mode_leaves_a_folders_ci_checks_to_ci_or_runs_them_on_the_worker() {
+        use crate::check_history::testing::{merged, run, step as ran};
+        use crate::profile::PlanChecks;
+        assert_eq!(Plan::parse("a @x Do it").unwrap().checks, None);
+        assert_eq!(
+            Plan::parse("checks: Auto\na @x Do it").unwrap().checks,
+            Some(PlanChecks::Auto)
+        );
+        for bad in [
+            "checks: sometimes\na @x Do it",
+            "checks: ci\nchecks: local\na @x Do it",
+        ] {
+            assert!(Plan::parse(bad).is_err(), "{bad}");
+        }
+
+        let step = Plan::parse("a @w1:app verify=fmt,claims Do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let mut peer = any_peer("w1", vec![Provider::Copilot], &["app"]);
+        let unknown = CheckHistory::default();
+        assert!(left_to_ci(PlanChecks::Ci, &peer, &step, &unknown).is_empty());
+        peer.shares[0].ci_checks = vec!["claims".into(), "test".into()];
+        assert!(left_to_ci(PlanChecks::Local, &peer, &step, &unknown).is_empty());
+        assert_eq!(
+            left_to_ci(PlanChecks::Ci, &peer, &step, &unknown),
+            ["claims"]
+        );
+        assert_eq!(
+            left_to_ci(PlanChecks::Auto, &peer, &step, &unknown),
+            ["claims"]
+        );
+        let elsewhere = Plan::parse("a @w1:web verify=claims Do it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert!(left_to_ci(PlanChecks::Ci, &peer, &elsewhere, &unknown).is_empty());
+
+        let now = crate::runs::unix_now();
+        let times = |worker: u64| {
+            CheckHistory::of_runs(
+                &[run(vec![
+                    ran("w1", "app", now - 60, &[("claims", worker, Some(0))]),
+                    merged("w1", "app", now - 60, &[("test", 600)]),
+                ])],
+                now,
+            )
+        };
+        assert!(left_to_ci(PlanChecks::Auto, &peer, &step, &times(300)).is_empty());
+        assert_eq!(
+            left_to_ci(PlanChecks::Auto, &peer, &step, &times(1200)),
+            ["claims"]
+        );
+    }
+
+    #[test]
+    fn delegated_review_uses_verify_checks_and_only_prs_waiting_for_the_signoff() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(crate::profile::Profile::open_in(home.path(), "boss").unwrap()),
+            ..RunContext::default()
+        };
+        let work = "build @worker:app verify=fmt,clippy Build it\n\
+                    inspect after build @worker:app apply=build Inspect it\n\
+                    ok after inspect approve @me Review it\n\
+                    final after ok approve @me Sign it";
+        for (pr, expected) in [("ship after final", true), ("ship after inspect", false)] {
+            let plan = Plan::parse(&format!("{work}\n{pr} pr @worker:app")).unwrap();
+            let earlier = ancestors(&plan, "ok");
+            let review = delegated_review(&plan, &plan.steps[2], &earlier, &ctx).unwrap();
+            assert_eq!(review.pull_request_ci, expected);
+            assert_eq!(review.earlier.len(), 2);
+            let build = &review.earlier[0];
+            assert_eq!(build.id, "build");
+            assert_eq!(build.description, "Build it");
+            assert_eq!(build.checks.as_deref().unwrap(), ["fmt", "clippy"]);
+            assert_eq!(review.earlier[1].checks.as_deref(), Some([].as_slice()));
+        }
+    }
+}

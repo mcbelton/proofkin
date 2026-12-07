@@ -1,0 +1,1824 @@
+//! Where a step goes: the peer, or the member of its squad, that can run it now (see
+//! [`choose_peer`]).
+
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow, bail};
+
+use super::checking::{
+    allowing, checks_held_back, pull_request_routing_note, pull_request_version_warning,
+    same_peer_note, unable,
+};
+use super::forecast::{
+    HeavyWork, by_forecast, clearly_roomier, held_back, lighter_machine, roomier, roomier_machine,
+};
+use super::{SquadStore, Step, Target};
+use crate::agent::{PeerGone, PeerInfo, PeerPaused};
+use crate::check_history::{CheckHistory, sooner_text, timed_out_text};
+use crate::protocol::{Origin, Phase, Progress, Waiting};
+
+/// The peer [`choose_peer`] picked, and what the step's card and result say about it.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    pub peer: PeerInfo,
+    /// The card and result's warning about an older peer or a check that had to run
+    /// on the peer that made the work.
+    pub note: Option<String>,
+    /// Why a squad step went to this member rather than the one with the fewest tasks
+    /// first by name: machine load, the boss's evidence about checks or the forecast of
+    /// where it finishes soonest (see [`choose_peer`]).
+    pub why: Option<String>,
+}
+
+/// Picks the peer for `step`: the named peer, or an online squad member (any connected peer
+/// for the built-in `#any`) that serves the provider (and the folder, if one is named).
+/// Pass the maker of work `step` checks as `checked_work_by`, not the maker of work it
+/// builds on. A squad step goes to another member if one can run it; otherwise it runs on
+/// the maker, and the choice says so. Of the members left, one whose last run of one of
+/// the step's checks (`verify=`) in its folder timed out, as `history` says, is left out
+/// while another one didn't; then the least busy machine goes first, then the least busy
+/// member, then the one whose checks typically take the least time (one with no history
+/// comes after those with one), then by name. The choice says why when that isn't the
+/// fewest tasks first by name. With telemetry for each of them (issue #1113), the forecast
+/// orders the members the gates leave instead: the step goes where it is expected to finish
+/// soonest, without taking a machine past its floors or ceiling, and a heavy step not beside
+/// another (see `by_forecast`), saying why when that isn't the fewest tasks first by name.
+pub fn choose_peer(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    busy: &HashMap<String, usize>,
+    checked_work_by: Option<&str>,
+    history: &CheckHistory,
+) -> Result<Choice> {
+    choose_peer_with(
+        step,
+        peers,
+        squads,
+        busy,
+        &HashMap::new(),
+        &[],
+        checked_work_by,
+        history,
+        None,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+        |_| None,
+    )
+}
+
+#[derive(Debug)]
+struct PausedSquad(String);
+
+impl std::fmt::Display for PausedSquad {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PausedSquad {}
+
+pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
+    if let Some(pause) = error.downcast_ref::<PeerPaused>() {
+        Some(pause.waiting())
+    } else {
+        error.downcast_ref::<PausedSquad>().map(ToString::to_string)
+    }
+}
+
+/// A squad step waits at the boss: every member that could run it has its folder at its
+/// task limit (#1286). It goes to the first member whose folder frees up.
+#[derive(Debug)]
+pub(crate) struct FolderWait(pub(super) String);
+
+impl std::fmt::Display for FolderWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FolderWait {}
+
+/// How busy a member's folder is for a step that edits there (#1286): the editing tasks
+/// in it, running or waiting for it, and how many it runs at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FolderUse {
+    pub folder: String,
+    pub used: u32,
+    pub limit: u32,
+    /// The boss's own tasks there, by name, e.g. "plan 402's build"; the rest are others'.
+    pub by: Vec<String>,
+}
+
+impl FolderUse {
+    /// Whether the folder runs as many tasks as it may: a step sent there would wait.
+    pub fn full(&self) -> bool {
+        self.used >= self.limit
+    }
+
+    /// Who uses it, e.g. "plan 402's build is using it".
+    pub fn users(&self) -> String {
+        folder_users(&self.by, self.used)
+    }
+}
+
+/// Who uses a folder, e.g. "plan 402's build is using it" or "plan 402's build and another
+/// agent's task are using it": the boss's own tasks there by name, `used` in all.
+fn folder_users(own: &[String], used: u32) -> String {
+    let mut parts = own.to_vec();
+    let others = used.saturating_sub(own.len() as u32);
+    match others {
+        0 if parts.is_empty() => parts.push("another task".to_owned()),
+        0 => {}
+        1 => parts.push("another agent's task".to_owned()),
+        n => parts.push(format!("{n} other agents' tasks")),
+    }
+    let verb = if own.len() as u32 + others > 1 {
+        "are"
+    } else {
+        "is"
+    };
+    let named = match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.concat(),
+    };
+    format!("{named} {verb} using it")
+}
+
+/// How the boss names a task of its own it sent: "plan 402's build", "step build" or
+/// "task #4".
+pub(super) fn origin_name(origin: &Origin) -> String {
+    match (origin.plan, origin.step.as_deref(), origin.task) {
+        (Some(plan), Some(step), _) => format!("plan {plan}'s {step}"),
+        (None, Some(step), _) => format!("step {step}"),
+        (_, None, Some(task)) => format!("task #{task}"),
+        _ => "one of your tasks".to_owned(),
+    }
+}
+
+/// How busy `peer`'s folder is for `step` (#1286), with `own` the boss's tasks there by
+/// name: none unless the step edits a folder that has a task limit. An older peer reports
+/// neither its folders' limits nor their tasks: each of its folders counts as running one
+/// task at a time, the boss's own.
+pub(crate) fn folder_use(step: &Step, peer: &PeerInfo, own: &[String]) -> Option<FolderUse> {
+    if step.pr || step.team.is_some() || step.approve || step.availability.is_some() {
+        return None;
+    }
+    let folder = step.share.as_deref()?;
+    let share = peer.shares.iter().find(|share| share.name == folder)?;
+    if share.access < crate::llm::Access::WorkspaceWrite {
+        return None;
+    }
+    let limit = share.folder_limit()?;
+    let yours = share.tasks.map_or(0, |tasks| tasks.yours);
+    Some(FolderUse {
+        folder: folder.to_owned(),
+        used: share.others_tasks() + yours.max(own.len() as u32),
+        limit,
+        by: own.to_vec(),
+    })
+}
+
+/// What a step queued on `peer` for its folder says it waits for (#1286), in place of the
+/// member's "waiting for folder proofkin: another task works there (next in line)": e.g.
+/// "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)",
+/// with `own` the boss's other tasks there by name. None for any other progress.
+pub(super) fn folder_queue_card(
+    progress: &Progress,
+    peer: &str,
+    own: &[String],
+) -> Option<Progress> {
+    if progress.phase != Phase::Queued {
+        return None;
+    }
+    let rest = progress.text.strip_prefix("waiting for folder ")?;
+    let (folder, place) = rest.split_once(": another task works there")?;
+    let users = folder_users(own, own.len() as u32);
+    Some(Progress {
+        text: format!("waiting for {peer}'s {folder} folder: {users}{place}"),
+        waiting: Some(Waiting::Folder),
+        ..progress.clone()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_peer_with(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    busy: &HashMap<String, usize>,
+    pending_by_machine: &HashMap<String, u64>,
+    heavy: &[HeavyWork],
+    checked_work_by: Option<&str>,
+    history: &CheckHistory,
+    own_machine: Option<&str>,
+    work_off: bool,
+    draining: &HashMap<String, String>,
+    holder: Option<&str>,
+    folders: Option<&HashMap<String, FolderUse>>,
+    route_refusal: impl Fn(&PeerInfo) -> Option<String>,
+) -> Result<Choice> {
+    let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
+    let refusal = |peer: &PeerInfo| {
+        peer.pause()
+            .map(|pause| pause.summary())
+            .or_else(|| other_refusal(peer))
+    };
+    match &step.target {
+        Target::Workiq => bail!("@workiq steps are asked of Work IQ, never sent to a peer"),
+        Target::Peer(name) => {
+            let peer = peers
+                .iter()
+                .find(|p| &p.name == name)
+                .ok_or_else(|| PeerGone(format!("{name} is not connected")))?;
+            if let Some(pause) = peer.pause() {
+                return Err(pause.into());
+            }
+            if let Some(why) = other_refusal(peer) {
+                bail!("{why}");
+            }
+            // Its queue is full: the step waits here until it has room, as it would refuse it.
+            if let Some(full) = peer.load.and_then(|load| load.queue_full_text(name)) {
+                return Err(PausedSquad(format!("waiting: {full}")).into());
+            }
+            Ok(Choice {
+                peer: peer.clone(),
+                note: pull_request_version_warning(step, peer),
+                why: None,
+            })
+        }
+        Target::Squad(name) => {
+            let online = squads
+                .online(name, peers)
+                .ok_or_else(|| anyhow!("there is no squad named {name}"))?;
+            if online.is_empty() {
+                return Err(crate::agent::PeerGone(format!(
+                    "no online member of squad #{name} can run it"
+                ))
+                .into());
+            }
+            let able: Vec<&PeerInfo> = online
+                .iter()
+                .copied()
+                .filter(|p| refusal(p).is_none())
+                .collect();
+            let mut pool = allowing(step, able);
+            // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
+            // A pull request step for the branch it holds (`holder`) follows that work: it still
+            // takes it when no other member can (#1249).
+            let follows = step.pr
+                && holder.is_some_and(|holder| {
+                    draining.contains_key(holder)
+                        && pool.iter().any(|p| p.name == holder)
+                        && pool
+                            .iter()
+                            .all(|p| p.name == holder || draining.contains_key(&p.name))
+                });
+            let mut skipped: Vec<String> = Vec::new();
+            let mut drained: Vec<String> = Vec::new();
+            pool.retain(|p| match draining.get(&p.name) {
+                Some(why) if follows && holder == Some(p.name.as_str()) => {
+                    skipped.push(format!(
+                        "{} is {why}, but takes this step: only it holds its branch",
+                        p.name
+                    ));
+                    true
+                }
+                Some(why) => {
+                    skipped.push(format!("{} skipped: {why}", p.name));
+                    drained.push(p.name.clone());
+                    false
+                }
+                None => true,
+            });
+            // Not on the boss's own machine, if a member elsewhere can run it; never, with
+            // work kept off it.
+            let mut kept_off: Vec<String> = Vec::new();
+            if let Some(own) = own_machine {
+                let elsewhere = |p: &&PeerInfo| p.machine.as_ref().is_none_or(|m| m.id != own);
+                if work_off {
+                    kept_off = pool
+                        .iter()
+                        .filter(|p| !elsewhere(p))
+                        .map(|p| p.name.clone())
+                        .collect();
+                    pool.retain(elsewhere);
+                } else if pool.iter().any(elsewhere) {
+                    pool.retain(elsewhere);
+                }
+            }
+            // Its check is independent: another member does it, if one can.
+            if let Some(by) = checked_work_by
+                && pool.iter().any(|p| p.name != by)
+            {
+                pool.retain(|p| p.name != by);
+            }
+            // Not on a machine its agent holds tasks back on, if another member can run it.
+            let short: Vec<(String, String)> = pool
+                .iter()
+                .filter_map(|p| Some((p.name.clone(), held_back(p)?)))
+                .collect();
+            if !short.is_empty() && short.len() < pool.len() {
+                pool.retain(|p| !short.iter().any(|(name, _)| name == &p.name));
+                skipped.extend(
+                    short
+                        .into_iter()
+                        .map(|(name, why)| format!("{name} skipped: {why}")),
+                );
+            }
+            // Not where the folder's Rust or another tool fails the step's checks, if another
+            // member's can pass them.
+            let behind: Vec<(String, String)> = pool
+                .iter()
+                .filter_map(|p| {
+                    let why = checks_held_back(step, p);
+                    (!why.is_empty()).then(|| (p.name.clone(), why.join("; ")))
+                })
+                .collect();
+            if !behind.is_empty() && behind.len() < pool.len() {
+                let share = step.share.as_deref().unwrap_or_default();
+                pool.retain(|p| !behind.iter().any(|(name, _)| name == &p.name));
+                skipped.extend(
+                    behind
+                        .into_iter()
+                        .map(|(name, why)| format!("{name} skipped in '{share}': {why}")),
+                );
+            }
+            // Never a member whose queue is full: it would refuse the task.
+            let full: Vec<String> = pool
+                .iter()
+                .filter_map(|p| p.load?.queue_full_text(&p.name))
+                .collect();
+            if !full.is_empty() {
+                skipped.extend(pool.iter().filter_map(|p| {
+                    let load = p.load.filter(crate::agent::PeerLoad::queue_full)?;
+                    Some(format!(
+                        "{} skipped: its queue is full, {} of {}",
+                        p.name, load.queued, load.queue_limit?
+                    ))
+                }));
+                pool.retain(|p| !p.load.is_some_and(|load| load.queue_full()));
+            }
+            // Only where its folder can start it now (#1286): a member whose folder runs as
+            // many tasks as it may would queue it there.
+            let at_limit = |name: &str| folders?.get(name).filter(|used| used.full());
+            let busy_folders: Vec<&FolderUse> =
+                pool.iter().filter_map(|p| at_limit(&p.name)).collect();
+            skipped.extend(pool.iter().filter_map(|p| {
+                let used = at_limit(&p.name)?;
+                Some(format!(
+                    "{} skipped: {} its {} folder",
+                    p.name,
+                    used.users().trim_end_matches(" it"),
+                    used.folder
+                ))
+            }));
+            pool.retain(|p| at_limit(&p.name).is_none());
+            let best = pick_member(step, &pool, busy, pending_by_machine, heavy, history);
+            if best.is_none()
+                && let Some(used) = busy_folders.first()
+            {
+                return Err(FolderWait(format!(
+                    "waiting for a free {} folder on #{name} ({} busy)",
+                    used.folder,
+                    busy_folders.len()
+                ))
+                .into());
+            }
+            let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
+            let paused: Vec<_> = blocked.iter().map(PeerPaused::summary).collect();
+            if best.is_none()
+                && (paused.len() == online.len()
+                    || online
+                        .iter()
+                        .any(|peer| peer.pause().is_some() && other_refusal(peer).is_none()))
+            {
+                let action = if blocked.iter().all(|pause| pause.standby) {
+                    "come back online"
+                } else if blocked.iter().any(|pause| pause.standby) {
+                    "be available"
+                } else {
+                    "resume"
+                };
+                return Err(PausedSquad(format!(
+                    "waiting for a member of #{name} to {action}: {}",
+                    paused.join("; ")
+                ))
+                .into());
+            }
+            if best.is_none() && !drained.is_empty() {
+                return Err(PausedSquad(format!(
+                    "waiting: {} {} draining to upgrade and no other member of #{name} can run it",
+                    drained.join(", "),
+                    if drained.len() == 1 { "is" } else { "are" }
+                ))
+                .into());
+            }
+            if best.is_none() && !kept_off.is_empty() {
+                return Err(PausedSquad(format!(
+                    "waiting: work is kept off this machine ({} {} on it) and no member of #{name} elsewhere can run it; proofkin machine work on lets it run here",
+                    kept_off.join(", "),
+                    if kept_off.len() == 1 { "is" } else { "are" }
+                ))
+                .into());
+            }
+            if best.is_none() && !full.is_empty() {
+                return Err(PausedSquad(format!(
+                    "waiting: every member of #{name} that can run it has a full queue: {}",
+                    full.join("; ")
+                ))
+                .into());
+            }
+            let (peer, why) = best.ok_or_else(|| {
+                let reasons: Vec<String> = online.iter().filter_map(|p| refusal(p)).collect();
+                anyhow!(
+                    "no online member of squad #{name} can run it{}",
+                    if reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", reasons.join("; "))
+                    }
+                )
+            })?;
+            let peer = peer.clone();
+            let note = pull_request_routing_note(step, &online).or_else(|| {
+                checked_work_by
+                    .filter(|by| *by == peer.name)
+                    .map(same_peer_note)
+            });
+            let why = if paused.is_empty() {
+                why
+            } else {
+                Some(why.map_or_else(
+                    || paused.join("; "),
+                    |why| format!("{why}; {}", paused.join("; ")),
+                ))
+            };
+            let why = if skipped.is_empty() {
+                why
+            } else {
+                Some(why.map_or_else(
+                    || format!("on {}: {}", peer.name, skipped.join("; ")),
+                    |why| format!("{why}; {}", skipped.join("; ")),
+                ))
+            };
+            Ok(Choice { peer, note, why })
+        }
+    }
+}
+
+/// Rank the eligible members, explaining departures from the peer task count order.
+fn pick_member<'a>(
+    step: &Step,
+    pool: &[&'a PeerInfo],
+    busy: &HashMap<String, usize>,
+    pending_by_machine: &HashMap<String, u64>,
+    heavy: &[HeavyWork],
+    history: &CheckHistory,
+) -> Option<(&'a PeerInfo, Option<String>)> {
+    let load = |peer: &PeerInfo| busy.get(&peer.name).copied().unwrap_or(0);
+    let pending = |machine: &crate::protocol::MachineInfo| {
+        pending_by_machine
+            .get(machine.id.as_str())
+            .copied()
+            .unwrap_or(0)
+    };
+    let machine_load = |peer: &PeerInfo| {
+        peer.machine
+            .as_ref()
+            .map_or_else(|| load(peer) as u64, |m| m.load() + pending(m))
+    };
+    let by_tasks = |members: &[&'a PeerInfo]| {
+        members
+            .iter()
+            .copied()
+            .min_by_key(|&p| (load(p), p.name.as_str()))
+    };
+    let by_load = |members: &[&'a PeerInfo]| {
+        let picked = members
+            .iter()
+            .copied()
+            .min_by_key(|&p| (machine_load(p), load(p), p.name.as_str()))?;
+        Some(roomier(picked, members, |p| (machine_load(p), load(p))))
+    };
+    let machine_reason = |picked: &PeerInfo, rival: &PeerInfo| {
+        if machine_load(picked) < machine_load(rival) {
+            lighter_machine(picked, rival, pending)
+        } else if machine_load(picked) == machine_load(rival)
+            && load(picked) == load(rival)
+            && clearly_roomier(picked, rival)
+        {
+            Some(roomier_machine(picked, rival))
+        } else {
+            None
+        }
+    };
+    let first = by_tasks(pool)?;
+    if step.checks.is_empty() {
+        let picked = by_load(pool)?;
+        let why = machine_reason(picked, first).map(|why| format!("on {}: {why}", picked.name));
+        return Some((picked, why));
+    }
+    let timed: HashMap<&str, Vec<&str>> = pool
+        .iter()
+        .map(|p| (p.name.as_str(), history.timed_out(&p.name, step)))
+        .collect();
+    let mut kept: Vec<&'a PeerInfo> = pool
+        .iter()
+        .copied()
+        .filter(|p| timed[p.name.as_str()].is_empty())
+        .collect();
+    if kept.is_empty() {
+        kept = pool.to_vec();
+    }
+    // With telemetry, where it is expected to finish soonest (issue #1113).
+    if let Some((picked, said, skipped)) =
+        by_forecast(step, &kept, history, heavy, &load, &machine_load)
+    {
+        let mut why = Vec::new();
+        if !kept.iter().any(|p| p.name == first.name) {
+            why.push(timed_out_text(&first.name, &timed[first.name.as_str()]));
+        }
+        // Nothing to say when it goes where the fewest tasks first by name would.
+        if picked.name != first.name || !why.is_empty() || !skipped.is_empty() {
+            why.push(said);
+        }
+        why.extend(skipped);
+        let why = (!why.is_empty()).then(|| format!("on {}: {}", picked.name, why.join("; ")));
+        return Some((picked, why));
+    }
+    let typical: HashMap<&str, Option<u64>> = kept
+        .iter()
+        .map(|p| (p.name.as_str(), history.typical(&p.name, step)))
+        .collect();
+    let picked = kept.iter().copied().min_by_key(|&p| {
+        let time = typical[p.name.as_str()];
+        (
+            machine_load(p),
+            load(p),
+            time.is_none(),
+            time,
+            p.name.as_str(),
+        )
+    })?;
+    let picked = roomier(picked, &kept, |p| {
+        (machine_load(p), load(p), typical[p.name.as_str()])
+    });
+    let mut why = Vec::new();
+    let first_kept = if kept.iter().any(|p| p.name == first.name) {
+        first
+    } else {
+        why.push(timed_out_text(&first.name, &timed[first.name.as_str()]));
+        by_tasks(&kept)?
+    };
+    let rival = by_load(&kept)?;
+    // Room only explains the pick when check times didn't decide it.
+    if let Some(reason) = machine_reason(picked, first_kept)
+        && (machine_load(picked) < machine_load(first_kept) || rival.name == picked.name)
+    {
+        why.push(reason);
+    }
+    if rival.name != picked.name
+        && let Some(mine) = typical[picked.name.as_str()]
+    {
+        let theirs = typical[rival.name.as_str()];
+        why.push(sooner_text(step, mine, &rival.name, theirs));
+    }
+    let why = (!why.is_empty()).then(|| format!("on {}: {}", picked.name, why.join("; ")));
+    Some((picked, why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::Evidence;
+    use crate::llm::{Access, Provider};
+    use crate::plan::pull_requests::{PullRequestRoutes, branch_holder};
+    use crate::plan::routing::checked_work_maker;
+    use crate::plan::running::folder_wait_progress;
+    use crate::plan::testing::{
+        any_peer, checked_peers, learned, machine_with, missing_pnpm, rust_toolchain,
+        worktree_peers,
+    };
+    use crate::plan::{Plan, Squad, StepState};
+    use crate::shares::ShareInfo;
+    use std::collections::BTreeMap;
+
+    /// The name of the peer [`choose_peer`] picks for a step that checks no other step's
+    /// work, or why it can't pick one.
+    fn chosen(
+        step: &Step,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        busy: &HashMap<String, usize>,
+    ) -> Result<String, String> {
+        choose_peer(step, peers, squads, busy, None, &CheckHistory::default())
+            .map(|c| c.peer.name)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn squad_steps_pick_the_least_busy_capable_member() {
+        let peer = |name: &str, providers: Vec<Provider>, shares: &[&str]| PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: providers,
+            shares: shares
+                .iter()
+                .map(|s| ShareInfo {
+                    name: (*s).into(),
+                    access: Access::ReadOnly,
+                    ..Default::default()
+                })
+                .collect(),
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let peers = vec![
+            peer("alice", vec![Provider::Copilot], &["data", "code"]),
+            peer("bob", vec![Provider::Copilot], &["data", "code"]),
+            peer("carol", vec![Provider::Claude], &["data", "code"]),
+            peer("dave", vec![Provider::Copilot], &["data"]),
+            peer("outsider", vec![Provider::Copilot], &["data", "code"]),
+        ];
+        let mut squads = SquadStore::default();
+        squads
+            .set(
+                "qa",
+                vec![
+                    "alice".into(),
+                    "bob".into(),
+                    "carol".into(),
+                    "dave".into(),
+                    "erin".into(),
+                ],
+            )
+            .unwrap();
+        let step = Plan::parse("t #qa:code test it").unwrap().steps.remove(0);
+
+        let mut busy = HashMap::new();
+        assert_eq!(chosen(&step, &peers, &squads, &busy).unwrap(), "alice");
+        busy.insert("alice".to_owned(), 1);
+        assert_eq!(chosen(&step, &peers, &squads, &busy).unwrap(), "bob");
+        busy.insert("bob".to_owned(), 2);
+        assert_eq!(
+            chosen(&step, &peers, &squads, &busy).unwrap(),
+            "alice",
+            "carol lacks copilot, dave lacks the folder, erin is offline, outsider isn't a member"
+        );
+
+        let claude = Plan::parse("t #qa using claude review")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(chosen(&claude, &peers, &squads, &busy).unwrap(), "carol");
+        let codex = Plan::parse("t #qa using codex review")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert!(chosen(&codex, &peers, &squads, &busy).is_err());
+        let nosquad = Plan::parse("t #ops review").unwrap().steps.remove(0);
+        assert!(chosen(&nosquad, &peers, &squads, &busy).is_err());
+        let direct = Plan::parse("t @dave:code review").unwrap().steps.remove(0);
+        assert!(chosen(&direct, &peers, &squads, &busy).is_err());
+        // A squad step that needs an MCP server goes only to members that offer it.
+        let mut with_mcp = peers.clone();
+        with_mcp[1].shares[1].mcp = vec!["browser".into()];
+        let look = Plan::parse("t #qa:code mcp=browser look")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(
+            chosen(&look, &with_mcp, &squads, &busy).unwrap(),
+            "bob",
+            "alice is less busy but offers no browser"
+        );
+        let err = chosen(&look, &peers, &squads, &busy).unwrap_err();
+        assert!(err.contains("offers you no MCP server browser"), "{err}");
+
+        // A step's model goes to members that allow it (their hello says which), even
+        // when another is less busy; if none does, it goes as before and gets refused.
+        let mut picky = peers.clone();
+        picky[0].models.insert(
+            Provider::Copilot,
+            crate::models::ModelChoice {
+                default: Some("gpt-6".into()),
+                allowed: vec!["gpt-6".into()],
+                ..Default::default()
+            },
+        );
+        let busy = HashMap::new();
+        let opus = Plan::parse("t #qa:code model=claude-opus-5.5 test it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(
+            chosen(&opus, &picky, &squads, &busy).unwrap(),
+            "bob",
+            "alice is less busy but allows only gpt-6"
+        );
+        let gpt = Plan::parse("t #qa:code model=GPT-6 test it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(chosen(&gpt, &picky, &squads, &busy).unwrap(), "alice");
+        picky[1].models = picky[0].models.clone();
+        assert_eq!(
+            chosen(&opus, &picky, &squads, &busy).unwrap(),
+            "alice",
+            "none allows it: the least busy, which will say why it refuses"
+        );
+        // The same for its reasoning effort.
+        picky[0].models.insert(
+            Provider::Copilot,
+            crate::models::ModelChoice {
+                efforts: vec!["low".into()],
+                ..Default::default()
+            },
+        );
+        picky[1].models.clear();
+        let deep = Plan::parse("t #qa:code effort=max test it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(
+            chosen(&deep, &picky, &squads, &busy).unwrap(),
+            "bob",
+            "alice is less busy but allows only low reasoning"
+        );
+    }
+
+    #[test]
+    fn squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why() {
+        let peer = |name| any_peer(name, vec![Provider::Copilot], &["data"]);
+        let mut alice = peer("alice");
+        alice.paused = true;
+        let mut bob = peer("bob");
+        bob.load = Some(crate::agent::PeerLoad {
+            paused: true,
+            ..Default::default()
+        });
+        let peers = [alice, bob, peer("carol")];
+        let squads = SquadStore {
+            squads: vec![Squad {
+                name: "dev".into(),
+                members: peers.iter().map(|p| p.name.clone()).collect(),
+            }],
+        };
+        for target in ["#dev", "#any"] {
+            let step = Plan::parse(&format!("work {target} fix it"))
+                .unwrap()
+                .steps
+                .remove(0);
+            let choose = |peers: &[PeerInfo]| {
+                choose_peer(
+                    &step,
+                    peers,
+                    &squads,
+                    &HashMap::from([("carol".to_owned(), 3)]),
+                    None,
+                    &CheckHistory::default(),
+                )
+            };
+            let selected = choose(&peers).unwrap();
+            assert_eq!(selected.peer.name, "carol");
+            let why = selected.why.unwrap();
+            assert!(why.contains("alice is paused by you"), "{why}");
+            assert!(why.contains("bob is paused by its owner"), "{why}");
+            let waiting = pause_wait(&choose(&peers[..2]).unwrap_err()).unwrap();
+            assert!(
+                waiting.starts_with(&format!("waiting for a member of {target} to resume")),
+                "{waiting}"
+            );
+            assert!(
+                waiting.contains("alice is paused by you")
+                    && waiting.contains("bob is paused by its owner")
+            );
+        }
+    }
+
+    #[test]
+    fn any_steps_go_to_the_least_busy_connected_peer_that_can_run_them() {
+        let copilot = || vec![Provider::Copilot];
+        let peers = vec![
+            any_peer("alice", copilot(), &["data", "proofkin"]),
+            any_peer("bob", copilot(), &["data", "proofkin"]),
+            any_peer("carol", vec![Provider::Claude], &["data", "proofkin"]),
+            any_peer("dave", copilot(), &["data"]),
+        ];
+        let squads = SquadStore::default();
+        let step = Plan::parse("t #any:proofkin fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let mut busy = HashMap::from([("alice".to_owned(), 2), ("bob".to_owned(), 1)]);
+        assert_eq!(
+            chosen(&step, &peers, &squads, &busy).unwrap(),
+            "bob",
+            "carol and dave are idle, but carol runs no copilot and dave shares no proofkin"
+        );
+        busy.insert("bob".to_owned(), 3);
+        assert_eq!(chosen(&step, &peers, &squads, &busy).unwrap(), "alice");
+        let data = Plan::parse("t #any fix it").unwrap().steps.remove(0);
+        assert_eq!(chosen(&data, &peers, &squads, &busy).unwrap(), "dave");
+        // None able: the error a squad gives, naming #any, with why each can't.
+        let web = Plan::parse("t #any:web fix it").unwrap().steps.remove(0);
+        let err = chosen(&web, &peers, &squads, &busy).unwrap_err();
+        assert!(
+            err.starts_with(
+                "no online member of squad #any can run it: alice shares no folder 'web' with you"
+            ) && err.contains("carol doesn't serve copilot"),
+            "{err}"
+        );
+        let err = chosen(&step, &[], &squads, &busy).unwrap_err();
+        assert_eq!(err, "no online member of squad #any can run it");
+        // A squad saved as `any` before it was built in keeps working as written.
+        let mut legacy = SquadStore::default();
+        legacy.squads.push(Squad {
+            name: "any".into(),
+            members: vec!["alice".into()],
+        });
+        assert_eq!(chosen(&step, &peers, &legacy, &busy).unwrap(), "alice");
+    }
+
+    /// A squad step that checks another step's work (`apply=`) goes to a member other than
+    /// the one that made it, a busier one too; it goes there only when no other member can
+    /// run it, and the choice says so. One that moved away from a member (left out of the
+    /// peers it may go to) still avoids the one that made the work while another can take it.
+    #[test]
+    fn squad_steps_that_check_work_go_to_a_member_other_than_the_one_that_made_it() {
+        let mut peers = worktree_peers(&["w1", "w2", "w3"]);
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        squads
+            .set("trio", vec!["w1".into(), "w2".into(), "w3".into()])
+            .unwrap();
+        let plan = Plan::parse(
+            "impl #dev:app make it\n\
+             review after impl #dev:app apply=impl check it\n\
+             trio after impl #trio:app apply=impl check it\n\
+             any after impl #any:app apply=impl check it",
+        )
+        .unwrap();
+        let (review, trio, any) = (&plan.steps[1], &plan.steps[2], &plan.steps[3]);
+        let busy = HashMap::from([("w2".to_owned(), 2), ("w3".to_owned(), 5)]);
+        let history = CheckHistory::default();
+        let pick = |step: &Step, peers: &[PeerInfo], by: Option<&str>| {
+            let choice = choose_peer(step, peers, &squads, &busy, by, &history).unwrap();
+            (choice.peer.name, choice.note)
+        };
+        assert_eq!(pick(review, &peers, None), ("w1".to_owned(), None));
+        assert_eq!(
+            pick(review, &peers, Some("w1")),
+            ("w2".to_owned(), None),
+            "w1 made the work: w2 checks it, busier as it is"
+        );
+        assert_eq!(pick(any, &peers, Some("w1")), ("w2".to_owned(), None));
+        assert_eq!(pick(trio, &peers, Some("w2")), ("w1".to_owned(), None));
+        // It moved away from w2 (w2 refused it): w3 takes it, not w1, as w3 can.
+        let untried = [peers[0].clone(), peers[2].clone()];
+        assert_eq!(pick(trio, &untried, Some("w1")), ("w3".to_owned(), None));
+        // Only w1 can run it (w2 doesn't share app with worktrees): it runs there, saying so.
+        peers[1].shares[0].worktrees = false;
+        let (peer, note) = pick(review, &peers, Some("w1"));
+        assert_eq!(peer, "w1");
+        assert_eq!(
+            note.as_deref(),
+            Some("checked by the same peer that made the work (w1): no other member could run it")
+        );
+        assert_eq!(pick(review, &peers, Some("w2")), ("w1".to_owned(), None));
+    }
+
+    /// A step that builds new work can stay on its maker, but goes by load like any
+    /// other step. It isn't reported as a same-peer check.
+    #[test]
+    fn squad_steps_that_build_on_work_can_run_on_the_member_that_made_it() {
+        let peers = worktree_peers(&["w1", "w2"]);
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        let plan = Plan::parse(
+            "impl #dev:app issue=#10 make it\n\
+             next after impl #dev:app apply=impl issue=#11 build on it\n\
+             review after impl #dev:app apply=impl check it",
+        )
+        .unwrap();
+        let states = BTreeMap::from([(
+            "impl".into(),
+            StepState::Done {
+                peer: "w1".into(),
+                output: String::new(),
+                evidence: None,
+                verified: false,
+                patch: None,
+                model: None,
+                note: None,
+            },
+        )]);
+        let history = CheckHistory::default();
+        let pick = |step: &Step, busier: &str| {
+            let maker = checked_work_maker(&plan, step, &states);
+            let busy = HashMap::from([(busier.to_owned(), 2)]);
+            let choice = choose_peer(step, &peers, &squads, &busy, maker, &history).unwrap();
+            (choice.peer.name, choice.note)
+        };
+        assert_eq!(pick(&plan.steps[1], "w2"), ("w1".to_owned(), None));
+        assert_eq!(pick(&plan.steps[1], "w1"), ("w2".to_owned(), None));
+        assert_eq!(pick(&plan.steps[2], "w2"), ("w2".to_owned(), None));
+    }
+
+    #[test]
+    fn checks_waiting_for_a_machine_slot_count_against_its_members() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for peer in &mut peers {
+            peer.machine = Some(crate::protocol::MachineInfo {
+                id: uuid::Uuid::new_v4().to_string(),
+                tasks_running: 1,
+                checks_running: 0,
+                checks_waiting: 0,
+                resources: None,
+                task_budget: None,
+                check_slots: None,
+                limits: Default::default(),
+                owner: None,
+            });
+        }
+        let step = Plan::parse("work #any:app verify=test check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let busy = [("w1", 1), ("w2", 1)];
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let pick = |peers: &[PeerInfo]| learned(&step, peers, &squads, &history, &busy);
+
+        peers[0].machine.as_mut().unwrap().checks_running = 1;
+        assert_eq!(
+            pick(&peers),
+            ("w1".into(), None),
+            "don't count a running check twice"
+        );
+        peers[0].machine.as_mut().unwrap().checks_waiting = 3;
+        let (peer, why) = pick(&peers);
+        assert_eq!(peer, "w2");
+        assert!(
+            why.unwrap()
+                .starts_with("on w2: this machine has less work than w1's")
+        );
+
+        // Prefer the first machine again as soon as the other has the longer queue.
+        peers[1].machine.as_mut().unwrap().checks_waiting = 4;
+        assert_eq!(pick(&peers), ("w1".into(), None));
+    }
+
+    /// Issue #1107: a squad step skips a member whose queue is full and says so; with every
+    /// member's queue full it waits at the boss, as a step pinned to a full peer does. A peer
+    /// that doesn't report its queue limit (an older release) is never full.
+    #[test]
+    fn squad_placement_skips_a_member_with_a_full_queue_and_a_pinned_step_waits() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        let full = crate::agent::PeerLoad {
+            running: 2,
+            queued: 10,
+            slots: 2,
+            queue_limit: Some(10),
+            ..Default::default()
+        };
+        peers[0].load = Some(full);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let any = parse("work #any:app check it");
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w2".into(),
+                Some("on w2: w1 skipped: its queue is full, 10 of 10".into())
+            )
+        );
+
+        let waiting = |step: &Step, peers: &[PeerInfo]| {
+            let Err(error) = choose_peer(step, peers, &squads, &HashMap::new(), None, &history)
+            else {
+                panic!("the step waits");
+            };
+            pause_wait(&error).expect("a wait at the boss, not a failure")
+        };
+        let pinned = parse("work @w1:app check it");
+        assert_eq!(
+            waiting(&pinned, &peers),
+            "waiting: w1's queue is full, 10 of 10"
+        );
+        peers[1].load = Some(full);
+        assert_eq!(
+            waiting(&any, &peers),
+            "waiting: every member of #any that can run it has a full queue: w1's queue is full, 10 of 10; w2's queue is full, 10 of 10"
+        );
+
+        // A slot frees: the step goes.
+        peers[0].load = Some(crate::agent::PeerLoad { running: 1, ..full });
+        assert_eq!(learned(&pinned, &peers, &squads, &history, &[]).0, "w1");
+        let older = crate::agent::PeerLoad {
+            queue_limit: None,
+            ..full
+        };
+        peers[1].load = Some(older);
+        peers[0].load = Some(full);
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w2".into(),
+                Some("on w2: w1 skipped: its queue is full, 10 of 10".into())
+            ),
+            "an older peer keeps today's unbounded queue"
+        );
+    }
+
+    /// A squad or `#any` step goes to a member whose Rust in the step's folder can pass its
+    /// checks while one can, and its progress says which member it skipped and why; a
+    /// missing component only counts for the step's own checks, and when no member's
+    /// toolchain can pass, one still runs it.
+    #[test]
+    fn squad_steps_prefer_members_whose_rust_meets_the_folders_rust_version() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        peers[1].shares[0].toolchain = Some(crate::protocol::ShareToolchain {
+            rustc: Some("1.95.0".into()),
+            meets: Some(true),
+            ..Default::default()
+        });
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let pick =
+            |peers: &[PeerInfo], text: &str| learned(&parse(text), peers, &squads, &history, &[]);
+
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1, needs 1.94: its lint and test \
+                     checks will fail"
+                        .into()
+                )
+            )
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app check it").0,
+            "w2",
+            "a model in the folder may build it too"
+        );
+        assert_eq!(
+            pick(&peers, "work #any:web verify=test check it"),
+            ("w1".into(), None),
+            "web's toolchain isn't known"
+        );
+
+        // A missing clippy holds a member back only from steps that run the checks it fails.
+        peers[0].shares[0].toolchain = Some(rust_toolchain(None, &["clippy"], &["lint"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            ("w1".into(), None)
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint,test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1 without clippy: its lint check \
+                     will fail"
+                        .into()
+                )
+            )
+        );
+
+        // With no member that can pass, the usual order decides (the plan check warned).
+        peers[1].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint check it"),
+            ("w1".into(), None)
+        );
+    }
+
+    /// A squad or `#any` step skips a member where a tool the step's checks need is missing
+    /// or too old while another member can pass them, and its progress says why (#1154): a
+    /// tool holds a member back only from steps whose checks need it, a member held back by
+    /// both its Rust and a tool gives both reasons, and when no member can pass, one still
+    /// runs it.
+    #[test]
+    fn squad_steps_skip_members_whose_tools_cant_pass_the_steps_checks() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].tools = vec![missing_pnpm()];
+        peers[1].shares[0].tools = vec![crate::protocol::ShareTool {
+            tool: "pnpm".into(),
+            version: Some("9.1.0".into()),
+            ..Default::default()
+        }];
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let pick =
+            |peers: &[PeerInfo], text: &str| learned(&parse(text), peers, &squads, &history, &[]);
+
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': pnpm isn't installed: its test check will fail"
+                        .into()
+                )
+            )
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint check it"),
+            ("w1".into(), None),
+            "lint doesn't need pnpm"
+        );
+        assert_eq!(
+            pick(&peers, "work #any:web verify=test check it"),
+            ("w1".into(), None),
+            "web's tools are fine"
+        );
+
+        // Its Rust and a tool both hold w1 back: its progress gives both reasons.
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1, needs 1.94: its lint and test \
+                     checks will fail; pnpm isn't installed: its test check will fail"
+                        .into()
+                )
+            )
+        );
+
+        // With no member that can pass, the usual order decides (the plan check warned).
+        peers[0].shares[0].toolchain = None;
+        peers[1].shares[0].tools = vec![missing_pnpm()];
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            ("w1".into(), None)
+        );
+    }
+
+    /// A squad or `#any` step never goes to an agent on the boss's own machine while a member
+    /// elsewhere can run it, though that machine is less busy; it does when none can.
+    #[test]
+    fn squad_steps_avoid_the_boss_machine_while_another_member_can_run_them() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].machine = Some(machine_with("boss-machine", (12, 16), (400, 500), 10));
+        peers[1].machine = Some(machine_with("elsewhere", (4, 16), (100, 500), 50));
+        peers[1].machine.as_mut().unwrap().tasks_running = 1;
+        let busy = HashMap::from([("w2".to_owned(), 1)]);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let step = Plan::parse("work #any:app check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let choose = |own: Option<&str>, refused: Option<&str>| {
+            choose_peer_with(
+                &step,
+                &peers,
+                &squads,
+                &busy,
+                &HashMap::new(),
+                &[],
+                None,
+                &history,
+                own,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+                |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
+            )
+            .unwrap()
+            .peer
+            .name
+        };
+        assert_eq!(choose(None, None), "w1", "the less busy machine");
+        assert_eq!(choose(Some("boss-machine"), None), "w2");
+        assert_eq!(
+            choose(Some("boss-machine"), Some("w2")),
+            "w1",
+            "the only member that can run it"
+        );
+    }
+
+    /// With work kept off this machine (`proofkin machine work off`), a squad or `#any`
+    /// step never goes to an agent on the boss's own machine, even when no member elsewhere
+    /// can run it: it waits, saying why. A step named for that agent still goes to it.
+    #[test]
+    fn with_work_off_no_squad_step_goes_to_an_agent_on_the_boss_machine() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].machine = Some(machine_with("boss-machine", (12, 16), (400, 500), 10));
+        peers[1].machine = Some(machine_with("elsewhere", (4, 16), (100, 500), 50));
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let choose = |text: &str, refused: Option<&str>| {
+            let step = Plan::parse(text).unwrap().steps.remove(0);
+            choose_peer_with(
+                &step,
+                &peers,
+                &squads,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                None,
+                &history,
+                Some("boss-machine"),
+                true,
+                &HashMap::new(),
+                None,
+                None,
+                |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
+            )
+            .map(|choice| choice.peer.name)
+        };
+        assert_eq!(choose("work #any:app check it", None).unwrap(), "w2");
+        let error = choose("work #any:app check it", Some("w2")).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some(
+                "waiting: work is kept off this machine (w1 is on it) and no member of #any elsewhere can run it; proofkin machine work on lets it run here"
+            )
+        );
+        assert_eq!(choose("work @w1:app check it", None).unwrap(), "w1");
+    }
+
+    /// A peer draining so it can upgrade gets no new squad, `#any` or fallback step, though
+    /// it is the least busy, and the choice says why; a step pinned to it still goes to it,
+    /// and a squad of only draining members waits, saying why.
+    #[test]
+    fn a_draining_peer_gets_no_squad_or_any_steps_but_keeps_pinned_ones() {
+        let peers = checked_peers(&["w1", "w2"]);
+        let busy = HashMap::from([("w2".to_owned(), 2)]);
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w1".into(), "w2".into()])
+            .unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let history = CheckHistory::default();
+        let draining =
+            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.53.0".to_owned())]);
+        let choose = |text: &str, draining: &HashMap<String, String>| {
+            let step = Plan::parse(text).unwrap().steps.remove(0);
+            choose_peer_with(
+                &step,
+                &peers,
+                &squads,
+                &busy,
+                &HashMap::new(),
+                &[],
+                None,
+                &history,
+                None,
+                false,
+                draining,
+                None,
+                None,
+                |_| None,
+            )
+        };
+        let none = HashMap::new();
+        assert_eq!(
+            choose("work #any:app check it", &none).unwrap().peer.name,
+            "w1"
+        );
+        for text in ["work #any:app check it", "work #devboxes:app check it"] {
+            let choice = choose(text, &draining).unwrap();
+            assert_eq!(choice.peer.name, "w2", "{text}");
+            assert!(
+                choice
+                    .why
+                    .as_deref()
+                    .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.53.0")),
+                "{:?}",
+                choice.why
+            );
+        }
+        // A pinned step with a fallback squad goes to its peer; moved to the squad, it is
+        // placed like any squad step.
+        assert_eq!(
+            choose("work @w1:app or #devboxes check it", &draining)
+                .unwrap()
+                .peer
+                .name,
+            "w1"
+        );
+        let mut moved = Plan::parse("work @w1:app or #devboxes check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        moved.target = Target::Squad(moved.fallback.take().unwrap().squad);
+        let choice = choose_peer_with(
+            &moved,
+            &peers,
+            &squads,
+            &busy,
+            &HashMap::new(),
+            &[],
+            None,
+            &history,
+            None,
+            false,
+            &draining,
+            None,
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(choice.peer.name, "w2");
+
+        assert_eq!(
+            choose("work @w1:app check it", &draining)
+                .unwrap()
+                .peer
+                .name,
+            "w1"
+        );
+        let error = choose("work #solo:app check it", &draining).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
+        );
+    }
+
+    /// Signed work `peer` committed to branch p2p/boss/1-1 in folder "app".
+    fn committed_work(peer: &str) -> Evidence {
+        let key = iroh::SecretKey::generate();
+        let mut evidence = Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            peer,
+            key.public(),
+            key.public(),
+            1,
+        );
+        evidence.git = Some(crate::evidence::GitCommit {
+            branch: "p2p/boss/1-1".into(),
+            base: "base".into(),
+            commit: Some("c1".into()),
+            files: vec!["parser.rs".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        evidence
+    }
+
+    /// Where a step of #devboxes (w1 and w2) or #solo (w1) goes while w1 drains to upgrade,
+    /// with `holder` holding its branch and `route` refusing members as a run's routes do.
+    fn place_while_w1_drains(
+        peers: &[PeerInfo],
+        step: &Step,
+        holder: Option<&str>,
+        route: &dyn Fn(&PeerInfo) -> Option<String>,
+    ) -> Result<Choice> {
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w1".into(), "w2".into()])
+            .unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let draining =
+            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.54.0".to_owned())]);
+        choose_peer_with(
+            step,
+            peers,
+            &squads,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            &CheckHistory::default(),
+            None,
+            false,
+            &draining,
+            holder,
+            None,
+            route,
+        )
+    }
+
+    /// A draining member that holds a branch still takes that branch's pull request step,
+    /// and the step's card says why (#1249); a new squad step still skips it, and waits,
+    /// saying why, when no other member can run it.
+    #[test]
+    fn a_draining_member_takes_the_pull_request_for_the_branch_it_holds() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+        }
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let squads = SquadStore::default();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::from([
+            (
+                "build".to_owned(),
+                StepState::Done {
+                    peer: "w1".into(),
+                    output: "built".into(),
+                    evidence: Some(committed_work("w1")),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                },
+            ),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let holder = branch_holder(&routes, None, ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| routes.refusal(ship, peer, Some(&states));
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w1");
+        assert_eq!(
+            choice.why.as_deref(),
+            Some(
+                "on w1: w1 is draining to upgrade to v0.54.0, but takes this step: only it holds its branch"
+            )
+        );
+
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let anyone = |_: &PeerInfo| None::<String>;
+        let work = step("work #devboxes:app check it");
+        let choice = place_while_w1_drains(&peers, &work, None, &anyone).unwrap();
+        assert_eq!(choice.peer.name, "w2");
+        assert!(
+            choice
+                .why
+                .as_deref()
+                .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.54.0")),
+            "{:?}",
+            choice.why
+        );
+        let solo = step("work #solo:app check it");
+        let error = place_while_w1_drains(&peers, &solo, None, &anyone).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
+        );
+    }
+
+    /// A draining member still runs a round on its own pull request (#1249): the pull request
+    /// step following it again goes back to the member that opened it, saying why, while no
+    /// other member can take it over; once one can, the drain keeps it off the draining one.
+    #[test]
+    fn a_draining_member_still_runs_a_round_on_its_own_pull_request() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+            share.worktrees = true;
+            share.repo = Some("octo/app".into());
+        }
+        peers[0].shares[0].pull_request_takeover = true;
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let pull: crate::resume::ContinuedPull = serde_json::from_value(serde_json::json!({
+            "request": {
+                "pull": {"number": 7, "url": "https://github.com/octo/app/pull/7"},
+                "signed": committed_work("w1"),
+                "from": "w1",
+                "why": "the step was cancelled by you",
+            },
+            "repo": {"host": "github.com", "slug": "octo/app"},
+        }))
+        .unwrap();
+        let squads = SquadStore::default();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::new();
+        let holder = branch_holder(&routes, Some(&pull), ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| {
+            (!pull.accepts_peer(ship, peer)).then(|| format!("{} can't take it over", peer.name))
+        };
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w1");
+        assert_eq!(
+            choice.why.as_deref(),
+            Some(
+                "on w1: w1 is draining to upgrade to v0.54.0, but takes this step: only it holds its branch"
+            )
+        );
+
+        peers[1].shares[0].pull_request_takeover = true;
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w2");
+    }
+
+    /// A squad step of #devboxes building in folder "app" (#1286).
+    fn devboxes_build() -> Step {
+        Plan::parse("build #devboxes:app build it")
+            .unwrap()
+            .steps
+            .remove(0)
+    }
+
+    /// Issue #1286: how busy a member's folder is for a step, from what its peer reports. A
+    /// newer peer's folder runs as many tasks as its limit, counting every agent's tasks in
+    /// it, or any number without one; an older peer reports neither, so each of its folders
+    /// counts as running one task at a time: the boss's own.
+    #[test]
+    fn a_members_folder_is_busy_at_its_task_limit_and_an_older_peers_at_one_task() {
+        use crate::protocol::FolderTasks;
+        let step = devboxes_build();
+        let mut peer = checked_peers(&["worker3"]).remove(0);
+        let own = ["plan 402's build".to_owned()];
+        let older = folder_use(&step, &peer, &[]).unwrap();
+        assert_eq!((older.used, older.limit, older.full()), (0, 1, false));
+        let older = folder_use(&step, &peer, &own).unwrap();
+        assert_eq!((older.used, older.limit, older.full()), (1, 1, true));
+        assert_eq!(older.users(), "plan 402's build is using it");
+
+        let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+        app.task_limit = Some(2);
+        app.tasks = Some(FolderTasks {
+            running: 1,
+            queued: 1,
+            yours: 0,
+        });
+        let newer = folder_use(&step, &peer, &[]).unwrap();
+        assert_eq!((newer.used, newer.limit, newer.full()), (2, 2, true));
+        assert_eq!(newer.users(), "2 other agents' tasks are using it");
+        let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+        app.tasks = Some(FolderTasks {
+            running: 1,
+            queued: 0,
+            yours: 1,
+        });
+        let mine = folder_use(&step, &peer, &own).unwrap();
+        assert_eq!(
+            (mine.used, mine.full()),
+            (1, false),
+            "its own task counts once"
+        );
+        let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+        app.task_limit = None;
+        assert_eq!(folder_use(&step, &peer, &own), None, "no limit: any number");
+    }
+
+    /// Issue #1286: a squad step goes only to a member whose folder can start it now: never
+    /// to one whose folder runs as many tasks as it may while another's is free, and the
+    /// choice says why. When no member's can, it waits at the boss, saying so, and goes to
+    /// the first member that frees up.
+    #[test]
+    fn a_squad_step_goes_only_where_its_folder_can_start_it_now() {
+        use crate::protocol::FolderTasks;
+        let step = devboxes_build();
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        let mut squads = SquadStore::default();
+        let members = peers.iter().map(|p| p.name.clone()).collect();
+        squads.set("devboxes", members).unwrap();
+        let history = CheckHistory::default();
+        let busy_with = |peer: &mut PeerInfo, others: u32, own: u32| {
+            let app = peer.shares.iter_mut().find(|s| s.name == "app").unwrap();
+            app.task_limit = Some(1);
+            app.tasks = Some(FolderTasks {
+                running: others + own,
+                queued: 0,
+                yours: own,
+            });
+        };
+        for peer in &mut peers {
+            busy_with(peer, 0, 0);
+        }
+        let place = |peers: &[PeerInfo]| {
+            let folders: HashMap<String, FolderUse> = peers
+                .iter()
+                .filter_map(|peer| {
+                    let app = peer.shares.iter().find(|s| s.name == "app")?;
+                    let own = match app.tasks {
+                        Some(tasks) if tasks.yours > 0 => vec!["plan 402's build".to_owned()],
+                        _ => Vec::new(),
+                    };
+                    Some((peer.name.clone(), folder_use(&step, peer, &own)?))
+                })
+                .collect();
+            choose_peer_with(
+                &step,
+                peers,
+                &squads,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                None,
+                &history,
+                None,
+                false,
+                &HashMap::new(),
+                None,
+                Some(&folders),
+                |_| None,
+            )
+        };
+        assert_eq!(
+            place(&peers).unwrap().peer.name,
+            "w1",
+            "every folder is free"
+        );
+
+        busy_with(&mut peers[0], 0, 1);
+        let choice = place(&peers).unwrap();
+        assert_eq!(choice.peer.name, "w2");
+        let why = choice.why.unwrap_or_default();
+        assert!(
+            why.contains("w1 skipped: plan 402's build is using its app folder"),
+            "{why}"
+        );
+
+        busy_with(&mut peers[1], 1, 0);
+        busy_with(&mut peers[2], 1, 0);
+        let error = place(&peers).unwrap_err();
+        assert!(error.is::<FolderWait>(), "{error:#}");
+        assert_eq!(pause_wait(&error), None);
+        assert_eq!(
+            error.to_string(),
+            "waiting for a free app folder on #devboxes (3 busy)"
+        );
+        let card = folder_wait_progress(error.to_string());
+        assert_eq!(
+            (card.phase, card.waiting),
+            (Phase::Queued, Some(Waiting::Folder))
+        );
+
+        busy_with(&mut peers[2], 0, 0);
+        assert_eq!(
+            place(&peers).unwrap().peer.name,
+            "w3",
+            "the first that frees up"
+        );
+    }
+
+    /// Of the equally busy members of a squad, a step with checks (`verify=`) goes to the one
+    /// whose checks typically take the least time in the step's folder, as the boss's
+    /// evidence runs say; one with no history comes after those with one, and a busier one
+    /// after the least busy. The choice says why when that isn't the least busy member first
+    /// by name. Runs older than 14 days, in another folder or of other checks don't count; a
+    /// step without checks, or with no history, goes by load and name as before.
+    #[test]
+    fn squad_steps_with_checks_go_to_the_member_whose_checks_take_the_least_time() {
+        use crate::check_history::testing::{run, step as ran};
+        let (now, hour) = (crate::runs::unix_now(), 3600);
+        let peers = checked_peers(&["w1", "w2", "w3"]);
+        let mut squads = SquadStore::default();
+        squads
+            .set("dev", vec!["w1".into(), "w2".into(), "w3".into()])
+            .unwrap();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let fix = parse("fix #dev:app verify=test fix it");
+        let pick = |step: &Step, history: &CheckHistory, busy: &[(&str, usize)]| {
+            learned(step, &peers, &squads, history, busy)
+        };
+        let usual = |name: &str| (name.to_owned(), None);
+        let why = |name: &str, text: &str| (name.to_owned(), Some(format!("on {name}: {text}")));
+        assert_eq!(pick(&fix, &CheckHistory::default(), &[]), usual("w1"));
+
+        let history = CheckHistory::of_runs(
+            &[run(vec![
+                ran("w2", "app", now - hour, &[("test", 540, Some(0))]),
+                ran("w3", "app", now - hour, &[("test", 240, Some(0))]),
+            ])],
+            now,
+        );
+        let no_run = "and w1 has no recent passing run of them";
+        assert_eq!(
+            pick(&fix, &history, &[]),
+            why("w3", &format!("its test checks take 4 min, {no_run}"))
+        );
+        assert_eq!(
+            pick(&fix, &history, &[("w1", 1)]),
+            why("w3", "its test checks take 4 min, w2's 9 min")
+        );
+        assert_eq!(
+            pick(&fix, &history, &[("w3", 1)]),
+            why("w2", &format!("its test checks take 9 min, {no_run}"))
+        );
+        assert_eq!(
+            pick(&fix, &history, &[("w2", 1), ("w3", 1)]),
+            usual("w1"),
+            "the least busy goes first"
+        );
+        assert_eq!(
+            pick(&parse("fix #dev:app fix it"), &history, &[]),
+            usual("w1"),
+            "no checks: by load and name"
+        );
+
+        // Older than 14 days, in another folder, or of other checks: they don't count there.
+        let elsewhere = CheckHistory::of_runs(
+            &[run(vec![
+                ran("w2", "app", now - 15 * 24 * hour, &[("test", 60, Some(0))]),
+                ran("w3", "web", now - hour, &[("test", 60, Some(0))]),
+                ran("w3", "app", now - hour, &[("lint", 60, Some(0))]),
+            ])],
+            now,
+        );
+        assert_eq!(pick(&fix, &elsewhere, &[]), usual("w1"));
+        let web = parse("fix #dev:web verify=test fix it");
+        assert_eq!(
+            pick(&web, &elsewhere, &[]),
+            why("w3", &format!("its test checks take 1 min, {no_run}"))
+        );
+        let lint = parse("fix #dev:app verify=lint fix it");
+        assert_eq!(
+            pick(&lint, &elsewhere, &[]),
+            why("w3", &format!("its lint checks take 1 min, {no_run}"))
+        );
+    }
+
+    /// A squad member (of the built-in #any too) whose last run of one of a step's checks in
+    /// its folder timed out (no exit code) is left out, the least busy as it is, while another
+    /// member didn't time out; the choice says so, and why it went to the member it did of the
+    /// rest. It still gets the step when no other member can run it, or every one's last run
+    /// timed out; a newer run that finished counts instead, and steps with other checks don't
+    /// mind.
+    #[test]
+    fn squad_steps_leave_out_a_member_whose_last_check_timed_out() {
+        use crate::check_history::testing::{run, step as ran};
+        let (now, hour) = (crate::runs::unix_now(), 3600);
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        squads
+            .set("trio", vec!["w1".into(), "w2".into(), "w3".into()])
+            .unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let fix = parse("fix #dev:app verify=test fix it");
+        let timed_out = [
+            ran("w1", "app", now - hour, &[("test", 1800, None)]),
+            ran("w1", "app", now - 2 * hour, &[("test", 60, Some(0))]),
+        ];
+        let history = CheckHistory::of_runs(&[run(timed_out.to_vec())], now);
+        let left_out = |name: &str| {
+            let why = format!("on {name}: w1's last test check timed out");
+            (name.to_owned(), Some(why))
+        };
+        assert_eq!(
+            learned(&fix, &peers, &squads, &history, &[]),
+            left_out("w2")
+        );
+        assert_eq!(
+            learned(&fix, &peers, &squads, &history, &[("w2", 3)]),
+            left_out("w2"),
+            "busier as w2 is"
+        );
+        // The built-in #any learns as any squad does.
+        let any = parse("fix #any:app verify=test fix it");
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            left_out("w2")
+        );
+        // Of the rest, w3's checks take less time than w2's.
+        let trio = parse("fix #trio:app verify=test fix it");
+        let mut faster = timed_out.to_vec();
+        faster.extend([
+            ran("w2", "app", now - hour, &[("test", 540, Some(0))]),
+            ran("w3", "app", now - hour, &[("test", 240, Some(0))]),
+        ]);
+        let faster = CheckHistory::of_runs(&[run(faster)], now);
+        let reason = "w1's last test check timed out; its test checks take 4 min, w2's 9 min";
+        assert_eq!(
+            learned(&trio, &peers, &squads, &faster, &[]),
+            ("w3".to_owned(), Some(format!("on w3: {reason}")))
+        );
+        let usual = ("w1".to_owned(), None);
+        let lint = parse("fix #dev:app verify=lint fix it");
+        assert_eq!(learned(&lint, &peers, &squads, &history, &[]), usual);
+        let solo = parse("fix #solo:app verify=test fix it");
+        assert_eq!(learned(&solo, &peers, &squads, &history, &[]), usual);
+        // A newer run of w1's that passed.
+        let mut since = timed_out.to_vec();
+        since.push(ran("w1", "app", now - 60, &[("test", 70, Some(0))]));
+        let since = CheckHistory::of_runs(&[run(since)], now);
+        assert_eq!(learned(&fix, &peers, &squads, &since, &[]), usual);
+        // w2's last run timed out too: neither is left out.
+        let mut both = timed_out.to_vec();
+        both.push(ran("w2", "app", now - hour, &[("test", 1800, None)]));
+        let both = CheckHistory::of_runs(&[run(both)], now);
+        assert_eq!(learned(&fix, &peers, &squads, &both, &[]), usual);
+        // w2 has no test check in app: only w1 can run it.
+        for share in &mut peers[1].shares {
+            share.checks = vec!["lint".into()];
+        }
+        assert_eq!(learned(&fix, &peers, &squads, &history, &[]), usual);
+    }
+}

@@ -1,0 +1,143 @@
+//! Helpers the tests of the plan's modules share.
+
+use super::placement::choose_peer;
+use super::{Plan, SquadStore, Step};
+use crate::agent::PeerInfo;
+use crate::check_history::CheckHistory;
+use crate::llm::{Access, Provider};
+use crate::shares::ShareInfo;
+
+pub(super) fn any_peer(name: &str, providers: Vec<Provider>, shares: &[&str]) -> PeerInfo {
+    PeerInfo {
+        name: name.into(),
+        version: None,
+        id: iroh::SecretKey::generate().public(),
+        capabilities: providers,
+        shares: shares
+            .iter()
+            .map(|s| ShareInfo {
+                name: (*s).into(),
+                access: Access::WorkspaceWrite,
+                ..Default::default()
+            })
+            .collect(),
+        owner: None,
+        role: None,
+        agent: None,
+        load: None,
+        paused: false,
+        can_control: false,
+        control_scope: Default::default(),
+        availability: Default::default(),
+        machine: None,
+        models: Default::default(),
+        offers: Default::default(),
+    }
+}
+
+/// Peers `names`, each sharing folder "app" with worktrees and edit access, as `apply=`
+/// needs.
+pub(super) fn worktree_peers(names: &[&str]) -> Vec<PeerInfo> {
+    let mut peers: Vec<PeerInfo> = names
+        .iter()
+        .map(|name| any_peer(name, vec![Provider::Copilot], &["app"]))
+        .collect();
+    for peer in &mut peers {
+        peer.shares[0].worktrees = true;
+    }
+    peers
+}
+
+/// Peers `names`, each sharing folders "app" and "web" with checks lint and test and full
+/// access, as `verify=` with them needs.
+pub(super) fn checked_peers(names: &[&str]) -> Vec<PeerInfo> {
+    let mut peers: Vec<PeerInfo> = names
+        .iter()
+        .map(|name| any_peer(name, vec![Provider::Copilot], &["app", "web"]))
+        .collect();
+    for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+        share.access = Access::Full;
+        share.checks = vec!["lint".into(), "test".into()];
+    }
+    peers
+}
+
+/// The member [`choose_peer`] picks for `step` when `busy` says how busy members are,
+/// and why, as its choice says.
+pub(super) fn learned(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    history: &CheckHistory,
+    busy: &[(&str, usize)],
+) -> (String, Option<String>) {
+    let busy = busy.iter().map(|&(name, n)| (name.to_owned(), n)).collect();
+    let choice = choose_peer(step, peers, squads, &busy, None, history).unwrap();
+    (choice.peer.name, choice.why)
+}
+
+/// A report from an agent on machine `id`, with `memory` available of total and `disk`
+/// free of total (in GiB), and its processors `cpu` percent busy.
+pub(super) fn machine_with(
+    id: &str,
+    memory: (u64, u64),
+    disk: (u64, u64),
+    cpu: u32,
+) -> crate::protocol::MachineInfo {
+    use crate::protocol::{DiskSpace, MachineInfo, MachineResources};
+    const GIB: u64 = 1 << 30;
+    MachineInfo {
+        id: id.into(),
+        tasks_running: 0,
+        checks_running: 0,
+        checks_waiting: 0,
+        resources: Some(MachineResources {
+            processors: Some(8),
+            cpu_percent: Some(cpu),
+            memory_total: Some(memory.1 * GIB),
+            memory_available: Some(memory.0 * GIB),
+            home_disk: Some(DiskSpace {
+                free: disk.0 * GIB,
+                total: disk.1 * GIB,
+            }),
+            worktree_disks: Vec::new(),
+            worktrees_size: None,
+        }),
+        task_budget: None,
+        check_slots: None,
+        limits: Default::default(),
+        owner: None,
+    }
+}
+
+/// The Rust toolchain a peer reports for a folder: `rustc` 1.93.1 where the folder needs
+/// 1.94 (`meets` false, all its Cargo checks `failing`), or without `missing`.
+pub(super) fn rust_toolchain(
+    meets: Option<bool>,
+    missing: &[&str],
+    failing: &[&str],
+) -> crate::protocol::ShareToolchain {
+    crate::protocol::ShareToolchain {
+        rustc: Some("1.93.1".into()),
+        source: crate::protocol::ToolchainOrigin::Default,
+        rust_version: meets.map(|_| "1.94".into()),
+        meets,
+        missing: missing.iter().map(|m| m.to_string()).collect(),
+        failing: failing.iter().map(|c| c.to_string()).collect(),
+    }
+}
+
+/// What a peer reports of a folder's pnpm when it isn't installed and the test check
+/// needs it.
+pub(super) fn missing_pnpm() -> crate::protocol::ShareTool {
+    crate::protocol::ShareTool {
+        tool: "pnpm".into(),
+        fix: Some("corepack enable pnpm".into()),
+        failing: vec!["test".into()],
+        ..Default::default()
+    }
+}
+
+pub(super) fn step_labels(plan: &Plan, id: &str) -> Option<Vec<String>> {
+    plan.steps.iter().find(|s| s.id == id).unwrap().m365.clone()
+}

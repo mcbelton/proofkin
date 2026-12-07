@@ -26,7 +26,7 @@
       "tests": [
         "pull_reviews::merge_hold_in_plan_text_starts_held_survives_a_restart_and_is_audited_and_commented_once",
         "ui::merge_hold_in_plan_text_starts_the_pull_request_step_held",
-        "lib::plan::a_planned_merge_hold_holds_once_and_merge_holds_are_kept_apart_from_pauses",
+        "lib::plan::controls::a_planned_merge_hold_holds_once_and_merge_holds_are_kept_apart_from_pauses",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
     },

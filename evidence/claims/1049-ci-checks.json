@@ -7,7 +7,7 @@
       "tests": [
         "lib::shares::a_folders_ci_checks_are_its_own_shown_to_peers_and_kept_when_shared_again",
         "lib::check_history::auto_puts_a_check_where_its_recorded_times_say_it_finished_faster",
-        "lib::plan::the_checks_mode_leaves_a_folders_ci_checks_to_ci_or_runs_them_on_the_worker",
+        "lib::plan::pull_requests::the_checks_mode_leaves_a_folders_ci_checks_to_ci_or_runs_them_on_the_worker",
         "lib::agent::the_worker_leaves_only_its_folders_ci_checks_to_ci_in_work_for_a_pull_request",
         "lib::agent::a_ci_fix_round_runs_only_the_failing_tests_its_log_names_and_the_quick_checks",
         "lib::evidence::a_check_left_to_ci_is_signed_and_shown_as_left_not_passed",

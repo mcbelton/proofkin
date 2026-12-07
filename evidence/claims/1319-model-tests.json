@@ -41,7 +41,7 @@
       "area": "plans",
       "claim": "The plan check accepts changed in a model step's verify= where the folder's worker can run it (v0.56.0 or later, with full access in the folder) and otherwise says why (issue #1319).",
       "tests": [
-        "lib::plan::the_plan_check_accepts_the_changed_check_where_the_folder_can_run_it"
+        "lib::plan::checking::the_plan_check_accepts_the_changed_check_where_the_folder_can_run_it"
       ]
     },
     {
