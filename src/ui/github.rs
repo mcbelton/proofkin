@@ -1,0 +1,569 @@
+use super::*;
+
+/// GitHub: the profile's account, the GitHub CLI accounts it could use, and the
+/// linked repositories with the branches agents' tasks made.
+pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    use crate::github::{RepoStore, gh_accounts, task_branches};
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let account = match &profile.config.github {
+        Some(crate::profile::GithubAuth::Gh { user, host }) => {
+            json!({ "user": user, "host": host })
+        }
+        None if profile.config.owner.is_some() => json!({ "owner": profile.config.owner }),
+        None => Value::Null,
+    };
+    let accounts = tokio::task::spawn_blocking(gh_accounts)
+        .await
+        .unwrap_or_default();
+    let mut repos = Vec::new();
+    let shares = profile.shares().ok();
+    for repo in RepoStore::load(&profile.repos_path())
+        .map_err(internal)?
+        .repos
+    {
+        let branches = task_branches(&repo).await.unwrap_or_default();
+        // Learn this repository: whether its owner saved a skill for it, or has a draft to
+        // review.
+        let skill = shares
+            .as_ref()
+            .and_then(|shares| shares.get(&repo.name))
+            .is_some_and(|share| share.skill.is_some());
+        let skill_draft = crate::repo_skill::has_draft(&profile.dir, &repo.name);
+        repos.push(json!({
+            "name": repo.name, "slug": repo.slug, "host": repo.host, "branch": repo.branch,
+            "path": repo.path.display().to_string(), "branches": branches,
+            "skill": skill, "skill_draft": skill_draft,
+            "no_ci": !crate::add_ci::has_workflows(&repo.path),
+        }));
+    }
+    Ok(Json(json!({
+        "account": account,
+        "accounts": accounts,
+        "repos": repos,
+        "serving": s.info.serving,
+        "copilot_review": profile.config.copilot_review,
+        // A sign-in that waits for its code to be entered on GitHub, or the last one.
+        "flow": s.gh.current(),
+    })))
+}
+
+pub(super) async fn github_copilot_review(
+    State(s): State<AppState>,
+    Json(body): Json<ToggleBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_copilot_review(body.enabled)
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "copilot_review": body.enabled })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct GrantBody {
+    /// Default: `project`, which the tracker's board needs.
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+/// Gives the profile's GitHub account more scopes: gh is switched to it for the
+/// refresh and back afterwards (see [`crate::gh_auth`]). Answers once gh shows its code.
+pub(super) async fn github_grant(
+    State(s): State<AppState>,
+    Json(body): Json<GrantBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    if profile.config.owner.is_some() {
+        return Err(bad_request(
+            "a digital worker uses its owner's GitHub account: grant the scope on the owner's agent",
+        ));
+    }
+    let Some(crate::profile::GithubAuth::Gh { user, host }) = profile.config.github.clone() else {
+        return Err(bad_request("sign in to GitHub first"));
+    };
+    let scopes = if body.scopes.is_empty() {
+        vec!["project".to_owned()]
+    } else {
+        body.scopes
+    };
+    crate::gh_auth::check_scopes(&scopes).map_err(|e| bad_request(format!("{e:#}")))?;
+    let kind = crate::gh_auth::Kind::Grant {
+        login: user,
+        scopes,
+    };
+    let shared = s.clone();
+    let flow =
+        s.gh.start(kind, &host, move |flow| report_flow(&shared, &flow))
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({ "flow": flow })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewLoginBody {
+    #[serde(default)]
+    host: Option<String>,
+    /// Scopes for the new account's token on top of gh's own (e.g. `project`, `workflow`).
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+/// Signs another account in to the GitHub CLI and makes the profile use it; gh's active
+/// account is switched back afterwards. Answers once gh shows its code.
+pub(super) async fn github_sign_in_new(
+    State(s): State<AppState>,
+    Json(body): Json<NewLoginBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    if profile.config.owner.is_some() {
+        return Err(bad_request(
+            "digital workers use their owner's GitHub account",
+        ));
+    }
+    let host = body
+        .host
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| crate::profile::DEFAULT_GITHUB_HOST.to_owned());
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(bad_request(format!("{host:?} isn't a GitHub host name")));
+    }
+    crate::gh_auth::check_scopes(&body.scopes).map_err(|e| bad_request(format!("{e:#}")))?;
+    let kind = crate::gh_auth::Kind::SignIn {
+        scopes: body.scopes,
+    };
+    let shared = s.clone();
+    let flow =
+        s.gh.start(kind, &host, move |flow| {
+            let crate::gh_auth::State::Done { login } = &flow.state else {
+                report_flow(&shared, &flow);
+                return;
+            };
+            // The profile uses the new account, once GitHub accepts its token.
+            let (login, host) = (login.clone(), flow.host.clone());
+            tokio::spawn(async move {
+                let profile = shared.info.profile.clone();
+                let used = tokio::task::spawn_blocking(move || {
+                    profile.reload()?.github_login(&login, &host)
+                })
+                .await;
+                match used {
+                    Ok(Ok(_)) => report_flow(&shared, &flow),
+                    Ok(Err(e)) => shared.system(
+                        "warn",
+                        format!(
+                            "Signed in to GitHub, but the profile can't use the account: {e:#}"
+                        ),
+                    ),
+                    Err(e) => shared.system("warn", format!("{e:#}")),
+                }
+            });
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({ "flow": flow })))
+}
+
+/// Says in the activity feed how a GitHub CLI sign-in ended.
+fn report_flow(s: &Shared, flow: &crate::gh_auth::Flow) {
+    use crate::gh_auth::State;
+    let back = flow
+        .active_before
+        .as_deref()
+        .map(|a| format!("; the GitHub CLI's active account is {a} again"))
+        .unwrap_or_default();
+    let who = flow.login.as_deref().unwrap_or("the account");
+    let (level, text) = match &flow.state {
+        State::Done { login } if flow.kind == "grant" => (
+            "info",
+            format!(
+                "GitHub: {login}'s token now has the {} scope{}{back}",
+                flow.scopes.join(", "),
+                if flow.scopes.len() == 1 { "" } else { "s" }
+            ),
+        ),
+        State::Done { login } => (
+            "info",
+            format!("Signed in to GitHub as {login}@{}{back}", flow.host),
+        ),
+        State::Failed { reason } if flow.kind == "grant" => (
+            "warn",
+            format!("Granting GitHub access to {who} failed: {reason}"),
+        ),
+        State::Failed { reason } => ("warn", format!("GitHub sign-in failed: {reason}")),
+        State::Cancelled if flow.kind == "grant" => (
+            "info",
+            format!("Granting GitHub access to {who} cancelled{back}"),
+        ),
+        State::Cancelled => ("info", format!("GitHub sign-in cancelled{back}")),
+        State::Waiting => return,
+    };
+    s.system(level, text);
+    if let Some(note) = &flow.note {
+        s.system("warn", note.clone());
+    }
+}
+
+pub(super) async fn github_flow(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({ "flow": s.gh.current() }))
+}
+
+pub(super) async fn cancel_github_flow(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({ "cancelled": s.gh.cancel() }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct GithubLoginBody {
+    pub(super) user: String,
+    pub(super) host: String,
+}
+
+#[derive(Serialize)]
+struct TrackerDetails {
+    #[serde(flatten)]
+    info: Value,
+    waiting: Vec<WaitingRun>,
+    waiting_error: Option<String>,
+    error: Option<String>,
+}
+
+async fn tracker_details(
+    profile: &Profile,
+    slot: Slot,
+) -> Result<Option<TrackerDetails>, ApiError> {
+    let Some(config) = TrackerConfig::load(&slot.path(profile)).map_err(internal)? else {
+        return Ok(None);
+    };
+    Ok(Some(match config.clone().connect(profile).await {
+        Ok(tracker) => {
+            let (waiting, waiting_error) = match tracker.waiting().await {
+                Ok(waiting) => (waiting, None),
+                Err(err) => (Vec::new(), Some(format!("{err:#}"))),
+            };
+            TrackerDetails {
+                info: json!(tracker.info()),
+                waiting,
+                waiting_error,
+                error: None,
+            }
+        }
+        Err(err) => TrackerDetails {
+            info: json!({ "repo": config.repo, "host": config.host, "project": config.project, "open_runs": config.open_runs }),
+            waiting: Vec::new(),
+            waiting_error: None,
+            error: Some(format!("{err:#}")),
+        },
+    }))
+}
+
+pub(super) async fn tracker_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let signed_in = profile.github().is_ok();
+    let (main, tasks, other) = tokio::try_join!(
+        tracker_details(&profile, Slot::Main),
+        tracker_details(&profile, Slot::Tasks),
+        async { tracker::waiting_other(&profile).await.map_err(internal) },
+    )?;
+    let mut state =
+        json!({ "linked": main.is_some(), "signed_in": signed_in, "tasks": tasks, "other": other });
+    if let Some(main) = main {
+        state["tracker"] = main.info;
+        state["waiting"] = json!(main.waiting);
+        state["waiting_error"] = json!(main.waiting_error);
+        state["error"] = json!(main.error);
+    }
+    Ok(Json(state))
+}
+
+#[derive(Deserialize)]
+struct TrackerLink {
+    repo: Option<String>,
+    project: Option<String>,
+}
+
+impl TrackerLink {
+    async fn prepare(self, profile: &Profile, slot: Slot) -> Result<Option<Tracker>, ApiError> {
+        let Some(repo) = self.repo.filter(|repo| !repo.trim().is_empty()) else {
+            if self
+                .project
+                .is_some_and(|project| !project.trim().is_empty())
+            {
+                return Err(bad_request(format!(
+                    "give a repository for the {}'s board",
+                    slot.label()
+                )));
+            }
+            return Ok(None);
+        };
+        tracker::prepare_link(profile, &repo, self.project.as_deref())
+            .await
+            .map(Some)
+            .map_err(|err| bad_request(format!("{}: {err:#}", slot.label())))
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrackerBody {
+    #[serde(flatten)]
+    main: TrackerLink,
+    tasks: Option<TrackerLink>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrackerQuery {
+    #[serde(default, rename = "for")]
+    slot: Slot,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrackerRepoQuery {
+    name: String,
+    #[serde(default, rename = "for")]
+    slot: Slot,
+}
+
+pub(super) async fn tracker_repo(
+    State(s): State<AppState>,
+    Query(query): Query<TrackerRepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = tracker::open_repo(&profile, &query.name, query.slot)
+        .await
+        .map_err(|err| bad_request(format!("{err:#}")))?;
+    Ok(Json(json!(tracker.info())))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrackerIssueQuery {
+    repo: Option<String>,
+    #[serde(default, rename = "for")]
+    slot: Slot,
+}
+
+/// Issue `number` in the selected or linked repository (null when it doesn't exist).
+pub(super) async fn tracker_issue(
+    State(s): State<AppState>,
+    Path(number): Path<u64>,
+    Query(query): Query<TrackerIssueQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = match query.repo {
+        Some(repo) => tracker::open_repo(&profile, &repo, query.slot).await,
+        None => tracker::open(&profile, query.slot)
+            .await
+            .and_then(|linked| {
+                linked.context("no tracker is linked: add tracker: owner/repo to the plan")
+            }),
+    }
+    .map_err(|err| bad_request(format!("{err:#}")))?;
+    let issue = tracker
+        .issue_summary(number)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({ "repo": tracker.config.repo, "issue": issue })))
+}
+
+pub(super) async fn link_tracker(
+    State(s): State<AppState>,
+    Json(body): Json<TrackerBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let mut main = body.main.prepare(&profile, Slot::Main).await?;
+    let mut tasks = match body.tasks {
+        Some(tasks) => tasks.prepare(&profile, Slot::Tasks).await?,
+        None => None,
+    };
+    if main.is_none() && tasks.is_none() {
+        return Err(bad_request(
+            "give a repository for the tracker or for tasks",
+        ));
+    }
+    for (slot, tracker) in [(Slot::Main, &mut main), (Slot::Tasks, &mut tasks)] {
+        if let Some(tracker) = tracker {
+            tracker.save_link(&profile, slot, None).map_err(internal)?;
+            let work = if slot == Slot::Tasks {
+                "Task plans"
+            } else {
+                "Plan runs"
+            };
+            s.system(
+                "info",
+                format!(
+                    "{work} are tracked as issues of {}{}",
+                    tracker.config.repo,
+                    match (&tracker.board, &tracker.board_problem) {
+                        (Some(board), _) => format!(" on the board {}", board.title),
+                        (None, Some(_)) =>
+                            " (the board isn't updated yet: see Settings)".to_owned(),
+                        (None, None) => String::new(),
+                    }
+                ),
+            );
+        }
+    }
+    Ok(Json(json!({
+        "linked": Slot::Main.path(&profile).is_file(),
+        "signed_in": true,
+        "tracker": main.map(|tracker| tracker.info()),
+        "tasks": tasks.map(|tracker| tracker.info()),
+    })))
+}
+
+pub(super) async fn unlink_tracker(
+    State(s): State<AppState>,
+    Query(query): Query<TrackerQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if tracker::unlink(&s.info.profile, query.slot).map_err(internal)? {
+        let message = if query.slot == Slot::Tasks {
+            "The tasks tracker was unlinked (its issues stay on GitHub)"
+        } else {
+            "The main tracker was unlinked (its issues stay on GitHub)"
+        };
+        s.system("info", message);
+    }
+    Ok(Json(json!({ "linked": false })))
+}
+
+/// The tracker board's items (or the repository's open issues, without a board), with
+/// their sub-issues and what they need, and notes on what couldn't be read.
+pub(super) async fn tracker_items(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = tracker::open(&profile, Slot::Main)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?
+        .ok_or_else(|| bad_request("this agent has no tracker"))?;
+    let found = tracker
+        .items()
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({
+        "items": found.items,
+        "notes": found.notes,
+        "board": tracker.board.as_ref().map(|b| json!({ "title": b.title, "url": b.url })),
+        "repo": tracker.config.repo,
+    })))
+}
+
+/// Puts the repository's issues and pull requests on the tracker's board.
+pub(super) async fn add_to_board(
+    State(s): State<AppState>,
+    Json(body): Json<crate::tracker::AddItems>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = tracker::open(&profile, Slot::Main)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?
+        .ok_or_else(|| bad_request("this agent has no tracker"))?;
+    let result = tracker
+        .add_to_board(&body)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let new = result.added.iter().filter(|a| !a.already).count();
+    s.system(
+        "info",
+        format!(
+            "Put {new} issue{} and pull request{} on the board ({} on it already)",
+            if new == 1 { "" } else { "s" },
+            if new == 1 { "" } else { "s" },
+            result.added.len() - new
+        ),
+    );
+    for problem in &result.problems {
+        s.system("warn", format!("Tracker: {problem}"));
+    }
+    Ok(Json(json!(result)))
+}
+
+/// Closes the run issues whose sub-issues are all closed, and says what the rest wait for.
+pub(super) async fn sync_tracker(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let synced = tracker::sync(&profile)
+        .await
+        .map_err(|err| bad_request(format!("{err:#}")))?;
+    report_closed(&s, Slot::Main, &synced.main.closed);
+    if let Some(tasks) = &synced.tasks {
+        report_closed(&s, Slot::Tasks, &tasks.closed);
+    }
+    for repo in &synced.other {
+        report_repository_runs(&s, repo);
+    }
+    Ok(Json(json!(synced)))
+}
+
+fn report_closed(shared: &AppState, slot: Slot, numbers: &[u64]) {
+    for num in numbers {
+        shared.system(
+            "info",
+            format!(
+                "Run issue #{num} on the {} is closed: all its sub-issues are",
+                slot.label()
+            ),
+        );
+    }
+    if numbers.is_empty() {
+        return;
+    }
+    if let Ok(Some(tracker)) = tracker::TrackerConfig::load(&slot.path(&shared.profile_now())) {
+        develop::follow::issues_closed(shared, &tracker.repo, numbers, ": all its sub-issues are");
+    }
+}
+
+fn report_repository_runs(shared: &AppState, repo: &tracker::RepositoryRuns) {
+    for num in &repo.runs.closed {
+        shared.system(
+            "info",
+            format!(
+                "Run issue {}#{num} is closed: all its sub-issues are",
+                repo.repo
+            ),
+        );
+    }
+    develop::follow::issues_closed(
+        shared,
+        &repo.repo,
+        &repo.runs.closed,
+        ": all its sub-issues are",
+    );
+    if let Some(err) = &repo.error {
+        eprintln!("checking the open runs in {}: {err}", repo.repo);
+    }
+}
+
+/// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`; 0: never), closes the tracked run
+/// issues whose pull requests have all merged (see [`crate::tracker::settle`]).
+pub(super) fn settle_tracked_runs(shared: &AppState) {
+    let secs = crate::profile::env_setting("TRACKER_SETTLE_SECS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    if secs == 0 {
+        return;
+    }
+    let weak = Arc::downgrade(shared);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(secs));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(s) = weak.upgrade() else { break };
+            let profile = s.profile_now();
+            let (linked, other) =
+                tokio::join!(tracker::settle(&profile), tracker::settle_other(&profile));
+            for (slot, closed) in linked {
+                match closed {
+                    Ok(closed) => report_closed(&s, slot, &closed),
+                    Err(err) => eprintln!("settling the {}: {err:#}", slot.label()),
+                }
+            }
+            match other {
+                Ok(repos) => {
+                    for repo in &repos {
+                        report_repository_runs(&s, repo);
+                    }
+                }
+                Err(err) => eprintln!("settling run issues in other repositories: {err:#}"),
+            }
+        }
+    });
+}

@@ -1,0 +1,495 @@
+use super::*;
+
+#[derive(Deserialize)]
+pub(super) struct PlanBody {
+    pub(super) text: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreatePlanBody {
+    pub(super) text: String,
+    /// A lead session's request to run a plan, which running this edited plan approves.
+    #[serde(default)]
+    pub(super) develop_approval: Option<String>,
+}
+
+pub(super) async fn create_plan_route(
+    State(s): State<AppState>,
+    Json(body): Json<CreatePlanBody>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(request) = body.develop_approval {
+        let decided = develop::decide(&s, &request, develop::Answer::Edited(body.text)).await?;
+        return Ok(Json(json!({
+            "plan": decided["result"]["plan"],
+            "steps": decided["result"]["steps"],
+            "develop": decided["session"]["id"],
+        })));
+    }
+    create_plan(State(s), Json(PlanBody { text: body.text })).await
+}
+
+/// Runs a plan (see [`crate::plan`]); each step shows up as a task, updated live.
+/// When it ends, the run and its evidence report are saved in the profile.
+pub(super) async fn create_plan(
+    State(s): State<AppState>,
+    Json(body): Json<PlanBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.agent.settle_peers().await;
+    let started = start_plan(&s, body.text, None).map_err(bad_request)?;
+    Ok(Json(
+        json!({ "plan": started.plan, "steps": started.steps }),
+    ))
+}
+
+/// A plan started by [`start_plan`].
+pub(super) struct StartedPlan {
+    pub(super) plan: u64,
+    pub(super) run: String,
+    pub(super) steps: HashMap<String, u64>,
+    /// The saved run's verdict line and id, when the plan ends.
+    pub(super) done: tokio::task::JoinHandle<crate::schedule::Outcome>,
+}
+
+/// The target a plan step's task shows before the step starts: its peer or squad and its
+/// folder, the controlled peer's name for an availability step, or who answers a
+/// `@workiq` step (`workiq` or `workiq:<agent id>`).
+fn first_target(step: &crate::plan::Step) -> String {
+    if step.is_workiq() {
+        return step.workiq_name();
+    }
+    if step.availability.is_some()
+        && let crate::plan::Target::Peer(name) = &step.target
+    {
+        return name.clone();
+    }
+    format!(
+        "{}{}",
+        step.target,
+        step.share
+            .as_ref()
+            .map(|f| format!(":{f}"))
+            .unwrap_or_default()
+    )
+}
+
+/// Names `peer` in the target of plan step `t`, keeping the folder its target already has.
+/// An availability step names the peer it controls, not the boss that runs it.
+/// A `@workiq` step has no folder: its "peer" is who answered it, whose agent id may have
+/// colons of its own.
+pub(super) fn step_target(t: &TaskView, peer: &str) -> String {
+    if t.availability.is_some() {
+        return t.target.clone();
+    }
+    if t.workiq {
+        return peer.to_owned();
+    }
+    match t.target.split_once(':') {
+        Some((_, folder)) => format!("{peer}:{folder}"),
+        None => peer.to_owned(),
+    }
+}
+
+/// Shows plan step `state` on its task `t` (a step of a plan run here, or of a team
+/// run this agent leads): its peer, what it is doing, and its result and evidence.
+pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
+    if state.finished() {
+        t.clear_review();
+    }
+    match state {
+        // A step its owner stopped, or held while it waited for its peer, waits again (#1035).
+        StepState::Waiting => {
+            t.status = "waiting";
+            t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
+            if matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })) {
+                t.approval_wait = None;
+            }
+        }
+        StepState::WaitingForPeer { progress } => {
+            t.status = "waiting";
+            t.progress = Some(progress.clone());
+            t.waiting_since_ms = None;
+            t.note = None;
+        }
+        StepState::Running { peer, progress } => {
+            // Progress updates (and a move to another squad member) keep its start.
+            if t.status != "running" {
+                t.started_ms = now_ms();
+            }
+            if t.approval {
+                t.status = "waiting";
+                t.approval_wait = Some(ApprovalWait::Answer {
+                    owner: t.owner_approval,
+                });
+            } else {
+                t.status = "running";
+            }
+            t.target = step_target(t, peer);
+            if t.pull_request
+                && let Some(pull) = progress.as_ref().and_then(|progress| progress.pull.clone())
+            {
+                t.pull = Some(pull);
+            }
+            // A wait keeps its start while it waits for the same kind of thing; the boss
+            // leaving a merge to its owner starts a new one (#1132).
+            let waiting = progress.as_ref().and_then(|progress| progress.waiting);
+            let before = t.progress.as_ref().and_then(|progress| progress.waiting);
+            let left_now = progress.as_ref().is_some_and(|p| p.merge_left);
+            let left_before = t.progress.as_ref().is_some_and(|p| p.merge_left);
+            let same = before == waiting && left_now == left_before;
+            t.waiting_since_ms = match waiting {
+                Some(_) if same => t.waiting_since_ms.or_else(|| Some(now_ms())),
+                Some(_) => Some(now_ms()),
+                None => None,
+            };
+            if let Some(round) = progress
+                .as_ref()
+                .and_then(|progress| progress.last_round.clone())
+            {
+                t.last_round = Some(round);
+            }
+            let mut progress = progress.clone();
+            // Notes between polls don't repeat what it needs approved: its card keeps it.
+            if t.pull_request
+                && let Some(progress) = progress.as_mut()
+                && progress.approvals.is_none()
+            {
+                progress.approvals = t.progress.as_ref().and_then(|p| p.approvals.clone());
+            }
+            t.progress = progress;
+            t.note = None;
+        }
+        StepState::Done {
+            peer,
+            output,
+            evidence,
+            verified,
+            patch,
+            model,
+            note,
+        } => {
+            t.status = "done";
+            t.target = step_target(t, peer);
+            t.output = Some(output.clone());
+            t.finished_ms = Some(now_ms());
+            t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
+            t.model = model.clone();
+            t.note = note.clone();
+            t.evidence = evidence
+                .as_ref()
+                .map(|_| if *verified { "verified" } else { "unverified" });
+            t.team = TeamView::of(evidence.as_ref());
+            if let Some(patch) = patch.as_deref() {
+                let sources = crate::preview::sources_from_patch(patch);
+                t.preview_label = crate::preview::label(&sources);
+                t.preview = t
+                    .preview_label
+                    .and_then(|_| shared.previews.add(crate::preview::site(&sources)))
+                    .map(|cap| format!("/preview/{cap}/"));
+            }
+        }
+        StepState::Failed {
+            peer,
+            error,
+            evidence,
+            verified,
+            model,
+            note,
+            machine_stop: _,
+        } => {
+            t.status = "failed";
+            if let Some(peer) = peer {
+                t.target = step_target(t, peer);
+            }
+            t.output = Some(error.clone());
+            t.finished_ms = Some(now_ms());
+            t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
+            t.model = model.clone();
+            t.note = note.clone();
+            t.evidence = evidence
+                .as_ref()
+                .map(|_| if *verified { "verified" } else { "unverified" });
+            t.team = TeamView::of(evidence.as_ref());
+        }
+        StepState::Skipped { reason } => {
+            t.status = "skipped";
+            t.output = Some(format!("Skipped: {reason}"));
+            t.finished_ms = Some(now_ms());
+            t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
+        }
+        StepState::Cancelled { peer, by } => {
+            t.status = "cancelled";
+            if let Some(peer) = peer {
+                t.target = step_target(t, peer);
+            }
+            t.output = Some(cancelled_by(shared, by));
+            t.finished_ms = Some(now_ms());
+            t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
+            t.evidence = None;
+            t.team = None;
+            t.preview = None;
+            t.preview_label = None;
+            t.model = None;
+            t.note = None;
+        }
+    }
+}
+
+/// A sign-off waits while the steps sent back have only their earlier results.
+pub(super) fn show_review_round(
+    task: &mut TaskView,
+    review: &crate::plan::ReviewRound,
+    signoff_task: u64,
+) {
+    task.status = "waiting";
+    task.progress = None;
+    if task.id == signoff_task {
+        let steps = review.steps.join(", ");
+        let verb = if review.steps.len() == 1 { "is" } else { "are" };
+        task.approval_wait = Some(ApprovalWait::Redo {
+            text: format!(
+                "asks {} again once {steps} {verb} redone (round {} of {})",
+                task.target, review.round, review.allowed,
+            ),
+        });
+    } else {
+        task.redo = Some(RedoView {
+            signoff: review.signoff.clone(),
+            signoff_task,
+            note: review.note.clone(),
+            round: review.round,
+            allowed: review.allowed,
+        });
+        task.approval_wait = None;
+        task.finished_ms = None;
+        task.model = None;
+        task.note = None;
+        task.preview = None;
+        task.preview_label = None;
+    }
+}
+
+/// Shows a tracked run's issues on its steps' tasks, and its tracking problems from
+/// the `known`-th on in the feed.
+pub(super) fn show_tracked(
+    shared: &Shared,
+    step_ids: &HashMap<String, u64>,
+    tracked: &crate::tracker::TrackedRun,
+    known: usize,
+) {
+    if known == 0
+        && let Some(line) = tracked.issue_line()
+    {
+        shared.system("info", format!("Tracking the run on GitHub: {line}"));
+    }
+    for (step, id) in step_ids {
+        shared.update_task(*id, |t| {
+            t.issue = tracked.steps.get(step).cloned();
+            t.plan_issue = tracked.issue.clone();
+        });
+    }
+    for problem in tracked.problems.iter().skip(known) {
+        shared.system("warn", format!("Tracker: {problem}"));
+    }
+}
+
+pub(super) fn owner_approval(step: &crate::plan::Step) -> bool {
+    step.approve && matches!(&step.target, crate::plan::Target::Peer(name) if name == "me")
+}
+
+/// The task of plan step `step` (task `id` of plan `plan_id`) before it starts.
+pub(super) fn step_view(
+    id: u64,
+    plan_id: u64,
+    step: &crate::plan::Step,
+    via: Option<&'static str>,
+) -> TaskView {
+    TaskView {
+        id,
+        provider: step.provider,
+        model: None,
+        usage: None,
+        prompt: step
+            .availability_line()
+            .unwrap_or_else(|| step.prompt.clone()),
+        target: first_target(step),
+        status: "waiting",
+        output: None,
+        started_ms: now_ms(),
+        finished_ms: None,
+        plan: Some(plan_id),
+        step: Some(step.id.clone()),
+        after: step.after.clone(),
+        approval: step.approve,
+        owner_approval: owner_approval(step),
+        team_step: step.team.is_some(),
+        availability: step.availability,
+        pull_request: step.pr,
+        pull: None,
+        workiq: step.is_workiq(),
+        workiq_ask: None,
+        evidence: None,
+        preview: None,
+        preview_label: None,
+        via,
+        run: None,
+        progress: None,
+        waiting_since_ms: None,
+        last_round: None,
+        redo: None,
+        approval_wait: None,
+        team: None,
+        for_peer: None,
+        issue: None,
+        plan_issue: None,
+        squad: None,
+        note: None,
+        resumes: None,
+        shape: StepShape::of(step, None),
+        paused: StepPauses::default(),
+    }
+}
+
+/// Starts plan `text` (`via`: another agent started it, over MCP or A2A).
+pub(super) fn start_plan(
+    s: &AppState,
+    text: String,
+    via: Option<&'static str>,
+) -> Result<StartedPlan, String> {
+    start_plan_for(s, text, via, None)
+}
+
+/// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`]): each as an
+/// error.
+pub(super) fn wait_problems(
+    s: &Shared,
+    profile: &crate::profile::Profile,
+    plan: &Plan,
+) -> Vec<String> {
+    if plan.waits.is_empty() {
+        return Vec::new();
+    }
+    let repo = match tracker::plans_repository(profile, plan) {
+        Ok(repo) => repo,
+        Err(e) => return vec![format!("{e:#}")],
+    };
+    let running = running_plans(s);
+    let runs_dir = s.info.profile.runs_dir();
+    crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
+        crate::plan::waits::known_plan(&runs_dir, &running, n)
+    })
+}
+
+/// Starts plan `text` (see [`start_plan`]); lead session `session` asked for it, and follows
+/// through on its run.
+pub(super) fn start_plan_for(
+    s: &AppState,
+    text: String,
+    via: Option<&'static str>,
+    session: Option<&str>,
+) -> Result<StartedPlan, String> {
+    let active = s
+        .agent
+        .try_work_in_progress()
+        .map_err(|error| error.to_string())?;
+    let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
+    let profile = s.profile_now();
+    tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
+    let wait_errors = wait_problems(s, &profile, &plan);
+    if !wait_errors.is_empty() {
+        return Err(format!(
+            "the plan was not started:\n{}",
+            wait_errors.join("\n")
+        ));
+    }
+    let kb = profile.knowledge();
+    let skills = profile.skills();
+    let squads_now = s.squads.lock().unwrap().clone();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let errors: Vec<String> = crate::plan::preflight(
+        &plan,
+        &s.agent.peers(),
+        &squads_now,
+        &kb,
+        &skills,
+        &recipients,
+    )
+    .into_iter()
+    .filter(|p| p.error)
+    .map(|p| match p.step {
+        Some(step) => format!("step {step}: {}", p.message),
+        None => p.message,
+    })
+    .collect();
+    if !errors.is_empty() {
+        return Err(format!("the plan was not started:\n{}", errors.join("\n")));
+    }
+    let ready = plan.prepare(&kb, &skills).map_err(|e| format!("{e:#}"))?;
+    let work = crate::plan::work_context(&profile, &plan).map_err(|e| format!("{e:#}"))?;
+    let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let mut ids = HashMap::new();
+    let repos = project_repos(s, &plan);
+    for step in &plan.steps {
+        let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+        ids.insert(step.id.clone(), id);
+        let mut view = step_view(id, plan_id, step, via);
+        view.shape = StepShape::in_plan(step, &plan, &repos);
+        s.add_task(&view);
+    }
+    let run = crate::runs::new_run_id();
+    let progress = PlanProgress {
+        // The run's id is known from the start: each step's peer is told it.
+        run_id: run.clone(),
+        text,
+        started: crate::runs::unix_now(),
+        plan: plan_id,
+        steps: ids.clone(),
+        // Nothing starts before what it waits for is looked at (#1094).
+        paused: crate::plan::Paused {
+            waits: plan
+                .waits
+                .iter()
+                .cloned()
+                .map(crate::plan::WaitOn::new)
+                .collect(),
+            ..Default::default()
+        },
+        ..PlanProgress::default()
+    };
+    if let Some(session) = session {
+        // Before it starts, so the session misses none of what it does.
+        develop::follow::follow_run(s, session, plan_id, &run);
+    }
+    let done = spawn_plan(
+        s,
+        plan,
+        ready,
+        recipients,
+        work,
+        progress,
+        PlanStart::New(active),
+    );
+    s.system(
+        "task",
+        format!(
+            "Plan started: {} step{}",
+            ids.len(),
+            if ids.len() == 1 { "" } else { "s" }
+        ),
+    );
+    Ok(StartedPlan {
+        plan: plan_id,
+        run,
+        steps: ids,
+        done,
+    })
+}

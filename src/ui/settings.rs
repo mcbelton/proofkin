@@ -1,0 +1,674 @@
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlanSetting {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PeerUpgradeBody {
+    peer: String,
+    /// Upgrade now: the peer stops its tasks and installs without waiting to be idle.
+    #[serde(default)]
+    now: bool,
+}
+
+pub(super) async fn request_peer_upgrade(
+    State(s): State<AppState>,
+    Json(body): Json<PeerUpgradeBody>,
+) -> Result<StatusCode, ApiError> {
+    if body.now {
+        s.agent.request_peer_upgrade_now(&body.peer)
+    } else {
+        s.agent.request_peer_upgrade(&body.peer)
+    }
+    .map_err(bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ControlBody {
+    pub(super) state: crate::protocol::ControlState,
+    #[serde(default)]
+    pub(super) now: bool,
+}
+
+pub(super) async fn request_peer_control(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ControlBody>,
+) -> Result<Json<crate::protocol::ControlStatus>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    if s.agent.trusted().get(&peer).is_none() {
+        return Err(bad_request("that peer is not on the allowlist"));
+    }
+    s.agent
+        .request_peer_control(&id, body.state, body.now)
+        .await
+        .map(Json)
+        .map_err(bad_request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LimitsBody {
+    #[serde(default)]
+    memory_floor: Option<String>,
+    #[serde(default)]
+    disk_floor: Option<String>,
+    #[serde(default)]
+    cpu_ceiling: Option<u32>,
+    #[serde(default)]
+    machine_tasks: Option<u32>,
+    #[serde(default)]
+    tasks: Option<u32>,
+    #[serde(default)]
+    queue: Option<u32>,
+    #[serde(default)]
+    reset: bool,
+}
+
+impl LimitsBody {
+    /// The limits it sets, sizes read as `proofkin agent limits` reads them.
+    fn change(&self) -> Result<crate::protocol::ResourceLimits, ApiError> {
+        Ok(crate::protocol::ResourceLimits {
+            memory_floor: parse_size_field("memory floor", self.memory_floor.as_deref())?,
+            disk_floor: parse_size_field("disk floor", self.disk_floor.as_deref())?,
+            cpu_ceiling: self.cpu_ceiling,
+            machine_tasks: self.machine_tasks,
+            tasks: self.tasks,
+            queue: self.queue,
+        })
+    }
+}
+
+/// A size such as "4GiB" from a form's field, saying which field it can't read.
+fn parse_size_field(what: &str, text: Option<&str>) -> Result<Option<u64>, ApiError> {
+    text.map(|text| {
+        crate::resources::parse_size(text).map_err(|why| bad_request(format!("{what}: {why}")))
+    })
+    .transpose()
+}
+
+/// Asks a peer that lets this agent control it to set its machine limits, sizes read as
+/// `proofkin agent limits` reads them; answers with the limits the peer applied.
+pub(super) async fn request_peer_limits(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<LimitsBody>,
+) -> Result<Json<crate::protocol::ResourceLimits>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    if s.agent.trusted().get(&peer).is_none() {
+        return Err(bad_request("that peer is not on the allowlist"));
+    }
+    let change = body.change()?;
+    s.agent
+        .request_peer_limits(&id, change, body.reset)
+        .await
+        .map(Json)
+        .map_err(bad_request)
+}
+
+/// This agent's own limits as This agent › Limits shows them: the owner's, the ranges a
+/// controlling boss may set them within, and a boss's changes in effect.
+fn own_limits_json(s: &AppState) -> Result<Value, ApiError> {
+    let config = s.info.profile.reload().map_err(internal)?.config;
+    let effective = config.effective_limits();
+    let resources = s.agent.machine_resources();
+    let bounds = s
+        .agent
+        .limit_bounds(&config.limits, &config.limit_ranges, resources.as_ref());
+    let boss = config.boss_limits.as_ref().map(|boss| {
+        json!({
+            "name": boss.name,
+            "limits": boss.limits,
+            "described": bounds.describe(&boss.limits),
+        })
+    });
+    Ok(json!({
+        "limits": config.limits,
+        "ranges": config.limit_ranges,
+        "effective": effective,
+        "summary": effective.summary(),
+        "ranges_summary": config.limit_ranges.summary(),
+        "bounds": bounds,
+        "boss": boss,
+        "proposals": limit_proposals_json(s),
+    }))
+}
+
+/// The proposals controlling bosses sent for this agent's limits (#1114), each with its
+/// evidence and the change in words.
+fn limit_proposals_json(s: &AppState) -> Vec<Value> {
+    s.agent
+        .limit_proposals()
+        .into_iter()
+        .map(|received| {
+            json!({
+                "from": received.from,
+                "at_ms": received.at_ms,
+                "text": received.proposal.text,
+                "evidence": received.proposal.evidence,
+                "changed": received.proposal.limits.changed(),
+                "limits": received.proposal.limits,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProposalBody {
+    from: String,
+}
+
+/// The owner applies a boss's proposal for this agent's limits as their own change.
+pub(super) async fn apply_limit_proposal(
+    State(s): State<AppState>,
+    Json(body): Json<ProposalBody>,
+) -> Result<Json<Value>, ApiError> {
+    let received = s.agent.take_limit_proposal(&body.from).ok_or_else(|| {
+        bad_request(format!(
+            "no proposal from {} for this agent's limits (it was applied or dismissed)",
+            body.from
+        ))
+    })?;
+    let limits = received.proposal.limits;
+    let profile = &s.info.profile;
+    if let Err(error) = profile.update_limits(&limits, false) {
+        s.agent.restore_limit_proposal(received);
+        return Err(bad_request(error));
+    }
+    crate::audit::AuditLog::new(profile.audit_path()).record_limits(crate::audit::LimitsRecord {
+        ts_ms: 0,
+        limits_by: profile.name.clone(),
+        requester: None,
+        limits,
+        ranges: Default::default(),
+        reset: false,
+    });
+    s.system(
+        "info",
+        format!(
+            "Applied {}'s proposal for this agent's limits: {}",
+            received.from,
+            limits.changed().join(", ")
+        ),
+    );
+    own_limits_json(&s).map(Json)
+}
+
+/// The owner dismisses a boss's proposal for this agent's limits.
+pub(super) async fn dismiss_limit_proposal(
+    State(s): State<AppState>,
+    Json(body): Json<ProposalBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.agent.take_limit_proposal(&body.from);
+    own_limits_json(&s).map(Json)
+}
+
+pub(super) async fn get_own_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    own_limits_json(&s).map(Json)
+}
+
+/// The owner's change to this agent's limits and the ranges for a controlling boss
+/// (`proofkin agent limits`); it replaces a boss's changes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OwnLimitsBody {
+    #[serde(default)]
+    limits: Option<LimitsBody>,
+    #[serde(default)]
+    tasks_max: Option<u32>,
+    #[serde(default)]
+    queue_max: Option<u32>,
+    #[serde(default)]
+    machine_tasks_max: Option<u32>,
+    #[serde(default)]
+    cpu_ceiling_max: Option<u32>,
+    #[serde(default)]
+    memory_floor_min: Option<String>,
+    #[serde(default)]
+    disk_floor_min: Option<String>,
+    /// Clears the ranges first, so a boss may only lower the load.
+    #[serde(default)]
+    reset_ranges: bool,
+}
+
+pub(super) async fn change_own_limits(
+    State(s): State<AppState>,
+    Json(body): Json<OwnLimitsBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ranges = crate::protocol::LimitRanges {
+        tasks_max: body.tasks_max,
+        queue_max: body.queue_max,
+        machine_tasks_max: body.machine_tasks_max,
+        cpu_ceiling_max: body.cpu_ceiling_max,
+        memory_floor_min: parse_size_field(
+            "lowest memory floor",
+            body.memory_floor_min.as_deref(),
+        )?,
+        disk_floor_min: parse_size_field("lowest disk floor", body.disk_floor_min.as_deref())?,
+    };
+    ranges.validate().map_err(bad_request)?;
+    let (change, reset) = match &body.limits {
+        Some(limits) => (limits.change()?, limits.reset),
+        None => (crate::protocol::ResourceLimits::default(), false),
+    };
+    change.validate().map_err(bad_request)?;
+    let profile = &s.info.profile;
+    if !change.is_empty() || reset {
+        profile.update_limits(&change, reset).map_err(internal)?;
+    }
+    if !ranges.is_empty() || body.reset_ranges {
+        profile
+            .update_limit_ranges(&ranges, body.reset_ranges)
+            .map_err(internal)?;
+    }
+    if !change.is_empty() || reset || !ranges.is_empty() || body.reset_ranges {
+        crate::audit::AuditLog::new(profile.audit_path()).record_limits(
+            crate::audit::LimitsRecord {
+                ts_ms: 0,
+                limits_by: profile.name.clone(),
+                requester: None,
+                limits: change,
+                ranges,
+                reset,
+            },
+        );
+    }
+    own_limits_json(&s).map(Json)
+}
+
+/// Undoes a controlling boss's changes to this agent's limits: the owner's own are in
+/// effect again.
+pub(super) async fn reset_boss_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = &s.info.profile;
+    let boss = profile
+        .reload()
+        .map_err(internal)?
+        .config
+        .boss_limits
+        .map(|boss| boss.name);
+    if profile.reset_boss_limits().map_err(internal)? {
+        crate::audit::AuditLog::new(profile.audit_path()).record_limits(
+            crate::audit::LimitsRecord {
+                ts_ms: 0,
+                limits_by: profile.name.clone(),
+                requester: None,
+                limits: Default::default(),
+                ranges: Default::default(),
+                reset: true,
+            },
+        );
+        s.system(
+            "info",
+            format!(
+                "Undid {}'s changes to this agent's limits: your own are in effect",
+                boss.as_deref().unwrap_or("the boss")
+            ),
+        );
+    }
+    own_limits_json(&s).map(Json)
+}
+
+#[derive(Deserialize)]
+pub(super) struct PauseBody {
+    paused: bool,
+}
+
+pub(super) async fn change_pause(
+    State(shared): State<AppState>,
+    Json(body): Json<PauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    shared
+        .agent
+        .set_paused(&shared.info.profile, body.paused)
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "paused": shared.agent.paused(),
+        "standby": shared.agent.standby(),
+    })))
+}
+
+pub(super) async fn change_peer_pause(
+    State(shared): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    if shared.agent.trusted().get(&peer).is_none() {
+        return Err(bad_request("that peer is not on the allowlist"));
+    }
+    shared
+        .agent
+        .set_peer_paused(&shared.info.profile, &id, body.paused)
+        .map_err(internal)?;
+    Ok(Json(json!({ "paused": body.paused })))
+}
+
+/// Sets the caps on what a peer's tasks may use of this agent's accounts (#1212): they
+/// replace its caps and apply to its next task.
+pub(super) async fn change_peer_caps(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(caps): Json<crate::peer_usage::Caps>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    let name = s
+        .agent
+        .trusted()
+        .get(&peer)
+        .map(|p| p.name.clone())
+        .ok_or_else(|| bad_request("that peer is not on the allowlist"))?;
+    crate::peer_usage::set_caps(&s.info.profile.peer_usage_path(), &peer, &name, caps)
+        .map_err(|error| internal(format!("could not save {name}'s caps: {error:#}")))?;
+    s.system(
+        "info",
+        if caps.is_empty() {
+            format!("{name}'s tasks may use your accounts without caps")
+        } else {
+            format!(
+                "Capped what {name}'s tasks may use of your accounts: {}",
+                caps.describe()
+            )
+        },
+    );
+    s.broadcast_peers();
+    Ok(Json(json!({ "name": name, "caps": caps })))
+}
+
+pub(super) async fn upgrade_peers_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.upgrade_peers })))
+}
+
+pub(super) async fn change_upgrade_peers_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_upgrade_peers(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+pub(super) async fn install_releases_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.install_releases })))
+}
+
+pub(super) async fn change_install_releases_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_install_releases(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+pub(super) async fn auto_resume_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": !profile.config.auto_resume_off })))
+}
+
+pub(super) async fn change_auto_resume_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_auto_resume(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+/// Whether no squad, `#any` or fallback step of this boss's plans goes to an agent on its
+/// own machine (`proofkin machine work off`, #1050).
+pub(super) async fn work_off_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.work_off })))
+}
+
+pub(super) async fn change_work_off_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_work_off(setting.enabled)
+        .map_err(bad_request)?;
+    s.agent.set_work_off(setting.enabled);
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+/// Whether this boss applies its own capacity proposals for its peers' limits, within
+/// their owners' ranges, or only offers them to the owners (#1114). Off by default.
+pub(super) async fn auto_limits_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.plan_auto_limits })))
+}
+
+pub(super) async fn change_auto_limits_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_plan_auto_limits(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct KeepAwakeSetting {
+    mode: KeepAwake,
+}
+
+pub(super) async fn keep_awake_setting(
+    State(s): State<AppState>,
+) -> Result<Json<crate::keep_awake::Snapshot>, ApiError> {
+    if let Some(keeper) = s.agent.keep_awake()
+        && let Some(snapshot) = keeper.refresh().await
+    {
+        return Ok(Json(snapshot));
+    }
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(crate::keep_awake::Snapshot::unavailable(
+        profile.config.keep_awake,
+    )))
+}
+
+pub(super) async fn change_keep_awake_setting(
+    State(s): State<AppState>,
+    body: Result<Json<KeepAwakeSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<crate::keep_awake::Snapshot>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_keep_awake(setting.mode)
+        .map_err(bad_request)?;
+    keep_awake_setting(State(s)).await
+}
+
+pub(super) async fn delegate_setting(
+    State(shared): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = shared.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.delegate_signoffs })))
+}
+
+pub(super) async fn change_delegate_setting(
+    State(shared): State<AppState>,
+    body: Result<Json<PlanSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    shared
+        .info
+        .profile
+        .set_delegate_signoffs(setting.enabled)
+        .map_err(bad_request)?;
+    let (fresh, _) = shared
+        .agent
+        .reload_delegate_setting(&shared.info.profile)
+        .map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": fresh.config.delegate_signoffs })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlanMergeSetting {
+    mode: crate::profile::PlanMerge,
+}
+
+pub(super) async fn merge_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "mode": profile.config.plan_merge })))
+}
+
+pub(super) async fn change_merge_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanMergeSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_merge(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "mode": setting.mode })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlanMergeQueueSetting {
+    mode: crate::profile::PlanMergeQueue,
+    /// How many ready pull requests the strict queue tests together (#1174); kept if absent.
+    #[serde(default)]
+    batch: Option<u32>,
+}
+
+/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`), and
+/// how many the strict queue tests together.
+pub(super) async fn merge_queue_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({
+        "mode": profile.config.plan_merge_queue,
+        "batch": profile.config.merge_batch(),
+    })))
+}
+
+pub(super) async fn change_merge_queue_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanMergeQueueSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    if let Some(batch) = setting.batch {
+        s.info
+            .profile
+            .set_plan_merge_queue_batch(batch)
+            .map_err(bad_request)?;
+    }
+    s.info
+        .profile
+        .set_plan_merge_queue(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "mode": setting.mode, "batch": profile.config.merge_batch() }),
+    ))
+}
+
+pub(super) async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "enabled": !profile.config.plan_cancel_ci_on_conflict_off }),
+    ))
+}
+
+pub(super) async fn change_cancel_ci_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_cancel_ci_on_conflict(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlanChecksSetting {
+    mode: crate::profile::PlanChecks,
+}
+
+/// Where the checks a folder's pull request CI also runs go (`proofkin plan checks`).
+pub(super) async fn checks_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "mode": profile.config.plan_checks })))
+}
+
+pub(super) async fn change_checks_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanChecksSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_checks(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "mode": setting.mode })))
+}
+
+pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
+    let (launch, warn) = (Arc::downgrade(shared), Arc::downgrade(shared));
+    let changed = Arc::downgrade(shared);
+    crate::resume::automatic::Retrier::new(
+        shared.agent.clone(),
+        shared.info.profile.clone(),
+        move |_, ready| {
+            let s = launch.upgrade().context("the agent stopped")?;
+            start_resumed(&s, ready).map_err(anyhow::Error::msg)?;
+            Ok(())
+        },
+        move |line| {
+            if let Some(s) = warn.upgrade() {
+                s.system("warn", line);
+                // A pending resume the boss gave up on leaves the plan cards.
+                s.send(json!({ "type": "runs" }));
+            }
+        },
+    )
+    .on_tickets_changed(move || {
+        if let Some(s) = changed.upgrade() {
+            s.run_lists.changed();
+        }
+    })
+}

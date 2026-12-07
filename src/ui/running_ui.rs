@@ -1,0 +1,258 @@
+use super::*;
+
+/// Reads the private link and checks that its token still opens this agent's UI.
+pub async fn running_link(profile: &Profile) -> Result<Option<String>> {
+    let path = profile.ui_link_path();
+    let saved = match tokio::fs::read_to_string(&path).await {
+        Ok(saved) => saved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let Some((port, token)) = saved
+        .trim()
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split_once("/#t="))
+    else {
+        return Ok(None);
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return Ok(None);
+    };
+    if port == 0 || !is_capability(token) {
+        return Ok(None);
+    }
+    // Keep the token on the same loopback address, even with proxies configured.
+    let host = format!("127.0.0.1:{port}");
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(2))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let live = client
+        .get(format!("http://{host}/api/state"))
+        .header(header::HOST, host.as_str())
+        .bearer_auth(token)
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::OK);
+    Ok(live.then(|| format!("http://{host}/#t={token}")))
+}
+
+/// Checks that the web UI on this computer's `port` answers, as a container's health check
+/// does: `GET /api/sign-in` at `127.0.0.1`, which needs no token and changes nothing, must
+/// say the address takes the agent's link.
+pub async fn check_health(port: u16) -> Result<()> {
+    let host = format!("127.0.0.1:{port}");
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(5))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = client
+        .get(format!("http://{host}/api/sign-in"))
+        .header(header::HOST, host.as_str())
+        .send()
+        .await
+        .map_err(|e| anyhow!("the web UI doesn't answer at {host}: {e}"))?;
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
+    if status != StatusCode::OK || body["github"] != json!(false) {
+        bail!("the web UI at {host} answered {status} instead of how this computer signs in");
+    }
+    Ok(())
+}
+
+/// A stopped run must be resumed by its profile's existing agent, if it has a UI.
+pub async fn retry_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let reply = client
+        .post(format!("{base}/api/pr/retry"))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(&json!({"pr": pr}))?)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value = serde_json::from_slice(&reply.bytes().await?)
+        .context("reading the web UI's pull request retry response")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"]
+                .as_str()
+                .unwrap_or("could not retry the pull request")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing retry response")?
+            .to_owned(),
+    ))
+}
+
+/// Pauses (or with `resume`, resumes) plan `plan`, or its step `step`, in the profile's
+/// running web UI (#1035): what it says, or `None` if no web UI is running.
+pub async fn pause_plan_in_running_ui(
+    profile: &Profile,
+    plan: u64,
+    step: Option<&str>,
+    resume: bool,
+) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let action = if resume { "resume" } else { "pause" };
+    let path = match step {
+        Some(step) => format!(
+            "/api/plans/{plan}/steps/{}/{action}",
+            urlencoding_path(step)
+        ),
+        None => format!("/api/plans/{plan}/{action}"),
+    };
+    let reply = client
+        .post(format!("{base}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value = serde_json::from_slice(&reply.bytes().await?)
+        .with_context(|| format!("reading the web UI's answer to {action}"))?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
+/// Sends `body` to `path` (an `/api/ideas` route, #1047) of the profile's running web UI with
+/// `method`: what it says, or `None` if no web UI is running.
+pub async fn idea_in_running_ui(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+) -> Result<Option<String>> {
+    ask_running_ui(profile, method, path, body).await
+}
+
+/// Sends `body` to `path` of the profile's running web UI with `method`: the `message` it
+/// answers, its error, or `None` if no web UI is running.
+async fn ask_running_ui(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let reply = client
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(body)?)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value =
+        serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
+/// Holds (or with `release`, releases) the merge of pull request `pr` (its number or URL)
+/// in the profile's running web UI (#1125): what it says, or `None` if none is running.
+pub async fn hold_pull_in_running_ui(
+    profile: &Profile,
+    pr: &str,
+    release: bool,
+) -> Result<Option<String>> {
+    let action = if release { "release" } else { "hold" };
+    let path = format!("/api/pr/{action}");
+    let body = json!({ "pr": pr, "from": crate::audit::MergeHoldFrom::CommandLine });
+    ask_running_ui(profile, reqwest::Method::POST, &path, &body).await
+}
+
+/// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left to
+/// its owner, in the profile's running web UI (#1132): what it says, or `None` if none is
+/// running.
+pub async fn merge_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let body = json!({ "pr": pr });
+    ask_running_ui(profile, reqwest::Method::POST, "/api/pr/merge", &body).await
+}
+
+/// What pull request `pr` (its number or URL) still needs approved, and by whom, as its
+/// step in the profile's running web UI last read it (#1126), or `None` if none is running.
+pub async fn approvals_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let body = json!({ "pr": pr });
+    ask_running_ui(profile, reqwest::Method::POST, "/api/pr/approvals", &body).await
+}
+
+/// Holds every merge (or with `frozen` false, releases them) in the profile's running web
+/// UI (#1125): what it says, or `None` if none is running.
+pub async fn freeze_merges_in_running_ui(
+    profile: &Profile,
+    frozen: bool,
+) -> Result<Option<String>> {
+    let body = json!({ "frozen": frozen, "from": crate::audit::MergeHoldFrom::CommandLine });
+    let path = "/api/plans/merge-freeze";
+    ask_running_ui(profile, reqwest::Method::PUT, path, &body).await
+}
+
+/// Moves step `step` of plan `plan` to `to` (`@peer` or `#squad`) in the profile's running
+/// web UI (#1050; a running step stops on its peer first, #1309): what it says, or `None` if
+/// no web UI is running.
+pub async fn move_step_in_running_ui(
+    profile: &Profile,
+    plan: u64,
+    step: &str,
+    to: &str,
+) -> Result<Option<String>> {
+    let path = format!("/api/plans/{plan}/steps/{}/move", urlencoding_path(step));
+    ask_running_ui(profile, reqwest::Method::POST, &path, &json!({ "to": to })).await
+}
+
+/// `text` as one URL path segment.
+fn urlencoding_path(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}

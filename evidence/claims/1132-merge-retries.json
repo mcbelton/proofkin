@@ -34,7 +34,7 @@
       "claim": "When the boss has left a merge to its owner, the pull request step's card shows Try the merge again (only then), and `proofkin pr merge <number|url> --profile boss` and POST /api/pr/merge {pr} do the same. Each is refused with 409 when the boss hasn't left that merge to its owner, 404 for a pull request no running plan has and 400 for a value that isn't one, and the CLI needs the profile's running web UI. The boss then checks the pull request again and merges it as it would have done itself, with one audit record and one comment.",
       "tests": [
         "pull_reviews::try_the_merge_again_merges_a_merge_left_to_the_owner_through_the_boss_checks",
-        "lib::ui::trying_a_merge_again_needs_a_merge_left_to_the_owner",
+        "lib::ui::plan_controls::trying_a_merge_again_needs_a_merge_left_to_the_owner",
         "ui::try_the_merge_again_shows_only_on_a_merge_left_to_its_owner",
         "ui::proofkin_pr_merge_needs_the_running_web_ui_of_the_profile"
       ]

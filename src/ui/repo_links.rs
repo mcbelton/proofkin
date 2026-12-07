@@ -1,0 +1,483 @@
+use super::*;
+
+pub(super) async fn github_sign_in(
+    State(s): State<AppState>,
+    Json(body): Json<GithubLoginBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut profile = s.info.profile.reload().map_err(internal)?;
+    let login = tokio::task::spawn_blocking(move || {
+        profile
+            .github_login(&body.user, &body.host)
+            .map(|l| (l, body.host))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!("Signed in to GitHub as {}@{}", login.0, login.1),
+    );
+    Ok(Json(json!({ "login": login.0 })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct LinkBody {
+    repo: String,
+    name: Option<String>,
+    #[serde(default)]
+    access: Access,
+    /// `name=command` lines.
+    #[serde(default)]
+    checks: Vec<String>,
+    /// Allowlisted peers to grant the folder to.
+    #[serde(default)]
+    grant: Vec<String>,
+}
+
+pub(super) async fn link_repo(
+    State(s): State<AppState>,
+    Json(body): Json<LinkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let checks: Vec<String> = body
+        .checks
+        .into_iter()
+        .filter(|c| !c.trim().is_empty())
+        .collect();
+    let checks = crate::shares::parse_checks(&checks).map_err(|e| bad_request(format!("{e:#}")))?;
+    let name = body.name.filter(|n| !n.trim().is_empty());
+    let repo_notes =
+        check_link_grant(&s, &profile, &body.repo, name.as_deref(), &body.grant).await?;
+    let (repo, shares) =
+        crate::github::link(&profile, &body.repo, name.as_deref(), body.access, checks)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.agent.set_shares(shares);
+    grant_folder(&s, &repo.name, &body.grant)?;
+    s.system(
+        "info",
+        format!(
+            "Linked {} as folder {} (a worktree per task){}",
+            repo.slug,
+            repo.name,
+            repo_notes
+                .iter()
+                .map(|note| format!("; {note}"))
+                .collect::<String>()
+        ),
+    );
+    s.broadcast_peers();
+    Ok(Json(json!({ "name": repo.name, "branch": repo.branch })))
+}
+
+/// Grants folder `folder` to the allowlisted peers named in `grant`.
+fn grant_folder(s: &Shared, folder: &str, grant: &[String]) -> Result<(), ApiError> {
+    if grant.is_empty() {
+        return Ok(());
+    }
+    s.edit_trust(
+        |trust| {
+            let mut granted = Vec::new();
+            for peer in &mut trust.peers {
+                if grant.contains(&peer.name) && !peer.shares.iter().any(|f| f == folder) {
+                    peer.shares.push(folder.to_owned());
+                    granted.push(peer.id);
+                }
+            }
+            Ok(granted)
+        },
+        |agent, granted| {
+            let live = agent.trusted();
+            for id in granted {
+                if let Some(mut peer) = live.unheld(id)
+                    && !peer.shares.iter().any(|f| f == folder)
+                {
+                    peer.shares.push(folder.to_owned());
+                    agent.allow(peer);
+                }
+            }
+        },
+    )
+    .map(drop)
+    .map_err(trust_edit_error)
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewRepoBody {
+    #[serde(flatten)]
+    repo: crate::repo_new::NewRepo,
+    /// The access peers get to the folder on this agent.
+    #[serde(default)]
+    access: Access,
+    /// A digital worker of this profile to link it on, instead of this agent.
+    #[serde(default)]
+    peer: Option<String>,
+    /// Allowlisted peers to grant the folder on this agent to.
+    #[serde(default)]
+    grant: Vec<String>,
+    /// The owner confirmed the name, the visibility and the owner: without it, only what
+    /// would be made is said, and nothing is.
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `POST /api/new-repo` (#1155): a new GitHub repository from a starter, linked as a folder
+/// with the starter's checks, on this agent or a digital worker of its profile. Without
+/// `confirm`, it says what it would make and makes nothing.
+pub(super) async fn new_repo(
+    State(s): State<AppState>,
+    Json(body): Json<NewRepoBody>,
+) -> Result<Json<Value>, ApiError> {
+    let me = s.info.profile.reload().map_err(internal)?;
+    let refused = |e: anyhow::Error| bad_request(format!("{e:#}"));
+    let peer = body
+        .peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    if !body.confirm {
+        let target = match &peer {
+            Some(name) => crate::workers::worker_of(&me, name).map_err(|_| {
+                bad_request(format!(
+                    "'{name}' isn't a digital worker of yours: link the repository on its agent"
+                ))
+            })?,
+            None => me.clone(),
+        };
+        let planned = crate::repo_new::plan(&target, &body.repo)
+            .await
+            .map_err(refused)?;
+        let message = format!("{} Nothing is created until you confirm.", planned.summary);
+        return Ok(Json(json!({ "plan": planned, "message": message })));
+    }
+    let (made, on, note) = match &peer {
+        Some(name) => {
+            let (worker, made) =
+                crate::repo_new::create_for_worker(&me, s.agent.id(), name, &body.repo)
+                    .await
+                    .map_err(refused)?;
+            let note = if worker.is_running() {
+                format!(" Restart {name} so it lets you use the folder.")
+            } else {
+                format!(" Start {name} to work in it.")
+            };
+            (made, name.clone(), note)
+        }
+        None => {
+            let made = crate::repo_new::create(&me, &body.repo, body.access, None)
+                .await
+                .map_err(refused)?;
+            s.agent.set_shares(me.shares().map_err(internal)?);
+            let (granted, said) = new_repo_grant(&s, &me, &made.folder, &body.grant).await?;
+            grant_folder(&s, &made.folder, &granted)?;
+            s.broadcast_peers();
+            let note: String = said.iter().map(|words| format!(" {words}.")).collect();
+            (made, "this agent".to_owned(), note)
+        }
+    };
+    let message = format!("{}{note}", crate::repo_new::made_text(&made, &on));
+    s.system("info", message.clone());
+    Ok(Json(
+        json!({ "made": made, "peer": peer, "message": message }),
+    ))
+}
+
+/// Of the allowlisted peers named `grant`, those that may have folder `folder`, which holds
+/// a repository just made on GitHub: when this agent checks other people's peers' GitHub
+/// access (see [`crate::repo_access`]), each one that may delegate tasks only if the GitHub
+/// account it proved may read the repository. Returns their names, and what to say about
+/// those that don't get it and those that get it read-only.
+async fn new_repo_grant(
+    s: &AppState,
+    profile: &crate::Profile,
+    folder: &str,
+    grant: &[String],
+) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let Some(access) = s.agent.repo_access().filter(|_| !grant.is_empty()) else {
+        return Ok((grant.to_vec(), Vec::new()));
+    };
+    let trust = profile.trust().map_err(internal)?;
+    let repos = crate::github::RepoStore::load(&profile.repos_path()).map_err(internal)?;
+    let shares = s.agent.shares();
+    let folders = [folder.to_owned()];
+    let (mut granted, mut said) = (Vec::new(), Vec::new());
+    for name in grant {
+        // Folders only matter to peers that may delegate tasks (see `check_repo_grant`).
+        let Some(peer) = trust.get_by_name(name).filter(|p| p.can_delegate) else {
+            granted.push(name.clone());
+            continue;
+        };
+        match access
+            .check_grant(&trust, &peer.id, name, &[], &folders, &shares, &repos.repos)
+            .await
+        {
+            Ok(notes) => {
+                granted.push(name.clone());
+                said.extend(notes);
+            }
+            Err(why) => said.push(why),
+        }
+    }
+    Ok((granted, said))
+}
+
+/// Before linking repository `input` as folder `name` and sharing it with the peers named
+/// `grant`: when this agent checks other people's peers' GitHub access (see
+/// [`crate::repo_access`]), that the GitHub account each of them that may delegate tasks
+/// proved may read it. Ok: notes on those that get it read-only; Err: why one can't have it.
+async fn check_link_grant(
+    s: &AppState,
+    profile: &crate::Profile,
+    input: &str,
+    name: Option<&str>,
+    grant: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let Some(access) = s.agent.repo_access().filter(|_| !grant.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let trust = profile.trust().map_err(internal)?;
+    let peers: Vec<&TrustedPeer> = trust
+        .peers
+        .iter()
+        .filter(|p| p.can_delegate && grant.contains(&p.name) && !access.owns(&trust, &p.id))
+        .collect();
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let creds = profile
+        .github()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let (host, slug) =
+        crate::github::parse_repo(input, &creds.host).map_err(|e| bad_request(format!("{e:#}")))?;
+    let folder = match name {
+        Some(name) => name.to_owned(),
+        None => crate::github::default_name(&slug).map_err(|e| bad_request(format!("{e:#}")))?,
+    };
+    let repo = crate::github::Repo {
+        name: folder.clone(),
+        slug,
+        host,
+        path: std::path::PathBuf::new(),
+        branch: String::new(),
+    };
+    let mut notes = Vec::new();
+    for peer in peers {
+        let note = access
+            .check_folder(&trust, &peer.id, &peer.name, &folder, &repo)
+            .await
+            .map_err(bad_request)?;
+        notes.extend(note);
+    }
+    Ok(notes)
+}
+
+pub(super) async fn unlink_repo(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let shares =
+        crate::github::unlink(&profile, &name, false).map_err(|e| bad_request(format!("{e:#}")))?;
+    s.agent.set_shares(shares);
+    s.system("info", format!("Unlinked {name} (the clone stays on disk)"));
+    Ok(Json(json!({ "unlinked": name })))
+}
+
+pub(super) fn linked(
+    s: &Shared,
+    name: &str,
+) -> Result<(crate::github::Repo, crate::github::GithubCredentials), ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let repo = crate::github::RepoStore::load(&profile.repos_path())
+        .map_err(internal)?
+        .get(name)
+        .map_err(|e| bad_request(format!("{e:#}")))?
+        .clone();
+    let creds = profile
+        .github()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok((repo, creds))
+}
+
+pub(super) async fn sync_repo(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, creds) = linked(&s, &name)?;
+    let head = creds
+        .sync(&repo)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({ "head": head, "branch": repo.branch })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PrBody {
+    branch: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    /// Append the proof the branch's commit carries, if it has one (default: yes).
+    #[serde(default = "yes")]
+    proof: bool,
+}
+
+pub(super) fn yes() -> bool {
+    true
+}
+
+pub(super) async fn open_pr(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<PrBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, creds) = linked(&s, &name)?;
+    if body.title.trim().is_empty() {
+        return Err(bad_request("the pull request needs a title"));
+    }
+    let mut text = body.body;
+    let mut proven = false;
+    creds
+        .push(&repo, &body.branch)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    if body.proof {
+        let profile = s.info.profile.reload().map_err(internal)?;
+        if let Ok(Some(proof)) = creds.pr_proof(&repo, &body.branch, &profile).await {
+            text += &proof.markdown;
+            proven = true;
+        }
+    }
+    let url = creds
+        .create_pr(&repo, &body.branch, body.title.trim(), &text)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!(
+            "Opened pull request {url}{}",
+            if proven { " with its proof" } else { "" }
+        ),
+    );
+    Ok(Json(json!({ "url": url, "proof": proven })))
+}
+
+/// Add CI (#1153): what it offers linked repository `name`, as its clone has it: the
+/// workflow, its runner, toolchains and checks, and what the owner confirms (`offer` is null
+/// when the repository has a workflow).
+pub(super) async fn add_ci_offer(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let offer =
+        crate::add_ci::offer_for(&profile, &name).map_err(|e| bad_request(format!("{e:#}")))?;
+    let summary = offer.as_ref().map(|offer| offer.summary(&name));
+    Ok(Json(json!({ "offer": offer, "summary": summary })))
+}
+
+/// Add CI: opens the pull request that adds the workflow to linked repository `name`.
+pub(super) async fn add_ci_open(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let (offer, url) = crate::add_ci::open_pull_request(&profile, &name)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!(
+            "Opened pull request {url}: it adds CI to {name} ({})",
+            offer.path
+        ),
+    );
+    Ok(Json(json!({ "url": url, "offer": offer })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProofQuery {
+    branch: String,
+}
+
+/// Where the work of each of a linked repository's task branches is (see
+/// [`crate::github::branch_states`]), asked of GitHub with the profile's account, against
+/// the repository's branch as GitHub has it now (fetched when the last fetch is a few
+/// minutes old); what went wrong instead, if GitHub can't say.
+pub(super) async fn repo_branches(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, creds) = linked(&s, &name)?;
+    // Offline, the clone's own copy is used: the states are as of its last fetch.
+    let stale = creds
+        .refresh_base(&repo, Duration::from_secs(300))
+        .await
+        .err()
+        .map(|e| format!("{e:#}"));
+    let branches = crate::github::task_branches(&repo)
+        .await
+        .unwrap_or_default();
+    let api = crate::tracker::GhApi::new(creds);
+    Ok(Json(
+        match crate::github::branch_states(&api, &repo, &branches).await {
+            Ok(states) => json!({ "states": states, "fetch_error": stale }),
+            Err(e) => json!({ "states": {}, "error": format!("{e:#}"), "fetch_error": stale }),
+        },
+    ))
+}
+
+/// What a pull request from a task branch would carry: its commits, files and diff
+/// (see [`crate::github::branch_changes`]), to review before opening it or deleting it.
+pub(super) async fn branch_changes(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ProofQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, _) = linked(&s, &name)?;
+    crate::github::branch_changes(&repo, &q.branch)
+        .await
+        .map(|c| Json(json!(c)))
+        .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+/// Deletes a task branch of a linked repository, on GitHub and in the clone.
+pub(super) async fn delete_task_branch(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ProofQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, creds) = linked(&s, &name)?;
+    creds
+        .delete_branch(&repo, &q.branch)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        format!("Deleted task branch {} of {}", q.branch, repo.slug),
+    );
+    Ok(Json(json!({ "deleted": q.branch })))
+}
+
+/// The proof a pull request from task branch `branch` would carry (see
+/// [`crate::github::branch_proof`]), for the pull request form.
+pub(super) async fn branch_proof(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ProofQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, _) = linked(&s, &name)?;
+    let profile = s.info.profile.reload().map_err(internal)?;
+    Ok(Json(
+        // The preview assumes the notes ref will reach the repository.
+        match crate::github::branch_proof(&repo.path, &q.branch, &profile, true).await {
+            Ok(Some(proof)) => json!({ "proof": proof }),
+            Ok(None) => json!({
+                "proof": null,
+                "reason": "Its commit has no signed record (not made by a task of this version).",
+            }),
+            Err(e) => json!({ "proof": null, "reason": format!("{e:#}") }),
+        },
+    ))
+}

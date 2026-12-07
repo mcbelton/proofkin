@@ -1,0 +1,366 @@
+use super::*;
+
+pub(super) async fn list_skills(State(s): State<AppState>) -> Json<Value> {
+    let skills = s.info.profile.skills();
+    Json(json!({ "skills": skills.list(), "agents": skills.agents() }))
+}
+
+pub(super) async fn agent_def(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = s.info.profile.skills().agent(&name).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    Ok(Json(json!(agent)))
+}
+
+pub(super) async fn skill_text(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let text = s.info.profile.skills().text(&name).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    Ok(Json(json!({ "name": name, "text": text })))
+}
+
+pub(super) async fn list_playbooks(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let texts: HashMap<&str, &str> = crate::playbooks::templates()
+        .into_iter()
+        .map(|(name, _, text)| (name, text))
+        .collect();
+    let mut list = Vec::new();
+    for (name, description) in crate::playbooks::list() {
+        let vars: Vec<Value> = crate::playbooks::variables(name)
+            .map_err(internal)?
+            .into_iter()
+            .map(|(v, d)| json!({ "name": v, "default": d }))
+            .collect();
+        list.push(json!({
+            "name": name,
+            "description": description,
+            "vars": vars,
+            "outline": crate::playbooks::outline(name).map_err(internal)?,
+            // Its plan with {{var}} where a value goes: the page draws its graph from it.
+            "text": texts.get(name).copied().unwrap_or_default(),
+        }));
+    }
+    let path = s.info.profile.playbooks_path();
+    let saved = tokio::task::spawn_blocking(move || crate::playbooks::saved(&path))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    for playbook in saved {
+        let (name, text) = (&playbook.name, &playbook.text);
+        let vars: Vec<Value> = crate::playbooks::variables_in(name, text)
+            .into_iter()
+            .map(|(v, d)| json!({ "name": v, "default": d }))
+            .collect();
+        // A playbook saved before a change to the plan format may no longer read: it is
+        // still listed, to be replaced or removed.
+        let outline = crate::playbooks::outline_of(name, text, &Default::default()).ok();
+        list.push(json!({
+            "name": playbook.name,
+            "description": playbook.description,
+            "vars": vars,
+            "outline": outline,
+            "text": playbook.text,
+            "saved": true,
+        }));
+    }
+    Ok(Json(json!({ "playbooks": list })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SavePlaybookBody {
+    name: String,
+    description: String,
+    text: String,
+    /// Replace the playbook already saved under the name.
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Saves a plan as one of the profile's playbooks, offered with the built-in ones; a name
+/// already saved is a conflict (409) unless `replace`.
+pub(super) async fn save_playbook(
+    State(s): State<AppState>,
+    Json(body): Json<SavePlaybookBody>,
+) -> Result<Json<Value>, ApiError> {
+    let path = s.info.profile.playbooks_path();
+    let name = body.name.trim().to_owned();
+    let playbook = crate::playbooks::Saved {
+        name: name.clone(),
+        description: body.description,
+        text: body.text,
+    };
+    let replace = body.replace;
+    let saving = move || crate::playbooks::save(&path, playbook, replace);
+    let replaced = tokio::task::spawn_blocking(saving)
+        .await
+        .map_err(internal)?
+        .map_err(|e| {
+            let status = if e.is::<crate::playbooks::AlreadySaved>() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": format!("{e:#}") })))
+        })?;
+    let verb = if replaced { "Replaced" } else { "Saved" };
+    s.system("info", format!("{verb} the playbook {name}"));
+    Ok(Json(json!({ "name": name, "replaced": replaced })))
+}
+
+/// Removes a playbook the profile saved; built-in ones stay.
+pub(super) async fn delete_playbook(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if crate::playbooks::list().iter().any(|(n, _)| *n == name) {
+        let error = format!("'{name}' is a built-in playbook: it can't be removed");
+        return Err(bad_request(error));
+    }
+    let path = s.info.profile.playbooks_path();
+    let gone = name.clone();
+    let removed = tokio::task::spawn_blocking(move || crate::playbooks::remove_saved(&path, &gone))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no saved playbook '{name}'") })),
+        ));
+    }
+    s.system("info", format!("Removed the playbook {name}"));
+    Ok(Json(json!({ "removed": name })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PlaybookBody {
+    #[serde(default)]
+    vars: std::collections::BTreeMap<String, String>,
+}
+
+/// Fills in a playbook. The implement-speckit playbook also saves the spec it imports
+/// as knowledge; a folder with several specs lists them (`candidates`) to pick from, and a
+/// document's link is read through Work IQ.
+pub(super) async fn render_playbook(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<PlaybookBody>,
+) -> Result<Json<Value>, ApiError> {
+    let vars: std::collections::BTreeMap<String, String> = body
+        .vars
+        .into_iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .collect();
+    if !crate::playbooks::list().iter().any(|(n, _)| *n == name) {
+        let path = s.info.profile.playbooks_path();
+        let text = tokio::task::spawn_blocking(move || {
+            let Some(saved) = crate::playbooks::find_saved(&path, &name)? else {
+                anyhow::bail!("there is no playbook '{name}'");
+            };
+            crate::playbooks::render_text(&saved.name, &saved.text, &vars)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+        return Ok(Json(json!({ "text": text, "notes": [], "knowledge": [] })));
+    }
+    let kb = s.info.profile.knowledge();
+    let done = if crate::playbooks::reads_document(&name, &vars) {
+        render_document(&s, &vars, &kb).await
+    } else {
+        // An imported spec's files are read (and a project searched for one): that blocks.
+        tokio::task::spawn_blocking(move || {
+            let rendered = crate::playbooks::render_full(&name, &vars)?;
+            let saved = rendered.save_knowledge(&kb)?;
+            anyhow::Ok((rendered, saved))
+        })
+        .await
+        .map_err(internal)?
+    };
+    let (rendered, saved) = done.map_err(|e| {
+        let mut body = json!({ "error": format!("{e:#}") });
+        if let Some(several) = e.downcast_ref::<crate::spec_import::SeveralSpecs>() {
+            body["candidates"] = json!(several.0);
+        }
+        (StatusCode::BAD_REQUEST, Json(body))
+    })?;
+    if !saved.is_empty() {
+        // The knowledge list is part of the ops view.
+        s.send(json!({ "type": "ops" }));
+    }
+    Ok(Json(
+        json!({ "text": rendered.text, "notes": rendered.notes, "knowledge": saved }),
+    ))
+}
+
+/// The implement-speckit playbook filled in from a spec document on SharePoint or OneDrive,
+/// read through Work IQ with the profile's sign-in, and its spec saved as knowledge. A link
+/// that isn't one is refused before anything else.
+async fn render_document(
+    s: &AppState,
+    vars: &std::collections::BTreeMap<String, String>,
+    kb: &crate::knowledge::KnowledgeBase,
+) -> anyhow::Result<(crate::playbooks::Rendered, Vec<String>)> {
+    let link = vars.get("spec").map(String::as_str).unwrap_or_default();
+    crate::workiq::document::share_path(link)?;
+    let work: Arc<dyn crate::workiq::context::WorkContext> = match &s.work {
+        Some(work) => work.clone(),
+        None => Arc::new(crate::workiq::context::ClientWork::for_profile(
+            &s.profile_now(),
+        )?),
+    };
+    let rendered = crate::playbooks::render_document(vars, work.as_ref()).await?;
+    let saved = rendered.save_knowledge(kb)?;
+    Ok((rendered, saved))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ImportWorkiq {
+    topic: String,
+    query: String,
+    /// Sources as a step's `workiq=` takes them; none: all.
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    replace: bool,
+    /// Characters of result text to keep (none: the default, 16,000).
+    #[serde(default)]
+    max_chars: Option<usize>,
+    /// Results to keep, the most relevant ones (none: all).
+    #[serde(default)]
+    max_results: Option<usize>,
+}
+
+/// Imports what Work IQ cites for a query as a marked topic (`kb import workiq`).
+pub(super) async fn import_workiq(
+    State(s): State<AppState>,
+    Json(body): Json<ImportWorkiq>,
+) -> Result<Json<Value>, ApiError> {
+    let from = body
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty());
+    let keep = crate::workiq::import::Keep {
+        chars: body
+            .max_chars
+            .unwrap_or(crate::workiq::content::DEFAULT_CAP),
+        results: body.max_results,
+    };
+    keep.check().map_err(|e| bad_request(format!("{e:#}")))?;
+    let work: Arc<dyn crate::workiq::context::WorkContext> = match &s.work {
+        Some(work) => work.clone(),
+        None => Arc::new(
+            crate::workiq::context::ClientWork::for_profile(&s.profile_now())
+                .map_err(|e| bad_request(format!("{e:#}")))?,
+        ),
+    };
+    let done = crate::workiq::import::import_knowledge_keeping(
+        work.as_ref(),
+        &s.info.profile.knowledge(),
+        body.topic.trim(),
+        &body.query,
+        from,
+        body.replace,
+        keep,
+    )
+    .await
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    // The knowledge list is part of the ops view.
+    s.send(json!({ "type": "ops" }));
+    let mut result = json!({
+        "topic": done.topic,
+        "kept": done.kept,
+        "withheld": done.withheld,
+        "labels": done.labels,
+    });
+    if let Some(note) = done.fallback_note {
+        result["fallback_note"] = json!(note);
+    }
+    if let Some(cut) = done.cut {
+        result["cut"] = json!(cut);
+    }
+    if done.not_asked > 0 {
+        result["not_asked"] = json!(done.not_asked);
+    }
+    Ok(Json(result))
+}
+
+/// A knowledge base topic: its text, its size in characters, and the stand-in topics that
+/// answer from it (see [`add_standin_users`]); plan-lessons also gets its lessons.
+pub(super) async fn kb_topic(
+    State(s): State<AppState>,
+    Path(topic): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let text = s.info.profile.knowledge().read(&topic).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    let mut result = retro::topic_json(&topic, &text);
+    result["chars"] = json!(text.chars().count());
+    add_standin_users(&mut result, &s.info.profile, &topic);
+    Ok(Json(result))
+}
+
+/// Deletes the knowledge base topic `topic`, as `proofkin kb remove` does, and answers the
+/// stand-in topics that answered from it (see [`add_standin_users`]).
+pub(super) async fn delete_topic(
+    State(s): State<AppState>,
+    Path(topic): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = s
+        .info
+        .profile
+        .knowledge()
+        .remove(&topic)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("There is no topic '{topic}' any more.") })),
+        ));
+    }
+    // The knowledge list is part of the ops view.
+    s.send(json!({ "type": "ops" }));
+    let mut result = json!({ "removed": topic });
+    add_standin_users(&mut result, &s.info.profile, &topic);
+    Ok(Json(result))
+}
+
+/// Adds to `answer` the stand-in topics that answer from the knowledge base topic `topic`
+/// (`standin`: each one's `name`, and `takes_messages`, whether it only takes messages
+/// without the topic, until it is changed), or why the stand-in's settings couldn't be read
+/// (`standin_error`).
+fn add_standin_users(answer: &mut Value, profile: &Profile, topic: &str) {
+    let kb = profile.knowledge();
+    match crate::standin::StandIn::load(&profile.standin_path()) {
+        Ok(standin) => {
+            let users: Vec<Value> = standin
+                .topics_answering_from(topic, &kb)
+                .into_iter()
+                .map(|(used, takes_messages)| {
+                    json!({ "name": used.name, "takes_messages": takes_messages })
+                })
+                .collect();
+            answer["standin"] = json!(users);
+        }
+        Err(e) => {
+            answer["standin"] = json!([]);
+            answer["standin_error"] = json!(format!("{e:#}"));
+        }
+    }
+}

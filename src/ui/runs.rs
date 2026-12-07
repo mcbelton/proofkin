@@ -1,0 +1,556 @@
+use super::*;
+
+#[derive(Deserialize)]
+pub(super) struct AuditQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ResumingRun {
+    id: String,
+    resumes: String,
+    plan: u64,
+    step_outcomes: BTreeMap<String, String>,
+}
+
+/// Saved evidence runs, newest first, and the runs resuming them now.
+pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = &s.info.profile;
+    let saved = || {
+        RunRecord::list(&profile.runs_dir()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{e:#}") })),
+            )
+        })
+    };
+    // If a checkpoint disappears during the read, its saved run follows.
+    let mut resuming: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            let kept: PlanProgress = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            let earlier = kept.resumes?;
+            let plan = Plan::parse(&kept.text).ok()?;
+            let step_outcomes: BTreeMap<_, _> = plan
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    let state = kept.finished.get(&s.id)?;
+                    let outcome = crate::runs::step_outcome(state, s.pr)?;
+                    Some((s.id.clone(), outcome))
+                })
+                .collect();
+            Some(ResumingRun {
+                id: kept.run_id,
+                resumes: earlier.run,
+                plan: kept.plan,
+                step_outcomes,
+            })
+        })
+        .collect();
+    let runs = saved()?;
+    resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
+    // With the links and the pending automatic resumes `GET /api/state` has, so the page
+    // keeps them as runs change.
+    let (links, auto_resumes) = s.run_lists(&s.profile_now());
+    Ok(Json(json!({
+        "runs": runs,
+        "resuming": resuming,
+        "run_links": links,
+        "auto_resumes": auto_resumes,
+    })))
+}
+
+/// Each run, saved or still going, that resumes another or is resumed (see
+/// [`crate::runs::RunLinks`]).
+pub(super) fn run_links(profile: &Profile) -> Vec<crate::runs::RunLinks> {
+    // If a checkpoint disappears during the read, its saved run follows.
+    let going: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            let kept: PlanProgress = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            let resumes = kept.resumes;
+            Some(crate::runs::RunResume {
+                id: kept.run_id,
+                automatic_try: resumes
+                    .as_ref()
+                    .and_then(|r| r.automatic.as_ref())
+                    .map(|a| a.try_number),
+                resumes: resumes.map(|resuming| resuming.run),
+            })
+        })
+        .collect();
+    let saved = RunRecord::saved_resumes(&profile.runs_dir());
+    crate::runs::RunLinks::of(saved.into_iter().chain(going))
+}
+
+/// One run: its summary, the Markdown report and a fresh signature check.
+pub(super) async fn get_run(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    run_details(&s, &id).map(Json).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })
+}
+
+/// Saved run `id`'s run.json as it is, to download: anyone can re-check its
+/// signatures with `proofkin runs verify --file`.
+pub(super) async fn run_file(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no run {id}") })),
+        )
+    };
+    crate::profile::validate_name(&id).map_err(|_| missing())?;
+    let path = s.info.profile.runs_dir().join(&id).join("run.json");
+    let bytes = tokio::fs::read(&path).await.map_err(|_| missing())?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.json\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Saved run `id`: its summary, verdict, Markdown report, re-checked signatures, the steps
+/// with something to preview and where the steps' Microsoft 365 work context came from.
+pub(super) fn run_details(s: &Shared, id: &str) -> Result<Value> {
+    let dir = s.info.profile.runs_dir();
+    let run = RunRecord::load(&dir, id)?;
+    let (run, checks) = run.reverified(Some(&dir.join(&run.id)));
+    let checks: Vec<Value> = checks
+        .into_iter()
+        .map(|(step, r)| match r {
+            Ok(text) => json!({ "step": step, "ok": true, "text": text }),
+            Err(e) => json!({ "step": step, "ok": false, "text": format!("{e:#}") }),
+        })
+        .collect();
+    // Steps whose patch created something to preview (POST /api/previews opens it).
+    let patches: Vec<(&str, String)> = run
+        .steps
+        .iter()
+        .filter_map(|s| {
+            let step = s.step.id.as_str();
+            let patch =
+                std::fs::read_to_string(dir.join(&run.id).join(format!("{step}.patch"))).ok()?;
+            Some((step, patch))
+        })
+        .collect();
+    let previews: Vec<Value> = patches
+        .iter()
+        .filter_map(|(step, patch)| {
+            let label = crate::preview::label(&crate::preview::sources_from_patch(patch))?;
+            Some(json!({ "step": step, "label": label }))
+        })
+        .collect();
+    // How many documents its steps created (POST /api/documents shows them).
+    let documents = crate::docs::from_patches(patches.iter().map(|(_, p)| p.as_str())).len();
+    let mut summary = run.summary();
+    // Only the list sees the runs that resume this one.
+    summary.resumed_by = RunRecord::list(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.id == run.id)
+        .map(|r| r.resumed_by)
+        .unwrap_or_default();
+    Ok(json!({
+        "summary": summary,
+        "verdict": run.verdict_line(),
+        "report": run.render_markdown(),
+        "graph": run.graph(),
+        "signatures": checks,
+        "previews": previews,
+        "documents": documents,
+        "tracked": run.tracked,
+        "pull_requests": run_pulls_json(s, &run),
+        "workiq": run_workiq_json(&run),
+        "resume": run_resume_json(s, id),
+        // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
+        "e2e": run.e2e_reports().count(),
+        // Performance reports: GET /api/runs/{id}/perf shows them.
+        "perf": run.perf_reports().count(),
+    }))
+}
+
+/// What resuming run `id` would reuse and run, where each failed step's work could be sent
+/// back to and the other peers and folders it could run on that the plan check accepts (see
+/// [`crate::resume::Resumed::preview`]), or why it can't be resumed.
+fn run_resume_json(s: &Shared, id: &str) -> Value {
+    let profile = &s.info.profile;
+    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
+        return json!({ "refused": why });
+    }
+    match crate::resume::prepare_profile(
+        profile,
+        id,
+        &s.agent.id().to_string(),
+        &crate::resume::Ask::default(),
+    ) {
+        Ok(resumed) => {
+            let peers = s.agent.peers();
+            let squads = s.squads.lock().unwrap().clone();
+            let profile = s.profile_now();
+            let (kb, skills) = (profile.knowledge(), profile.skills());
+            let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+            resumed.preview(&peers, &squads, |plan| {
+                crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
+            })
+        }
+        Err(e) => json!({ "refused": format!("{e:#}") }),
+    }
+}
+
+/// What Work IQ found for each step that used it (its `workiq=` search, or a `@workiq` step's
+/// answer), in step order: its sources, their labels and how many results were kept and
+/// withheld (see [`crate::plan::WorkRecord`]). Never the context itself (`text`): the page
+/// learns where a step's work context came from, not what it said.
+fn run_workiq_json(run: &RunRecord) -> Vec<Value> {
+    run.steps
+        .iter()
+        .filter_map(|s| {
+            let work = run.workiq.get(&s.step.id)?;
+            let mut entry = json!({
+                "step": s.step.id,
+                "sources": work.sources,
+                "labels": work.labels,
+                "kept": work.kept,
+                "withheld": work.withheld,
+            });
+            if let Some(note) = work.fallback_note() {
+                entry["fallback_note"] = json!(note);
+            }
+            Some(entry)
+        })
+        .collect()
+}
+
+/// The work of `run` a pull request can be opened from (see [`crate::plan::run_work`]),
+/// each with why it can't be now (its peer is offline, or its folder doesn't take pull
+/// requests from you) and whether the folder's owner approves each one first.
+fn run_pulls_json(s: &Shared, run: &RunRecord) -> Vec<Value> {
+    let peers = s.agent.peers();
+    crate::plan::run_work(run)
+        .into_iter()
+        .map(|w| {
+            let peer = peers.iter().find(|p| p.name == w.peer);
+            let why = match peer {
+                None => Some(format!("{} isn't connected", w.peer)),
+                Some(p) => crate::plan::pull_request_refusal(p, &w.folder),
+            };
+            let approval = peer
+                .and_then(|p| p.shares.iter().find(|f| f.name == w.folder))
+                .is_some_and(|f| f.pull_request_approval);
+            json!({
+                "step": w.step,
+                "peer": w.peer,
+                "folder": w.folder,
+                "branch": w.branch,
+                "commit": w.commit.chars().take(12).collect::<String>(),
+                "title": w.title,
+                "why": why,
+                "approval": approval,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+pub(super) struct RunPullBody {
+    /// The step whose work it opens (see [`crate::plan::run_work`]).
+    step: String,
+    /// Its title (default: that of the work).
+    #[serde(default)]
+    title: Option<String>,
+    /// Who is asked to review it, as `reviewers=` names them (default: those who signed
+    /// off on the work).
+    #[serde(default)]
+    reviewers: Option<String>,
+}
+
+/// Asks the agent that holds the clone to open a pull request with the work of a step of
+/// finished run `id` (see [`crate::plan::run_pull_request`]): it shows up as a task,
+/// followed until the pull request is merged or closed.
+pub(super) async fn open_run_pull_request(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RunPullBody>,
+) -> Result<Json<Value>, ApiError> {
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no run {id}") })),
+        )
+    };
+    crate::profile::validate_name(&id).map_err(|_| missing())?;
+    let dir = s.info.profile.runs_dir();
+    let run = RunRecord::load(&dir, &id).map_err(|_| missing())?;
+    // Only work whose records still check out, as the run's card lists it.
+    let (run, _) = run.reverified(Some(&dir.join(&run.id)));
+    let reviewers = body
+        .reviewers
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(crate::plan::parse_reviewers)
+        .transpose()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let recipients = crate::plan::Recipients::of(&s.agent, &s.info.profile);
+    let (work, ask) = crate::plan::run_pull_request(
+        &run,
+        &body.step,
+        body.title.as_deref(),
+        reviewers.as_deref(),
+        &s.agent.id(),
+        &recipients,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let peer = s
+        .agent
+        .peers()
+        .into_iter()
+        .find(|p| p.name == work.peer)
+        .ok_or_else(|| {
+            bad_request(format!(
+                "{} isn't connected: its agent holds the clone of '{}' with the work",
+                work.peer, work.folder
+            ))
+        })?;
+    if let Some(why) = crate::plan::pull_request_refusal(&peer, &work.folder) {
+        return Err(bad_request(why));
+    }
+    let approval = peer
+        .shares
+        .iter()
+        .any(|f| f.name == work.folder && f.pull_request_approval);
+    let prompt = format!("Open a pull request from {}: {}", ask.branch, ask.title);
+    let mut task = LlmTask::new(Provider::Copilot, prompt.clone()).in_share(work.folder.clone());
+    task.title = Some(ask.title.clone());
+    let reviewers = ask.reviewers.clone();
+    task.pull_request = Some(Box::new(ask));
+    let task_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let view = TaskView {
+        id: task_id,
+        provider: Provider::Copilot,
+        model: None,
+        usage: None,
+        prompt,
+        target: peer.name.clone(),
+        status: "running",
+        output: None,
+        started_ms: now_ms(),
+        finished_ms: None,
+        plan: None,
+        step: None,
+        after: Vec::new(),
+        approval: false,
+        owner_approval: false,
+        team_step: false,
+        availability: None,
+        pull_request: true,
+        pull: None,
+        workiq: false,
+        workiq_ask: None,
+        evidence: None,
+        preview: None,
+        preview_label: None,
+        via: None,
+        run: None,
+        progress: None,
+        waiting_since_ms: None,
+        last_round: None,
+        redo: None,
+        approval_wait: None,
+        team: None,
+        for_peer: None,
+        issue: None,
+        plan_issue: None,
+        squad: None,
+        note: None,
+        resumes: None,
+        shape: StepShape::default(),
+        paused: StepPauses::default(),
+    };
+    s.add_task(&view);
+    s.system(
+        "info",
+        format!(
+            "Asked {} to open a pull request with the work of step {} of run {}{}",
+            peer.name,
+            work.step,
+            run.id,
+            if approval {
+                ", once its owner approves it"
+            } else {
+                ""
+            }
+        ),
+    );
+    let origin = crate::protocol::Origin {
+        run: Some(run.id.clone()),
+        plan: run.plan,
+        step: None,
+        task: Some(task_id),
+    };
+    let shared = s.clone();
+    let handle = tokio::spawn(async move {
+        let started = crate::runs::unix_now();
+        let delivered = deliver_with(&shared, task_id, peer.id, &task, origin).await;
+        let settled = settle(&shared, &peer.name, &task, delivered, started);
+        finish_task(&shared, task_id, settled);
+    });
+    {
+        let mut running = s.running.lock().unwrap();
+        if !handle.is_finished() {
+            running.insert(task_id, TaskControl::Standalone(handle.abort_handle()));
+        }
+    }
+    Ok(Json(
+        json!({ "task": view, "reviewers": reviewers, "approval": approval }),
+    ))
+}
+
+pub(super) async fn approval_changes(
+    State(shared): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<crate::signoff_changes::Changes>, ApiError> {
+    use crate::signoff_changes::{Changes, step_changes};
+
+    let steps = shared.agent.approval_steps(id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no open plan sign-off {id} of your own") })),
+        )
+    })?;
+    Ok(Json(Changes {
+        steps: steps
+            .iter()
+            .filter_map(|(id, state)| step_changes(id, state))
+            .collect(),
+    }))
+}
+
+pub(super) fn approvals_json(s: &Shared) -> Value {
+    json!(s.agent.approvals())
+}
+
+#[derive(Deserialize)]
+pub(super) struct ApprovalBody {
+    approved: bool,
+    #[serde(default)]
+    note: String,
+    /// Not approved yet: the work is done again with the note, then you are asked again
+    /// (only for a request that offers it).
+    #[serde(default)]
+    changes: bool,
+}
+
+pub(super) async fn answer_approval(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+    Json(body): Json<ApprovalBody>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::agent::Answer;
+    let answer = match (body.approved, body.changes) {
+        (true, _) => Answer::Approve,
+        (false, true) => Answer::Changes,
+        (false, false) => Answer::Reject,
+    };
+    if answer != Answer::Approve
+        && body.note.trim().is_empty()
+        && !(answer == Answer::Reject && s.agent.is_pull_approval(id))
+    {
+        return Err(bad_request(if answer == Answer::Changes {
+            "say what to change"
+        } else {
+            "say why you reject it"
+        }));
+    }
+    s.agent
+        .answer(id, answer, &body.note)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.system(
+        "info",
+        match answer {
+            Answer::Approve => format!("You approved request #{id}"),
+            Answer::Reject => format!("You rejected request #{id}"),
+            Answer::Changes => format!(
+                "You asked for changes on request #{id}: the work is done again, then you are asked again"
+            ),
+        },
+    );
+    Ok(Json(json!({ "answered": id })))
+}
+
+/// The audit log of tasks peers ran on this agent, newest first.
+pub(super) async fn audit(
+    State(s): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let path = s.info.profile.audit_path();
+    if !s.info.serving && !path.is_file() {
+        return Ok(Json(json!({ "enabled": false, "entries": [] })));
+    }
+    let mut entries =
+        AuditLog::read_records(&path, q.limit.unwrap_or(100).min(1000)).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("reading the audit log: {e}") })),
+            )
+        })?;
+    entries.reverse();
+    // Who changed this agent's limits reads as the CLI's `proofkin audit` says it.
+    let entries: Vec<Value> = entries
+        .into_iter()
+        .map(|record| {
+            let text = match &record {
+                crate::audit::AuditRecord::Limits(limits) => {
+                    Some(("limits_text", limits.describe()))
+                }
+                crate::audit::AuditRecord::PeerReview(review) => {
+                    Some(("peer_review_text", review.describe()))
+                }
+                crate::audit::AuditRecord::PeerApproval(approval) => {
+                    Some(("peer_approval_text", approval.describe()))
+                }
+                crate::audit::AuditRecord::PeerAccount(account) => {
+                    Some(("peer_account_text", account.describe()))
+                }
+                _ => None,
+            };
+            let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);
+            if let (Some((key, text)), Some(object)) = (text, value.as_object_mut()) {
+                object.insert(key.into(), text.into());
+            }
+            value
+        })
+        .collect();
+    Ok(Json(json!({ "enabled": true, "entries": entries })))
+}
