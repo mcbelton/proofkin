@@ -1460,6 +1460,11 @@ pub struct ReadyPullRequest {
     pub url: String,
     pub number: u64,
     pub head: String,
+    /// In a repository without a CI workflow whose folder lets the boss merge without CI
+    /// (#1153): the record the worker signed of the folder's pull request checks it ran on
+    /// `head` merged with its base, which passed. The boss merges on it instead of CI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_ci: Option<Box<Evidence>>,
 }
 
 impl Progress {
@@ -1995,6 +2000,7 @@ mod tests {
             url: ["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"),
             number: 7,
             head: "c".repeat(40),
+            without_ci: None,
         });
         let round_trip: Progress =
             serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();

@@ -2071,6 +2071,28 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Add CI to a repository without a GitHub Actions workflow: open a pull request that adds
+    /// .github/workflows/proofkin-checks.yml, which runs the folder's checks, a job each, on
+    /// pull requests and on pushes to the default branch, on the OS and with the toolchains of
+    /// its stack. It shows the workflow and asks before pushing anything (--yes answers for
+    /// you).
+    #[command(after_help = "\
+Once it has merged, the boss merges a plan's pull request there once CI has run on its head,
+as in any repository with CI. Pushing a workflow needs the GitHub account's workflow scope.
+Without CI, the boss can instead merge on the checks the step's worker ran and signed:
+proofkin share pull-requests <folder> --merge-without-ci.
+
+examples:
+  proofkin repo add-ci shop --profile alice
+  proofkin repo add-ci shop --yes --profile alice")]
+    AddCi {
+        name: String,
+        /// Don't ask: you confirm the workflow.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Stop sharing a repository and forget it (--delete also removes the clone).
     Unlink {
         name: String,
@@ -3176,11 +3198,17 @@ Review rounds act on comments from GitHub's Copilot code review, your account, t
 of the person whose plan asked, and the reviewers the step asked. --review-from names more
 GitHub accounts whose comments they act on (--review-from \"\" clears them); threads with
 anyone else's comments wait on the step's card for a person.
+The boss merges a pull request once CI ran on its head. In a repository without a CI
+workflow, a step waits for you after 30 minutes; `proofkin repo add-ci <folder>` opens a
+pull request that adds one. With --merge-without-ci, your agent instead runs the folder's
+pull request checks on the head merged with its base, attaches their signed record to the
+pull request, and the boss merges on them once they pass (left out, it is off).
 examples:
   proofkin share pull-requests app --profile alice
   proofkin share pull-requests app --approve --profile alice
   proofkin share pull-requests app --checks fmt,clippy,claims --profile alice
-  proofkin share pull-requests app --review-from carol,dave --profile alice")]
+  proofkin share pull-requests app --review-from carol,dave --profile alice
+  proofkin share pull-requests app --merge-without-ci --profile alice")]
     PullRequests {
         /// The shared folder (a repository linked with `repo link`).
         name: String,
@@ -3198,6 +3226,10 @@ examples:
         /// ("" clears them; left out, they stay as they are).
         #[arg(long, value_name = "LOGINS", conflicts_with = "off")]
         review_from: Option<String>,
+        /// In a repository without a CI workflow, the boss merges on the folder's pull
+        /// request checks your agent ran on the head merged with its base, once they pass.
+        #[arg(long, conflicts_with = "off")]
+        merge_without_ci: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -6880,6 +6912,25 @@ async fn run_repo(command: RepoCommand) -> Result<()> {
             }
             println!("{}", creds.create_pr(&repo, &branch, &title, &body).await?);
         }
+        RepoCommand::AddCi { name, yes, profile } => {
+            use proofkin::add_ci;
+            let profile = Profile::open(&profile.name)?;
+            let Some(offer) = add_ci::offer_for(&profile, &name)? else {
+                println!(
+                    "'{name}' has a CI workflow already: the boss merges a pull request there \
+                     once CI has run on its head"
+                );
+                return Ok(());
+            };
+            println!("{}", offer.summary(&name));
+            println!("{}:\n{}", offer.path, offer.workflow);
+            if !confirmed(yes, "Open the pull request?")? {
+                println!("Nothing was pushed.");
+                return Ok(());
+            }
+            let (_, url) = add_ci::open_pull_request(&profile, &name).await?;
+            println!("opened: {url}");
+        }
         RepoCommand::Unlink {
             name,
             delete,
@@ -9064,6 +9115,7 @@ async fn run_share(command: ShareCommand) -> Result<()> {
             approve,
             checks,
             review_from,
+            merge_without_ci,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -9080,6 +9132,9 @@ async fn run_share(command: ShareCommand) -> Result<()> {
             let ((round_checks, review_logins), _) =
                 proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
                     shares.set_pull_requests(&name, !off, approve)?;
+                    if !off {
+                        shares.set_merge_without_ci(&name, merge_without_ci)?;
+                    }
                     if let Some(checks) = &checks {
                         let names: Vec<String> = checks.split(',').map(str::to_owned).collect();
                         shares.set_pull_request_checks(&name, &names)?;
@@ -9130,6 +9185,11 @@ async fn run_share(command: ShareCommand) -> Result<()> {
                     println!(
                         "review rounds act on comments from Copilot, you, the person who asked, the reviewers the step asked and: {}",
                         review_logins.join(", ")
+                    );
+                }
+                if merge_without_ci {
+                    println!(
+                        "in a repository without a CI workflow, the boss merges its pull requests on the folder's pull request checks this agent ran on the head merged with its base, once they pass"
                     );
                 }
             }

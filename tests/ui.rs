@@ -24299,3 +24299,128 @@ fn share_checks_detect_try_reports_a_check_failing_on_the_default_branch_and_lea
     );
     assert_eq!(checks(), only_version);
 }
+
+/// Issue #1153: a shared folder whose linked repository has no CI workflow says so, and Add CI
+/// offers the workflow that runs the folder's checks with its stack's toolchain, saying what
+/// the owner confirms before anything is pushed; once the repository has a workflow, nothing
+/// is offered. The owner may let the boss merge the folder's pull requests there on this
+/// agent's checks: off by default, kept when left out, and cleared when the folder stops
+/// taking pull request steps.
+#[tokio::test]
+async fn a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_agents_checks() {
+    use proofkin::github::{Repo, RepoStore};
+
+    async fn shown(page: &ChatPage) -> Value {
+        let state = page.call("GET", "/api/state", None).await.json();
+        let app = state["me"]["shares"]
+            .as_array()
+            .and_then(|shares| shares.iter().find(|s| s["name"] == "app"))
+            .cloned();
+        app.unwrap_or_else(|| panic!("no folder app in {state}"))
+    }
+    async fn pull_requests(page: &ChatPage, body: Value) -> Value {
+        let set = page
+            .call("PUT", "/api/shares/app/pull-requests", Some(body))
+            .await;
+        assert_eq!(set.status, 200, "{}", set.body);
+        set.json()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(repo.path().join("package.json"), "{\"name\": \"app\"}\n").unwrap();
+    let (agent, port, token) = ui_of(home.path(), "owner").await;
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let checks: std::collections::BTreeMap<String, String> =
+        [("test".to_owned(), "npm test".to_owned())].into();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add_with("app", repo.path(), Access::Full, checks.clone(), true)?;
+            Ok(())
+        })
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: shares.get("app").unwrap().path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    agent.set_shares(shares);
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+
+    // No workflow: the folder says so, and Add CI offers one that runs its checks.
+    assert_eq!(shown(&page).await["no_ci"], true);
+    let offered = page.call("GET", "/api/repos/app/add-ci", None).await;
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    let offered = offered.json();
+    let offer = &offered["offer"];
+    assert_eq!(offer["path"], ".github/workflows/proofkin-checks.yml");
+    assert_eq!(offer["runs_on"], "ubuntu-latest");
+    assert_eq!(offer["toolchains"], json!(["Node.js"]));
+    assert_eq!(offer["checks"], json!({ "test": "npm test" }));
+    let workflow = offer["workflow"].as_str().unwrap();
+    for text in [
+        "    branches: [\"main\", \"proofkin/queue/**\"]\n  pull_request:\n",
+        "      - uses: actions/setup-node@v4\n",
+        "node-version: lts/*\n",
+        "        run: |\n          npm test\n",
+    ] {
+        assert!(workflow.contains(text), "missing {text:?} in {workflow}");
+    }
+    let summary = offered["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("'app' has no CI workflow. Add CI opens a pull request that adds")
+            && summary.contains("runs the checks test on pull requests"),
+        "{summary}"
+    );
+    // Asking writes nothing.
+    assert!(!repo.path().join(".github").exists());
+
+    // Merging on this agent's checks is off by default ...
+    let on = pull_requests(&page, json!({ "on": true })).await;
+    assert_eq!(on["merge_without_ci"], false, "{on}");
+    // ... until the owner opts in, which stays when left out ...
+    let opt_in = json!({ "on": true, "merge_without_ci": true });
+    let opted = pull_requests(&page, opt_in).await;
+    assert_eq!(opted["merge_without_ci"], true, "{opted}");
+    let kept = pull_requests(&page, json!({ "on": true, "approval": true })).await;
+    assert_eq!(kept["merge_without_ci"], true, "{kept}");
+    assert_eq!(shown(&page).await["merge_without_ci"], true);
+    // ... and goes with the folder's pull request steps.
+    let off = pull_requests(&page, json!({ "on": false })).await;
+    assert_eq!(off["merge_without_ci"], false, "{off}");
+    assert!(shown(&page).await.get("merge_without_ci").is_none());
+    let saved = profile.shares().unwrap();
+    assert!(!saved.get("app").unwrap().merge_without_ci);
+
+    // With a workflow, nothing is offered.
+    let workflows = repo.path().join(".github").join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("ci.yml"), "on: push\n").unwrap();
+    assert_eq!(shown(&page).await["no_ci"], false);
+    let none = page.call("GET", "/api/repos/app/add-ci", None).await;
+    assert_eq!(none.status, 200, "{}", none.body);
+    assert_eq!(none.json(), json!({ "offer": null, "summary": null }));
+    // A folder that isn't a linked repository is refused in the server's words.
+    let unknown = page.call("GET", "/api/repos/nope/add-ci", None).await;
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+    assert!(
+        unknown.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("no linked repository 'nope'"),
+        "{}",
+        unknown.body
+    );
+    page.agent.shutdown().await;
+}

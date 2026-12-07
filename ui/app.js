@@ -669,6 +669,8 @@ function renderMe() {
               onclick: (e) => openTeamDialog(s, e.currentTarget),
             }, "Team plan…"),
             teamLine(s) ? el("span", { class: "small muted", text: teamLine(s) }) : null),
+          s.no_ci ? el("div", { class: "share-team" }, addCiButton(s.name),
+            el("span", { class: "muted small", text: noCiLine(s) })) : null,
           s.worktrees && ["workspace-write", "full"].includes(s.max_access) ? el("div", { class: "share-team" }, pullRequestsToggle(s)) : null))));
     }
   } else {
@@ -2555,7 +2557,8 @@ function connectPrivateChat() {
 const GET_STARTED_KEY = "proofkin-get-started";
 
 /** First steps for a new agent (no peer on its allowlist yet): share the ticket, add a
- * teammate's, or create a digital worker; null once it has a peer or was hidden. */
+ * teammate's, or create a digital worker, and, when a linked repository has no CI, add CI
+ * or let the boss merge on this agent's checks; null once it has a peer or was hidden. */
 function getStartedNode() {
   if (state.trusted.length || localStorage.getItem(GET_STARTED_KEY) === "hidden") return null;
   const canOwn = typeof workerState === "undefined" || !workerState.loaded || workerState.canOwn;
@@ -2564,6 +2567,9 @@ function getStartedNode() {
     el("span", { class: "step-mark", "aria-hidden": "true", text: done ? "✓" : String(n) }),
     el("span", { class: "step-text" }, el("strong", { text: title }), el("span", { text })),
     button);
+  // A linked repository without CI: plans' pull requests don't merge there by themselves (#1153).
+  const noCi = (state.me?.shares ?? []).find((s) => s.no_ci);
+  const mergesOnChecks = Boolean(noCi?.pull_requests && noCi.merge_without_ci);
   return el("section", { class: "get-started", "aria-labelledby": "get-started-h" },
     el("h2", { id: "get-started-h", text: "Get started: connect an agent to work with" }),
     el("ol", {},
@@ -2580,7 +2586,13 @@ function getStartedNode() {
         el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
       step(canOwn ? 5 : 4, (state.projects ?? []).length > 0, "An app of several repositories? Make it a project",
         "Its web app, API and infrastructure planned together: each step goes to its repository, and the pull requests merge in order.",
-        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project"))),
+        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project")),
+      noCi ? step(canOwn ? 6 : 5, mergesOnChecks, `${noCi.name} has no CI`,
+        mergesOnChecks ? "The boss merges its pull requests on this agent's signed checks. Add CI to run them on GitHub too."
+          : noCi.pull_requests ? "Its pull requests don't merge by themselves: add a workflow that runs its checks, or let the boss merge them on this agent's signed checks."
+          : "Add a workflow that runs its checks, so plans' pull requests there merge once CI has run.",
+        el("span", { class: "row-actions" }, addCiButton(noCi.name),
+          noCi.pull_requests && !mergesOnChecks ? mergeOnChecksButton(noCi) : null)) : null),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
       " and pick the checks its runtime runs: the work is proven only if they pass, with a signed record."),
     el("button", {
@@ -2594,6 +2606,23 @@ function copyTicket() {
   copy(state.me.ticket, "Ticket");
   localStorage.setItem(`${GET_STARTED_KEY}-ticket`, "copied");
   if ($("#feed .get-started")) renderFeed();
+}
+
+/** Lets the boss merge pull requests in shared folder `s`, whose repository has no CI, on
+ * the checks this agent runs on them (#1153). */
+function mergeOnChecksButton(s) {
+  const label = "Merge on checks";
+  const button = el("button", {
+    type: "button", class: "btn small", "aria-label": `Let the boss merge ${s.name}'s pull requests on this agent's checks`,
+    title: "In a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request",
+  }, label);
+  button.addEventListener("click", async () => {
+    button.textContent = "Saving…";
+    await savePullRequests(s.name, { on: true, merge_without_ci: true },
+      `Without CI, the boss merges ${s.name}'s pull requests on this agent's checks`, [button]);
+    button.textContent = label;
+  });
+  return button;
 }
 
 const openResults = new Map();
@@ -4200,33 +4229,55 @@ function teamLine(s) {
   return `Takes team steps (${n} ${n === 1 ? "step" : "steps"})`;
 }
 
+/** What a linked shared folder `s` without a CI workflow means for its pull requests (#1153). */
+function noCiLine(s) {
+  if (s.pull_requests && s.merge_without_ci) return "No CI workflow: the boss merges its pull requests on this agent's checks";
+  if (s.pull_requests) return "No CI workflow: its pull requests wait for you, unless you add CI or let the boss merge on this agent's checks";
+  return "No CI workflow: add one that runs this folder's checks on GitHub";
+}
+
+/** Saves how shared folder `name` takes pull request steps (`body`, as PUT
+ * /api/shares/{name}/pull-requests takes it), with `inputs` disabled meanwhile; toasts
+ * `done`, or the server's error. */
+async function savePullRequests(name, body, done, inputs) {
+  for (const i of inputs) i.disabled = true;
+  try {
+    await api(`/api/shares/${encodeURIComponent(name)}/pull-requests`, { method: "PUT", body: JSON.stringify(body) });
+    toast(done);
+    await loadState();
+  } catch (err) {
+    toast(err.message, "error");
+    await loadState();
+  } finally {
+    for (const i of inputs) i.disabled = false;
+  }
+}
+
 /** Whether peers may end a plan with a pull request step in shared folder `s`: this agent
  * then pushes their tasks' branch and opens the pull request with its GitHub account,
- * each one once you approve it if you tick that too. */
+ * each one once you approve it if you tick that too, and, in a repository without CI,
+ * whether the boss may merge them on the checks this agent ran. */
 function pullRequestsToggle(s) {
-  const save = async (body, done, inputs) => {
-    for (const i of inputs) i.disabled = true;
-    try {
-      await api(`/api/shares/${encodeURIComponent(s.name)}/pull-requests`, { method: "PUT", body: JSON.stringify(body) });
-      toast(done);
-      await loadState();
-    } catch (err) {
-      toast(err.message, "error");
-      await loadState();
-    } finally {
-      for (const i of inputs) i.disabled = false;
-    }
-  };
+  const save = (body, done, inputs) => savePullRequests(s.name, body, done, inputs);
   const input = el("input", { type: "checkbox", checked: Boolean(s.pull_requests) });
   const approve = el("input", { type: "checkbox", checked: Boolean(s.pull_request_approval) });
+  const withoutCi = el("input", { type: "checkbox", checked: Boolean(s.merge_without_ci) });
+  const inputs = [input, approve, withoutCi];
   input.addEventListener("change", () => {
     const on = input.checked;
-    save({ on }, on ? `${s.name} takes pull request steps` : `${s.name} no longer takes pull request steps`, [input, approve]);
+    save({ on }, on ? `${s.name} takes pull request steps` : `${s.name} no longer takes pull request steps`, inputs);
   });
   approve.addEventListener("change", () => {
     const approval = approve.checked;
     save({ on: true, approval }, approval ? `You approve each pull request in ${s.name} before it is opened`
-      : `${s.name} opens pull requests without asking you`, [input, approve]);
+      : `${s.name} opens pull requests without asking you`, inputs);
+  });
+  // In a repository without CI, the boss merges on the checks this agent ran (#1153).
+  withoutCi.addEventListener("change", () => {
+    const on = withoutCi.checked;
+    save({ on: true, merge_without_ci: on }, on
+      ? `Without CI, the boss merges ${s.name}'s pull requests on this agent's checks`
+      : `Without CI, ${s.name}'s pull requests wait for you`, inputs);
   });
   return el("span", { class: "pr-toggles" },
     el("label", {
@@ -4238,6 +4289,12 @@ function pullRequestsToggle(s) {
         class: "check small",
         title: "Each request waits under Approvals until you approve it; the pull request says you did",
       }, approve, el("span", { text: "Ask me to approve each one" }))
+      : null,
+    s.pull_requests
+      ? el("label", {
+        class: "check small",
+        title: "In a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request. Off: it waits for you, as without CI",
+      }, withoutCi, el("span", { text: "Without CI, let the boss merge on this agent's checks" }))
       : null);
 }
 
@@ -8326,9 +8383,15 @@ async function loadGithub() {
     box.append(el("div", { class: "repo" },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: `${r.name} · ${r.slug}` }),
-        el("span", { class: "badge neutral", text: r.branch })),
+        el("span", { class: "badge neutral", text: r.branch }),
+        r.no_ci ? el("span", {
+          class: "badge neutral",
+          title: "Its default branch has no GitHub Actions workflow, so the boss doesn't merge plans' pull requests here by itself: add CI, or let it merge on the checks of the agent that opened them",
+          text: "No CI",
+        }) : null),
       el("div", { class: "repo-actions" },
         el("button", { type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
+        r.no_ci ? addCiButton(r.name) : null,
         el("button", {
           type: "button", class: "btn small", "aria-label": `Documents of ${r.slug}`,
           title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
@@ -8370,6 +8433,55 @@ function githubCopilotReview() {
     el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request"),
     el("p", { class: "muted small", id: "github-copilot-review-hint", text: "For pull requests opened by this agent's plan steps. Your repository must support Copilot code review." }),
     saving, error);
+}
+
+/** The Add CI button of linked repository `name`, which has no CI workflow (#1153). */
+function addCiButton(name) {
+  return el("button", {
+    type: "button", class: "btn small", "aria-label": `Add CI to ${name}`,
+    title: "Open a pull request that adds a GitHub Actions workflow running this folder's checks on pull requests and on its default branch",
+    onclick: (e) => openAddCi(name, e.currentTarget),
+  }, "Add CI…");
+}
+
+/** Add CI (#1153): says what the workflow for linked repository `name` runs, and opens the
+ * pull request that adds it once confirmed. `button` says what it is doing meanwhile. */
+async function openAddCi(name, button) {
+  const label = button.textContent;
+  const busy = (text) => {
+    button.disabled = Boolean(text);
+    button.textContent = text || label;
+  };
+  const path = `/api/repos/${encodeURIComponent(name)}/add-ci`;
+  let res;
+  busy("Checking…");
+  try {
+    res = await api(path);
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  } finally {
+    busy(null);
+  }
+  if (!res.offer) {
+    toast(`${name} has a CI workflow already`);
+    loadState().catch(() => {});
+    if (github) loadGithub().catch(() => {});
+    return;
+  }
+  const ok = await confirmDialog({
+    title: `Add CI to ${name}?`, body: res.summary, confirm: "Open pull request", focusFallback: () => button,
+  });
+  if (!ok) return;
+  busy("Opening…");
+  try {
+    const opened = await api(path, { method: "POST" });
+    toast(`Opened ${opened.url}: it adds CI to ${name}`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    busy(null);
+  }
 }
 
 /// Says where each listed task branch's work is (a pull request open or merged, its

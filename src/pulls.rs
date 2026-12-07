@@ -45,6 +45,10 @@ pub const CHECKS_START_WAIT: Duration = Duration::from_secs(30 * 60);
 /// What a pull request step waits for while GitHub reports no CI check on its clean head.
 pub(crate) const CHECKS_TO_START: &str = "GitHub checks to start";
 
+/// How the comment that attaches the signed record of the checks a pull request step's
+/// agent ran without CI ends, before the head they ran on (#1153).
+pub(crate) const WITHOUT_CI_MARKER: &str = "<!-- proofkin-checks-without-ci: ";
+
 const STATUS_CONTEXT: &str = "proofkin";
 
 /// How the boss waits for CI on a ready head before it merges: it asks GitHub again
@@ -428,6 +432,28 @@ fn clean_text(text: &str) -> String {
     text.replace(char::is_control, " ").replace('`', "'")
 }
 
+/// The checks `record` holds, which `who` ran on a pull request's head merged with its base
+/// in a repository without CI, for the boss to merge on (#1153): "the checks w1 ran on
+/// `abc1234` merged with its base `def5678`: ✅ `lint`: exit 0 in 1.2s".
+pub(crate) fn checks_without_ci(record: &Evidence, who: &str) -> String {
+    let short = |commit: &str| clean_text(&commit.chars().take(7).collect::<String>());
+    let git = record.git.as_ref();
+    let head = git.and_then(|git| git.commit.as_deref()).map(short);
+    let base = git.map(|git| short(&git.base));
+    let checks: Vec<String> = record
+        .checks
+        .iter()
+        .map(|check| check.line(false))
+        .collect();
+    format!(
+        "the checks {} ran on `{}` merged with its base `{}`: {}",
+        clean_text(who),
+        head.unwrap_or_default(),
+        base.unwrap_or_default(),
+        checks.join(", ")
+    )
+}
+
 fn named_checks(names: &[String]) -> String {
     names
         .iter()
@@ -639,6 +665,13 @@ pub trait PullRequests: Send + Sync {
     /// `head`, answering how many it cancelled.
     async fn cancel_ci(&self, _share: &str, _number: u64, _head: &str) -> Result<usize> {
         Ok(0)
+    }
+
+    /// Whether folder `share`'s repository has GitHub Actions workflows on its default
+    /// branch (`.github/workflows/*.yml`): a repository without any has no CI to wait for
+    /// (#1153).
+    async fn has_workflows(&self, _share: &str) -> Result<bool> {
+        Ok(true)
     }
 
     /// Restores the Copilot request across attempts. After a step's own push, `head`
@@ -1139,6 +1172,11 @@ impl PullRequests for ProfilePulls {
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {
         let (repo, creds) = self.linked(share)?;
         ci::cancel_runs(&repo, creds, head).await
+    }
+
+    async fn has_workflows(&self, share: &str) -> Result<bool> {
+        let (repo, creds) = self.linked(share)?;
+        Ok(!creds.workflow_files(&repo.slug).await?.is_empty())
     }
 
     async fn copilot_review(
