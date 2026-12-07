@@ -7515,8 +7515,13 @@ fn read_input(file: &std::path::Path) -> Result<String> {
 
 /// The built-in checks `part` names: a check (full or short name), a group or all.
 fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
-    use proofkin::spec::{BUILT_IN_CHECKS, DEPS};
-    let read_only = || BUILT_IN_CHECKS.iter().copied().filter(|n| *n != DEPS);
+    use proofkin::spec::{BUILT_IN_CHECKS, CHANGED, DEPS};
+    let read_only = || {
+        BUILT_IN_CHECKS
+            .iter()
+            .copied()
+            .filter(|n| *n != DEPS && *n != CHANGED)
+    };
     let group = |prefix: &str| -> Vec<&'static str> {
         read_only().filter(|n| n.starts_with(prefix)).collect()
     };
@@ -7563,6 +7568,9 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
             vec![read_only().find(|n| *n == name).expect("listed")]
         }
         DEPS => bail!("deps updates Cargo.lock in a plan step: add `deps` to `verify=`"),
+        CHANGED => bail!(
+            "changed runs the tests a plan step's change adds or edits: add `changed` to `verify=`"
+        ),
         short => {
             let found: Vec<&'static str> = read_only()
                 .filter(|n| n.split_once(':').is_some_and(|(_, s)| s == short))

@@ -1,0 +1,56 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-SANDBOX-LINKER-1319",
+      "area": "sandbox",
+      "claim": "A Copilot model's sandboxed shell may read and run, never write, the MSVC linker's own folder and the folders on its LIB and PATH that lie in Visual Studio or Windows Kits, as the cc crate's MSVC discovery finds them, and Node.js's own folder where node is on PATH, and no other folder of them; a folder that is, holds or lies in a credential store isn't granted and the store stays denied. Each shell command gets TMP and TEMP (and in bash TMPDIR) pointed at the model's own temp folder, .proofkin-tmp in its workspace, which needs no new write grant and which a task's commit always leaves out (issue #1319).",
+      "tests": [
+        "lib::llm::copilot::the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder",
+        "lib::worktree::caches_a_task_made_stay_out_of_its_commit_and_its_report_names_both"
+      ]
+    },
+    {
+      "id": "DOCTOR-MODEL-LINKING-1319",
+      "area": "setup",
+      "claim": "proofkin doctor on a Windows worker says whether a model step can link Rust code, and so run tests, in its sandbox, and why not: no MSVC linker found (with what to install), a linker outside the folders the sandbox grants or in a credential folder, or no Windows SDK (issue #1319).",
+      "tests": [
+        "lib::setup::doctor_says_a_model_cant_link_when_no_linker_is_found"
+      ]
+    },
+    {
+      "id": "CHANGED-CHECK-RUNS-NEW-TESTS-1319",
+      "area": "checks",
+      "claim": "The built-in changed check (verify=fmt,clippy,changed) runs, outside the model's sandbox, the Rust test functions a step's change adds or edits since the commit it started from and every unit test of the source files under src/ it changes, never a whole integration test file under tests/ nor the whole suite: of an integration test file it touches only the test functions it adds or edits run, and no test of a file it doesn't touch runs. A change that adds a failing test fails the check, so the step fails before its pull request opens, and passes once the test is fixed; with nothing to run it passes saying so (issue #1319).",
+      "tests": [
+        "lib::changed_tests::a_change_that_adds_a_failing_test_fails_the_changed_check_until_it_is_fixed",
+        "lib::changed_tests::the_changed_check_picks_the_tests_a_change_adds_or_edits_and_a_source_files_units",
+        "lib::changed_tests::test_functions_are_found_by_their_attribute_with_their_module_path_and_text",
+        "lib::changed_tests::the_changed_check_reads_each_tests_outcome_even_from_output_cut_before_its_line"
+      ]
+    },
+    {
+      "id": "CHANGED-CHECK-FAILS-WITHOUT-CHANGE-1319",
+      "area": "checks",
+      "claim": "A test the changed check runs that fails with the change and also on the commit the step started from (a Windows-only failure, say) doesn't fail the check, which passes and names it as failing on that commit too; a test that passed there and fails with the change, or one the change adds, fails it (issue #1319).",
+      "tests": [
+        "lib::changed_tests::a_test_that_fails_without_the_change_too_does_not_fail_the_changed_check"
+      ]
+    },
+    {
+      "id": "CHANGED-CHECK-PLAN-1319",
+      "area": "plans",
+      "claim": "The plan check accepts changed in a model step's verify= where the folder's worker can run it (v0.56.0 or later, with full access in the folder) and otherwise says why (issue #1319).",
+      "tests": [
+        "lib::plan::the_plan_check_accepts_the_changed_check_where_the_folder_can_run_it"
+      ]
+    },
+    {
+      "id": "CONFLICT-ROUND-LINTS-ONLY-1319",
+      "area": "pull-requests",
+      "claim": "A pull request step's conflict round whose checks include the folder's fmt and clippy runs only those on its merge, pushes once they accept it and leaves the suite to the pull request's CI, saying so in its comment; its model is told not to build or run the tests nor try other toolchains or other ways to run them (issue #1319).",
+      "tests": [
+        "pull_updates::a_conflict_round_whose_merge_passes_fmt_and_clippy_pushes_without_running_the_suite"
+      ]
+    }
+  ]
+}

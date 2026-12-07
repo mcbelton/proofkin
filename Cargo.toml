@@ -42,6 +42,10 @@ flate2 = "1.1.11"
 libc = "0.2"
 tar = "0.4.46"
 
+[target.'cfg(windows)'.dependencies]
+# Finds the MSVC linker and Windows SDK as rustc does, for the model's sandbox (src/llm/policy.rs).
+cc = "1.11.2"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 # Paused time, for tests of waits that count only awake time (src/awake.rs).

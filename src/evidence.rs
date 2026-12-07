@@ -696,6 +696,10 @@ pub(crate) async fn run_built_in_reporting(
     if name == crate::spec::DEPS {
         return refresh_cargo_lock(dir, None, timeout, progress).await;
     }
+    if name == crate::spec::CHANGED {
+        // It needs the commit its step started from, which only the step's runtime has.
+        return crate::changed_tests::run(dir, None, timeout, &[], progress).await;
+    }
     progress(CheckProgress::Starting);
     let started = Instant::now();
     let (check, folder) = (name.to_owned(), dir.to_path_buf());
@@ -1308,7 +1312,7 @@ fn shell(command: &str) -> Command {
     }
 }
 
-fn tail(text: &str, max: usize) -> String {
+pub(crate) fn tail(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return text.to_owned();

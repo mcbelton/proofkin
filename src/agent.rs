@@ -384,6 +384,58 @@ fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, boo
     (why, stopped || model_failed)
 }
 
+/// The folder's check `name` that formats or lints Rust code and runs no tests: it is named
+/// `fmt` or `clippy`, or each part of its `command` runs `cargo fmt` or `cargo clippy`.
+fn lints_only(name: &str, command: &str) -> bool {
+    matches!(name, "fmt" | "clippy")
+        || command.split("&&").all(|part| {
+            let mut words = part.split_whitespace();
+            words.next() == Some("cargo")
+                && matches!(
+                    words.find(|word| !word.starts_with('+')),
+                    Some("fmt" | "clippy")
+                )
+        })
+}
+
+/// The checks a merge round (a conflict round, and the fix commit after its merge) runs, and
+/// those it leaves to the pull request's CI (issue #1319). When its checks include the
+/// folder's lint checks ([`lints_only`]), it runs only those and the built-in checks that run
+/// no tests, and pushes once they accept the merge: CI judges the rest, as it judges a CI fix
+/// (#1301). It never runs `changed`: a merge's changes are its base's.
+fn merge_round_checks(names: Vec<String>, share: &Share) -> (Vec<String>, Vec<String>) {
+    let lints = |name: &str| {
+        share
+            .checks
+            .get(name)
+            .is_some_and(|command| lints_only(name, command))
+    };
+    let linted = names.iter().any(|name| lints(name));
+    names.into_iter().partition(|name| {
+        name != crate::spec::CHANGED && (!linted || lints(name) || crate::spec::is_built_in(name))
+    })
+}
+
+/// What a merge round's model is told of its checks when it leaves some to the pull request's
+/// CI (see [`merge_round_checks`]): not to run the tests itself.
+fn merge_round_note(run: &[String], left: &[String]) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    let checked = if run.is_empty() {
+        "The worker runs no checks on the merge".to_owned()
+    } else {
+        format!(
+            "After you finish, the worker checks the merge with {}",
+            conflicts_named(run)
+        )
+    };
+    Some(format!(
+        "{checked}, and the pull request's CI runs the tests. Don't build or run the tests \
+         yourself, and don't try other toolchains or other ways to run them."
+    ))
+}
+
 /// The checks a round runs: the signed work's checks plus the folder's pull request
 /// checks, each once. Without pull request checks, a CI fix also runs the folder's check
 /// named like the failed CI check, when the requester may run it. A CI fix leaves the checks
@@ -484,6 +536,18 @@ fn ci_verifies_note(left: &[String], faster: Option<&str>) -> Option<String> {
         note += &format!(" ({faster})");
     }
     Some(note + ".")
+}
+
+/// What a merge round says about the checks it left to the pull request's CI (see
+/// [`merge_round_checks`]).
+fn merge_verifies_note(left: &[String]) -> Option<String> {
+    (!left.is_empty()).then(|| {
+        format!(
+            "CI verifies the merge: this round left {} to the pull request's CI, which runs \
+             the tests on the new head.",
+            conflicts_named(left)
+        )
+    })
 }
 
 /// How long a CI fix's round lets a check run without its change: twice the check's
@@ -6618,6 +6682,16 @@ impl Inner {
         {
             bail!("folder '{}' on {}: {reason}", share.name, self.name);
         }
+        // So does changed, which runs the folder's tests.
+        if task
+            .checks
+            .iter()
+            .chain(&task.left_to_ci)
+            .any(|c| c == crate::spec::CHANGED)
+            && let Some(reason) = crate::shares::changed_refusal(access)
+        {
+            bail!("folder '{}' on {}: {reason}", share.name, self.name);
+        }
         // Checks left to the pull request's CI run here when this worker doesn't leave them.
         let owner_checks: Vec<&String> = task
             .checks
@@ -9369,9 +9443,8 @@ impl Inner {
             let moved_note = moved.as_ref().map(|moved| moved.summary(base));
             files = conflicts_named(&merge.conflicts);
             let subject = format!("Merge {base} into {branch}");
-            let checks = pull_round_checks(signed, &active, access, None, &[])
-                .0
-                .join(", ");
+            let round_checks = pull_round_checks(signed, &active, access, None, &[]).0;
+            let checks = merge_round_checks(round_checks, &active).0.join(", ");
             // The merge commit a fix commit was made on, when the merge needed one.
             let mut fixed_merge = None;
             let resolved;
@@ -9778,7 +9851,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let names: Vec<String> = pull_round_checks(signed, share, access, None, &[])
             .0
             .into_iter()
-            .filter(|name| name != crate::spec::DEPS)
+            .filter(|name| name != crate::spec::DEPS && name != crate::spec::CHANGED)
             .collect();
         let mut checks = Vec::new();
         for name in &names {
@@ -9843,7 +9916,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let (access, active) = self.pull_update_access(id, share)?;
         let names = pull_round_checks(signed, &active, access, None, &[]).0;
         let mut checks = Vec::new();
-        for name in names.iter().filter(|name| *name != crate::spec::DEPS) {
+        // A merge's changes are its base's, so the merged head runs no `changed` check.
+        let runs_here = |name: &&String| {
+            name.as_str() != crate::spec::DEPS && name.as_str() != crate::spec::CHANGED
+        };
+        for name in names.iter().filter(runs_here) {
             if crate::spec::is_built_in(name) {
                 checks.push((name, None));
             } else if access >= Access::Full
@@ -10007,9 +10084,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             _ => (share.ci_checks.clone(), None),
         };
         let (names, left_to_ci) = pull_round_checks(signed, share, access, failed, &ci);
+        // A merge round pushes once the folder's lint checks accept the merge (#1319).
+        let merging = matches!(work, PullTask::Conflicts(_) | PullTask::Fix(..));
+        let (names, left_to_ci) = if merging {
+            let (run, mut left) = merge_round_checks(names, share);
+            left.extend(left_to_ci);
+            (run, left)
+        } else {
+            (names, left_to_ci)
+        };
+        let merge_note = merge_round_note(&names, &left_to_ci).filter(|_| merging);
         let ci_verifies = match work {
             PullTask::Ci(..) => ci_verifies_note(&left_to_ci, faster.as_deref()),
-            _ => None,
+            PullTask::Conflicts(_) | PullTask::Fix(..) => merge_verifies_note(&left_to_ci),
+            PullTask::Reviews(_) => None,
         };
         // The folder's check named like the failed CI check, which the round runs whole.
         let broad = failed
@@ -10068,26 +10156,33 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
                 let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
-                let prompt = crate::evidence::merge_prompt(
-                    "Resolve each of these conflicts, keeping both sides' intent. Change nothing else. If the merge breaks files without conflicts, leave them: a separate fix commit after the merge can change those. Do not commit or push.",
-                    &named,
+                let mut ask = String::from(
+                    "Resolve each of these conflicts, keeping both sides' intent. Change nothing \
+                     else. If the merge breaks files without conflicts, leave them: a separate \
+                     fix commit after the merge can change those. Do not commit or push.",
                 );
+                if let Some(note) = &merge_note {
+                    ask += &format!(" {note}");
+                }
+                let prompt = crate::evidence::merge_prompt(&ask, &named);
                 (
                     prompt,
                     "resolving pull request conflicts",
                     "merge resolution",
                 )
             }
-            PullTask::Fix(base, merge) => (
-                crate::pulls::maintenance::merge_fix_prompt(
+            PullTask::Fix(base, merge) => {
+                let mut prompt = crate::pulls::maintenance::merge_fix_prompt(
                     base,
                     &merge.checks,
                     &merge.outside,
                     &guidance,
-                ),
-                "fixing what the merge broke",
-                "merge fix",
-            ),
+                );
+                if let Some(note) = &merge_note {
+                    prompt = format!("{}\n\n{note}", prompt.trim_end());
+                }
+                (prompt, "fixing what the merge broke", "merge fix")
+            }
             PullTask::Ci(check, log, ..) => {
                 failed_check = format!("fixing failed check `{}`", check.name);
                 (
@@ -11331,6 +11426,25 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 None if is_deps(name) => {
                     crate::evidence::refresh_cargo_lock(workspace, lock, timeout, report).await
                 }
+                // The tests the change adds or edits, since the commit it started from.
+                None if name.as_str() == crate::spec::CHANGED => {
+                    let root = baseline
+                        .as_ref()
+                        .map(|b| (b.share.path.clone(), self.worktrees_dir.join(&b.share.name)));
+                    let start = baseline
+                        .as_ref()
+                        .and_then(|b| b.start)
+                        .zip(root.as_ref())
+                        .map(
+                            |((commit, prefix), (repo, root))| crate::changed_tests::Start {
+                                commit,
+                                prefix,
+                                repo,
+                                root,
+                            },
+                        );
+                    crate::changed_tests::run(workspace, start, timeout, &[], report).await
+                }
                 None => {
                     let mut result = run_built_in_reporting(name, workspace, timeout, report).await;
                     if name.as_str() == crate::perf::ANALYSIS {
@@ -11460,7 +11574,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             })
             .collect();
         let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
-        let direct_base = if worktree.is_none() && checks.iter().any(|(_, cmd)| cmd.is_some()) {
+        let direct_base = if worktree.is_none()
+            && checks
+                .iter()
+                .any(|(name, cmd)| cmd.is_some() || name.as_str() == crate::spec::CHANGED)
+        {
             Worktree::check_base(&share.path).await.ok()
         } else {
             None

@@ -201,6 +201,12 @@ const CACHE_DIRS: &[&str] = &[
 ];
 /// Cache folders only at the top of the folder (Cargo's and Maven's builds).
 const ROOT_CACHE_DIRS: &[&str] = &["target"];
+/// Whether a folder named `name` at the top of the worktree is left out of its commits: a
+/// root cache, or the model's temp folder ([`crate::llm::policy::TEMP_DIR`]), which isn't
+/// kept between tasks as caches are.
+fn uncommitted_root(name: &str) -> bool {
+    ROOT_CACHE_DIRS.contains(&name) || name == crate::llm::policy::TEMP_DIR
+}
 /// Cache files, by name or by ending.
 const CACHE_FILES: &[&str] = &[".DS_Store", "Thumbs.db", ".coverage", ".eslintcache"];
 const CACHE_ENDINGS: &[&str] = &[".pyc", ".pyo"];
@@ -478,7 +484,7 @@ fn cache_part(path: &str, tracked: &dyn Fn(&str) -> bool) -> Option<String> {
     let parts: Vec<&str> = path.split('/').collect();
     let (dirs, name) = parts.split_at(parts.len() - 1);
     for (i, dir) in dirs.iter().enumerate() {
-        let cache = CACHE_DIRS.contains(dir) || (i == 0 && ROOT_CACHE_DIRS.contains(dir));
+        let cache = CACHE_DIRS.contains(dir) || (i == 0 && uncommitted_root(dir));
         let folder = parts[..=i].join("/");
         if cache && !tracked(&folder) {
             return Some(format!("{folder}/"));
@@ -1740,7 +1746,7 @@ fn unstage_caches(worktree: &Path, hooks: &Path, index: Option<&Path>) -> Result
         {
             continue;
         }
-        let named = |part: &str| CACHE_DIRS.contains(&part) || ROOT_CACHE_DIRS.contains(&part);
+        let named = |part: &str| CACHE_DIRS.contains(&part) || uncommitted_root(part);
         if folders.is_none() && path.split('/').any(named) {
             let listing = git(&[
                 "-c",
@@ -2535,6 +2541,7 @@ mod tests {
             ("scripts/__pycache__/other.pyc", "\0cache"),
             ("node_modules/x/index.js", "module.exports = 1;\n"),
             ("target/debug/build.log", "built\n"),
+            (".proofkin-tmp/lnk1.tmp", "linker scratch\n"),
             ("lib/target/keep.rs", "pub fn keep() {}\n"),
             ("venv/new.py", "print(2)\n"),
             (".DS_Store", "\0"),
@@ -2553,6 +2560,7 @@ mod tests {
             record.left_out,
             [
                 ".DS_Store",
+                ".proofkin-tmp/",
                 "node_modules/",
                 "old.pyc",
                 "scripts/__pycache__/",
@@ -2577,7 +2585,7 @@ mod tests {
             "{summary}"
         );
         assert!(
-            summary.contains("**Left out** of the commit (build and tool caches the task made): `.DS_Store`, `node_modules/`, "),
+            summary.contains("**Left out** of the commit (build and tool caches the task made): `.DS_Store`, `.proofkin-tmp/`, `node_modules/`, "),
             "{summary}"
         );
         // A task that made only caches commits nothing.
