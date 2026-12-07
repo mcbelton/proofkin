@@ -1,0 +1,2266 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::EndpointId;
+use tokio::sync::oneshot;
+
+use super::approvals::{ApprovalAsk, CHANGES_ASKED};
+use super::pull_rounds::{CheckBaseline, checks_to_run};
+use super::slots::WaitKind;
+use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
+use crate::audit::{AuditEntry, Outcome, QuestionFailure};
+use crate::authorship;
+use crate::evidence::{
+    CHECK_TIMEOUT, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit,
+    MAX_ATTEMPTS, WORKER_CHECK_GUIDANCE, retry_prompt_with_ci, run_built_in_reporting,
+    run_check_reporting, sha256_hex,
+};
+use crate::factory::routing::{Fallback, Route, next_fallback};
+use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
+use crate::protocol::{Origin, Phase, Progress};
+use crate::shares::{DATA_SHARE, Share, effective_access};
+use crate::worktree::{Worktree, branch_part, conflicts_named};
+
+impl Inner {
+    /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
+    /// its owner's accounts for a task from `id`; returns where and with what access it may
+    /// run, watches unusual delegation and counts the task in `run` toward `id`'s usage.
+    pub(super) fn admit_task(
+        &self,
+        id: &EndpointId,
+        task: &LlmTask,
+        run: &mut TaskRun,
+    ) -> Result<(TaskContext, Share)> {
+        let (entry_id, name, can_delegate, per_hour, grant, granted_shares, entry) = {
+            let trust = self.trust.lock().unwrap();
+            let peer = trust
+                .get(id)
+                .ok_or_else(|| anyhow!("not on the allowlist"))?;
+            (
+                // An old key that still works as its successor counts as that key.
+                peer.id,
+                peer.name.clone(),
+                peer.can_delegate,
+                peer.tasks_per_hour,
+                peer.access,
+                peer.shares.clone(),
+                peer.clone(),
+            )
+        };
+        if !can_delegate {
+            bail!(
+                "{} does not accept tasks from {name} (not allowed to delegate)",
+                self.name
+            );
+        }
+        let share_name = task.share.as_deref().unwrap_or(DATA_SHARE);
+        let share = self
+            .shares
+            .lock()
+            .unwrap()
+            .get(share_name)
+            .filter(|_| granted_shares.iter().any(|s| s == share_name))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} has not shared a folder named '{share_name}' with {name}",
+                    self.name
+                )
+            })?;
+        let mut access = effective_access(grant, share.max_access);
+        let own = self.own();
+        // The allowlist the one rule of the owner's own reads, with the marks saved now.
+        let trust = self.trust_now(&self.trust.lock().unwrap());
+        // Another person's peer: only as far as its GitHub account may read and write the
+        // linked repositories the folder holds (checked before work by `check_repo_access`).
+        if let Some(repo_access) = &self.repo_access
+            && !trust.owns(&own, &entry_id)
+        {
+            let repos = self.read_linked_repos().map_err(|e| {
+                anyhow!("{} couldn't read its linked repositories: {e:#}", self.name)
+            })?;
+            let checks = repo_access.checks();
+            match repo_access.standing(&checks, &trust, &entry_id, &share, &repos) {
+                crate::repo_access::Standing::Granted => {}
+                crate::repo_access::Standing::ReadOnly if task.pull_request.is_some() => {
+                    bail!(
+                        "{name}'s GitHub account can only read the repository in folder \
+                         '{share_name}', so it gets no pull request steps there"
+                    );
+                }
+                crate::repo_access::Standing::ReadOnly => {
+                    access = access.min(Access::ReadOnly);
+                }
+                crate::repo_access::Standing::Suspended(why) => bail!("{why}"),
+                crate::repo_access::Standing::Unchecked => bail!(
+                    "{name}'s GitHub access to folder '{share_name}' on {} isn't checked yet",
+                    self.name
+                ),
+            }
+        }
+        // Unlike the read-only built-ins, deps invokes Cargo and writes to the worktree.
+        if task
+            .checks
+            .iter()
+            .chain(&task.left_to_ci)
+            .any(|c| c == crate::spec::DEPS)
+            && let Some(reason) =
+                crate::shares::deps_refusal(access, share.worktrees, || share.has_cargo_lock())
+        {
+            bail!("folder '{}' on {}: {reason}", share.name, self.name);
+        }
+        // So does changed, which runs the folder's tests.
+        if task
+            .checks
+            .iter()
+            .chain(&task.left_to_ci)
+            .any(|c| c == crate::spec::CHANGED)
+            && let Some(reason) = crate::shares::changed_refusal(access)
+        {
+            bail!("folder '{}' on {}: {reason}", share.name, self.name);
+        }
+        // Checks left to the pull request's CI run here when this worker doesn't leave them.
+        let owner_checks: Vec<&String> = task
+            .checks
+            .iter()
+            .chain(&task.left_to_ci)
+            .filter(|c| !crate::spec::is_built_in(c))
+            .collect();
+        for check in &owner_checks {
+            if !share.checks.contains_key(*check) {
+                bail!(
+                    "folder '{}' on {} has no check named '{check}' (it has: {}; built in: {}){}",
+                    share.name,
+                    self.name,
+                    if share.checks.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        share.checks.keys().cloned().collect::<Vec<_>>().join(", ")
+                    },
+                    crate::spec::BUILT_IN_CHECKS.join(", "),
+                    crate::spec::group_hint(&[check.as_str()])
+                );
+            }
+        }
+        if !owner_checks.is_empty() && access < Access::Full {
+            bail!(
+                "checks run the folder's code with {}'s rights, so they need full access; {name} has {access} in '{}'",
+                self.name,
+                share.name
+            );
+        }
+        if task.patch.is_some() && !(share.worktrees && access >= Access::WorkspaceWrite) {
+            bail!(
+                "applying a patch needs edit access in a folder shared with --worktrees; '{}' on {} isn't",
+                share.name,
+                self.name
+            );
+        }
+        // The work context its signed evidence will record must be in its prompt.
+        if let Err(e) = crate::evidence::context_uses(&task.prompt, &task.context) {
+            bail!("{} refused the task: {e:#}", self.name);
+        }
+        if let Err(e) = crate::evidence::marked_use(&task.prompt, &task.m365) {
+            bail!("{} refused the task: {e:#}", self.name);
+        }
+        let mut mcp = BTreeMap::new();
+        let squads = if task.mcp.is_empty() {
+            crate::plan::SquadStore::default()
+        } else {
+            self.squads()
+        };
+        for server in &task.mcp {
+            let Some(def) = share.mcp.get(server) else {
+                bail!(
+                    "folder '{}' on {} offers no MCP server named '{server}'",
+                    share.name,
+                    self.name
+                );
+            };
+            // It runs with the owner's credentials: another person's peer must be named.
+            if !crate::shares::mcp_usable_by(def, &entry, &trust, &own, &squads) {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
+                     owner hasn't named {} among the peers that may use it: they can \
+                     with `proofkin mcp peers {} {server} {name} --add`",
+                    share.name,
+                    self.name,
+                    trust
+                        .other_person_label(&own, &entry_id)
+                        .unwrap_or_else(|| name.to_owned()),
+                    share.name
+                );
+            }
+            if !def.allows(access) {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} needs {} access; {name} has {access}",
+                    share.name,
+                    self.name,
+                    def.access
+                );
+            }
+            if def.paused || def.plugin_off {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} is paused by its owner",
+                    share.name,
+                    self.name
+                );
+            }
+            if def.workiq {
+                // Work IQ through this agent's gateway, with its owner's work data.
+                if self.workiq_gateway.is_none() {
+                    bail!(
+                        "MCP server '{server}' in '{}' is Work IQ, which {} doesn't serve",
+                        share.name,
+                        self.name
+                    );
+                }
+                self.workiq_audience(id, &name)?;
+            }
+            mcp.insert(server.clone(), def.clone());
+        }
+        if !mcp.is_empty() && task.provider == Provider::Codex {
+            bail!("Codex tasks can't use MCP servers; ask for copilot or claude");
+        }
+        // The model it asks for must be one this agent's owner allows, and its effort a
+        // reasoning effort it allows (team and PR steps cannot select a model). A context
+        // window it doesn't allow isn't refused (the task runs on the largest allowed), but
+        // one that isn't a context window is.
+        if task.runs_model() {
+            let choice = crate::models::choice(&self.models.lock().unwrap(), task.provider);
+            if let Err(error) = choice
+                .pick(task.model.as_deref())
+                .and_then(|_| choice.pick_effort(task.effort.as_deref()))
+                .and_then(|_| choice.pick_context(task.context_window.as_deref()))
+            {
+                let why = format!("{} refused the task: {error:#}", self.name);
+                if task.question_only {
+                    return Err(QuestionFailure::Selection.with_detail(why));
+                }
+                bail!("{why}");
+            }
+        }
+        let now = Instant::now();
+        let mut log = self.task_log.lock().unwrap();
+        let recent = log.entry(entry_id).or_default();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > HOUR)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= per_hour as usize {
+            bail!(
+                "{} refused the task: {name} reached its limit of {per_hour} tasks per hour",
+                self.name
+            );
+        }
+        // The caps its owner set on what `id` may use of its accounts (#1212).
+        let counted = match &self.peer_usage {
+            None => None,
+            Some(book) => match book.admit(id, &name, crate::peer_usage::today()) {
+                Ok(Ok(admitted)) => Some(admitted),
+                Ok(Err(reached)) => {
+                    if reached.tell {
+                        let text = format!(
+                            "{name} reached the cap of {} you set on its use of your accounts: \
+                             its tasks are refused until {}",
+                            reached.cap, reached.until
+                        );
+                        let _ = self.events.send(Event::UsageCapReached {
+                            name: name.clone(),
+                            text,
+                        });
+                    }
+                    bail!(
+                        "{} refused the task: {name} reached its cap of {} on {}'s accounts; \
+                         its tasks are taken again {}",
+                        self.name,
+                        reached.cap,
+                        self.name,
+                        reached.until
+                    );
+                }
+                Err(e) => {
+                    eprintln!("could not read what peers used of this agent's accounts: {e:#}");
+                    bail!(
+                        "{} refused the task: it couldn't check {name}'s caps",
+                        self.name
+                    );
+                }
+            },
+        };
+        // A deployed agent's own rules: its release must run, it takes work only after its
+        // canary (its owner's canary tasks meanwhile), and within its budgets.
+        if let Some(deployed) = &self.deployed {
+            let owners_evaluation = self.owner_id == Some(*id)
+                && task.share.as_deref() == Some(crate::factory::runner::SHARE);
+            deployed
+                .admit(task, owners_evaluation)
+                .map_err(|(by, message)| {
+                    anyhow::Error::new(crate::audit::Refusal { by, message })
+                        .context(format!("{} refused the task", self.name))
+                })?;
+        }
+        recent.push_back(now);
+        run.counted = counted;
+        drop(log);
+        self.watch_delegation(entry_id, &name, access, per_hour);
+        let mut ctx = TaskContext::new(access, share.path.clone());
+        ctx.mcp = mcp;
+        Ok((ctx, share))
+    }
+
+    /// Runs a peer's task until it finishes or `cancel` fires, then audits it and
+    /// reports the outcome. Also says whether it was refused before running.
+    pub(super) async fn serve_task(
+        self: &Arc<Self>,
+        id: &EndpointId,
+        from: &str,
+        task_id: u64,
+        task: LlmTask,
+        origin: Option<Origin>,
+        cancel: oneshot::Receiver<TaskStop>,
+    ) -> (Result<Served>, bool, Option<String>) {
+        let clock = std::time::SystemTime::now();
+        let mut run = TaskRun {
+            granted: None,
+            leftovers: workspace::Leftovers::new(),
+            counted: None,
+        };
+        let mut stop = None;
+        let mut machine_stop = None;
+        let mut stopping = false;
+        // Dropping the work stops the provider run, team run, or pull request wait,
+        // and stops checks and leftover processes before removing its worktree.
+        let result = tokio::select! {
+            biased;
+            cause = cancel => {
+                let reason = match cause {
+                    Ok(TaskStop::Requested) => format!("cancelled by {from}"),
+                    Ok(TaskStop::RequesterGone) => {
+                        format!("stopped: {from} was gone for {} s", self.task_grace.as_secs())
+                    }
+                    Ok(TaskStop::RequesterAbsent) => {
+                        let seconds = self.step_retention.as_secs();
+                        let hour = HOUR.as_secs();
+                        let gone = if seconds >= hour && seconds.is_multiple_of(hour) {
+                            format!("{} h", seconds / hour)
+                        } else {
+                            format!("{seconds} s")
+                        };
+                        format!("stopped: {from} was gone for {gone}")
+                    }
+                    Ok(TaskStop::NotReplayed) => {
+                        format!("stopped: {from} no longer waits for it")
+                    }
+                    Ok(TaskStop::Standby) => {
+                        let reason = format!("{} went offline before it finished the task", self.name);
+                        machine_stop = Some(reason.clone());
+                        reason
+                    }
+                    Ok(TaskStop::Upgrade) => {
+                        let reason = format!("{} stopped the task to install an upgrade now", self.name);
+                        machine_stop = Some(reason.clone());
+                        reason
+                    }
+                    Ok(TaskStop::Shutdown) => {
+                        stopping = true;
+                        let reason = format!("{} stopped before it finished the task", self.name);
+                        machine_stop = Some(reason.clone());
+                        reason
+                    }
+                    Err(_) => "stopped: the worker lost its handle on the task".to_owned(),
+                };
+                let reason = crate::redact::redact(&reason).0;
+                let detail = if machine_stop.is_some() { reason.clone() } else { format!("task {reason}") };
+                stop = Some(reason);
+                Err(if task.question_only {
+                    QuestionFailure::Cancelled.with_detail(detail)
+                } else {
+                    anyhow!("{detail}")
+                })
+            }
+            result = self.run_peer_task(id, from, task_id, &task, origin.as_ref(), &mut run) => {
+                result
+            }
+        };
+        self.last_progress.lock().unwrap().remove(&(*id, task_id));
+        let refused = stopping || (run.granted.is_none() && stop.is_none());
+        let unsuccessful = match &result {
+            Ok(served) if !served.ok => Some(if let Some(why) = &served.stopped {
+                anyhow!("{why}")
+            } else if served.evidence.team.is_some() {
+                anyhow!("the team run did not pass")
+            } else if task.pull_request.is_some() {
+                anyhow!("its pull request was closed without being merged")
+            } else {
+                anyhow!(
+                    "checks failed: {}",
+                    served
+                        .evidence
+                        .checks
+                        .iter()
+                        .filter(|check| !check.passed)
+                        .map(|check| check.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }),
+            _ => None,
+        };
+        let audited = result
+            .as_ref()
+            .map(|_| ())
+            .and(unsuccessful.as_ref().map_or(Ok(()), Err));
+        let mut entry =
+            AuditEntry::from_result(from, id, task_id, &task, run.granted, audited, clock);
+        if stop.is_some() {
+            entry.outcome = Outcome::Cancelled;
+        }
+        entry.workspace_processes = run.leftovers.into_report();
+        entry.origin = origin
+            .as_ref()
+            .and_then(Origin::describe)
+            .or_else(|| task.lead.as_ref().map(lead::describe));
+        entry.model = result.as_ref().ok().and_then(|s| s.model.clone());
+        entry.usage = result.as_ref().ok().and_then(|s| s.usage.clone());
+        // A task that ran counts toward its requester's usage; one refused after all doesn't.
+        if let Some(counted) = run.counted.take()
+            && run.granted.is_some()
+            && let Err(e) = counted.finish(entry.usage.as_ref(), entry.duration_ms)
+        {
+            eprintln!("could not record what {from}'s task used of this agent's accounts: {e:#}");
+        }
+        // A deployed agent's tasks are its release's, whatever they asked to act as.
+        if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok()) {
+            entry.agent = Some(pinned.label());
+        }
+        if let Ok(served) = &result {
+            entry.fallback = served.fallback.clone();
+            entry.attempts = Some(served.evidence.attempts).filter(|n| *n > 0);
+            let checks = &served.evidence.checks;
+            if !checks.is_empty() {
+                entry.checks = Some(crate::audit::CheckTally {
+                    passed: checks.iter().filter(|c| c.passed).count() as u32,
+                    total: checks.len() as u32,
+                });
+            }
+        }
+        if let Err(e) = &result {
+            entry.refused_by = crate::audit::refused_by(e).map(str::to_owned);
+        }
+        // Another person's peer acting with the owner's MCP servers: audited with its account
+        // when the allowlist names one.
+        entry.account = self.other_person(id);
+        if entry.access.is_some() {
+            entry.mcp = task.mcp.clone();
+        }
+        if let Some(audit) = &self.audit {
+            audit.record(&entry);
+        }
+        let event = match (&audited, entry.outcome) {
+            (Err(e), Outcome::Refused) => Event::TaskRefused {
+                from: from.to_owned(),
+                task_id,
+                reason: format!("{e:#}"),
+            },
+            (_, outcome) => Event::TaskCompleted {
+                from: from.to_owned(),
+                task_id,
+                outcome,
+                stop,
+            },
+        };
+        let _ = self.events.send(event);
+        (result, refused, machine_stop)
+    }
+
+    pub(super) fn peer_task_in_progress(&self) -> crate::keep_awake::WorkGuard {
+        crate::keep_awake::WorkGuard::start(
+            self.keep_awake.as_ref(),
+            crate::keep_awake::Kind::PeerTask,
+        )
+    }
+
+    /// Checks and runs a peer's task; sets `granted` once it is admitted.
+    async fn run_peer_task(
+        self: &Arc<Self>,
+        id: &EndpointId,
+        from: &str,
+        task_id: u64,
+        task: &LlmTask,
+        origin: Option<&Origin>,
+        run: &mut TaskRun,
+    ) -> Result<Served> {
+        if task.question_only
+            && (task.team.is_some()
+                || !task.mcp.is_empty()
+                || !task.checks.is_empty()
+                || !task.left_to_ci.is_empty()
+                || task.attempts.is_some()
+                || task.patch.is_some()
+                || task.pull_request.is_some()
+                || !task.context.is_empty()
+                || !task.m365.is_empty()
+                || task.share.is_some())
+        {
+            bail!("Chat questions cannot use workspaces, tools, checks, or attached context.");
+        }
+        if task.lead.is_some() {
+            lead::check(task)?;
+        }
+        self.check_repo_access(id, task).await?;
+        if task.check_run.is_some() {
+            if !self.serve_checks {
+                bail!("{} does not serve checks on demand", self.name);
+            }
+            return self
+                .run_checks_on_demand(id, from, task_id, task, origin, run)
+                .await;
+        }
+        if let Some(request) = &task.team {
+            // A deployed agent whose release doesn't delegate hands work to nobody.
+            if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok())
+                && !pinned.delegate
+            {
+                return Err(anyhow::Error::new(crate::audit::Refusal {
+                    by: "delegate",
+                    message: format!(
+                        "{} doesn't hand work to other agents: its release doesn't delegate",
+                        pinned.label()
+                    ),
+                })
+                .context(format!("{} refused the team step", self.name)));
+            }
+            return self
+                .lead_team(id, from, task_id, task, request, origin, run)
+                .await;
+        }
+        if let Some(ask) = &task.pull_request {
+            return self
+                .open_pull_request(id, from, task_id, task, ask, origin, run)
+                .await;
+        }
+        let executor = self
+            .executor
+            .as_ref()
+            .ok_or_else(|| anyhow!("{} does not serve tasks", self.name))?;
+        if !executor.providers().contains(&task.provider) {
+            bail!("{} does not serve {}", self.name, task.provider);
+        }
+        let (mut ctx, share) = self.admit_task(id, task, run)?;
+        // A lead turn reads, whatever its requester may do in the folder.
+        if task.lead.is_some() {
+            ctx.access = Access::ReadOnly;
+        }
+        let question_folder = task
+            .question_only
+            .then(crate::factory::draft::EmptyFolder::new)
+            .transpose()?;
+        if let Some(folder) = &question_folder {
+            ctx = TaskContext::new(Access::ReadOnly, folder.path());
+        }
+        // Past a full queue it is refused, before it counts as admitted.
+        let editing = ctx.access >= Access::WorkspaceWrite;
+        let (place, ready) =
+            self.queue_task(id, task_id, editing.then_some(share.name.as_str()), true)?;
+        run.granted = Some(ctx.access);
+        let _awake = self.peer_task_in_progress();
+        let _ = self.events.send(Event::TaskReceived {
+            from: from.to_owned(),
+            task_id,
+            provider: task.provider,
+            origin: origin.cloned(),
+            team: false,
+        });
+        let work = async {
+            let _slot = place;
+            ready
+                .await
+                .expect("a queued task stays until scheduled or cancelled");
+            self.attempt_task(
+                executor.as_ref(),
+                id,
+                from,
+                task_id,
+                task,
+                origin,
+                ctx,
+                &share,
+                &run.leftovers,
+            )
+            .await
+        };
+        // A deployed agent's budget: no task runs longer than it allows.
+        let limit = self
+            .deployed
+            .as_ref()
+            .and_then(|d| d.current().ok())
+            .and_then(|p| p.budgets.timeout_secs.map(|s| (p.label(), s)));
+        match limit {
+            Some((label, secs)) => tokio::time::timeout(Duration::from_secs(secs), work)
+                .await
+                .unwrap_or_else(|_| {
+                    let detail = format!(
+                        "stopped after {} minutes: {label}'s budget allows no longer a task",
+                        secs.div_ceil(60)
+                    );
+                    Err(if task.question_only {
+                        QuestionFailure::TimedOut.with_detail(detail)
+                    } else {
+                        anyhow!("{detail}")
+                    })
+                }),
+            None => work.await,
+        }
+    }
+
+    /// Runs team step `task` from `from`: its folder's team plan, or one this agent's
+    /// model writes for it (see [`Inner::write_team_plan`]), on this agent's own peers
+    /// (never one the work came down from), reporting each of its steps upward.
+    /// The signed evidence holds the team run with every step's own signed evidence,
+    /// so the requester (and anyone later) can check the whole tree.
+    #[allow(clippy::too_many_arguments)]
+    async fn lead_team(
+        self: &Arc<Self>,
+        id: &EndpointId,
+        from: &str,
+        task_id: u64,
+        task: &LlmTask,
+        request: &crate::team::TeamRequest,
+        origin: Option<&Origin>,
+        run: &mut TaskRun,
+    ) -> Result<Served> {
+        let runner = self
+            .team
+            .clone()
+            .ok_or_else(|| anyhow!("{} doesn't run team plans", self.name))?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
+        // The folder's own team plan, else one its model writes, with this agent's first
+        // provider.
+        let writer = if share.team.is_some() {
+            None
+        } else if share.team_model {
+            let provider = self
+                .executor
+                .as_ref()
+                .and_then(|e| e.providers().first().copied());
+            let writer = self.executor.clone().zip(provider).ok_or_else(|| {
+                anyhow!(
+                    "{} runs no models, so it can't write a team plan for '{}'",
+                    self.name,
+                    share.name
+                )
+            })?;
+            Some(writer)
+        } else {
+            bail!(
+                "folder '{}' on {} has no team plan for team steps",
+                share.name,
+                self.name
+            );
+        };
+        if ctx.access < Access::WorkspaceWrite {
+            bail!(
+                "a team step needs edit access in '{}' on {}; {from} has {}",
+                share.name,
+                self.name,
+                ctx.access
+            );
+        }
+        if request
+            .chain
+            .iter()
+            .any(|c| *c == self.endpoint.id().to_string())
+        {
+            bail!(
+                "this work came down through {} already; taking it again would loop",
+                self.name
+            );
+        }
+        run.granted = Some(ctx.access);
+        let _workspace = writer
+            .as_ref()
+            .map(|_| self.workspaces.folder(&share.path, &run.leftovers));
+        let _awake = self.peer_task_in_progress();
+        let _ = self.events.send(Event::TaskReceived {
+            from: from.to_owned(),
+            task_id,
+            provider: task.provider,
+            origin: origin.cloned(),
+            team: true,
+        });
+        let agent = Agent {
+            inner: self.clone(),
+        };
+        let observe = |update: crate::team::TeamUpdate<'_>| {
+            let event = match update.step {
+                None => Event::TeamRun {
+                    from: from.to_owned(),
+                    task_id,
+                    run: update.run.to_owned(),
+                    steps: update.plan.steps.clone(),
+                },
+                Some((step, state)) => Event::TeamStep {
+                    from: from.to_owned(),
+                    task_id,
+                    step: step.to_owned(),
+                    state: Box::new(state.clone()),
+                    review: update.review.cloned(),
+                },
+            };
+            let _ = self.events.send(event);
+            self.send_progress(id, task_id, crate::team::progress(&update));
+        };
+        let work = async {
+            let (template, notes) = match &writer {
+                Some((executor, provider)) => {
+                    self.write_team_plan(
+                        executor.as_ref(),
+                        *provider,
+                        &runner,
+                        id,
+                        from,
+                        task_id,
+                        task,
+                        request,
+                        &share,
+                    )
+                    .await?
+                }
+                None => (share.team.clone().unwrap_or_default(), Vec::new()),
+            };
+            let mut outcome = {
+                let _waiting = self.wait_outside(id, task_id, WaitKind::Team);
+                runner
+                    .run(&agent, &template, task, request, *id, observe)
+                    .await?
+            };
+            for note in notes {
+                outcome.output = format!("{}\n\n{note}", outcome.output.trim_end());
+            }
+            anyhow::Ok(outcome)
+        };
+        let outcome = work.await?;
+        // What its team's results hold goes back only to a requester who may have it.
+        if !outcome.labels.is_empty() && !self.may_have(id, &outcome.labels) {
+            let recipients = runner.recipients(&agent);
+            let granted = recipients
+                .trust
+                .get(id)
+                .and_then(|p| p.m365.as_ref())
+                .map(|g| g.labels.clone())
+                .unwrap_or_default();
+            bail!(
+                "the team's results hold Microsoft 365 content (labels: {}) that {from} may not \
+                 receive; they stay with {} (team run {}). Grant it with: {}",
+                outcome.labels.join(", "),
+                self.name,
+                outcome.record.id,
+                recipients.grant_command(
+                    id,
+                    from,
+                    &crate::knowledge::union_labels(&granted, &outcome.labels)
+                )
+            );
+        }
+        let output = crate::redact::redact_with_note(&outcome.output, &self.name);
+        let mut evidence = Evidence::new(
+            EvidenceKind::Task,
+            &self.name,
+            self.endpoint.id(),
+            *id,
+            task_id,
+        );
+        evidence.share = Some(share.name.clone());
+        evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
+        // Checked when the team step was admitted.
+        evidence.context =
+            crate::evidence::context_uses(&task.prompt, &task.context).unwrap_or_default();
+        evidence
+            .context
+            .extend(crate::evidence::marked_use(&task.prompt, &task.m365).unwrap_or_default());
+        // What its team's results hold, so the requester marks what it does with them.
+        if !outcome.labels.is_empty() {
+            evidence.context.push(crate::evidence::ContextUse {
+                source: "team".to_owned(),
+                sha256: sha256_hex(output.as_bytes()),
+                results: outcome.marked,
+                labels: outcome.labels.clone(),
+            });
+        }
+        evidence.git = outcome.git;
+        evidence.team = Some(Box::new(outcome.record));
+        Ok(Served {
+            evidence: evidence.sign(&output, self.endpoint.secret_key()),
+            output,
+            patch: outcome.patch,
+            ok: outcome.ok,
+            stopped: None,
+            model: None,
+            fallback: None,
+            usage: None,
+        })
+    }
+
+    /// Has `executor`'s model write the team plan for team step `task` from `from` in
+    /// folder `share`, whose owner leaves team plans to it: with `provider` and the
+    /// owner's default model and reasoning effort for it, read-only in the folder, in one
+    /// of this agent's task slots while it writes. A plan that doesn't check out as
+    /// [`crate::team::TeamRunner::run`] checks one goes back to it with what is wrong, up
+    /// to [`crate::team::PLAN_TRIES`] tries in all; then this agent's own user approves
+    /// it first if the owner asked for that or it runs on another person's peer (see
+    /// [`crate::plan::Recipients::others_peers`]), and may ask for changes instead, up to
+    /// [`crate::team::PLAN_CHANGE_ROUNDS`] times: the model writes it again with their
+    /// note (with as many tries), and they are asked again. Returns the plan to run,
+    /// which says first (in a comment) who wrote it, and what the lead's answer adds: who
+    /// wrote it, and a note if the folder couldn't be brought up to date first.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_team_plan(
+        self: &Arc<Self>,
+        executor: &dyn Executor,
+        provider: Provider,
+        runner: &crate::team::TeamRunner,
+        id: &EndpointId,
+        from: &str,
+        task_id: u64,
+        task: &LlmTask,
+        request: &crate::team::TeamRequest,
+        share: &Share,
+    ) -> Result<(String, Vec<String>)> {
+        let agent = Agent {
+            inner: self.clone(),
+        };
+        // A linked repository's clone first gets the repository's latest commit.
+        let kept = self.update_folder(id, task_id, share, false).await;
+        let prompt = runner.prompt(&agent, task, request, *id);
+        let mut ask = LlmTask::new(provider, prompt.clone());
+        let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
+        ask.model = choice.pick(None)?;
+        ask.effort = choice.pick_effort(None)?;
+        let ctx = TaskContext::new(Access::ReadOnly, &share.path);
+        // What the model is asked: the prompt, with the changes its owner last asked for
+        // (`asked`, in round `rounds` of changes).
+        let (mut base, mut asked, mut rounds) = (prompt.clone(), None::<String>, 0);
+        let (plan, model, approved) = loop {
+            ask.prompt = base.clone();
+            let mut tries = 0;
+            let (plan, model, filled) = loop {
+                tries += 1;
+                let text = match (tries, &asked) {
+                    (1, None) => format!("{}'s model is writing the team plan", self.name),
+                    (1, Some(_)) => format!(
+                        "{0}'s model is writing the team plan again, with the changes {0} \
+                         asked for",
+                        self.name
+                    ),
+                    _ => format!(
+                        "{}'s model is writing the team plan again, told what was wrong with it",
+                        self.name
+                    ),
+                };
+                self.send_progress(id, task_id, Progress::new(Phase::Running, text));
+                let ran = {
+                    let _slot = self.take_slot(id, task_id, None).await;
+                    executor.execute(&ask, &ctx).await.with_context(|| {
+                        format!("{}'s model couldn't write the team plan", self.name)
+                    })?
+                };
+                let plan = crate::team::written_plan(&ran.output);
+                match runner.check(&agent, &plan, task, request) {
+                    Ok(filled) => break (plan, ran.model.or_else(|| ask.model.clone()), filled),
+                    Err(e) if tries < crate::team::PLAN_TRIES => {
+                        let problems = format!("{e:#}");
+                        ask.prompt = crate::team::plan_again_prompt(&base, &plan, &problems);
+                    }
+                    Err(e) => bail!(
+                        "{}'s model couldn't write a team plan that checks out: {e:#}",
+                        self.name
+                    ),
+                }
+            };
+            // A plan its model writes that runs on another person's peer waits for this
+            // agent's user even in a folder that leaves team plans to it (#1213); so does
+            // one it wrote again with the changes they asked for.
+            let others = runner.others_peers(&agent, &filled);
+            if !share.team_approval && others.is_empty() && asked.is_none() {
+                break (plan, model, None);
+            }
+            self.send_progress(
+                id,
+                task_id,
+                Progress::new(
+                    Phase::Team,
+                    format!("waiting for {} to approve the team plan", self.name),
+                ),
+            );
+            let changes = rounds < crate::team::PLAN_CHANGE_ROUNDS;
+            let mut text = crate::team::approval_text(
+                from,
+                &share.name,
+                request,
+                &plan,
+                asked.as_deref().map(|note| (rounds, note)),
+            );
+            if !others.is_empty() {
+                let names: Vec<String> = others.iter().map(|name| format!("@{name}")).collect();
+                text.push_str(&format!(
+                    "\n\nIt runs on another person's peer ({}): a team plan your model writes \
+                     for other people's peers waits for you, even in a folder that leaves \
+                     team plans to it.",
+                    names.join(", ")
+                ));
+            }
+            let answer = {
+                let _waiting = self.wait_outside(id, task_id, WaitKind::Owner);
+                self.ask_own_user(ApprovalAsk {
+                    title: format!("Run this team plan for {from}?"),
+                    text,
+                    changes,
+                    ..ApprovalAsk::default()
+                })
+                .await?
+            };
+            if answer.ok {
+                break (plan, model, Some(rounds));
+            }
+            let note = answer
+                .output
+                .split_once(": ")
+                .map(|(_, note)| note.trim().to_owned())
+                .unwrap_or_default();
+            if changes && answer.output.starts_with(CHANGES_ASKED) {
+                rounds += 1;
+                base = crate::team::plan_changes_prompt(&prompt, &plan, &self.name, &note);
+                asked = Some(note);
+                continue;
+            }
+            bail!(
+                "{} didn't approve the team plan{}",
+                self.name,
+                if note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {note}")
+                }
+            );
+        };
+        let by = crate::team::written_by(&self.name, provider, model.as_deref(), from, approved);
+        let notes = std::iter::once(format!("{by}.")).chain(kept).collect();
+        Ok((format!("// {by}\n{plan}"), notes))
+    }
+
+    /// Brings folder `share`'s clone up to its repository's latest commit before task
+    /// `task_id` from `id` starts in it, if it is a linked repository's clone, telling the
+    /// requester. Returns a note for the task's result when the task starts from the
+    /// folder as it was instead.
+    pub(super) async fn update_folder(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        fresh: bool,
+    ) -> Option<String> {
+        use crate::github::CloneUpdate;
+        let pulls = self.pulls.as_ref()?;
+        let name = &share.name;
+        let max_age = if fresh {
+            Duration::ZERO
+        } else {
+            crate::github::FETCH_AGE
+        };
+        let (text, note) = match pulls.update(name, max_age).await {
+            Ok(CloneUpdate::Current { head }) if fresh => (
+                format!("starting from commit {head} of folder '{name}'"),
+                None,
+            ),
+            Ok(CloneUpdate::NotLinked | CloneUpdate::Current { .. }) => return None,
+            Ok(CloneUpdate::Moved { head, commits }) => (
+                format!(
+                    "updated folder '{name}' to its repository's latest commit {head} ({commits} newer commit{})",
+                    if commits == 1 { "" } else { "s" }
+                ),
+                None,
+            ),
+            Ok(CloneUpdate::Kept { head, why }) => (
+                format!("starting from commit {head} of folder '{name}' as it was: {why}"),
+                Some(format!(
+                    "Note: this task started from commit {head} of folder '{name}' as it was, not brought up to date with its repository: {why}."
+                )),
+            ),
+            Err(e) => (
+                format!("starting from folder '{name}' as it was: {e:#}"),
+                Some(format!(
+                    "Note: this task started from folder '{name}' as it was; it couldn't be brought up to date with its repository: {e:#}."
+                )),
+            ),
+        };
+        self.send_progress(id, task_id, Progress::new(Phase::Running, text));
+        note
+    }
+
+    /// Refreshes the linked repository for the task's worktree. Reports the move (or why the
+    /// work stayed put), and returns that note and any merge conflicts.
+    async fn update_task_base(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        wt: &mut Worktree,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        use crate::github::{TaskBase, first_line};
+        use crate::worktree::BaseMove;
+        let Some(pulls) = &self.pulls else {
+            return Ok(None);
+        };
+        let base: String = wt.base.chars().take(12).collect();
+        let name = &share.name;
+        let kept = |why: &str| {
+            (
+                format!("keeping the work on commit {base} of folder '{name}' as it was: {why}"),
+                Vec::new(),
+            )
+        };
+        let (text, conflicts) = match pulls.task_base(name, &wt.base).await {
+            Ok(TaskBase::Unchanged) => return Ok(None),
+            Ok(TaskBase::Moved { head, commits }) => match wt
+                .move_to(head)
+                .await
+                .context("merging the task's work onto the repository's latest commit")?
+            {
+                BaseMove::Moved(conflicts) => {
+                    let short: String = wt.base.chars().take(12).collect();
+                    (
+                        format!(
+                            "brought up to date with the repository's latest commit {short} ({commits} newer commit{})",
+                            if commits == 1 { "" } else { "s" }
+                        ),
+                        conflicts,
+                    )
+                }
+                BaseMove::Kept(error) => kept(&format!(
+                    "Git couldn't merge it onto the repository's latest commit ({})",
+                    first_line(&error)
+                )),
+            },
+            Ok(TaskBase::Kept { why }) => kept(&why),
+            Err(error) => kept(&format!("{error:#}")),
+        };
+        self.send_progress(id, task_id, Progress::new(Phase::Running, text.clone()));
+        Ok(Some((format!("Note: {text}."), conflicts)))
+    }
+
+    /// Whether peer `id` may have Microsoft 365 content with `labels`: a digital worker's
+    /// owner (by endpoint id) may have all of it, another peer what its grant here names.
+    fn may_have(&self, id: &EndpointId, labels: &[String]) -> bool {
+        if self.owner_id.as_ref() == Some(id) {
+            return true;
+        }
+        let trust = self.trust.lock().unwrap();
+        trust
+            .get(id)
+            .and_then(|p| p.m365.as_ref())
+            .is_some_and(|g| crate::factory::memory::may_have(&g.labels, labels))
+    }
+
+    /// What this agent's memory gives a task from peer `id`, ranked against `task` if
+    /// the topics the peer may have (see [`Inner::may_have`]) don't fit whole.
+    fn recall(&self, id: &EndpointId, task: &str) -> crate::factory::memory::Recall {
+        let Some(memory) = &self.memory else {
+            return crate::factory::memory::Recall::default();
+        };
+        memory.recall(task, |labels| self.may_have(id, labels))
+    }
+
+    /// Runs `checks` in `workspace`, `deps` first. `lock` is what `Cargo.lock` was when the task
+    /// started or `deps` last passed in it, if known: `deps` says what changed since, including
+    /// what the model's own checks changed by running it first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_task_checks(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        workspace: &Path,
+        checks: &[(&String, Option<&String>)],
+        attempt: (u32, u32),
+        timeout: Duration,
+        lock: Option<&str>,
+        baseline: Option<CheckBaseline<'_>>,
+    ) -> (Vec<CheckResult>, Vec<String>) {
+        let mut perf = Vec::new();
+        self.run_task_checks_with(
+            id, task_id, workspace, checks, attempt, timeout, lock, baseline, &mut perf,
+        )
+        .await
+    }
+
+    /// [`Self::run_task_checks`], with what its `perf` checks measured (see [`crate::perf`])
+    /// in `perf`, replacing what an earlier attempt's measured.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_task_checks_with(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        workspace: &Path,
+        checks: &[(&String, Option<&String>)],
+        attempt: (u32, u32),
+        timeout: Duration,
+        lock: Option<&str>,
+        mut baseline: Option<CheckBaseline<'_>>,
+        perf: &mut Vec<crate::perf::PerfReport>,
+    ) -> (Vec<CheckResult>, Vec<String>) {
+        perf.clear();
+        let (used, attempts) = attempt;
+        let mut results = Vec::<CheckResult>::new();
+        let mut notes = Vec::new();
+        let defer_to_ci = baseline
+            .as_ref()
+            .is_some_and(|comparison| comparison.defer_to_ci);
+        let checking = |text| {
+            self.send_progress(
+                id,
+                task_id,
+                Progress {
+                    attempt: Some(used),
+                    attempts: Some(attempts),
+                    ..Progress::new(Phase::Checking, text)
+                },
+            );
+        };
+        // The lock update must finish before any other check uses the dependencies, and a
+        // perf check before the analysis of what it measured.
+        let is_deps = |name: &str| name == crate::spec::DEPS;
+        let is_analysis = |name: &str| name == crate::perf::ANALYSIS;
+        let ordered = checks
+            .iter()
+            .filter(|(name, _)| is_deps(name))
+            .chain(
+                checks
+                    .iter()
+                    .filter(|(name, _)| !is_deps(name) && !is_analysis(name)),
+            )
+            .chain(checks.iter().filter(|(name, _)| is_analysis(name)));
+        for (i, (name, command)) in ordered.enumerate() {
+            let mut text = match attempts {
+                1 => String::new(),
+                n => format!("attempt {used} of {n}: "),
+            };
+            text += &match checks.len() {
+                1 => format!("running check {name}"),
+                n => format!("running check {name} ({} of {n})", i + 1),
+            };
+            if !results.is_empty() {
+                let earlier: Vec<String> = results
+                    .iter()
+                    .map(|r| {
+                        let status = if r.passed {
+                            "passed"
+                        } else if r.blocks(defer_to_ci) {
+                            "failed"
+                        } else {
+                            "left to pull request CI"
+                        };
+                        format!("{} {status}", r.name)
+                    })
+                    .collect();
+                text += &format!("; {}", earlier.join(", "));
+            }
+            let report = |state| {
+                let text = match state {
+                    CheckProgress::Waiting(n) => crate::check_slots::waiting_text(n),
+                    CheckProgress::Held(why) => why,
+                    CheckProgress::Starting => text.clone(),
+                    CheckProgress::CargoLock(changes) => changes,
+                };
+                checking(text);
+            };
+            let mut result = match command {
+                Some(command) if name.as_str() == crate::perf::CHECK => {
+                    // Kept with the folder's earlier runs, and compared with its baseline; the
+                    // owner's SLOs are the folder's own, not the workspace's.
+                    let place = match baseline.as_ref() {
+                        Some(b) => {
+                            let store = self
+                                .worktrees_dir
+                                .join(&b.share.name)
+                                .join(crate::perf::STORE_DIR);
+                            crate::perf::Place::of(store, Some(&b.share.path), workspace, None)
+                                .await
+                        }
+                        None => None,
+                    };
+                    let slots = crate::check_slots::CheckSlots::for_user();
+                    let (result, measured) = crate::perf::run(
+                        slots.as_ref(),
+                        name,
+                        command,
+                        workspace,
+                        timeout,
+                        None,
+                        place.as_ref(),
+                        report,
+                    )
+                    .await;
+                    perf.push(measured);
+                    result
+                }
+                Some(command) => {
+                    run_check_reporting(name, command, workspace, timeout, report)
+                        .await
+                        .0
+                }
+                None if is_deps(name) => {
+                    crate::evidence::refresh_cargo_lock(workspace, lock, timeout, report).await
+                }
+                // The tests the change adds or edits, since the commit it started from.
+                None if name.as_str() == crate::spec::CHANGED => {
+                    let root = baseline
+                        .as_ref()
+                        .map(|b| (b.share.path.clone(), self.worktrees_dir.join(&b.share.name)));
+                    let start = baseline
+                        .as_ref()
+                        .and_then(|b| b.start)
+                        .zip(root.as_ref())
+                        .map(
+                            |((commit, prefix), (repo, root))| crate::changed_tests::Start {
+                                commit,
+                                prefix,
+                                repo,
+                                root,
+                            },
+                        );
+                    crate::changed_tests::run(workspace, start, timeout, &[], report).await
+                }
+                None => {
+                    let mut result = run_built_in_reporting(name, workspace, timeout, report).await;
+                    if name.as_str() == crate::perf::ANALYSIS {
+                        crate::perf::verify_analysis(&mut result, workspace, perf);
+                    }
+                    result
+                }
+            };
+            if !result.passed
+                && name.as_str() != crate::perf::CHECK
+                && let (Some(command), Some(baseline)) = (command, baseline.as_mut())
+            {
+                if let Some(previous) = results.iter().find(|r| r.name == result.name && !r.passed)
+                {
+                    result.fails_without_change = previous.fails_without_change;
+                } else {
+                    let comparison = baseline
+                        .compare(&self.worktrees_dir, name, command, timeout, checking)
+                        .await;
+                    result.fails_without_change = comparison.fails_without_change;
+                    notes.push(comparison.note.clone());
+                }
+            }
+            let stopped = result.blocks(defer_to_ci) && result.stop_reason().is_some();
+            results.push(result);
+            if stopped {
+                break;
+            }
+        }
+        (results, notes)
+    }
+
+    /// Runs an admitted task: in its own worktree if the folder uses them, applying
+    /// the requester's patch, then the model and the requested checks, retrying
+    /// with the failures while attempts are left. Returns the signed evidence.
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_task(
+        self: &Arc<Self>,
+        executor: &dyn Executor,
+        id: &EndpointId,
+        from: &str,
+        task_id: u64,
+        task: &LlmTask,
+        origin: Option<&Origin>,
+        mut ctx: TaskContext,
+        share: &Share,
+        leftovers: &workspace::Leftovers,
+    ) -> Result<Served> {
+        let use_worktree = share.worktrees && ctx.access >= Access::WorkspaceWrite;
+        let _folder = (!use_worktree).then(|| self.workspaces.folder(&ctx.workspace, leftovers));
+        // A linked repository's clone first gets the repository's latest commit.
+        let kept = if task.question_only {
+            None
+        } else {
+            self.update_folder(id, task_id, share, task.refresh_before_start)
+                .await
+        };
+        let mut worktree = if use_worktree {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let branch = format!("p2p/{}/{task_id}-{stamp}", branch_part(from));
+            let mut wt = Worktree::create_unique(
+                &share.path,
+                &self.worktrees_dir.join(&share.name),
+                &branch,
+            )
+            .await
+            .context("creating the task's worktree")?;
+            // Its commits are by the folder's owner, signed when their git signs (#1208).
+            wt.commit_as_owner(self.commit_author.as_deref()).await;
+            // If the task stops before its work is committed (it is cancelled, or this agent
+            // stops), what the model changed stays on the task's branch.
+            let (subject, own) = commit_subject(task);
+            let unfinished = format!(
+                "{subject} (unfinished)\n\n{}Task {task_id} from {from}: it stopped before it \
+                 finished. Kept by {} with Proofkin.",
+                own.map(|o| format!("{o}\n\n")).unwrap_or_default(),
+                self.name
+            );
+            wt.keep_unfinished(authorship::with_trailers(
+                &unfinished,
+                &[authorship::co_author(task.provider)],
+            ));
+            ctx.workspace = wt.path.clone();
+            Some(wt)
+        } else {
+            None
+        };
+        // Drop the cleanup guard before the worktree, including on cancellation.
+        let _workspace = worktree
+            .as_ref()
+            .map(|wt| self.workspaces.worktree(&wt.path, leftovers));
+        // In a step checked with deps, the model's checks update Cargo.lock first once a
+        // manifest differs from what it is at the start, before any earlier work is applied.
+        let (left_to_ci, wanted) = checks_to_run(task, share, use_worktree);
+        let deps = wanted.iter().any(|name| *name == crate::spec::DEPS);
+        let manifests = if deps && self.task_checks.is_some() {
+            Some(crate::checks_mcp::manifests(&ctx.workspace).await)
+        } else {
+            None
+        };
+        // Earlier work that no longer applies as it is (the repository moved on since it was
+        // made) is merged onto the worktree's commit, its conflicts left for the model.
+        let applied = match (&task.patch, &worktree) {
+            (Some(patch), Some(wt)) => wt.apply(patch).await?,
+            _ => crate::worktree::Applied::default(),
+        };
+        // What the runtime's deps says changed in Cargo.lock is since the work started, or deps
+        // last passed: the model's checks may have updated it already.
+        let mut lock = if deps {
+            crate::evidence::cargo_lock(&ctx.workspace).await
+        } else {
+            None
+        };
+        // (name, owner command); built-in checks have no command.
+        let checks: Vec<(&String, Option<&String>)> = wanted
+            .iter()
+            .copied()
+            .filter_map(|name| {
+                if crate::spec::is_built_in(name) {
+                    Some((name, None))
+                } else {
+                    share.checks.get(name).map(|command| (name, Some(command)))
+                }
+            })
+            .collect();
+        let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+        let direct_base = if worktree.is_none()
+            && checks
+                .iter()
+                .any(|(name, cmd)| cmd.is_some() || name.as_str() == crate::spec::CHANGED)
+        {
+            Worktree::check_base(&share.path).await.ok()
+        } else {
+            None
+        };
+        // The model may run those checks itself while it works; they run again after it,
+        // and only those runs count (see crate::checks_mcp).
+        let commands: Vec<(String, String)> = checks
+            .iter()
+            .filter_map(|(name, command)| command.map(|c| ((*name).clone(), c.clone())))
+            .collect();
+        if let Some(program) = &self.task_checks
+            && !commands.is_empty()
+            && task.provider != Provider::Codex
+        {
+            ctx.mcp.insert(
+                crate::checks_mcp::SERVER.to_owned(),
+                crate::checks_mcp::server(
+                    program,
+                    &ctx.workspace,
+                    &commands,
+                    manifests.as_deref(),
+                )?,
+            );
+        }
+        // A Work IQ server becomes this task's own address on this machine, with a bearer
+        // that stops working when the task ends: the model never gets the account's token.
+        // What it sees is for the task's requester (a grant revoked since counts). A task for
+        // the owner may change Microsoft 365, each change signed off by them, but not a plan
+        // step's: plans propose changes, and an apply step makes them.
+        let mut workiq_sessions = Vec::new();
+        for (name, def) in ctx.mcp.iter_mut().filter(|(_, def)| def.workiq) {
+            let gateway = self
+                .workiq_gateway
+                .as_ref()
+                .context("this agent doesn't serve Work IQ")?;
+            let context = self.workiq_audience(id, from)?;
+            let owners = matches!(context.audience, crate::workiq::content::Audience::Local);
+            let sign_off = (owners && origin.is_none_or(|o| o.step.is_none()))
+                .then(|| self.owner_sign_off(id, origin, task));
+            let (server, session) = gateway
+                .open(def, context, sign_off)
+                .await
+                .with_context(|| format!("MCP server '{name}'"))?;
+            *def = server;
+            workiq_sessions.push(session);
+        }
+        // Chat has no folder MCP servers. The worker's owner can use its Work IQ, read only.
+        if task.question_only
+            && task.provider != Provider::Codex
+            && let Some(gateway) = self.chat_workiq_gateway(id)
+        {
+            use crate::mcp::McpServer;
+            use crate::workiq::audit::{CallContext, Purpose};
+            use crate::workiq::gateway::SERVER;
+
+            let (server, session) = gateway
+                .open(
+                    &McpServer::workiq(Vec::new()),
+                    CallContext::local(Purpose::ChatAsk),
+                    None,
+                )
+                .await
+                .context("MCP server 'workiq'")?;
+            ctx.mcp.insert(SERVER.to_owned(), server);
+            workiq_sessions.push(session);
+        }
+        // A lead turn's model reaches its lead's tools through this agent: each call goes to
+        // the requester, which runs it.
+        let _lead_tools = match &task.lead {
+            Some(_) => {
+                let (server, tools) = lead::open(self, *id, task_id).await?;
+                ctx.mcp.insert(lead::SERVER.to_owned(), server);
+                Some(tools)
+            }
+            None => None,
+        };
+        let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
+        let mut prompt = task.clone();
+        // The skill the folder's owner saved goes first among the task's instructions, unless
+        // its step follows skills of its own.
+        let folder_skill = crate::repo_skill::for_task(share, task);
+        let own_prompt = match folder_skill {
+            Some(skill) => skill.prompt(&share.name, &task.prompt),
+            None => task.prompt.clone(),
+        };
+        // Conflicts merging the earlier work left come first: the model resolves them, then
+        // does the task.
+        let task_prompt = if applied.conflicts.is_empty() {
+            own_prompt
+        } else {
+            crate::evidence::merge_prompt(
+                &own_prompt,
+                &crate::worktree::conflicts_named(&applied.conflicts),
+            )
+        };
+        let task_prompt = if checks.is_empty() || origin.is_none_or(|origin| origin.step.is_none())
+        {
+            task_prompt
+        } else {
+            let own = task_prompt
+                .strip_prefix(crate::boundary::DIRECTIVE)
+                .unwrap_or(&task_prompt);
+            crate::boundary::guard(&format!(
+                "The worker runs these checks after you finish: {}.
+{WORKER_CHECK_GUIDANCE}
+
+Your task:
+{own}",
+                checks
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        };
+        // What its memory knows goes in front of the task, for a requester who may have
+        // it; every attempt gets it.
+        let (recall, pinned) = if task.question_only {
+            (Default::default(), None)
+        } else {
+            (
+                self.recall(id, &task.prompt),
+                self.deployed.as_ref().and_then(|d| d.current().ok()),
+            )
+        };
+        let asked = recall.prompt(&task_prompt);
+        let asked = match &pinned {
+            Some(pinned) => pinned.prompt(&asked),
+            None => asked,
+        };
+        prompt.prompt = asked.clone();
+        // The model it asked for (allowed: checked when it was admitted), else the
+        // default; the same for its reasoning effort. Settings changed since it was
+        // admitted apply: it fails if they no longer allow what it asks for.
+        let choice = {
+            let models = self.models.lock().unwrap();
+            if task.question_only || task.exact_effort {
+                crate::models::check_chat_selection(
+                    &models,
+                    &self.offers.lock().unwrap(),
+                    task.provider,
+                    task.model.as_deref(),
+                    task.effort.as_deref(),
+                )
+                .map_err(|error| {
+                    if task.question_only {
+                        QuestionFailure::Selection.with_detail(format!("{error:#}"))
+                    } else {
+                        error
+                    }
+                })?;
+            }
+            crate::models::choice(&models, task.provider)
+        };
+        prompt.exact_effort |= task.question_only && task.effort.is_some();
+        prompt.model = choice.pick(task.model.as_deref())?;
+        prompt.effort = choice.pick_effort(task.effort.as_deref())?;
+        // The context window too: one this agent's owner doesn't allow runs on the largest
+        // allowed, and the result says so. What it is for the model is the provider's.
+        let (window, mut refused_window) = choice.pick_context(task.context_window.as_deref())?;
+        prompt.context_window = Some(window);
+        use crate::retro::{AttemptEnd, Observation};
+
+        let routes: &[Route] = pinned.as_ref().map_or(&[], |p| &p.routes);
+        let mut tried = vec![Route {
+            provider: prompt.provider,
+            model: prompt.model.clone(),
+            effort: prompt.effort.clone(),
+        }];
+        let mut first_error = None;
+        let mut fallback: Option<Fallback> = None;
+        let report = |attempt, observation: Observation| {
+            if origin.is_some_and(|origin| origin.run.is_some()) {
+                self.send_progress(id, task_id, observation.progress(attempt, attempts));
+            }
+        };
+        let mut results = Vec::<CheckResult>::new();
+        let mut perf_reports = Vec::<crate::perf::PerfReport>::new();
+        let (mut reports, mut used) = (Vec::<String>::new(), 0);
+        let mut check_comparisons = CheckComparisons::new();
+        let mut failed_before = Vec::<String>::new();
+        // The last attempt ended because the model's run stopped, not because checks failed.
+        let mut stopped_before = false;
+        let mut stopped = None;
+        // The model that did the work, its effort and its context window: the latest
+        // attempt's, as its provider says. What the attempts used, added up.
+        let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
+        let mut window_used = None;
+        let mut updates = Vec::new();
+        let mut resolving_update = false;
+        let mut fallback_progress = None;
+        while used < attempts || resolving_update || fallback_progress.is_some() {
+            let resolving = std::mem::take(&mut resolving_update);
+            let switching = fallback_progress.take();
+            if !resolving && switching.is_none() {
+                used += 1;
+            }
+            let text = match (switching, attempts, used) {
+                (Some(text), _, _) => text,
+                _ if resolving => {
+                    "the model is resolving conflicts from the repository update".to_owned()
+                }
+                (_, 1, _) => "the model is working".to_owned(),
+                (_, n, 1) => format!("attempt 1 of {n}: the model is working"),
+                (_, n, k) if stopped_before => format!(
+                    "attempt {k} of {n}: the model is working, going on from where its last run stopped"
+                ),
+                (_, n, k) => format!(
+                    "attempt {k} of {n}: the model is working, told what failed ({})",
+                    failed_before.join(", ")
+                ),
+            };
+            let progress = Progress {
+                attempt: Some(used),
+                attempts: Some(attempts),
+                ..Progress::new(Phase::Running, text)
+            };
+            self.send_progress(id, task_id, progress.clone());
+            let activity = (prompt.provider == Provider::Copilot && !task.question_only)
+                .then(ActivityReporter::default);
+            let ran = if let Some(activity) = &activity {
+                activity
+                    .during(
+                        executor.execute_with_activity(&prompt, &ctx, Some(activity)),
+                        |activity| {
+                            self.send_progress(
+                                id,
+                                task_id,
+                                Progress {
+                                    activity: Some(activity),
+                                    ..progress.clone()
+                                },
+                            );
+                        },
+                    )
+                    .await
+            } else {
+                executor.execute(&prompt, &ctx).await
+            };
+            let ran = match ran {
+                Ok(ran) => ran,
+                // Questions never retry or make workspace changes. Keep the error type for audit.
+                Err(error) if task.question_only => return Err(error),
+                // A provider failure goes on on the next route its release passed on. With
+                // none it can run on, and no switch yet, it is handled as before: retried.
+                Err(error)
+                    if routes.len() >= 2
+                        && AttemptEnd::stopped(&error) != AttemptEnd::ModelTimedOut
+                        && (tried.len() > 1
+                            || next_fallback(
+                                routes,
+                                &tried,
+                                &self.models.lock().unwrap(),
+                                !ctx.mcp.is_empty(),
+                            )
+                            .is_some()) =>
+                {
+                    let route = tried.last().unwrap();
+                    let why = crate::redact::redact(&format!("{error:#}")).0;
+                    let first = first_error.get_or_insert_with(|| why.clone());
+                    let next = next_fallback(
+                        routes,
+                        &tried,
+                        &self.models.lock().unwrap(),
+                        !ctx.mcp.is_empty(),
+                    );
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::ModelStopped,
+                        },
+                    );
+                    let Some(next) = next else {
+                        stopped = Some(format!("the model's run stopped: {first}"));
+                        reports.push(format!("{route}'s run failed: {why}"));
+                        results.clear();
+                        break;
+                    };
+                    reports.push(format!(
+                        "{route}'s run failed: {why}; continuing on {next}."
+                    ));
+                    let evaluated = "another model its release passed its evaluation on";
+                    fallback_progress = Some(format!(
+                        "{route}'s run failed: going on on {next}, {evaluated}"
+                    ));
+                    prompt.provider = next.provider;
+                    prompt.model.clone_from(&next.model);
+                    prompt.effort.clone_from(&next.effort);
+                    // The window it asked for, as the next route's provider allows: the
+                    // backend resolves it for the next model.
+                    let next_choice =
+                        crate::models::choice(&self.models.lock().unwrap(), next.provider);
+                    let (window, refused) =
+                        next_choice.pick_context(task.context_window.as_deref())?;
+                    prompt.context_window = Some(window);
+                    refused_window = refused;
+                    tried.push(next.clone());
+                    prompt.prompt = self
+                        .resume_after_stop(
+                            task_id,
+                            &asked,
+                            &why,
+                            worktree.as_ref(),
+                            activity.as_ref(),
+                        )
+                        .await;
+                    continue;
+                }
+                // The run stopped before the model finished (it ran out of time, or its
+                // provider failed): the next attempt goes on from what it changed.
+                Err(e) if used < attempts => {
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::stopped(&e),
+                        },
+                    );
+                    let why = format!("{e:#}");
+                    reports.push(format!("The model's run stopped before it finished: {why}"));
+                    reports.push(format!(
+                        "Attempt {} of {attempts}, after the model's run stopped",
+                        used + 1
+                    ));
+                    stopped_before = true;
+                    prompt.prompt = self
+                        .resume_after_stop(
+                            task_id,
+                            &asked,
+                            &why,
+                            worktree.as_ref().filter(|_| activity.is_some()),
+                            activity.as_ref(),
+                        )
+                        .await;
+                    continue;
+                }
+                Err(e) => {
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::stopped(&e),
+                        },
+                    );
+                    stopped = Some(format!("the model's run stopped: {e:#}"));
+                    reports.push(format!("{e:#}"));
+                    results.clear();
+                    break;
+                }
+            };
+            if let Some(error) = &first_error
+                && tried.len() > 1
+                && fallback
+                    .as_ref()
+                    .is_none_or(|f| tried.last() != Some(&f.to))
+            {
+                fallback = Some(Fallback {
+                    from: tried[0].clone(),
+                    to: tried.last().unwrap().clone(),
+                    error: error.chars().take(300).collect(),
+                });
+                // A new route's answer must not inherit another model's details.
+                model = None;
+                effort = None;
+                window_used = None;
+            }
+            model = ran.model.or(model);
+            effort = ran.effort.or(effort);
+            window_used = ran.context.or(window_used);
+            usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
+            reports.push(ran.output);
+            // Nothing is committed with conflict markers: an attempt that leaves any fails, and
+            // the next one is told where they are.
+            if let Some(wt) = &mut worktree {
+                let found = wt
+                    .conflict_markers()
+                    .await
+                    .context("looking for conflict markers")?;
+                if !found.is_empty() {
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::ConflictMarkers,
+                        },
+                    );
+                    let named = crate::worktree::markers_named(&found);
+                    failed_before = vec!["conflict markers".to_owned()];
+                    stopped_before = false;
+                    if used < attempts {
+                        reports.push(format!(
+                            "Attempt {} of {attempts}, after conflict markers were left in \
+                             {named}",
+                            used + 1
+                        ));
+                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named, false);
+                        continue;
+                    }
+                    let mut why = format!("conflict markers are left in {named}");
+                    why += &keep_unfinished_work(
+                        wt,
+                        task,
+                        task_id,
+                        from,
+                        &self.name,
+                        "conflict markers were left in it",
+                    )
+                    .await;
+                    let made = changes_made(&workiq_sessions);
+                    if !made.is_empty() {
+                        why += &format!("\n\n{made}");
+                    }
+                    let why = with_task_notes(why, &updates);
+                    bail!("{why}");
+                }
+                let base = wt.base.clone();
+                if let Some((note, conflicts)) =
+                    self.update_task_base(id, task_id, share, wt).await?
+                {
+                    // The repository's newer commits may have changed Cargo.lock too: deps then
+                    // says only what it changes itself.
+                    if wt.base != base {
+                        lock = None;
+                    }
+                    updates.push(note);
+                    if !conflicts.is_empty() {
+                        let named = conflicts_named(&conflicts);
+                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named, true);
+                        resolving_update = true;
+                        continue;
+                    }
+                }
+                if let Some(dependent) = &task.work_required_by
+                    && !wt
+                        .has_changes()
+                        .await
+                        .context("looking for worktree changes")?
+                {
+                    let why = format!(
+                        "{}{dependent} builds on this step's work",
+                        crate::evidence::NO_CHANGES
+                    );
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::NoChanges,
+                        },
+                    );
+                    let reply = reports.last().map_or("", String::as_str);
+                    if used == attempts {
+                        let reply = reply.trim_end();
+                        if reply.is_empty() {
+                            bail!("{why}");
+                        }
+                        bail!("{reply}\n\n{why}");
+                    }
+                    prompt.prompt = crate::evidence::no_changes_prompt(&asked, &why, reply);
+                    reports.push(format!(
+                        "Attempt {} of {attempts}, after the previous attempt failed: {why}",
+                        used + 1
+                    ));
+                    failed_before = vec![why];
+                    stopped_before = false;
+                    continue;
+                }
+            }
+            let start = worktree
+                .as_ref()
+                .map(|wt| (wt.base.as_str(), Path::new("")))
+                .or_else(|| {
+                    direct_base
+                        .as_ref()
+                        .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
+                });
+            let baseline = CheckBaseline {
+                share,
+                start,
+                defer_to_ci,
+                comparisons: &mut check_comparisons,
+                caused: None,
+                limit_from_history: false,
+            };
+            let (checked, notes) = self
+                .run_task_checks_with(
+                    id,
+                    task_id,
+                    &ctx.workspace,
+                    &checks,
+                    (used, attempts),
+                    CHECK_TIMEOUT,
+                    lock.as_deref(),
+                    Some(baseline),
+                    &mut perf_reports,
+                )
+                .await;
+            results = checked;
+            for note in notes {
+                if !updates.contains(&note) {
+                    updates.push(note);
+                }
+            }
+            for result in &results {
+                // A later attempt may need no lock update, but earlier updates are part of
+                // the step's work too. Keep them in the signed output and the run report.
+                if result.name == crate::spec::DEPS && result.passed {
+                    updates.push(if attempts == 1 {
+                        result.output.clone()
+                    } else {
+                        format!("Attempt {used}, check deps: {}", result.output)
+                    });
+                }
+                report(
+                    used,
+                    Observation::Check {
+                        check: result.into(),
+                    },
+                );
+            }
+            // The next attempt's deps says what changed since this one passed. The model's next
+            // run updates Cargo.lock first only after a manifest changes from what it is now.
+            if results
+                .iter()
+                .any(|r| r.name == crate::spec::DEPS && r.passed)
+            {
+                lock = crate::evidence::cargo_lock(&ctx.workspace).await;
+                if let Some(server) = ctx.mcp.get_mut(crate::checks_mcp::SERVER) {
+                    crate::checks_mcp::deps_passed(server, &ctx.workspace).await;
+                }
+            }
+            let passed = results.iter().all(|r| !r.blocks(defer_to_ci));
+            failed_before = results
+                .iter()
+                .filter(|r| r.blocks(defer_to_ci) && r.stop_reason().is_none())
+                .map(|r| r.name.clone())
+                .collect();
+            // Only a check that found a problem in the work costs a retry. If the machine
+            // stopped the checks, send the work back so a squad can finish it elsewhere.
+            if failed_before.is_empty()
+                && let Some(why) = results
+                    .iter()
+                    .filter(|r| r.blocks(defer_to_ci))
+                    .find_map(CheckResult::stop_reason)
+            {
+                report(
+                    used,
+                    Observation::AttemptEnded {
+                        reason: AttemptEnd::Interrupted,
+                    },
+                );
+                used -= 1;
+                reports.push(format!("The task stopped: {why}"));
+                stopped = Some(why);
+                break;
+            }
+            report(
+                used,
+                Observation::AttemptEnded {
+                    reason: if passed {
+                        AttemptEnd::Finished
+                    } else {
+                        AttemptEnd::ChecksFailed
+                    },
+                },
+            );
+            if passed {
+                break;
+            }
+            stopped_before = false;
+            if used < attempts {
+                reports.push(format!(
+                    "Attempt {} of {attempts}, after these checks failed: {}",
+                    used + 1,
+                    failed_before.join(", ")
+                ));
+            }
+            prompt.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
+        }
+        // Checks verified it: what it did is a lesson, with the labels of what it was given.
+        if !results.is_empty()
+            && results.iter().all(|r| r.passed)
+            && let Some(memory) = &self.memory
+        {
+            use crate::knowledge::union_labels;
+            let mut labels = union_labels(&recall.labels, &task.m365);
+            for part in &task.context {
+                labels = union_labels(&labels, &part.labels);
+            }
+            // What its model read through Work IQ has labels nobody here learned: a lesson
+            // made from it is kept from every peer.
+            if !workiq_sessions.is_empty() {
+                let unknown = [crate::workiq::content::UNKNOWN.to_owned()];
+                labels = union_labels(&labels, &unknown);
+            }
+            let lesson = crate::factory::memory::Lesson {
+                title: task
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| crate::llm::title_of(&task.prompt)),
+                from: from.to_owned(),
+                checks: results.iter().map(|r| r.name.clone()).collect(),
+                output: crate::redact::redact(reports.last().map_or("", String::as_str)).0,
+                labels,
+            };
+            if let Err(e) = memory.learn(&lesson) {
+                eprintln!("{}: {e:#}", self.name);
+            }
+        }
+        // Each later attempt's report follows a line saying why it was made.
+        let mut output = String::new();
+        for (i, part) in reports.iter().enumerate() {
+            if i > 0 {
+                output += "\n\n";
+            }
+            output += if i == 0 {
+                part.as_str()
+            } else {
+                part.trim_end()
+            };
+        }
+        if let Some(note) = &kept {
+            output = format!("{}\n\n{note}", output.trim_end());
+        }
+        output = with_task_notes(output, &updates);
+        for r in &mut results {
+            r.output = crate::redact::redact(&r.output).0;
+        }
+        let mut evidence = Evidence::new(
+            EvidenceKind::Task,
+            &self.name,
+            self.endpoint.id(),
+            *id,
+            task_id,
+        );
+        evidence.provider = Some(task.provider);
+        evidence.share = Some(share.name.clone());
+        evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
+        // Checked when the task was admitted.
+        evidence.context =
+            crate::evidence::context_uses(&task.prompt, &task.context).unwrap_or_default();
+        evidence
+            .context
+            .extend(crate::evidence::marked_use(&task.prompt, &task.m365).unwrap_or_default());
+        // The knowledge its memory gave it, by hash: with Microsoft 365 labels, in the signed
+        // record, so its requester marks what it does with the result; without, only in the
+        // output's summary, which requesters from before work context verify as before.
+        let (labeled, plain): (Vec<_>, Vec<_>) = recall
+            .used
+            .iter()
+            .cloned()
+            .partition(|used| !used.labels.is_empty());
+        evidence.context.extend(labeled);
+        evidence.attempts = used;
+        evidence.checks = results;
+        evidence.perf = perf_reports;
+        evidence.left_to_ci = left_to_ci;
+        evidence.fallback = fallback.clone();
+        // The agent it worked as: its own release, else what its requester asked for.
+        evidence.agent = pinned
+            .as_ref()
+            .map(|p| p.label())
+            .or_else(|| task.agent.clone().filter(|a| a.len() <= 140));
+        let mut patch = None;
+        if let Some(wt) = &worktree {
+            self.send_progress(
+                id,
+                task_id,
+                Progress::new(Phase::Committing, "committing the work"),
+            );
+            let (subject, own) = commit_subject(task);
+            let mut message = subject;
+            if let Some(own) = own {
+                message += &format!("\n\n{own}");
+            }
+            message += &format!(
+                "\n\nTask {task_id} from {from}, done by {} with Proofkin.",
+                self.name
+            );
+            // The issues it is for (checked: they come from the peer), as trailers a
+            // pull request from the branch closes them by; then the AI agent and the model
+            // that made the change (#1208).
+            let mut trailers: Vec<String> = task
+                .issues
+                .iter()
+                .filter(|r| crate::tracker::valid_ref(r))
+                .take(20)
+                .map(|r| format!("Refs: {r}"))
+                .collect();
+            trailers.extend(authorship::ai_trailers(prompt.provider, model.as_deref()));
+            message = authorship::with_trailers(&message, &trailers);
+            if stopped.is_some() {
+                message = unfinished_message(task, task_id, from, &self.name, "the task stopped");
+            }
+            match wt.commit(&message).await {
+                Ok((mut commit, text)) => {
+                    if stopped.is_some() {
+                        output += &unfinished_location(&commit);
+                    }
+                    if !deps {
+                        match wt.missing_cargo_lock_update(&commit).await {
+                            Ok(true) => {
+                                output += "\n\n";
+                                output += crate::cargo_deps::MISSING_UPDATE;
+                            }
+                            Ok(false) => {}
+                            Err(error) => eprintln!(
+                                "{}: could not compare Cargo manifests for task {task_id}: {error:#}",
+                                self.name
+                            ),
+                        }
+                    }
+                    // It says when earlier work was merged onto the repository.
+                    commit.merged = applied.merged.then_some(crate::evidence::Merged {
+                        conflicts: applied.conflicts,
+                    });
+                    evidence.git = Some(commit);
+                    patch = text;
+                }
+                Err(e) if stopped.is_some() => {
+                    output += &format!("\n\nCouldn't commit the kept work: {e:#}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Results leave this machine: secrets the model or a check printed stay here.
+        output = crate::redact::redact_with_note(&output, &self.name);
+        // The model is named in the signed output, with its reasoning effort and context
+        // window, so the record vouches for them too (older requesters verify it as
+        // before: it is part of the output's hash).
+        let window_used = crate::models::ContextUsed::with_refused(window_used, refused_window);
+        let mut summary = model
+            .as_deref()
+            .map(|m| {
+                format!(
+                    "**Model** `{m}` ({}){}{}\n",
+                    fallback.as_ref().map_or(task.provider, |f| f.to.provider),
+                    effort
+                        .as_deref()
+                        .map(|e| format!(", {e} reasoning"))
+                        .unwrap_or_default(),
+                    window_used
+                        .as_ref()
+                        .and_then(crate::models::ContextUsed::describe)
+                        .map(|w| format!(", {w}"))
+                        .unwrap_or_default()
+                )
+            })
+            .unwrap_or_default();
+        summary += &evidence.summary_deferring(defer_to_ci);
+        for used in &plain {
+            summary += &crate::evidence::context_line(&self.name, used);
+        }
+        // The skill its owner saved for the folder, by its hash, when the task followed it.
+        if let Some(skill) = folder_skill {
+            summary += &skill.summary_line(&share.name);
+        }
+        // Last, the Microsoft 365 changes its model made, each signed off by the owner.
+        summary += &changes_made(&workiq_sessions);
+        if !summary.is_empty() {
+            output = format!("{}\n\n---\n{summary}", output.trim_end());
+        }
+        let evidence = evidence.sign(&output, self.endpoint.secret_key());
+        // The signed record stays with the commit, so a pull request from the branch
+        // can carry it. Best effort: the requester has the record either way.
+        if stopped.is_none()
+            && let (Some(wt), Some(commit)) = (
+                &worktree,
+                evidence.git.as_ref().and_then(|g| g.commit.as_deref()),
+            )
+            && let Ok(record) = serde_json::to_string(&evidence)
+        {
+            let _ = wt.note(commit, &record).await;
+        }
+        Ok(Served {
+            ok: stopped.is_none() && evidence.checks.iter().all(|r| !r.blocks(defer_to_ci)),
+            output,
+            evidence,
+            patch,
+            stopped: stopped.map(|why| clean_stop_reason(&why)),
+            // Results name the model with its effort and context window: every version
+            // shows it as it is.
+            model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
+            fallback,
+            usage,
+        })
+    }
+
+    async fn resume_after_stop(
+        &self,
+        task_id: u64,
+        asked: &str,
+        why: &str,
+        worktree: Option<&Worktree>,
+        activity: Option<&ActivityReporter>,
+    ) -> String {
+        let changes = if let Some(wt) = worktree {
+            match wt.diff_stat().await {
+                Ok(stat) => Some(stat),
+                Err(error) => {
+                    eprintln!(
+                        "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                        self.name
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (checks, notes) = activity.map_or_else(Default::default, ActivityReporter::handoff);
+        crate::evidence::resume_prompt(asked, why, changes.as_deref(), &checks, &notes)
+    }
+}
+
+pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
+    for note in notes {
+        output.truncate(output.trim_end().len());
+        output += "\n\n";
+        output += note;
+    }
+    output
+}
+
+/// The section a task's result ends with for the Microsoft 365 changes its Work IQ sessions
+/// made (see [`crate::workiq::changes::made_section`]); empty when they made none.
+fn changes_made(sessions: &[crate::workiq::gateway::SessionGuard]) -> String {
+    let made: Vec<String> = sessions.iter().flat_map(|s| s.changes()).collect();
+    crate::workiq::changes::made_section(&made)
+}
+
+/// Commits what is left of `task`'s work in `wt` when the task fails before it is done (`why`),
+/// so it can be looked at or gone on from: where it is, for the task's result (empty if
+/// nothing was left). `name` is the agent's.
+async fn keep_unfinished_work(
+    wt: &Worktree,
+    task: &LlmTask,
+    task_id: u64,
+    from: &str,
+    name: &str,
+    why: &str,
+) -> String {
+    let message = unfinished_message(task, task_id, from, name, why);
+    match wt.commit(&message).await {
+        Ok((record, _)) => unfinished_location(&record),
+        Err(_) => String::new(),
+    }
+}
+
+fn unfinished_message(task: &LlmTask, task_id: u64, from: &str, name: &str, why: &str) -> String {
+    let (subject, own) = commit_subject(task);
+    let message = format!(
+        "{subject} (unfinished)\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
+         Proofkin.",
+        own.map(|o| format!("{o}\n\n")).unwrap_or_default()
+    );
+    authorship::with_trailers(&message, &[authorship::co_author(task.provider)])
+}
+
+fn unfinished_location(record: &GitCommit) -> String {
+    if let Some(commit) = &record.commit {
+        return format!(
+            " (what it changed is on branch {}, commit {})",
+            record.branch,
+            commit.chars().take(12).collect::<String>()
+        );
+    }
+    String::new()
+}
+
+pub(super) fn clean_stop_reason(why: &str) -> String {
+    let why = crate::redact::redact(why).0;
+    crate::runs::one_line(&why)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(500)
+        .collect()
+}
+
+/// The subject of the commit of `task`'s work, and the line under it, if any: the title of
+/// the issue it works on with its own title under it, else its own title (else its first
+/// line's).
+fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
+    let first = task.prompt.lines().next().unwrap_or_default();
+    let own = task
+        .title
+        .as_deref()
+        .map(crate::llm::title_of)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| crate::llm::title_of(first));
+    match task
+        .subject
+        .as_deref()
+        .map(crate::llm::title_of)
+        .filter(|s| !s.is_empty() && *s != own)
+    {
+        Some(subject) => (subject, Some(own).filter(|o| !o.is_empty())),
+        None => (own, None),
+    }
+}

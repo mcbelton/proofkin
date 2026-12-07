@@ -1,0 +1,922 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::Result;
+use iroh::EndpointId;
+use tokio::sync::oneshot;
+
+use super::{
+    CACHE_CLEAN_INTERVAL, Event, Inner, MACHINE_LOAD_INTERVAL, MAX_CONCURRENT_TASKS, PeerHandle,
+    TASK_QUEUE, queue_full_refusal,
+};
+use crate::check_slots::{MACHINE_FULL, Machine, RunningTask};
+use crate::protocol::{MachineInfo, Message, Phase, Progress, ResourceLimits, WaitCounts};
+use crate::shares::ShareStore;
+use crate::trust::TrustStore;
+
+/// A served task's place in the queue or in a slot, until it finishes or is cancelled.
+pub(super) struct Place<'a> {
+    inner: &'a Inner,
+    id: TaskId,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.inner.update_slots(|slots| {
+            if slots.holding.remove(&self.id).is_none() {
+                slots.queue.retain(|task| task.id != self.id);
+            }
+        });
+    }
+}
+
+/// A served task's wait outside the agent, suspended while it holds or queues for a slot.
+pub(super) struct OutsideWait<'a> {
+    inner: &'a Inner,
+    id: TaskId,
+}
+
+impl OutsideWait<'_> {
+    pub(super) fn set(&self, kind: WaitKind) {
+        self.inner.update_slots(|slots| {
+            slots.waiting.insert(self.id, kind);
+        });
+    }
+}
+
+impl Drop for OutsideWait<'_> {
+    fn drop(&mut self) {
+        self.inner.update_slots(|slots| {
+            slots.waiting.remove(&self.id);
+        });
+    }
+}
+
+type TaskId = (EndpointId, u64);
+
+struct WaitingTask {
+    id: TaskId,
+    /// Only editing tasks count against a folder's limit.
+    folder: Option<String>,
+    ready: oneshot::Sender<()>,
+}
+
+struct HeldTask {
+    folder: Option<String>,
+    _machine: Option<RunningTask>,
+}
+
+pub(super) enum WaitKind {
+    Github,
+    Owner,
+    Team,
+}
+
+#[derive(Default)]
+pub(super) struct Slots {
+    queue: VecDeque<WaitingTask>,
+    holding: HashMap<TaskId, HeldTask>,
+    waiting: HashMap<TaskId, WaitKind>,
+    pub(super) machine: Option<MachineInfo>,
+    machine_load_failed: bool,
+    /// Why the next task waits with a slot free: the machine is short of resources.
+    held: Option<String>,
+    /// The tasks it runs at once and that may wait for a slot, as its limits set them
+    /// (`proofkin agent limits --tasks --queue`); none: the defaults.
+    tasks: Option<u32>,
+    queue_limit: Option<u32>,
+}
+
+impl Slots {
+    fn task_slots(&self) -> usize {
+        self.tasks.map_or(MAX_CONCURRENT_TASKS, |n| n as usize)
+    }
+
+    fn queue_limit(&self) -> usize {
+        self.queue_limit.map_or(TASK_QUEUE, |n| n as usize)
+    }
+
+    /// Takes the tasks and queue its `limits` set; whether they changed.
+    pub(super) fn set_limits(&mut self, limits: &ResourceLimits) -> bool {
+        let changed = (self.tasks, self.queue_limit) != (limits.tasks, limits.queue);
+        self.tasks = limits.tasks;
+        self.queue_limit = limits.queue;
+        changed
+    }
+
+    fn blocked_folder<'a>(&self, task: &'a WaitingTask, shares: &ShareStore) -> Option<&'a str> {
+        let folder = task.folder.as_deref()?;
+        let limit = shares.get(folder)?.task_limit?;
+        let editing = self
+            .holding
+            .values()
+            .filter(|task| task.folder.as_deref() == Some(folder))
+            .count();
+        (editing >= limit.get() as usize).then_some(folder)
+    }
+
+    fn fill(&mut self, shares: &ShareStore, machine: Option<&Machine>) {
+        self.held = None;
+        while self.holding.len() < self.task_slots() {
+            // Take the oldest runnable task without reserving a slot for a blocked folder.
+            let Some(index) = self
+                .queue
+                .iter()
+                .position(|task| self.blocked_folder(task, shares).is_none())
+            else {
+                break;
+            };
+            if let Some(why) = machine.and_then(Machine::hold_task) {
+                self.held = Some(why);
+                break;
+            }
+            let running = match machine.map(Machine::start_task) {
+                None => None,
+                Some(Ok(Some(running))) => Some(running),
+                Some(Ok(None)) => {
+                    // Another agent on this machine took the last task of its budget.
+                    let why = machine.and_then(Machine::hold_task);
+                    self.held = why.or_else(|| Some(MACHINE_FULL.to_owned()));
+                    break;
+                }
+                Some(Err(error)) => {
+                    eprintln!("could not track a task's machine load: {error:#}");
+                    None
+                }
+            };
+            let task = self.queue.remove(index).expect("index in the queue");
+            if task.ready.send(()).is_ok() {
+                self.holding.insert(
+                    task.id,
+                    HeldTask {
+                        folder: task.folder,
+                        _machine: running,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn refresh_machine(&mut self, machine: Option<&Machine>) -> bool {
+        let Some(machine) = machine else { return false };
+        let next = match machine.load() {
+            Ok(Some(load)) => {
+                self.machine_load_failed = false;
+                Some(load)
+            }
+            Ok(None) => return false,
+            Err(error) => {
+                if !self.machine_load_failed {
+                    eprintln!("could not read machine load: {error:#}");
+                    self.machine_load_failed = true;
+                }
+                None
+            }
+        };
+        let changed = self.machine != next;
+        self.machine = next;
+        changed
+    }
+
+    /// Whether a task held back for resources can start now, or waits for another reason.
+    fn hold_changed(&self, machine: Option<&Machine>) -> bool {
+        !self.queue.is_empty()
+            && self.held.is_some()
+            && machine.and_then(Machine::hold_task) != self.held
+    }
+
+    fn queue_reports(&self, shares: &ShareStore, agent: &str) -> Vec<(TaskId, String)> {
+        let mut agent_ahead = 0;
+        let mut folder_ahead = HashMap::new();
+        self.queue
+            .iter()
+            .map(|task| {
+                let (waiting, ahead) = match self.blocked_folder(task, shares) {
+                    Some(folder) => (
+                        format!("waiting for folder {folder}: another task works there"),
+                        folder_ahead.entry(folder).or_insert(0),
+                    ),
+                    None => (
+                        self.held
+                            .clone()
+                            .unwrap_or_else(|| format!("waiting for a free slot on {agent}")),
+                        &mut agent_ahead,
+                    ),
+                };
+                let place = match *ahead {
+                    0 => "next in line".to_owned(),
+                    1 => "1 task ahead".to_owned(),
+                    n => format!("{n} tasks ahead"),
+                };
+                *ahead += 1;
+                (task.id, format!("{waiting} ({place})"))
+            })
+            .collect()
+    }
+
+    pub(super) fn load_for(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
+        let yours = self
+            .queue
+            .iter()
+            .map(|task| &task.id)
+            .chain(self.holding.keys())
+            .filter(|(p, _)| p == peer)
+            .count();
+        let mut waiting = WaitCounts::default();
+        for (id, kind) in &self.waiting {
+            if self.holding.contains_key(id) || self.queue.iter().any(|task| task.id == *id) {
+                continue;
+            }
+            match kind {
+                WaitKind::Github => waiting.github += 1,
+                WaitKind::Owner => waiting.owner += 1,
+                WaitKind::Team => waiting.team += 1,
+            }
+        }
+        Message::Load {
+            running: self.holding.len() as u32,
+            queued: self.queue.len() as u32,
+            slots: if serves { self.task_slots() as u32 } else { 0 },
+            yours: yours as u32,
+            waiting,
+            paused,
+            machine: self.machine.clone(),
+            queue_limit: serves.then(|| self.queue_limit() as u32),
+            room: None,
+            machine_withheld: false,
+            folders: None,
+        }
+    }
+
+    /// The editing tasks in each of `folders` (#1286): running there and waiting for it,
+    /// with how many of them are `peer`'s.
+    fn folder_tasks(
+        &self,
+        folders: &[String],
+        peer: &EndpointId,
+    ) -> BTreeMap<String, crate::protocol::FolderTasks> {
+        folders
+            .iter()
+            .map(|folder| {
+                let here = |task: &Option<String>| task.as_deref() == Some(folder.as_str());
+                let mut tasks = crate::protocol::FolderTasks::default();
+                for (id, held) in &self.holding {
+                    if here(&held.folder) {
+                        tasks.running += 1;
+                        tasks.yours += u32::from(id.0 == *peer);
+                    }
+                }
+                for task in &self.queue {
+                    if here(&task.folder) {
+                        tasks.queued += 1;
+                        tasks.yours += u32::from(task.id.0 == *peer);
+                    }
+                }
+                (folder.clone(), tasks)
+            })
+            .collect()
+    }
+
+    /// Whether a new task would start now: it serves and isn't paused, a slot is free past
+    /// the tasks waiting, and by its last reading the machine is neither short of memory or
+    /// disk space nor running as many tasks as its budget allows.
+    fn has_room(&self, serves: bool, paused: bool) -> bool {
+        let machine_full = self.machine.as_ref().is_some_and(|machine| {
+            machine
+                .task_budget
+                .is_some_and(|budget| machine.tasks_running >= budget)
+                || machine.under_floor().is_some()
+        });
+        let held = self.held.is_some() && !self.queue.is_empty();
+        let free = self.task_slots().saturating_sub(self.holding.len());
+        serves && !paused && !machine_full && !held && free > self.queue.len()
+    }
+
+    /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
+    /// withheld from it (#1214): its slots and whether there's room, without the machine.
+    fn load_without_machine(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
+        let mut load = self.load_for(peer, serves, paused);
+        if let Message::Load {
+            machine,
+            room,
+            machine_withheld,
+            ..
+        } = &mut load
+        {
+            *machine = None;
+            *room = Some(self.has_room(serves, paused));
+            *machine_withheld = true;
+        }
+        load
+    }
+}
+
+impl Inner {
+    pub(super) fn wait_outside(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        kind: WaitKind,
+    ) -> OutsideWait<'_> {
+        let waiting = OutsideWait {
+            inner: self,
+            id: (*peer, task_id),
+        };
+        waiting.set(kind);
+        waiting
+    }
+
+    /// Waits for an agent slot and, for editing work, room in its folder.
+    pub(super) async fn take_slot(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        folder: Option<&str>,
+    ) -> Place<'_> {
+        let (place, wait) = self
+            .queue_task(peer, task_id, folder, false)
+            .expect("unbounded");
+        wait.await
+            .expect("a queued task stays until scheduled or cancelled");
+        place
+    }
+
+    /// Queues a task for an agent slot and, for editing work, room in its folder; the
+    /// receiver fires when it has them. With `bounded`, refuses a task that would wait past
+    /// a full queue (`proofkin agent limits --queue`).
+    pub(super) fn queue_task(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        folder: Option<&str>,
+        bounded: bool,
+    ) -> Result<(Place<'_>, oneshot::Receiver<()>)> {
+        let id = (*peer, task_id);
+        let (ready, wait) = oneshot::channel();
+        let mut full = None;
+        self.update_slots(|slots| {
+            slots.queue.push_back(WaitingTask {
+                id,
+                folder: folder.map(str::to_owned),
+                ready,
+            });
+            if !bounded {
+                return;
+            }
+            slots.fill(&self.shares.lock().unwrap(), self.machine.as_ref());
+            let limit = slots.queue_limit();
+            if slots.queue.len() > limit && slots.queue.iter().any(|task| task.id == id) {
+                slots.queue.retain(|task| task.id != id);
+                full = Some((slots.queue.len(), limit));
+            }
+        });
+        if let Some((queued, limit)) = full {
+            return Err(anyhow::Error::new(crate::audit::Refusal {
+                by: "queue",
+                message: queue_full_refusal(&self.name, queued, limit),
+            }));
+        }
+        Ok((Place { inner: self, id }, wait))
+    }
+
+    pub(super) fn update_slots(&self, change: impl FnOnce(&mut Slots)) {
+        let mut slots = self.slots.lock().unwrap();
+        change(&mut slots);
+        if !slots.queue.is_empty() {
+            let reports = {
+                let shares = self.shares.lock().unwrap();
+                slots.fill(&shares, self.machine.as_ref());
+                slots.queue_reports(&shares, &self.name)
+            };
+            for ((peer, task_id), text) in reports {
+                self.send_progress(&peer, task_id, Progress::new(Phase::Queued, text));
+            }
+        }
+        slots.refresh_machine(self.machine.as_ref());
+        self.announce_load(&slots);
+    }
+
+    pub(super) fn announce_load(&self, slots: &Slots) {
+        let ids: Vec<EndpointId> = self.peers.lock().unwrap().keys().copied().collect();
+        let (withheld, granted) = {
+            let trust = self.trust.lock().unwrap();
+            let granted: HashMap<EndpointId, Vec<String>> = ids
+                .iter()
+                .filter_map(|id| Some((*id, self.folders_granted(&trust, id)?)))
+                .collect();
+            (trust.readings_withheld(), granted)
+        };
+        for (peer, handle) in self.peers.lock().unwrap().iter_mut() {
+            let folders = granted.get(peer).map(Vec::as_slice);
+            self.send_load(slots, peer, handle, withheld.contains(peer), folders);
+        }
+    }
+
+    /// Sends this agent's load to the connected peer `peer` alone.
+    pub(super) fn announce_load_to(&self, slots: &Slots, peer: &EndpointId) {
+        let (withheld, folders) = {
+            let trust = self.trust.lock().unwrap();
+            (
+                !trust.shares_machine_readings(peer),
+                self.folders_granted(&trust, peer),
+            )
+        };
+        if let Some(handle) = self.peers.lock().unwrap().get_mut(peer) {
+            self.send_load(slots, peer, handle, withheld, folders.as_deref());
+        }
+    }
+
+    /// The folders `peer` may run tasks in, by name, whose tasks its load reports (#1286):
+    /// none when it may not delegate or this agent serves no tasks.
+    fn folders_granted(&self, trust: &TrustStore, peer: &EndpointId) -> Option<Vec<String>> {
+        if !self.serve_checks {
+            return None;
+        }
+        trust
+            .get(peer)
+            .filter(|p| p.can_delegate && !p.shares.is_empty())
+            .map(|p| p.shares.clone())
+    }
+
+    /// Sends `peer` this agent's load with its machine's readings or, to a peer they're
+    /// `withheld` from (#1214), its slots and whether there's room, only when those change.
+    /// It tells the tasks in each of `folders`, the folders `peer` may use.
+    fn send_load(
+        &self,
+        slots: &Slots,
+        peer: &EndpointId,
+        handle: &mut PeerHandle,
+        withheld: bool,
+        folders: Option<&[String]>,
+    ) {
+        let serves = self.executor.is_some();
+        let paused = self.paused.load(Ordering::Relaxed);
+        let with_folders = |mut load: Message| {
+            if let (Message::Load { folders: told, .. }, Some(names)) = (&mut load, folders) {
+                *told = Some(slots.folder_tasks(names, peer));
+            }
+            load
+        };
+        if !withheld {
+            handle.sent_withheld_load = None;
+            let _ = handle
+                .tx
+                .send(with_folders(slots.load_for(peer, serves, paused)));
+            return;
+        }
+        let load = with_folders(slots.load_without_machine(peer, serves, paused));
+        if handle.sent_withheld_load.as_ref() != Some(&load) {
+            handle.sent_withheld_load = Some(load.clone());
+            let _ = handle.tx.send(load);
+        }
+    }
+
+    /// Samples the machine when `reporter` says it's time and, when it says to report, sends
+    /// the samples to the connected peers that get this machine's readings (#1214): only an
+    /// agent that serves reports its machine.
+    fn report_telemetry(&self, reporter: &mut crate::telemetry::Reporter) {
+        let Some(machine) = self.executor.as_ref().and(self.machine.as_ref()) else {
+            return;
+        };
+        let withheld = self.trust.lock().unwrap().readings_withheld();
+        if self
+            .peers
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|peer| withheld.contains(peer))
+        {
+            // No peer gets the readings: none are taken, and the first that does gets them
+            // from its first tick.
+            reporter.reset();
+            return;
+        }
+        let load = self.slots.lock().unwrap().machine.clone();
+        let sample = || machine.sample(load.as_ref());
+        let now = tokio::time::Instant::now();
+        let Some(samples) = reporter.tick(now, &machine.limits(), sample) else {
+            return;
+        };
+        for (peer, handle) in self.peers.lock().unwrap().iter() {
+            if withheld.contains(peer) {
+                continue;
+            }
+            let _ = handle.tx.send(Message::Telemetry {
+                machine: machine.id().to_owned(),
+                samples: samples.clone(),
+            });
+        }
+    }
+
+    /// Makes this agent's tasks and checks wait by `limits` (`proofkin agent limits`).
+    pub(super) fn apply_limits(&self, limits: ResourceLimits) {
+        if let Some(machine) = &self.machine {
+            machine.set_limits(limits);
+        }
+        // Checks wait for resources only in the program (see hold_work_for_resources).
+        if crate::resources::admission().is_some() {
+            crate::resources::set_check_limits(limits);
+        }
+    }
+
+    /// How far a controlling boss may set each limit, from the owner's own `limits` and
+    /// `ranges`, the default floors from the machine's `resources`.
+    pub(super) fn limit_bounds(
+        &self,
+        owner: &ResourceLimits,
+        ranges: &crate::protocol::LimitRanges,
+        resources: Option<&crate::protocol::MachineResources>,
+    ) -> crate::protocol::Bounds {
+        match &self.machine {
+            Some(machine) => machine.bounds(owner, ranges, resources),
+            None => crate::protocol::Bounds::new(
+                owner,
+                ranges,
+                resources,
+                crate::check_slots::machine_tasks_env().and_then(|n| u32::try_from(n).ok()),
+            ),
+        }
+    }
+
+    pub(super) async fn watch_machine(self: Arc<Self>) {
+        let mut shutdown = self.shutdown.subscribe();
+        let cleaning = Arc::new(AtomicBool::new(false));
+        let mut cleaned: Option<tokio::time::Instant> = None;
+        let mut reporter = crate::telemetry::Reporter::default();
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopping| *stopping) => return,
+                () = tokio::time::sleep(MACHINE_LOAD_INTERVAL) => {}
+            }
+            if cleaned.is_none_or(|at| at.elapsed() >= CACHE_CLEAN_INTERVAL)
+                && !cleaning.swap(true, Ordering::AcqRel)
+            {
+                cleaned = Some(tokio::time::Instant::now());
+                let (inner, cleaning) = (self.clone(), cleaning.clone());
+                tokio::task::spawn_blocking(move || {
+                    let notes = inner
+                        .machine
+                        .as_ref()
+                        .map(Machine::clean_caches)
+                        .unwrap_or_default();
+                    for text in notes {
+                        eprintln!("{text}");
+                        let _ = inner.events.send(Event::MachineNotice { text });
+                    }
+                    cleaning.store(false, Ordering::Release);
+                });
+            }
+            if self.peers.lock().unwrap().is_empty() {
+                reporter.reset();
+                continue;
+            }
+            self.report_telemetry(&mut reporter);
+            let held = {
+                let slots = self.slots.lock().unwrap();
+                slots.hold_changed(self.machine.as_ref())
+            };
+            if held {
+                // Start the tasks held for resources the machine has again, or tell their
+                // requesters the new reason they wait.
+                self.update_slots(|_| {});
+                continue;
+            }
+            let mut slots = self.slots.lock().unwrap();
+            if slots.refresh_machine(self.machine.as_ref()) {
+                self.announce_load(&slots);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use iroh::SecretKey;
+
+    use crate::agent::Agent;
+    use crate::agent::tests::{grant, local_peer};
+    use crate::shares::DATA_SHARE;
+
+    #[tokio::test]
+    async fn peers_report_check_pressure_even_without_a_task_change() {
+        let home = tempfile::tempdir().unwrap();
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        worker.machine_home = Some(home.path().to_path_buf());
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        worker
+            .trust
+            .allow(grant("boss", boss.secret_key.public(), DATA_SHARE));
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+
+        let view = &boss;
+        let wait_for = |running, waiting| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if view.peers().iter().any(|peer| {
+                        peer.machine.as_ref().is_some_and(|m| {
+                            m.tasks_running == 0
+                                && m.checks_running == running
+                                && m.checks_waiting == waiting
+                        })
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the machine report reflects the check queue");
+        };
+        wait_for(0, 0).await;
+        let slots = crate::check_slots::CheckSlots {
+            home: home.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        let check = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let mut waiting = Box::pin(slots.acquire(|wait| {
+            assert_eq!(wait, crate::check_slots::SlotWait::Queue(1));
+        }));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        wait_for(1, 1).await;
+        drop(waiting);
+        wait_for(1, 0).await;
+        drop(check);
+        wait_for(0, 0).await;
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// A machine whose memory is under its floor: 1.4 GiB of 16 GiB available.
+    fn short_of_memory(home: &Path) -> (crate::resources::fake::Fake, Machine) {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.memory = (16 * GIB, tenths(14)));
+        (fake, Machine::open(home).unwrap().with_gauge(gauge))
+    }
+
+    fn queued(slots: &mut Slots, id: TaskId) -> oneshot::Receiver<()> {
+        let (ready, started) = oneshot::channel();
+        slots.queue.push_back(WaitingTask {
+            id,
+            folder: None,
+            ready,
+        });
+        started
+    }
+
+    /// Issue #1107: an agent runs as many tasks at once as its owner's `--tasks` says, and
+    /// its load report carries them with its `--queue`, so the boss's card says "1/3 busy ·
+    /// 2 of 10 queued"; without them it keeps the defaults.
+    #[test]
+    fn slots_run_the_owners_tasks_at_once_and_report_its_queue_limit() {
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        assert_eq!((slots.task_slots(), slots.queue_limit()), (2, 10));
+        let limits = ResourceLimits {
+            tasks: Some(3),
+            queue: Some(4),
+            ..ResourceLimits::default()
+        };
+        assert!(slots.set_limits(&limits));
+        assert!(!slots.set_limits(&limits), "unchanged");
+        let mut started: Vec<_> = (1..=5).map(|n| queued(&mut slots, (peer, n))).collect();
+        slots.fill(&shares, None);
+        let ran: Vec<bool> = started.iter_mut().map(|t| t.try_recv().is_ok()).collect();
+        assert_eq!(ran, [true, true, true, false, false]);
+        let Message::Load {
+            running,
+            queued,
+            slots: reported,
+            queue_limit,
+            ..
+        } = slots.load_for(&peer, true, false)
+        else {
+            panic!("a load report");
+        };
+        assert_eq!((running, queued, reported, queue_limit), (3, 2, 3, Some(4)));
+        let Message::Load { queue_limit, .. } = slots.load_for(&peer, false, false) else {
+            panic!("a load report");
+        };
+        assert_eq!(
+            queue_limit, None,
+            "an agent that serves no tasks has no queue"
+        );
+
+        // Fewer at once: running tasks finish, and no more start until under the new number.
+        slots.set_limits(&ResourceLimits {
+            tasks: Some(1),
+            ..ResourceLimits::default()
+        });
+        slots.holding.remove(&(peer, 1));
+        slots.fill(&shares, None);
+        assert!(started[3].try_recv().is_err());
+    }
+
+    /// Issue #1286: an agent's load report tells each peer, for each folder that peer may
+    /// use, how many editing tasks run in it or wait for it, and how many are the peer's.
+    #[test]
+    fn an_agent_reports_each_folders_tasks_and_how_many_are_the_peers() {
+        use crate::protocol::FolderTasks;
+        let boss = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        let held = |folder: Option<&str>| HeldTask {
+            folder: folder.map(str::to_owned),
+            _machine: None,
+        };
+        slots.holding.insert((other, 1), held(Some("proofkin")));
+        slots.holding.insert((boss, 2), held(None));
+        let (ready, _started) = oneshot::channel();
+        slots.queue.push_back(WaitingTask {
+            id: (boss, 3),
+            folder: Some("proofkin".into()),
+            ready,
+        });
+        let folders = slots.folder_tasks(&["proofkin".into(), "docs".into()], &boss);
+        assert_eq!(
+            folders["proofkin"],
+            FolderTasks {
+                running: 1,
+                queued: 1,
+                yours: 1,
+            }
+        );
+        assert_eq!(folders["docs"], FolderTasks::default());
+        let theirs = slots.folder_tasks(&["proofkin".into()], &other);
+        assert_eq!(theirs["proofkin"].yours, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, machine) = short_of_memory(home.path());
+        let shares = ShareStore::default();
+        let mut slots = Slots::default();
+        let id = (SecretKey::generate().public(), 1);
+        let mut started = queued(&mut slots, id);
+
+        slots.fill(&shares, Some(&machine));
+        assert!(slots.holding.is_empty());
+        assert!(started.try_recv().is_err());
+        assert_eq!(
+            slots.queue_reports(&shares, "worker"),
+            [(
+                id,
+                "waiting for memory: 1.4 GiB available, the floor is 2 GiB (next in line)"
+                    .to_owned()
+            )]
+        );
+        assert!(!slots.hold_changed(Some(&machine)));
+
+        fake.set(|r| r.memory.1 = 8 << 30);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(slots.hold_changed(Some(&machine)), "the agent looks again");
+        slots.fill(&shares, Some(&machine));
+        assert!(slots.holding.contains_key(&id));
+        assert!(started.try_recv().is_ok());
+        assert_eq!(slots.held, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_outside_a_slot_are_not_held_back_by_resources() {
+        let home = tempfile::tempdir().unwrap();
+        let (_fake, machine) = short_of_memory(home.path());
+        let shares = ShareStore::default();
+        let mut slots = Slots::default();
+        let peer = SecretKey::generate().public();
+        // A pull request step waiting for GitHub, a sign-off and a team's wait.
+        slots.waiting.insert((peer, 1), WaitKind::Github);
+        slots.waiting.insert((peer, 2), WaitKind::Owner);
+        slots.waiting.insert((peer, 3), WaitKind::Team);
+        slots.fill(&shares, Some(&machine));
+        assert_eq!(
+            slots.held, None,
+            "they hold no slot, so nothing holds them back"
+        );
+        assert!(!slots.hold_changed(Some(&machine)));
+
+        // A task that needs a slot waits; the waits outside keep waiting only for their own.
+        let mut started = queued(&mut slots, (peer, 4));
+        slots.fill(&shares, Some(&machine));
+        assert!(started.try_recv().is_err());
+        assert!(slots.held.is_some());
+        let Message::Load { waiting, .. } = slots.load_for(&peer, true, false) else {
+            panic!("a load report");
+        };
+        assert_eq!((waiting.github, waiting.owner, waiting.team), (1, 1, 1));
+        assert_eq!(slots.queue_reports(&shares, "worker").len(), 1);
+    }
+
+    /// Issue #1214: a peer this machine's readings are withheld from gets the slots and queue
+    /// limit the owner's own peers get, and whether there's room, without the machine. There's
+    /// none while paused, with its slots taken or with the machine short of memory.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_without_the_machine_says_its_slots_and_whether_there_is_room() {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let home = tempfile::tempdir().unwrap();
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.memory = (16 * GIB, 8 * GIB));
+        let machine = Machine::open(home.path()).unwrap().with_gauge(gauge);
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        slots.refresh_machine(Some(&machine));
+        assert!(slots.machine.is_some());
+        let Message::Load {
+            slots: reported,
+            queue_limit,
+            machine: sent,
+            room,
+            machine_withheld,
+            ..
+        } = slots.load_without_machine(&peer, true, false)
+        else {
+            panic!("a load report");
+        };
+        assert_eq!(
+            (reported, queue_limit, sent, room, machine_withheld),
+            (2, Some(10), None, Some(true), true)
+        );
+        let room = |slots: &Slots, paused| match slots.load_without_machine(&peer, true, paused) {
+            Message::Load { room, .. } => room,
+            _ => None,
+        };
+        assert_eq!(room(&slots, true), Some(false), "paused");
+        let _started: Vec<_> = (1..=2).map(|n| queued(&mut slots, (peer, n))).collect();
+        slots.fill(&shares, Some(&machine));
+        assert_eq!(slots.holding.len(), 2);
+        assert_eq!(room(&slots, false), Some(false), "its slots are taken");
+        slots.holding.clear();
+        assert_eq!(room(&slots, false), Some(true));
+        fake.set(|r| r.memory.1 = tenths(14));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        slots.refresh_machine(Some(&machine));
+        assert_eq!(room(&slots, false), Some(false), "short of memory");
+        // The owner's own peers get the machine itself.
+        let Message::Load {
+            machine: sent,
+            room,
+            machine_withheld,
+            ..
+        } = slots.load_for(&peer, true, false)
+        else {
+            panic!("a load report");
+        };
+        assert!(sent.is_some_and(|m| m.under_floor().is_some()));
+        assert_eq!((room, machine_withheld), (None, false));
+    }
+
+    #[test]
+    fn a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let budget = ResourceLimits {
+            machine_tasks: Some(3),
+            ..ResourceLimits::default()
+        };
+        let (mine, other) = (
+            Machine::open(home.path()).unwrap(),
+            Machine::open(home.path()).unwrap(),
+        );
+        mine.set_limits(budget);
+        other.set_limits(budget);
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let (mut a, mut b) = (Slots::default(), Slots::default());
+        let mut started_on_a: Vec<_> = (1..=2).map(|n| queued(&mut a, (peer, n))).collect();
+        a.fill(&shares, Some(&mine));
+        assert!(started_on_a.iter_mut().all(|task| task.try_recv().is_ok()));
+
+        let mut third = queued(&mut b, (peer, 3));
+        let mut fourth = queued(&mut b, (peer, 4));
+        b.fill(&shares, Some(&other));
+        assert!(third.try_recv().is_ok());
+        assert!(fourth.try_recv().is_err(), "this agent has a slot free");
+        assert_eq!(
+            b.queue_reports(&shares, "worker"),
+            [(
+                (peer, 4),
+                "waiting for a free slot on this machine: 3 of 3 in use (next in line)".to_owned()
+            )]
+        );
+        assert!(!b.hold_changed(Some(&other)));
+
+        // A task finishes on the other agent.
+        a.holding.remove(&(peer, 1));
+        assert!(b.hold_changed(Some(&other)), "the agent looks again");
+        b.fill(&shares, Some(&other));
+        assert!(fourth.try_recv().is_ok());
+        assert_eq!(b.held, None);
+    }
+}

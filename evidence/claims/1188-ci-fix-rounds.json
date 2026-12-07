@@ -5,8 +5,8 @@
       "area": "pull-requests",
       "claim": "CI-fix rounds don't spend an hour rerunning what CI runs faster (issue #1188): when the pull request's CI ran the failed check in less time than this worker's recorded time for the folder's check named like it, the round runs the quick checks and the failing tests CI's log names, pushes, and its comment says CI verifies the fix on the new head. The failing tests CI's log names run first, before any broader check, and the check named like the failed one is skipped while they fail. When every failing test is in a file the pull request adds or changes, or the log names a symbol its diff adds, the round doesn't run them without the change; otherwise that run is stopped at twice the check's recorded time on the worker (at least 5 minutes), not the round's check timeout.",
       "tests": [
-        "lib::agent::a_ci_fix_round_leaves_the_check_to_ci_when_ci_ran_it_faster_than_this_worker",
-        "lib::agent::a_failure_in_tests_the_pull_request_changed_skips_the_run_without_the_change",
+        "lib::agent::pull_rounds::a_ci_fix_round_leaves_the_check_to_ci_when_ci_ran_it_faster_than_this_worker",
+        "lib::agent::pull_rounds::a_failure_in_tests_the_pull_request_changed_skips_the_run_without_the_change",
         "pull_reviews::a_ci_fix_pushes_after_the_quick_checks_when_ci_ran_the_failed_check_faster_than_the_worker",
         "pull_reviews::a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one"
       ]

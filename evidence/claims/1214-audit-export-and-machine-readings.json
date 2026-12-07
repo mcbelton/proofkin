@@ -16,7 +16,7 @@
       "claim": "An agent sends its machine's readings (processor use, memory, disks and the work running there, with their last hour) to its owner's own peers. Another person's peer gets only what scheduling needs, the agent's free task slots and whether there's room for a task now, and no machine or machine history, unless the owner opts it in: proofkin peers machine-readings NAME on|off, or Share this machine's readings with it in the web UI's Allowlist dialog. The boss places work on such a peer by that room, and proofkin machines and the web UI's machine groups say its readings aren't shared with this agent instead of naming a release to upgrade to. Opted in, the boss gets the machine and its samples. The choice is kept when the peer is allowed again and when its key rotates, and forgotten when it's removed (issue #1214).",
       "tests": [
         "agents::another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in",
-        "lib::agent::a_load_without_the_machine_says_its_slots_and_whether_there_is_room",
+        "lib::agent::slots::a_load_without_the_machine_says_its_slots_and_whether_there_is_room",
         "lib::capacity::a_peer_withholding_its_machine_has_room_by_what_it_says",
         "lib::plan::forecast::a_member_withholding_its_machine_readings_is_placed_by_its_room",
         "lib::trust::machine_readings_go_to_own_peers_and_to_another_persons_only_once_opted_in",

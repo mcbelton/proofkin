@@ -5,7 +5,7 @@
       "area": "pull-requests",
       "claim": "A CI-fix round is judged by CI's failing tests (issue #1301): once the failing tests CI's log names pass on the worker, a local cargo test check whose output accounts for every failure it reports, and fails only in tests the head CI ran declares and CI's log doesn't name as failing, doesn't stop the round when CI's log shows its run went through all its tests (the claims gate's N/M tests passed, nextest's M tests run: or cargo's N targets failed:). The round pushes the fix, lets CI verify it, and its comment warns: Warning: `test` fails on this worker, passed in CI: `<tests>`. CI verifies the fix on the new head.",
       "tests": [
-        "lib::agent::a_ci_fix_reads_local_test_failures_and_whether_ci_ran_every_test",
+        "lib::agent::pull_rounds::a_ci_fix_reads_local_test_failures_and_whether_ci_ran_every_test",
         "pull_reviews::a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_worker"
       ]
     },
