@@ -4770,12 +4770,6 @@ impl Inner {
             &repos.repos,
             |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
         );
-        let mut shares = self.shares.lock().unwrap().visible_with_repos(
-            &p.shares,
-            p.access,
-            &repos.repos,
-            |server| crate::shares::mcp_usable_by(server, p, self.owner_login.as_deref(), &squads),
-        );
         // Another person's peer gets a linked repository's folder only as far as its GitHub
         // account may read and write the repository.
         if let Some(access) = &self.repo_access {

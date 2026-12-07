@@ -556,6 +556,8 @@ pub fn record(
         refused_by: None,
         approval_note: None,
         automatic_merge: false,
+        account: None,
+        mcp: Vec::new(),
     });
 }
 
