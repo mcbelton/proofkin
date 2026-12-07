@@ -1789,6 +1789,8 @@ impl StepPeer {
             let hello = json!({
                 "type": "hello", "name": "worker", "addr": addr, "version": version,
                 "capabilities": ["copilot"],
+                // The plan's step runs in the worker's data folder, as a real worker shares it.
+                "shares": [{"name": "data", "access": "read-only"}],
             });
             let hello: Message = serde_json::from_value(hello).unwrap();
             write_message(&mut writer, &hello).await.unwrap();
