@@ -7,7 +7,7 @@
       "tests": [
         "pull_reviews::a_base_branch_refusal_is_tried_again_and_merged_without_a_person",
         "pull_reviews::a_merge_whose_answer_was_lost_is_found_merged_and_recorded_once",
-        "lib::github::only_merge_refusals_that_pass_are_retried"
+        "lib::github::pull_requests::only_merge_refusals_that_pass_are_retried"
       ]
     },
     {
@@ -17,7 +17,7 @@
       "tests": [
         "pull_reviews::a_required_review_refusal_is_left_to_the_owner_at_once_and_named",
         "pull_reviews::a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge",
-        "lib::github::only_merge_refusals_that_pass_are_retried"
+        "lib::github::pull_requests::only_merge_refusals_that_pass_are_retried"
       ]
     },
     {

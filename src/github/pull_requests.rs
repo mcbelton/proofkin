@@ -1,0 +1,968 @@
+//! Pull requests on GitHub: asking reviewers, the boss's checks of a plan's pull request
+//! before it merges it, the merge, and opening pull requests.
+
+use super::*;
+
+impl GithubCredentials {
+    pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
+        Ok(self.collaborator_permission(slug, login).await?
+            == crate::repo_access::RepoPermission::Write)
+    }
+
+    /// What GitHub account `login` may do in repository `slug`, as GitHub counts it: as a
+    /// collaborator, through a team or through its organization's base permission. An
+    /// account GitHub doesn't know, or that can't see the repository, has none.
+    pub async fn collaborator_permission(
+        &self,
+        slug: &str,
+        login: &str,
+    ) -> Result<crate::repo_access::RepoPermission> {
+        use crate::repo_access::RepoPermission;
+        if !login_ok(login) {
+            return Ok(RepoPermission::None);
+        }
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            &format!("repos/{slug}/collaborators/{login}/permission"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the collaborator permission request")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            let error = String::from_utf8_lossy(&out.stderr);
+            if error.contains("(HTTP 404)") {
+                return Ok(RepoPermission::None);
+            }
+            bail!(
+                "couldn't check {login}'s repository permission: {}",
+                error.trim()
+            );
+        }
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .context("reading GitHub's collaborator permission")?;
+        let permission = answer["permission"]
+            .as_str()
+            .context("GitHub didn't report the collaborator's permission")?;
+        // GitHub reports the effective base permission, including write for maintain.
+        Ok(RepoPermission::from_github(permission))
+    }
+
+    /// Asks GitHub account `login` to review pull request `number` of the repository. GitHub
+    /// refuses accounts that aren't its collaborators, and the pull request's author; the
+    /// error says why, in its words.
+    pub async fn request_reviewer(&self, repo: &Repo, number: u64, login: &str) -> Result<()> {
+        if !login_ok(login) {
+            bail!("{login:?} isn't a GitHub login");
+        }
+        let mut cmd = Command::new(gh_program());
+        cmd.args([
+            "api",
+            "--method",
+            "POST",
+            "--hostname",
+            &self.host,
+            &format!("repos/{}/pulls/{number}/requested_reviewers", repo.slug),
+            "--input",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+        for var in INHERITED_CREDENTIAL_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env("GH_TOKEN", &self.token)
+            .env("GH_HOST", &self.host)
+            .env("GH_PROMPT_DISABLED", "1");
+        let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let body = serde_json::json!({ "reviewers": [login] }).to_string();
+            stdin
+                .write_all(body.as_bytes())
+                .await
+                .context("sending the request to the GitHub CLI")?;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .context("running the GitHub CLI (gh)")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // GitHub's message, from its JSON answer or the CLI's.
+        let said = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        bail!("{}", reviewer_refusal(&said, &repo.slug))
+    }
+
+    pub(crate) async fn pull_request_state(&self, slug: &str, number: u64) -> Result<Reply> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        GhApi::new(self.clone())
+            .graphql(
+                "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                        id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        mergedBy { login }
+                        commits(last: 1) { nodes { commit { oid statusCheckRollup { state
+                            contexts(first: 10) { nodes {
+                                ... on CheckRun { name } ... on StatusContext { context }
+                            } }
+                        } } } }
+                    } }
+                }",
+                serde_json::json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await
+    }
+
+    pub(crate) async fn comment_on_pull_request(&self, id: &str, body: &str) -> Result<()> {
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "mutation PullRequestUpdateComment($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }",
+                serde_json::json!({ "id": id, "body": body }),
+            )
+            .await?;
+        let data = reviews::confirmed(reply)?;
+        if !data["addComment"].is_object() {
+            bail!("GitHub didn't confirm that it added the comment");
+        }
+        Ok(())
+    }
+
+    /// Reads an adopted PR without relying on a connected worker's readiness report.
+    pub(crate) async fn check_unattended_pull(
+        &self,
+        host: &str,
+        slug: &str,
+        pull: &crate::pulls::retry::PullRef,
+        branch: &str,
+        signed: &str,
+    ) -> Result<UnattendedPull> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        let data = reviews::confirmed(self.pull_request_state(slug, pull.number).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        check_plan_pull_branch(pr, branch)?;
+        match pr["state"].as_str() {
+            Some("MERGED") => return Ok(UnattendedPull::Merged),
+            Some("CLOSED") => return Ok(UnattendedPull::Closed),
+            Some("OPEN") => {}
+            _ => bail!("GitHub didn't report the pull request's state"),
+        }
+        let head = pr["headRefOid"]
+            .as_str()
+            .filter(|head| full_commit_id(head))
+            .context("GitHub didn't identify the pull request's head")?;
+        if pr["mergeable"].as_str() == Some("CONFLICTING") {
+            bail!("merge conflicts need to be resolved");
+        }
+        let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+        if matches!(checks.as_str(), Some("FAILURE" | "ERROR")) {
+            bail!("failed GitHub checks need to be fixed");
+        }
+        // An open thread needs a person or worker even when branch protection blocks the PR.
+        let id = self.check_plan_review_threads(slug, pr, false).await?;
+        if matches!(checks.as_str(), Some("PENDING" | "EXPECTED")) {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for GitHub checks to finish",
+            ));
+        }
+        if pr["mergeable"].as_str() == Some("UNKNOWN") {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for GitHub to report mergeability",
+            ));
+        }
+        check_plan_pull_clean(pr)?;
+        // Without branch protection GitHub reports a head clean before its CI starts.
+        if !crate::pulls::ci_started(pr) {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for GitHub checks to start",
+            ));
+        }
+        ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
+        self.require_pull_ancestry(slug, signed, head).await?;
+        let ready = ReadyPullRequest {
+            number: pull.number,
+            url: pull.url.clone(),
+            head: head.to_owned(),
+            without_ci: None,
+        };
+        Ok(UnattendedPull::Ready { id, ready })
+    }
+
+    async fn require_pull_ancestry(&self, slug: &str, signed: &str, head: &str) -> Result<()> {
+        if !full_commit_id(signed) || !full_commit_id(head) {
+            bail!("the signed work or the pull request's head isn't a full commit ID");
+        }
+        if head == signed {
+            return Ok(());
+        }
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            &format!("repos/{slug}/compare/{signed}...{head}?per_page=1"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the commit comparison")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub couldn't compare the signed work to the pull request's head: {}",
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        let compared: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        if compared["merge_base_commit"]["sha"].as_str() != Some(signed) {
+            bail!("the branch no longer contains the signed work");
+        }
+        Ok(())
+    }
+
+    /// Whether `head` doesn't contain the current commit of the base branch `base`.
+    async fn base_missing(&self, slug: &str, base: &str, head: &str) -> Result<bool> {
+        if base.starts_with('-') || base.contains("..") || base.contains(['?', '#', ' ']) {
+            bail!("GitHub reported an unexpected base branch name");
+        }
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            &format!("repos/{slug}/compare/{base}...{head}?per_page=1"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the commit comparison")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub couldn't compare the pull request's head to its base branch: {}",
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        let compared: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        let behind = compared["behind_by"]
+            .as_u64()
+            .context("GitHub's commit comparison didn't say how far behind the head is")?;
+        Ok(behind > 0)
+    }
+
+    pub(crate) async fn check_review_pull(
+        &self,
+        slug: &str,
+        number: u64,
+        branch: &str,
+    ) -> Result<ReviewPull> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let data = reviews::confirmed(GhApi::new(self.clone()).graphql(
+            "query PullRequestDeclineRevision($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                    id state title baseRefOid headRefName headRefOid isCrossRepository
+                    commits(last: 1) { nodes { commit {
+                        oid status { context(name: \"proofkin\") { state description } }
+                    } } }
+                } }
+            }",
+            serde_json::json!({ "owner": owner, "name": name, "number": number }),
+        ).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("OPEN") {
+            bail!("GitHub didn't report the pull request as open");
+        }
+        check_plan_pull_branch(pr, branch)?;
+        let oid = |field: &str| {
+            pr[field]
+                .as_str()
+                .filter(|oid| full_commit_id(oid))
+                .map(str::to_owned)
+                .with_context(|| format!("GitHub didn't report the pull request's {field}"))
+        };
+        let head = oid("headRefOid")?;
+        let commit = &pr["commits"]["nodes"][0]["commit"];
+        let status = &commit["status"]["context"];
+        let decline_status = commit["oid"].as_str() == Some(head.as_str())
+            && status["state"].as_str() == Some("FAILURE")
+            && status["description"]
+                .as_str()
+                .is_some_and(|description| description.starts_with(reviews::DECLINED_STATUS));
+        Ok(ReviewPull {
+            id: pr["id"]
+                .as_str()
+                .context("GitHub didn't identify the pull request")?
+                .to_owned(),
+            title: pr["title"]
+                .as_str()
+                .context("GitHub didn't report the pull request's title")?
+                .to_owned(),
+            head,
+            base: oid("baseRefOid")?,
+            decline_status,
+        })
+    }
+
+    pub(crate) async fn pull_request_diff(&self, slug: &str, number: u64) -> Result<String> {
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            "--header",
+            "Accept: application/vnd.github.diff",
+            &format!("repos/{slug}/pulls/{number}"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the pull request diff request")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub couldn't provide the pull request diff: {}",
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Checks the pull request the folder's agent reported `ready` before the boss merges it,
+    /// and returns its ID. It passes only once CI ran on the ready head and passed. Older
+    /// agents report a head ready as soon as GitHub calls it clean, even before its CI
+    /// starts, so this asks GitHub again every `wait.every`, for up to `wait.up_to`, while
+    /// the checks haven't started or finished. When `strict` (the merge queue), a head that
+    /// doesn't contain its base branch's current commit is reported behind: its CI didn't
+    /// test what merging it would make. When `ready` carries the signed record of the checks
+    /// its agent ran on the head without CI (which the caller verified), the head passes
+    /// without CI too, as long as no CI started on it and the repository has no CI workflow
+    /// (#1153).
+    pub(crate) async fn check_plan_merge(
+        &self,
+        host: &str,
+        slug: &str,
+        branch: &str,
+        ready: &ReadyPullRequest,
+        wait: ChecksWait,
+        strict: bool,
+    ) -> Result<PlanMergeCheck> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        // Never use a peer's URL as a command target: check it against the step's folder.
+        let url = format!("https://{host}/{slug}/pull/{}", ready.number);
+        if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
+            bail!("the ready pull request isn't in the folder's linked repository");
+        }
+        if !full_commit_id(&ready.head) {
+            bail!("the folder's agent didn't report a full head commit ID");
+        }
+        let api = GhApi::new(self.clone());
+        let short = &ready.head[..7];
+        let deadline = tokio::time::Instant::now() + wait.up_to;
+        loop {
+            let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+            let pr = &data["repository"]["pullRequest"];
+            if pr["state"].as_str() != Some("OPEN") {
+                bail!("GitHub didn't report the pull request as open");
+            }
+            if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
+                bail!("the pull request's head changed on GitHub");
+            }
+            check_plan_pull_branch(pr, branch)?;
+            // Waiting for CI won't resolve a conflict or mark a draft ready for review.
+            if pr["mergeable"].as_str() == Some("CONFLICTING")
+                || pr["isDraft"].as_bool() != Some(false)
+            {
+                bail!("GitHub didn't report the pull request as clean and mergeable");
+            }
+            let verdict = ci::ready_checks(&api, slug, ready.number, &ready.head).await?;
+            if let ChecksVerdict::Failed(name) = &verdict {
+                bail!("not all GitHub checks passed: `{name}` failed on `{short}`");
+            }
+            // The pull request's state may predate checks that finished since it was read.
+            let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+            let pending = verdict == ChecksVerdict::Pending
+                || matches!(rollup.as_str(), Some("PENDING" | "EXPECTED"));
+            // GitHub may still be working out whether the pull request can be merged.
+            let unknown = pr["mergeable"].as_str() == Some("UNKNOWN")
+                || pr["mergeStateStatus"].as_str() == Some("UNKNOWN");
+            let settled = !pending && !unknown;
+            let without_ci = settled
+                && verdict == ChecksVerdict::NotStarted
+                && ready.without_ci.is_some()
+                && self.workflow_files(slug).await?.is_empty();
+            if settled && (verdict == ChecksVerdict::Passed || without_ci) {
+                check_plan_pull_clean(pr)?;
+                let id = self.check_plan_review_threads(slug, pr, true).await?;
+                if strict {
+                    let base = pr["baseRefName"]
+                        .as_str()
+                        .filter(|base| !base.is_empty())
+                        .context("GitHub didn't report the pull request's base branch")?;
+                    if self.base_missing(slug, base, &ready.head).await? {
+                        return Ok(PlanMergeCheck::Behind {
+                            base: base.to_owned(),
+                        });
+                    }
+                }
+                if without_ci {
+                    return Ok(PlanMergeCheck::WithoutCi(id));
+                }
+                return Ok(PlanMergeCheck::Ready(id));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let waited = crate::pulls::duration_words(wait.up_to);
+                if verdict == ChecksVerdict::NotStarted {
+                    bail!("no GitHub checks started on `{short}` in {waited}");
+                }
+                if pending {
+                    bail!("GitHub checks on `{short}` didn't finish in {waited}");
+                }
+                bail!("GitHub didn't report the pull request as clean and mergeable in {waited}");
+            }
+            // Less often while the token's rate limit runs low (#1212).
+            let every = rate_limit::pace(&self.host, &self.user, wait.every);
+            tokio::time::sleep(every.min(deadline.saturating_duration_since(now))).await;
+        }
+    }
+
+    async fn check_plan_review_threads(
+        &self,
+        slug: &str,
+        pr: &serde_json::Value,
+        writer_only: bool,
+    ) -> Result<String> {
+        let id = pr["id"]
+            .as_str()
+            .context("GitHub didn't identify the pull request")?;
+        if reviews::has_open_thread(self, slug, id, writer_only).await? {
+            if writer_only {
+                bail!("a review thread from someone with write access is unresolved");
+            }
+            bail!("an open review thread needs to be resolved");
+        }
+        Ok(id.to_owned())
+    }
+
+    /// Whether the pull request `ready` names was merged (#1132): `Some(true)` by this
+    /// account at the ready head (a merge whose answer was lost), `Some(false)` otherwise,
+    /// and `None` while it isn't merged.
+    pub(crate) async fn plan_pull_merged(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<bool>> {
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("MERGED") {
+            return Ok(None);
+        }
+        let by_boss = pr["headRefOid"].as_str() == Some(ready.head.as_str())
+            && pr["mergedBy"]["login"]
+                .as_str()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&self.user));
+        Ok(Some(by_boss))
+    }
+
+    /// Merges the base branch into the branch of the pull request `ready` names through
+    /// GitHub's update-branch API, as the boss, with a merge commit as the step's agent would
+    /// make, and only while its head is still the ready head (#1164). Any refusal other than
+    /// a conflict or a moved head fails with GitHub's message.
+    pub(crate) async fn update_plan_pull_branch(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<BranchUpdate> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        let url = format!("https://{host}/{slug}/pull/{}", ready.number);
+        if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
+            bail!("the ready pull request isn't in the folder's linked repository");
+        }
+        if !full_commit_id(&ready.head) {
+            bail!("the folder's agent didn't report a full head commit ID");
+        }
+        let endpoint = format!("repos/{slug}/pulls/{}/update-branch", ready.number);
+        let body = serde_json::json!({ "expected_head_sha": ready.head });
+        match GhApi::new(self.clone())
+            .rest("PUT", &endpoint, Some(&body))
+            .await
+        {
+            Ok(_) => Ok(BranchUpdate::Updated),
+            Err(error) => {
+                let said = format!("{error:#}").to_ascii_lowercase();
+                if said.contains("merge conflict") {
+                    Ok(BranchUpdate::Conflict)
+                } else if said.contains("expected head sha") {
+                    Ok(BranchUpdate::HeadMoved)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Asks GitHub to merge the pull request at its ready head, as the boss. A refusal, or
+    /// no answer, is a [`MergeRefusal`].
+    pub(crate) async fn merge_plan_pull(
+        &self,
+        slug: &str,
+        id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<()> {
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "pr",
+            "merge",
+            &ready.number.to_string(),
+            "--repo",
+            &format!("{}/{slug}", self.host),
+            "--merge",
+            "--match-head-commit",
+            &ready.head,
+        ]);
+        let Ok(out) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await else {
+            return Err(MergeRefusal::new(MERGE_NO_ANSWER).into());
+        };
+        let out = out.context("running the GitHub CLI (gh) to merge the pull request")?;
+        if !out.status.success() {
+            return Err(MergeRefusal::new(String::from_utf8_lossy(&out.stderr).trim()).into());
+        }
+        // A successful CLI exit can also mean the PR was already merged or was queued.
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)
+            .context("GitHub didn't confirm the merge")?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["id"].as_str() != Some(id)
+            || pr["state"].as_str() != Some("MERGED")
+            || !pr["mergedBy"]["login"]
+                .as_str()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&self.user))
+        {
+            bail!("GitHub didn't confirm that the boss merged the pull request");
+        }
+        Ok(())
+    }
+
+    /// The base branch of pull request `number` (#1174).
+    pub(crate) async fn plan_pull_base(&self, slug: &str, number: u64) -> Result<String> {
+        let data = reviews::confirmed(self.pull_request_state(slug, number).await?)?;
+        let base = data["repository"]["pullRequest"]["baseRefName"]
+            .as_str()
+            .filter(|base| safe_branch(base))
+            .context("GitHub didn't report the pull request's base branch")?;
+        Ok(base.to_owned())
+    }
+
+    /// Opens a pull request from `head` into the repository's branch; returns its URL.
+    pub async fn create_pr(
+        &self,
+        repo: &Repo,
+        head: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String> {
+        self.create_pr_with_draft(repo, head, title, body, false)
+            .await
+    }
+
+    pub(crate) async fn create_pr_with_draft(
+        &self,
+        repo: &Repo,
+        head: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<String> {
+        let mut cmd = Command::new(gh_program());
+        cmd.args([
+            "pr",
+            "create",
+            "--repo",
+            &format!("{}/{}", repo.host, repo.slug),
+            "--base",
+            &repo.branch,
+            "--head",
+            head,
+            "--title",
+            title,
+            "--body-file",
+            "-",
+        ])
+        // A multiline body can't be passed as an argument to a Windows batch launcher.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+        if draft {
+            cmd.arg("--draft");
+        }
+        for var in INHERITED_CREDENTIAL_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env("GH_TOKEN", &self.token)
+            .env("GH_HOST", &self.host)
+            .env("GH_PROMPT_DISABLED", "1");
+        let mut child = cmd
+            .spawn()
+            .context("running the GitHub CLI (gh) to open the pull request")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("opening a pipe to the GitHub CLI")?;
+        let send = async move {
+            use tokio::io::AsyncWriteExt;
+            let mut pipe = stdin;
+            pipe.write_all(body.as_bytes()).await
+        };
+        let (sent, out) = tokio::join!(send, child.wait_with_output());
+        let out = out.context("running the GitHub CLI (gh) to open the pull request")?;
+        if !out.status.success() {
+            bail!(
+                "opening the pull request failed: {}",
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        sent.context("sending the pull request's description to the GitHub CLI")?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("https://"))
+            .unwrap_or(text.trim())
+            .to_owned())
+    }
+}
+
+pub(crate) struct ReviewPull {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) head: String,
+    pub(crate) base: String,
+    pub(crate) decline_status: bool,
+}
+
+impl ReviewPull {
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.head == other.head
+            && self.base == other.base
+            && self.title == other.title
+    }
+}
+
+pub(crate) enum UnattendedPull {
+    Ready { id: String, ready: ReadyPullRequest },
+    Waiting(&'static str),
+    Merged,
+    Closed,
+}
+
+/// What the boss's check of a ready pull request found.
+pub(crate) enum PlanMergeCheck {
+    /// Its CI passed: the pull request's ID, to merge it.
+    Ready(String),
+    /// Its repository has no CI, and the checks its folder's agent ran and signed passed
+    /// (#1153): the pull request's ID, to merge it.
+    WithoutCi(String),
+    /// Its CI passed, but the head doesn't contain the base branch's current commit.
+    Behind { base: String },
+}
+
+/// What GitHub did when the boss asked it to merge a pull request's base branch into its
+/// branch (see [`GithubCredentials::update_plan_pull_branch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchUpdate {
+    /// It merges the base in, with a merge commit.
+    Updated,
+    /// The base conflicts with the branch: the step's conflict round resolves it.
+    Conflict,
+    /// The branch's head isn't the ready head any more: someone else changed it.
+    HeadMoved,
+}
+
+/// What [`GithubCredentials::merge_plan_pull`] says when GitHub didn't answer in time.
+const MERGE_NO_ANSWER: &str = "GitHub didn't answer the merge request in 60 seconds";
+
+/// GitHub refused the boss's merge request, or didn't answer it (#1132): what it said.
+#[derive(Debug)]
+pub(crate) struct MergeRefusal {
+    pub(crate) said: String,
+}
+
+impl MergeRefusal {
+    pub(crate) fn new(said: impl Into<String>) -> Self {
+        Self {
+            said: crate::github_policy::in_words(&said.into()),
+        }
+    }
+
+    /// Why GitHub refused, in a few words, when the refusal passes and the same merge may
+    /// work moments later: the base branch moved while GitHub was merging, a server error
+    /// or no answer, a secondary rate limit, or mergeability GitHub was still computing.
+    /// `None` when it doesn't pass: a required review or check, a merge method the
+    /// repository doesn't allow, a conflict, a head that moved, or anything else.
+    pub(crate) fn passes(&self) -> Option<&'static str> {
+        let said = self.said.to_ascii_lowercase();
+        if crate::github_policy::Refusal::of(&self.said).is_some() {
+            return None;
+        }
+        if said.contains("base branch was modified") {
+            return Some("base branch was modified");
+        }
+        const STAYS: [&str; 13] = [
+            "required",
+            "approving review",
+            "changes requested",
+            "merge method",
+            "not allowed",
+            "prohibit",
+            "conflict",
+            "cleanly",
+            "head branch was modified",
+            "head was modified",
+            "permission",
+            "write access",
+            "draft",
+        ];
+        if STAYS.iter().any(|stays| said.contains(stays)) {
+            return None;
+        }
+        let has = |words: &[&str]| words.iter().any(|word| said.contains(word));
+        if has(&["secondary rate limit", "submitted too quickly"]) {
+            Some("a secondary rate limit")
+        } else if has(&["http 5", "server error", "something went wrong"]) {
+            Some("a GitHub server error")
+        } else if has(&["didn't answer", "timed out", "timeout"]) {
+            Some("no answer in time")
+        } else if has(&["not mergeable", "mergeability"]) {
+            Some("GitHub was still checking whether it can be merged")
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for MergeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.said == MERGE_NO_ANSWER {
+            return f.write_str(&self.said);
+        }
+        write!(f, "GitHub refused to merge the pull request: {}", self.said)
+    }
+}
+
+impl std::error::Error for MergeRefusal {}
+
+pub(super) fn full_commit_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether `branch` is a plain branch name, safe in a REST path.
+pub(super) fn safe_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with(['-', '/'])
+        && !branch.ends_with('/')
+        && !branch.contains("..")
+        && !branch.contains(['?', '#', ' ', '\\', '%', '~', '^', ':', '*', '['])
+}
+
+fn check_plan_pull_branch(pr: &serde_json::Value, branch: &str) -> Result<()> {
+    if pr["headRefName"].as_str() != Some(branch)
+        || pr["isCrossRepository"].as_bool() != Some(false)
+    {
+        bail!("the pull request isn't for this step's branch");
+    }
+    Ok(())
+}
+
+fn check_plan_pull_clean(pr: &serde_json::Value) -> Result<()> {
+    if pr["mergeable"].as_str() != Some("MERGEABLE")
+        || pr["mergeStateStatus"].as_str() != Some("CLEAN")
+        || pr["isDraft"].as_bool() != Some(false)
+    {
+        bail!("GitHub didn't report the pull request as clean and mergeable");
+    }
+    Ok(())
+}
+
+/// The author of a fetched pull request head that still contains the signed work.
+pub(crate) async fn pull_head_author(
+    dir: &Path,
+    signed: &str,
+    head: &str,
+) -> Result<Option<String>> {
+    if !full_commit_id(signed) || !full_commit_id(head) {
+        bail!("the signed work or the pull request's head isn't a full commit ID");
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", signed, head])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running git merge-base")?;
+    match out.status.code() {
+        Some(0) => {
+            let (ok, author) = local_git(dir, &["show", "-s", "--format=%an", head, "--"]).await?;
+            if !ok {
+                bail!("git couldn't read the head commit's author");
+            }
+            Ok(Some(author.trim().to_owned()))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git couldn't check the pull request's ancestry: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// Whether `login` can be a GitHub account's login: letters, digits and hyphens (not first
+/// or last), then for a managed user (Enterprise Managed Users) an underscore and its
+/// enterprise's short code; at most 39 characters.
+pub fn login_ok(login: &str) -> bool {
+    let (handle, code) = match login.split_once('_') {
+        Some((handle, code)) => (handle, Some(code)),
+        None => (login, None),
+    };
+    login.len() <= 39
+        && !handle.is_empty()
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !handle.starts_with('-')
+        && !handle.ends_with('-')
+        && code.is_none_or(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Why GitHub didn't ask a reviewer, in a few words: GitHub's message `said`, shortened when
+/// it is one it is known to give.
+fn reviewer_refusal(said: &str, slug: &str) -> String {
+    if said.contains("not a collaborator") {
+        format!("not a collaborator of {slug}")
+    } else if said.contains("pull request author") {
+        "the pull request's author".to_owned()
+    } else if said.is_empty() {
+        "GitHub didn't say why".to_owned()
+    } else {
+        said.trim_start_matches("gh: ").chars().take(200).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_merge_refusals_that_pass_are_retried() {
+        for (said, passes) in [
+            (
+                "GraphQL: Base branch was modified. Review and try the merge again. \
+                 (mergePullRequest)",
+                Some("base branch was modified"),
+            ),
+            (
+                "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+                Some("a GitHub server error"),
+            ),
+            (MERGE_NO_ANSWER, Some("no answer in time")),
+            (
+                "GraphQL: You have exceeded a secondary rate limit.",
+                Some("a secondary rate limit"),
+            ),
+            (
+                "GraphQL: Pull Request is not mergeable (mergePullRequest)",
+                Some("GitHub was still checking whether it can be merged"),
+            ),
+            (
+                "GraphQL: At least 1 approving review is required by reviewers with write \
+                 access. (mergePullRequest)",
+                None,
+            ),
+            ("GraphQL: Required status check \"ci\" is expected.", None),
+            (
+                "GraphQL: Merge commits are not allowed on this repository.",
+                None,
+            ),
+            ("GraphQL: Pull Request has merge conflicts", None),
+            (
+                "GraphQL: Head branch was modified. Review and try the merge again.",
+                None,
+            ),
+            ("write access required", None),
+            ("could not resolve to a repository", None),
+        ] {
+            assert_eq!(MergeRefusal::new(said).passes(), passes, "{said}");
+        }
+    }
+
+    #[test]
+    fn reviewers_are_github_logins_and_a_refusal_says_why_in_a_few_words() {
+        for ok in [
+            "octocat",
+            "a",
+            "mc-belton",
+            "A1-b2",
+            "mona-cat_octo",
+            "beltoalb_microsoft",
+        ] {
+            assert!(login_ok(ok), "{ok}");
+        }
+        let long = "a".repeat(40);
+        for bad in [
+            "",
+            "-x",
+            "x-",
+            "_x",
+            "x_",
+            "a_b_c",
+            "a-_b",
+            "a_b-c",
+            "a.b",
+            "a b",
+            "@x",
+            long.as_str(),
+        ] {
+            assert!(!login_ok(bad), "{bad}");
+        }
+        assert_eq!(
+            reviewer_refusal(
+                "Reviews may only be requested from collaborators. One or more of the users or teams you specified is not a collaborator of the acme/app repository.",
+                "acme/app"
+            ),
+            "not a collaborator of acme/app"
+        );
+        assert_eq!(
+            reviewer_refusal(
+                "Review cannot be requested from pull request author.",
+                "acme/app"
+            ),
+            "the pull request's author"
+        );
+        assert_eq!(reviewer_refusal("", "acme/app"), "GitHub didn't say why");
+        assert_eq!(
+            reviewer_refusal("gh: Not Found (HTTP 404)", "acme/app"),
+            "Not Found (HTTP 404)"
+        );
+    }
+}

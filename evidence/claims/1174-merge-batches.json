@@ -25,7 +25,7 @@
       "tests": [
         "pull_reviews::without_ci_on_batch_branches_the_queue_keeps_one_at_a_time_and_says_why",
         "lib::plan::merge_queue::without_ci_on_batch_branches_the_queue_goes_one_at_a_time",
-        "lib::github::ci_on_batch_branches_is_read_from_the_workflows_push_filters"
+        "lib::github::batches::ci_on_batch_branches_is_read_from_the_workflows_push_filters"
       ]
     },
     {
