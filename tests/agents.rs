@@ -26,7 +26,7 @@ use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
 use proofkin::repo_access::{Checks, Own, Permissions, RECHECK_AFTER, RepoAccess, RepoPermission};
 use proofkin::runs::{RunRecord, Verdict};
 use proofkin::shares::{DATA_SHARE, ShareInfo, ShareStore, parse_checks, parse_task_limit};
-use proofkin::trust::ProvenGithub;
+use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::{
     Access, Agent, AgentConfig, EndpointId, Event, Executor, LlmTask, Network, Profile, Provider,
     Ran, SecretKey, TaskContext, TrustStore, TrustedPeer, Usage,
@@ -4537,11 +4537,8 @@ impl GithubShare {
             .save(&self.repos_path())
             .unwrap();
         alice.grant("bob", Access::Full, &["app"]);
-        let bob_gh = ProvenGithub {
-            login: "bob-gh".into(),
-            host: "github.com".into(),
-        };
-        alice.trust.set_proven_github(&bob.id(), Some(bob_gh));
+        let bob_gh = GithubAccount::parse("bob-gh").unwrap();
+        assert!(alice.trust.prove(&bob.id(), &bob_gh, 1));
         alice.trust.set_other_person(bob.id(), true);
         (alice, bob)
     }
@@ -6443,9 +6440,8 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
         login: "boss-gh".into(),
         host: "github.com".into(),
     };
-    worker
-        .trust
-        .set_proven_github(&boss.id(), Some(boss_gh.clone()));
+    let proof = GithubAccount::new(&boss_gh.host, &boss_gh.login).unwrap();
+    assert!(worker.trust.prove(&boss.id(), &proof, 1));
     proofkin::models::set_default(&mut worker.models, Provider::Copilot, Some("fake-big")).unwrap();
     let mut allowed = worker.shares.clone();
     allowed.set_pull_requests("app", true, false).unwrap();

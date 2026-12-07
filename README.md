@@ -1456,9 +1456,9 @@ proofkin peers verify bob --profile alice           # check bob's account now
   ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)) does so
   only as the account it proved at the repository's host: an offer made as another login
   isn't used, nor shown on its card.
-- **Your own accounts.** `proofkin peers mine` lists the GitHub accounts that are yours. A
-  peer that proves one of them is [your own](#your-own-peers) unless you marked it as another
-  person's (`owners_own` in `/api/state`, **yours** on the allowlist).
+- **Your own accounts.** A peer that proves the GitHub account your profile signs in with, or
+  one `proofkin peers mine` lists as yours, is [your own](#your-own-peers) unless you marked
+  it as another person's (`owners_own` in `/api/state`, **yours** on the allowlist).
 - **Checked again.** A peer proves its account again on every reconnect and every day while
   connected; for a peer that isn't connected, GitHub is asked every day whether it still
   finds the account. When GitHub no longer finds the account, reports it suspended, or the
@@ -1567,8 +1567,9 @@ your model writes all follow it. A peer is your own when:
 - you marked it as yours: `proofkin peers own <peer> on --profile P`, `peers allow ... --own`,
   or ticking **This is one of my own machines or agents** in its **Change…**. `proofkin join`
   marks the boss a machine invite set the profile up for;
-- it [proved](#proven-github-accounts) one of your GitHub accounts (`proofkin peers mine`, or
-  the account your profile signs in to GitHub with, for linked repositories' checks).
+- it [proved](#proven-github-accounts) one of your GitHub accounts (the one your profile signs
+  in to GitHub with, or one `proofkin peers mine` lists), unless it is paused until it proves
+  its account again.
 
 A peer you mark as [another person's](#another-persons-peers) never is, whatever it proved.
 A GitHub login typed for a peer (`peers github`, `--github`) makes no peer yours: it is only
@@ -1588,6 +1589,10 @@ only your login typed, or one marked as another person's, isn't.
 `lib::trust::the_one_time_migration_marks_typed_owner_logins_and_joined_bosses_as_own_and_names_them`
 and `lib::trust::the_profiles_own_marks_migration_runs_once_and_returns_the_feed_item` check
 the migration (claim OWN-PEERS-1325).
+`lib::trust::a_peer_that_proved_the_profiles_own_account_is_the_owners_own` checks that a peer
+that proved the account your profile signs in with is your own with no account listed by
+`peers mine`, but not while it is paused until it proves it again (claim
+OWN-PEERS-PROVEN-ACCOUNT-1325).
 
 ### Another person's peers
 
@@ -1677,13 +1682,14 @@ limit what a stolen or misused key can do:
   until that peer has answered once since the agent started, so peers that were offline get
   it later. A peer that trusts the old key moves its entry to the new key, with its name,
   grants, shared folders, Microsoft 365 grant, GitHub account, control grant, recovery key
-  and whether it is another person's peer, and its feed says so. The old key keeps working
-  there as the new one until the grace period ends (default 24 hours, from `0s` to `30d`);
-  then the peer closes the old key's connections and refuses it from then on. A statement the
-  old key didn't sign moves nothing, and nor does one for a key the peer never allowlisted; a
-  peer that already allowlisted the new key keeps that entry. Restart the agent to connect
-  with the new key (`peers id` shows it). A profile whose key comes from
-  `PROOFKIN_IDENTITY_FILE` changes it in that file instead.
+  and whether it is another person's peer, and its feed says so. The GitHub account the old
+  key [proved](#proven-github-accounts) goes with it, and so does a pause until it proves its
+  account again. The old key keeps working there as the new one until the grace period ends
+  (default 24 hours, from `0s` to `30d`); then the peer closes the old key's connections and
+  refuses it from then on. A statement the old key didn't sign moves nothing, and nor does one
+  for a key the peer never allowlisted; a peer that already allowlisted the new key keeps that
+  entry. Restart the agent to connect with the new key (`peers id` shows it). A profile whose
+  key comes from `PROOFKIN_IDENTITY_FILE` changes it in that file instead.
 - **Revoke with a recovery key:** when you set up a profile, run
   `proofkin peers recovery-key --out boss-recovery.key --profile boss` and move the file,
   readable only by you, to offline storage. A profile makes one recovery key. Once its agent

@@ -11061,8 +11061,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 && !trust.own_accounts.iter().any(|own| own.is(&host, &login))
             {
                 println!(
-                    "This profile signs in to GitHub as {host}/{login}; to count it as yours: proofkin peers mine --add {host}/{login} --profile {}",
-                    profile.name
+                    "This profile signs in to GitHub as {host}/{login}, which is yours too: a peer that proves it is your own"
                 );
             }
         }

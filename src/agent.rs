@@ -7333,8 +7333,8 @@ impl Inner {
             let github = {
                 let live = self.trust.lock().unwrap();
                 match &self.repo_access {
-                    Some(access) => access.trust_now(&live).proven_github(id).cloned(),
-                    None => live.proven_github(id).cloned(),
+                    Some(access) => access.trust_now(&live).proven_github(id),
+                    None => live.proven_github(id),
                 }
             };
             let model = authorship::commit_model(&share.path, &ask.commit).await;

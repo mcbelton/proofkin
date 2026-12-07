@@ -329,7 +329,6 @@ impl RepoAccess {
         if let OwnSource::Profile { profile, .. } = &self.own
             && let Ok(saved) = profile.trust()
         {
-            trust.github_proven = saved.github_proven;
             trust.others = saved.others;
             for peer in &mut trust.peers {
                 peer.own = saved.peers.iter().any(|s| s.id == peer.id && s.own);
@@ -474,7 +473,7 @@ impl RepoAccess {
             for repo in exposed(share, repos) {
                 let kept = checks.latest(peer, repo).filter(|c| {
                     before.contains(folder)
-                        && c.current(account)
+                        && c.current(account.as_ref())
                         && c.permission > RepoPermission::None
                 });
                 let note = match kept {
@@ -534,7 +533,9 @@ impl RepoAccess {
         let checks = self.checks();
         for repo in exposed {
             let shown = shown(repo);
-            let last = checks.latest(peer, repo).filter(|c| c.current(account));
+            let last = checks
+                .latest(peer, repo)
+                .filter(|c| c.current(account.as_ref()));
             let check = match last.filter(|c| c.age() <= RECHECK_AFTER) {
                 Some(check) => check.clone(),
                 None => {
@@ -607,7 +608,10 @@ impl RepoAccess {
         let account = trust.proven_github(peer);
         let mut standing = Standing::Granted;
         for repo in exposed {
-            let here = match checks.latest(peer, repo).filter(|c| c.current(account)) {
+            let here = match checks
+                .latest(peer, repo)
+                .filter(|c| c.current(account.as_ref()))
+            {
                 None => Standing::Unchecked,
                 Some(check) => match check.permission {
                     RepoPermission::None => {
@@ -687,7 +691,7 @@ impl RepoAccess {
                     // nothing new.
                     if before
                         .latest(&peer.id, repo)
-                        .is_some_and(|c| c.current(account))
+                        .is_some_and(|c| c.current(account.as_ref()))
                     {
                         continue;
                     }
@@ -909,6 +913,11 @@ mod tests {
         }
     }
 
+    /// A GitHub account a peer proves (#1204): `login` on github.com, or `host/login`.
+    fn proof(spec: &str) -> crate::trust::GithubAccount {
+        crate::trust::GithubAccount::parse(spec).unwrap()
+    }
+
     /// Alice's agent shares folder `app`, her clone of `acme/app`, and its data folder.
     /// Bob's peer `bob` (its key `bob_key`) proved GitHub account `bob-gh`.
     struct Alice {
@@ -942,7 +951,7 @@ mod tests {
             let bob = bob_key.public();
             let mut trust = TrustStore::default();
             trust.allow(peer("bob", bob, &["data", "app"]));
-            trust.set_proven_github(&bob, Some(account("bob-gh")));
+            assert!(trust.prove(&bob, &proof("bob-gh"), 1));
             Self {
                 _dir: dir,
                 github,
@@ -1042,14 +1051,12 @@ mod tests {
         );
 
         let mut trust = alice.trust.clone();
-        trust.set_proven_github(&alice.bob, None);
+        trust.proven.remove(&alice.bob.to_string());
         assert_eq!(
             alice.share(&trust, &alice.bob, "bob").await.unwrap_err(),
             "bob has proven no GitHub account to read acme/app with, so it can't have folder app"
         );
-        let mut elsewhere = account("bob-gh");
-        elsewhere.host = "code.example.com".into();
-        trust.set_proven_github(&alice.bob, Some(elsewhere));
+        assert!(trust.prove(&alice.bob, &proof("code.example.com/bob-gh"), 1));
         assert_eq!(
             alice.share(&trust, &alice.bob, "bob").await.unwrap_err(),
             "bob's proven GitHub account bob-gh is on code.example.com, not on github.com, so \
@@ -1092,9 +1099,9 @@ mod tests {
             SecretKey::generate().public(),
         );
         let mut trust = alice.trust.clone();
-        // An account the owner lists as theirs (`proofkin peers mine`), proved by desktop.
+        // An account the owner lists as theirs (`proofkin peers mine`), proved by desktop, and
+        // the account the owner's profile signs in with, proved by laptop.
         trust.own_accounts = vec![crate::trust::GithubAccount::parse("alice-work").unwrap()];
-        trust.set_proven_github(&laptop, Some(account("Alice-GH")));
         let peers = [
             ("worker", worker),
             ("desktop", desktop),
@@ -1110,6 +1117,7 @@ mod tests {
                     let work = crate::trust::GithubAccount::parse("Alice-Work").unwrap();
                     assert!(trust.prove(&desktop, &work, 1));
                 }
+                "laptop" => assert!(trust.prove(&laptop, &proof("Alice-GH"), 1)),
                 _ => {}
             }
             assert_eq!(
@@ -1201,7 +1209,7 @@ mod tests {
         assert_eq!(counted_own(&alice, &trust, &laptop).await, [true; 4]);
         assert_eq!(counted_own(&alice, &trust, &desk).await, [false; 4]);
         // Proving the account the owner's profile signs in with counts the same.
-        trust.set_proven_github(&desk.id, Some(account("Alice")));
+        assert!(trust.prove(&desk.id, &GithubAccount::parse("Alice").unwrap(), 1));
         assert_eq!(counted_own(&alice, &trust, &desk).await, [true; 4]);
 
         // Marked as another person's (#1211), neither is, whatever it proved.
@@ -1336,7 +1344,7 @@ mod tests {
         );
         let mut trust = alice.trust.clone();
         trust.allow(peer("carol", carol, &["data", "app"]));
-        trust.set_proven_github(&carol, Some(account("carol-gh")));
+        assert!(trust.prove(&carol, &proof("carol-gh"), 1));
         trust.allow(peer("dave", dave, &["app"]));
         trust.allow(peer("worker", worker, &["app"]));
         // Only peers the owner marked as other people's are checked (#1308).

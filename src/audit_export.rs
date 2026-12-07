@@ -410,7 +410,7 @@ impl Export {
         Some(Account {
             name: entry.map_or_else(|| name.to_owned(), |peer| peer.name.clone()),
             key: key.or(entry.map(|peer| peer.id)).map(|key| key.to_string()),
-            github: proven.and_then(|id| trust.proven_github(&id)).cloned(),
+            github: proven.and_then(|id| trust.proven_github(&id)),
             owner: false,
         })
     }
@@ -863,7 +863,8 @@ mod tests {
             peers: vec![entry],
             ..TrustStore::default()
         };
-        trust.set_proven_github(&boss, Some(github("bob-gh")));
+        let proof = crate::trust::GithubAccount::parse("bob-gh").unwrap();
+        assert!(trust.prove(&boss, &proof, 1));
         trust.save(&dir.join("peers.json")).unwrap();
         let worker = iroh::SecretKey::generate().public().to_string();
         Export {

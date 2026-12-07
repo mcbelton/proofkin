@@ -511,7 +511,9 @@ pub struct TrustStore {
     /// new stores. `None` is a legacy store, to be migrated once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_owners_migrated: Option<bool>,
-    /// The GitHub accounts peers proved to this agent, by endpoint ID.
+    /// The GitHub accounts peers proved to this agent, by endpoint ID (#1204): the one record
+    /// of them, which reviews, the owner's own peers (see [`TrustStore::owns`]) and linked
+    /// repositories' folders (see [`crate::repo_access`]) all go by.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proven: BTreeMap<String, ProvenAccount>,
     /// Peers paused until they prove their GitHub account again, by endpoint ID. Their
@@ -539,11 +541,6 @@ pub struct TrustStore {
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retiring: BTreeMap<String, Retiring>,
-    /// The GitHub account each peer proved it signs in with, by its endpoint ID (#1204).
-    /// Sharing a linked repository's folder with another person's peer needs one (see
-    /// [`crate::repo_access`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub github_proven: BTreeMap<String, ProvenGithub>,
     /// Where the one-time migration of the marks of the owner's own stands (see
     /// [`Self::upgrade_own_marks`]).
     #[serde(flatten)]
@@ -595,7 +592,6 @@ impl Default for TrustStore {
             machine_readings: BTreeSet::new(),
             recovery: BTreeMap::new(),
             retiring: BTreeMap::new(),
-            github_proven: BTreeMap::new(),
             own_marks: OwnMarks::default(),
         }
     }
@@ -611,13 +607,6 @@ pub struct ProvenGithub {
 
 fn default_github_host() -> String {
     crate::profile::DEFAULT_GITHUB_HOST.to_owned()
-}
-
-impl ProvenGithub {
-    /// Whether this is the same account as `other` (GitHub logins and hosts ignore case).
-    pub fn same(&self, other: &ProvenGithub) -> bool {
-        self.login.eq_ignore_ascii_case(&other.login) && self.host.eq_ignore_ascii_case(&other.host)
-    }
 }
 
 impl TrustStore {
@@ -845,7 +834,8 @@ impl TrustStore {
             let scope = self.control_scopes.remove(&old_key);
             let recovery = self.recovery.remove(&old_key);
             let other_person = self.others.remove(&old);
-            let proven = self.github_proven.remove(&old_key);
+            let proven = self.proven.remove(&old_key);
+            let hold = self.held.remove(&old_key);
             let moved_own = self.own_marks.own_moved.remove(&old);
             let readings = self.machine_readings.remove(&old);
             if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
@@ -866,8 +856,16 @@ impl TrustStore {
                 };
                 self.set_other_person(new, other_person);
                 // The old key signed for the new one: the account it proved goes with it, as
-                // its entry's mark of the owner's own does (see `TrustStore::owns`).
-                self.set_proven_github(&new, proven);
+                // its entry's mark of the owner's own does (see `TrustStore::owns`), and so
+                // does a hold, so the new key gets its grants back only once it proves it.
+                match proven {
+                    Some(proven) => self.proven.insert(new_key.clone(), proven),
+                    None => self.proven.remove(&new_key),
+                };
+                match hold {
+                    Some(hold) => self.held.insert(new_key.clone(), hold),
+                    None => self.held.remove(&new_key),
+                };
                 if moved_own {
                     self.own_marks.own_moved.insert(new);
                 } else {
@@ -944,17 +942,13 @@ impl TrustStore {
         }
     }
 
-    /// The GitHub account `id` proved it signs in with, if any (#1204).
-    pub fn proven_github(&self, id: &EndpointId) -> Option<&ProvenGithub> {
-        self.github_proven.get(&id.to_string())
-    }
-
-    /// Records the GitHub account `id` proved it signs in with; `None` forgets it.
-    pub fn set_proven_github(&mut self, id: &EndpointId, account: Option<ProvenGithub>) {
-        match account {
-            Some(account) => self.github_proven.insert(id.to_string(), account),
-            None => self.github_proven.remove(&id.to_string()),
-        };
+    /// The GitHub account `id` proved it signs in with, if any (#1204): its
+    /// [`Self::proven_account`], also while it is held.
+    pub fn proven_github(&self, id: &EndpointId) -> Option<ProvenGithub> {
+        self.proven_account(id).map(|proven| ProvenGithub {
+            login: proven.login.clone(),
+            host: proven.host.clone(),
+        })
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<&TrustedPeer> {
@@ -1098,7 +1092,6 @@ impl TrustStore {
         self.retiring.remove(&key);
         self.retiring.retain(|_, r| &r.successor != id);
         self.others.remove(id);
-        self.github_proven.remove(&key);
         self.own_marks.own_moved.remove(id);
         self.machine_readings.remove(id);
     }
@@ -1281,23 +1274,24 @@ impl TrustStore {
         !other_person && (marked || own.peers.contains(id) || self.proved_own_account(own, id))
     }
 
-    /// Whether `id` proved one of the owner's GitHub accounts (#1204): one listed with
-    /// `proofkin peers mine` ([`Self::own_accounts`]), as it proved it to this agent, unless it
-    /// is held until it proves it again; or the account `own`'s profile signs in with, as
-    /// [`Self::proven_github`] records it. It decides nothing alone (see [`Self::owns`]).
+    /// Whether `id` proved one of the owner's GitHub accounts (#1204), as it proved it to this
+    /// agent ([`Self::proven_account`]): the account `own`'s profile signs in with, or one
+    /// listed with `proofkin peers mine` ([`Self::own_accounts`]). Not while it is held until
+    /// it proves its account again. It decides nothing alone (see [`Self::owns`]).
     pub fn proved_own_account(&self, own: &Own, id: &EndpointId) -> bool {
-        let listed = !self.is_held(id)
-            && self.proven_account(id).is_some_and(|proven| {
-                self.own_accounts
-                    .iter()
-                    .any(|account| account.is(&proven.host, &proven.login))
-            });
-        listed
-            || own
-                .account
-                .as_ref()
-                .zip(self.proven_github(id))
-                .is_some_and(|(account, proven)| account.same(proven))
+        if self.is_held(id) {
+            return false;
+        }
+        let Some(proven) = self.proven_account(id).map(ProvenAccount::account) else {
+            return false;
+        };
+        own.account
+            .iter()
+            .any(|account| proven.is(&account.host, &account.login))
+            || self
+                .own_accounts
+                .iter()
+                .any(|account| proven.is(&account.host, &account.login))
     }
 
     /// Who is behind peer `id` when it isn't the owner's own (see [`Self::owns`]): the GitHub
@@ -1961,6 +1955,40 @@ mod tests {
         assert!(!store.owns(&own, &laptop.id));
     }
 
+    /// The account the owner's profile signs in with is one of the owner's GitHub accounts
+    /// (#1325): a peer that proved it to this agent (#1204) is the owner's own with no account
+    /// listed by `proofkin peers mine`, unless it is held until it proves it again.
+    #[test]
+    fn a_peer_that_proved_the_profiles_own_account_is_the_owners_own() {
+        let (laptop, carol) = (peer("laptop"), peer("carol"));
+        let mut store = TrustStore::default();
+        store.allow(laptop.clone());
+        store.allow(carol.clone());
+        let own = Own {
+            account: Some(ProvenGithub {
+                login: "alice".into(),
+                host: "github.com".into(),
+            }),
+            peers: Vec::new(),
+        };
+        assert!(store.own_accounts.is_empty());
+        assert!(!store.owns(&own, &laptop.id), "it proved nothing yet");
+        // GitHub may spell a login in another case; the same login at another host is
+        // someone else's.
+        assert!(store.prove(&laptop.id, &account("Alice"), 1));
+        assert!(store.prove(&carol.id, &account("acme.ghe.com/alice"), 1));
+        assert!(store.owns(&own, &laptop.id));
+        assert_eq!(store.other_person(&own, &laptop.id), None);
+        assert!(!store.owns(&own, &carol.id));
+        // Held, it isn't, until it proves its account again.
+        assert!(store.hold(&laptop.id, "GitHub reports alice suspended", 2));
+        assert!(!store.owns(&own, &laptop.id));
+        assert!(store.release(&laptop.id));
+        assert!(store.owns(&own, &laptop.id));
+        // A profile that signs in to no GitHub account has no such account to prove.
+        assert!(!store.owns(&Own::default(), &laptop.id));
+    }
+
     #[test]
     fn a_peer_reviews_and_approves_only_as_the_account_it_proved() {
         let (carol, bob) = (peer("carol"), peer("bob"));
@@ -2196,13 +2224,7 @@ mod tests {
         };
         store.set_control_scope(&boss.id, scope);
         store.set_other_person(boss.id, true);
-        store.set_proven_github(
-            &boss.id,
-            Some(ProvenGithub {
-                login: "octocat".into(),
-                host: "github.com".into(),
-            }),
-        );
+        assert!(store.prove(&boss.id, &account("octocat"), 1));
         assert!(store.remember_recovery(&boss.id, SecretKey::generate().public()));
         let statement =
             crate::keys::KeySuccessor::sign(old, new.public(), now, crate::keys::DEFAULT_GRACE)
@@ -2237,10 +2259,12 @@ mod tests {
         assert!(store.is_other_person(&new.public()));
         // So does the GitHub account it proved (#1207).
         assert_eq!(
-            store.proven_github(&new.public()).map(|a| a.login.as_str()),
+            store
+                .proven_account(&new.public())
+                .map(|a| a.login.as_str()),
             Some("octocat")
         );
-        assert_eq!(store.proven_github(&old.public()), None);
+        assert_eq!(store.proven_account(&old.public()), None);
         assert_eq!(store.peers.len(), 2, "one entry for the boss, and carol's");
         assert!(store.peers.iter().all(|p| p.id != old.public()));
         // Applying it again changes nothing; a later rotation follows on from it.
@@ -2260,9 +2284,22 @@ mod tests {
             crate::keys::DEFAULT_GRACE,
         )
         .unwrap();
+        // A hold until it proves its account again goes with it too: the newest key gets the
+        // entry's grants back, and counts as having proved the account, once it proves it.
+        assert!(store.hold(&new.public(), "GitHub reports octocat suspended", 2));
         store
             .apply_successors(&[statement, next], now + 60)
             .unwrap();
+        assert!(store.is_held(&newer.public()) && !store.is_held(&new.public()));
+        assert!(store.get_at(&newer.public(), now + 60).unwrap().paused);
+        let mine = Own::default();
+        store.own_accounts = vec![account("octocat")];
+        assert!(!store.proved_own_account(&mine, &newer.public()));
+        assert!(store.release(&newer.public()));
+        assert!(store.proved_own_account(&mine, &newer.public()));
+        let back = store.get_at(&newer.public(), now + 60).unwrap();
+        assert!(back.can_delegate && !back.paused);
+        assert_eq!(back.shares, ["data", "repo"]);
         assert_eq!(
             store.get_at(&newer.public(), now + 60).unwrap().name,
             "boss"
