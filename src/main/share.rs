@@ -98,8 +98,9 @@ round runs too, as the repository's CI does (--checks \"\" clears them); without
 fix also runs the folder's check named like the failed CI check, if there is one.
 Review rounds act on comments from GitHub's Copilot code review, your account, the account
 of the person whose plan asked, and the reviewers the step asked. --review-from names more
-GitHub accounts whose comments they act on (--review-from \"\" clears them); threads with
-anyone else's comments wait on the step's card for a person.
+GitHub accounts, or Azure DevOps user names on Azure Repos, whose comments they act on
+(--review-from \"\" clears them); threads with anyone else's comments wait on the step's card
+for a person.
 The boss merges a pull request once CI ran on its head. In a repository without a CI
 workflow, a step waits for you after 30 minutes; `proofkin repo add-ci <folder>` opens a
 pull request that adds one. With --merge-without-ci, your agent instead runs the folder's

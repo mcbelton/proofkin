@@ -1,0 +1,869 @@
+//! Azure Repos behind the pull requests' seam (#1396, part 2): a plan's pull request step on a
+//! repository on Azure Repos, against a fake Azure CLI (`tests/fixtures/azure_repos_az.cjs`,
+//! run as `PROOFKIN_AZ`, as the other tests run their fake gh as `PROOFKIN_GH`) and a real
+//! local git remote standing in for the repository.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use common::wait;
+use proofkin::audit::AuditLog;
+use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
+use proofkin::github::{
+    ActionsStatus, CiNotStarted, CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase,
+};
+use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
+use proofkin::profile::PlanMerge;
+use proofkin::pulls::{
+    Asked, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened, ProfilePulls,
+    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
+};
+use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoRef};
+use proofkin::worktree::Worktree;
+use proofkin::{
+    Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
+    TaskContext, TrustedPeer,
+};
+use serde_json::{Value, json};
+use tokio::time::{sleep, timeout};
+
+const BRANCH: &str = "p2p/boss/1";
+/// The account the fake az has signed in: the worker's and the boss's.
+const USER: &str = "worker@example.com";
+/// A reviewer whose comments the folder's review rounds act on, by their Azure DevOps name.
+const REVIEWER: &str = "reviewer@example.com";
+/// The folder's check, which the signed work ran: the README keeps valid text.
+const CHECK: &str = "keeps-valid-text";
+
+/// `PROOFKIN_AZ` is the process's: one test at a time points it at its fake.
+static FAKE_AZ: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir);
+    run_git(cmd, args)
+}
+
+/// git in the bare repository `dir`, named explicitly (some machines set
+/// `safe.bareRepository=explicit`).
+fn bare_git(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(dir);
+    run_git(cmd, args)
+}
+
+fn run_git(mut cmd: Command, args: &[&str]) -> String {
+    let out = cmd
+        .args(["-c", "user.name=test", "-c", "user.email=test@test"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The fake az in `dir`, with its state there: a launcher that runs the fixture with node.
+fn fake_az(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-az.cjs");
+    fs::write(&script, include_str!("fixtures/azure_repos_az.cjs")).unwrap();
+    let (name, launcher) = if cfg!(windows) {
+        (
+            "az.cmd",
+            format!("@echo off\r\nnode \"{}\" %*\r\n", script.display()),
+        )
+    } else {
+        (
+            "az",
+            format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display()),
+        )
+    };
+    let fake = dir.join(name);
+    fs::write(&fake, launcher).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fake
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Every file under `dir`, as text.
+fn all_text(dir: &Path) -> String {
+    let mut text = String::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            text.push_str(&all_text(&path));
+        } else {
+            // A file another process holds open on Windows reads as empty.
+            text.push_str(&String::from_utf8_lossy(
+                &fs::read(&path).unwrap_or_default(),
+            ));
+        }
+    }
+    text
+}
+
+/// [`ProfilePulls`], asking about its pull request at once rather than every minute. Everything
+/// else goes through it, as on a real agent.
+struct FastPulls(ProfilePulls);
+
+#[async_trait]
+impl PullRequests for FastPulls {
+    async fn open(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+    ) -> Result<Opened> {
+        self.0.open(share, ask, issues, asked).await
+    }
+
+    async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>> {
+        self.0.find(share, ask).await
+    }
+
+    async fn status(&self, share: &str, number: u64) -> Result<Status> {
+        self.0.status(share, number).await
+    }
+
+    async fn merged_evidence(
+        &self,
+        share: &str,
+        number: u64,
+        branch: &str,
+    ) -> Result<Option<MergedPullRequest>> {
+        self.0.merged_evidence(share, number, branch).await
+    }
+
+    async fn review_threads(
+        &self,
+        share: &str,
+        id: &str,
+        history: bool,
+    ) -> Result<Option<ReviewThreads>> {
+        self.0.review_threads(share, id, history).await
+    }
+
+    async fn failed_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Option<FailedCheck>> {
+        self.0.failed_check(share, number, head).await
+    }
+
+    async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
+        self.0.cancel_ci(share, number, head).await
+    }
+
+    async fn has_workflows(&self, share: &str) -> Result<bool> {
+        self.0.has_workflows(share).await
+    }
+
+    async fn ci_not_started(
+        &self,
+        share: &str,
+        head: &str,
+        waited: Duration,
+        wait: Duration,
+    ) -> Result<Option<CiNotStarted>> {
+        self.0.ci_not_started(share, head, waited, wait).await
+    }
+
+    async fn actions_status(&self, share: &str) -> Result<Option<ActionsStatus>> {
+        self.0.actions_status(share).await
+    }
+
+    async fn copilot_review(
+        &self,
+        share: &str,
+        number: u64,
+        head: Option<&str>,
+        boss_asks: bool,
+    ) -> Result<(CopilotReview, Option<String>)> {
+        self.0.copilot_review(share, number, head, boss_asks).await
+    }
+
+    async fn copilot_reviewed(
+        &self,
+        share: &str,
+        id: &str,
+        review: &CopilotReview,
+    ) -> Result<bool> {
+        self.0.copilot_reviewed(share, id, review).await
+    }
+
+    async fn mark_ready(&self, share: &str, id: &str) -> Result<()> {
+        self.0.mark_ready(share, id).await
+    }
+
+    async fn reply_to_review(&self, share: &str, thread: &str, body: &str) -> Result<()> {
+        self.0.reply_to_review(share, thread, body).await
+    }
+
+    async fn resolve_review(&self, share: &str, thread: &str) -> Result<()> {
+        self.0.resolve_review(share, thread).await
+    }
+
+    async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
+        self.0.merge_repository(share).await
+    }
+
+    async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
+        self.0.comment(share, id, body).await
+    }
+
+    async fn set_commit_status(
+        &self,
+        share: &str,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        self.0
+            .set_commit_status(share, commit, state, description)
+            .await
+    }
+
+    async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
+        self.0.request_reviews(share, number, logins).await
+    }
+
+    async fn approval_policy(
+        &self,
+        share: &str,
+        number: u64,
+        base: &str,
+    ) -> Result<Option<approvals::Policy>> {
+        self.0.approval_policy(share, number, base).await
+    }
+
+    async fn approval_reviews(&self, share: &str, number: u64) -> Result<approvals::PullReviews> {
+        self.0.approval_reviews(share, number).await
+    }
+
+    async fn request_review(
+        &self,
+        share: &str,
+        number: u64,
+        reviewer: &approvals::Reviewer,
+    ) -> Result<()> {
+        self.0.request_review(share, number, reviewer).await
+    }
+
+    async fn update(&self, share: &str, max_age: Duration) -> Result<CloneUpdate> {
+        self.0.update(share, max_age).await
+    }
+
+    async fn task_base(&self, share: &str, base: &str) -> Result<TaskBase> {
+        self.0.task_base(share, base).await
+    }
+
+    fn poll(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+
+    fn rate_notice(&self) -> Option<String> {
+        self.0.rate_notice()
+    }
+}
+
+/// A model that, asked to address review threads, fixes the README for each and says so.
+#[derive(Default)]
+struct FixingModel {
+    rounds: AtomicUsize,
+    /// The threads each round was shown.
+    shown: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl Executor for FixingModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        self.rounds.fetch_add(1, Ordering::SeqCst);
+        let (_, threads) = task
+            .prompt
+            .split_once("pull request review threads\">")
+            .context("the model was asked for something other than a review round")?;
+        let (threads, _) = threads.split_once("</external_content>").unwrap();
+        let threads: Value = serde_json::from_str(threads.trim())?;
+        fs::write(ctx.workspace.join("README.md"), "valid reviewed work\n")?;
+        let answers: Vec<Value> = threads
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|thread| {
+                json!({
+                    "thread_id": thread["id"],
+                    "answer": "fixed",
+                    "reply": "The README says what the app does.",
+                })
+            })
+            .collect();
+        self.shown.lock().unwrap().push(threads);
+        Ok(Ran::new(
+            json!(answers).to_string(),
+            Some("fake-model".into()),
+        ))
+    }
+}
+
+fn trusted(name: &str, id: iroh::EndpointId, delegates: bool, shares: Vec<String>) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: delegates,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: if delegates { 10 } else { 0 },
+        access: if delegates {
+            Access::Full
+        } else {
+            Access::ReadOnly
+        },
+        shares,
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+/// Azure Repos' acme/app/app, standing in as a local bare repository with its clone, the
+/// signed work on the task branch, the boss's and the worker's profiles, and the fake az.
+struct World {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    /// The fake az's folder: its state and what it recorded.
+    az: PathBuf,
+    origin: PathBuf,
+    clone: PathBuf,
+    repo: RepoRef,
+    boss_profile: Profile,
+    boss_key: SecretKey,
+    worker_profile: Profile,
+    worker_key: SecretKey,
+    signed: String,
+    record: Evidence,
+    /// The folder's checks: [`CHECK`] and its command.
+    checks: BTreeMap<String, String>,
+}
+
+impl World {
+    /// The repository, with the signed work (which ran [`CHECK`]) and the fake az's `state`
+    /// (`origin` and `user` added). The worker's owner connected the repository, by its Azure
+    /// Repos URL, to az's sign-in.
+    async fn new(mut state: Value) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let az = root.join("az");
+        fs::create_dir_all(&az).unwrap();
+        let fake = fake_az(&az);
+        // Under FAKE_AZ: no other test reads the variable meanwhile.
+        unsafe { std::env::set_var("PROOFKIN_AZ", &fake) };
+
+        let origin = root.join("origin.git");
+        let clone = root.join("clone");
+        let path = |p: &Path| p.to_str().unwrap().to_owned();
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "--initial-branch=main",
+                &path(&origin),
+            ],
+        );
+        git(&root, &["clone", "-q", &path(&origin), &path(&clone)]);
+        git(&clone, &["config", "core.autocrlf", "false"]);
+        fs::write(clone.join("README.md"), "base\n").unwrap();
+        git(&clone, &["add", "README.md"]);
+        git(&clone, &["commit", "-qm", "Base"]);
+        git(&clone, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+        let home = root.join("home");
+        let boss_profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+        boss_profile.save().unwrap();
+        let boss_key = boss_profile.identity().unwrap();
+        let worker_key = SecretKey::generate();
+        let command = if cfg!(windows) {
+            "findstr /c:valid README.md"
+        } else {
+            "grep -F valid README.md"
+        };
+        let wt = Worktree::create(&clone, &root.join("worktrees"), BRANCH)
+            .await
+            .unwrap();
+        fs::write(wt.path.join("README.md"), "valid signed work\n").unwrap();
+        let (work, _) = wt.commit("Signed work").await.unwrap();
+        let signed = work.commit.clone().unwrap();
+        let mut record = Evidence::new(
+            EvidenceKind::Task,
+            "worker",
+            worker_key.public(),
+            boss_key.public(),
+            1,
+        );
+        record.git = Some(work);
+        record.provider = Some(Provider::Copilot);
+        record.checks.push(CheckResult {
+            name: CHECK.into(),
+            command: command.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        });
+        let record = record.sign("Signed work", &worker_key);
+        wt.note(&signed, &serde_json::to_string(&record).unwrap())
+            .await
+            .unwrap();
+        drop(wt);
+
+        state["user"] = json!(USER);
+        state["origin"] = json!(origin);
+        fs::write(az.join("state.json"), state.to_string()).unwrap();
+        let worker_profile = Profile::open_in(&home.join("profiles"), "worker").unwrap();
+        worker_profile.save().unwrap();
+        let repo = RepoRef::from_remote("https://dev.azure.com/acme/app/_git/app").unwrap();
+        assert_eq!(
+            (repo.host.as_str(), repo.slug.as_str()),
+            ("dev.azure.com", "acme/app/app")
+        );
+        let world = Self {
+            _tmp: tmp,
+            root,
+            az,
+            origin,
+            clone,
+            repo,
+            boss_profile,
+            boss_key,
+            worker_profile,
+            worker_key,
+            signed,
+            record,
+            checks: [(CHECK.to_owned(), command.to_owned())].into(),
+        };
+        world.connect(&world.worker_profile).await;
+        world
+    }
+
+    /// Connects the repository in `profile` to az's sign-in, as its owner does.
+    async fn connect(&self, profile: &Profile) {
+        proofkin::repo_account::connect(
+            &profile.dir,
+            &self.repo,
+            RepoAccount::AzLogin { user: USER.into() },
+            None,
+            &OsCredentialStore::new(profile.clone()),
+            &Cli::az(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The fake az's state now.
+    fn state(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.az.join("state.json")).unwrap()).unwrap()
+    }
+
+    /// The worker, whose folder `app` is the repository's clone, linked as the repository on
+    /// Azure Repos, taking pull request steps through [`ProfilePulls`]; `setup` sets it up
+    /// further.
+    fn worker(&self, setup: impl FnOnce(&mut AgentConfig)) -> AgentConfig {
+        let mut worker = AgentConfig::new("worker", self.worker_key.clone());
+        worker.network = Network::Local;
+        worker.worktrees_dir = self.root.join("maintenance");
+        let share = worker
+            .shares
+            .add_with("app", &self.clone, Access::Full, self.checks.clone(), true)
+            .unwrap();
+        RepoStore {
+            repos: vec![Repo {
+                name: share.name.clone(),
+                slug: self.repo.slug.clone(),
+                host: self.repo.host.clone(),
+                path: share.path.clone(),
+                branch: "main".into(),
+            }],
+        }
+        .save(&self.worker_profile.repos_path())
+        .unwrap();
+        worker.repos_path = Some(self.worker_profile.repos_path());
+        worker.pulls = Some(Arc::new(FastPulls(ProfilePulls::new(
+            self.worker_profile.clone(),
+        ))));
+        worker.shares.set_pull_requests("app", true, false).unwrap();
+        worker.trust.allow(trusted(
+            "boss",
+            self.boss_key.public(),
+            true,
+            vec!["app".into()],
+        ));
+        setup(&mut worker);
+        worker
+    }
+
+    /// Starts the boss and `worker`, and waits until the worker told the boss its folder is
+    /// the repository on Azure Repos.
+    async fn start(&self, worker: AgentConfig) -> (Agent, Agent) {
+        let mut boss = AgentConfig::new("boss", self.boss_key.clone());
+        boss.network = Network::Local;
+        boss.pull_retries = Some(self.boss_profile.clone());
+        boss.task_ids = Some(self.boss_profile.task_ids_path());
+        boss.trust.allow(trusted(
+            "worker",
+            worker.secret_key.public(),
+            false,
+            Vec::new(),
+        ));
+        // Boxed: an agent's future is large in a debug build (#1532).
+        let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
+        let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        timeout(wait(), async {
+            while !boss.peers().iter().any(|peer| {
+                peer.shares.iter().any(|s| {
+                    s.name == "app" && s.repo.as_deref() == Some("dev.azure.com/acme/app/app")
+                })
+            }) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the worker didn't advertise its folder's repository");
+        (boss, worker)
+    }
+
+    /// Runs the plan of the signed work `make` and pull request step `ship` with `options`,
+    /// for `boss`: the state of each step, and what the step said while it ran.
+    async fn run(&self, boss: &Agent, options: &str) -> (BTreeMap<String, StepState>, Vec<String>) {
+        let ship = format!("ship after make pr @worker:app {options}");
+        let text = ["track: off", "make @worker:app Signed work", &ship].join("\n");
+        let plan = Plan::parse(&text).unwrap();
+        let mut ctx = RunContext {
+            run_id: Some("azure-repos".into()),
+            owner_profile: Some(self.boss_profile.clone()),
+            ..RunContext::default()
+        };
+        ctx.resume.finished.insert(
+            "make".into(),
+            StepState::Done {
+                peer: "worker".into(),
+                output: "Signed work".into(),
+                evidence: Some(self.record.clone()),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            },
+        );
+        let mut said = Vec::new();
+        let states = timeout(
+            wait(),
+            Box::pin(run_plan_with(
+                boss,
+                &SquadStore::default(),
+                &plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            progress: Some(progress),
+                            ..
+                        } = state
+                    {
+                        said.push(progress.text.clone());
+                    }
+                },
+            )),
+        )
+        .await
+        .expect("the plan didn't finish");
+        (states, said)
+    }
+
+    /// az's calls, by their command; each was made with az's own sign-in: no token reached
+    /// it, on its command line or in a variable.
+    fn commands(&self) -> Vec<String> {
+        lines(&self.az.join("calls.jsonl"))
+            .iter()
+            .map(|call| {
+                assert!(call["pat"].is_null(), "{call}");
+                assert!(!call.to_string().contains("fake-aad-token"), "{call}");
+                call["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap())
+                    .take_while(|arg| !arg.starts_with('-'))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+}
+
+/// Issue #1396: a folder whose linked repository is on Azure Repos, connected to an
+/// `az login` account, takes a plan's pull request step as a GitHub one does: its agent
+/// pushes the signed work with the account, opens the pull request with `az repos pr create`
+/// from the task branch into the repository's branch, with the step's title and description,
+/// and follows it with `az repos pr show` until it completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plans_pull_request_step_on_an_azure_repos_repository_opens_its_pull_request_with_az() {
+    let _az = FAKE_AZ.lock().await;
+    let world = World::new(json!({ "prs": [], "completeOnShow": true })).await;
+    // It runs no model: it serves its folder for the pull request step.
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, _) = world.run(&boss, "reviewers=none").await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ),
+        "{output}"
+    );
+    // The signed work was pushed with the account before az opened the pull request from it.
+    assert_eq!(
+        bare_git(
+            &world.origin,
+            &["rev-parse", &format!("refs/heads/{BRANCH}")]
+        ),
+        world.signed
+    );
+    let created = lines(&world.az.join("created.jsonl"));
+    assert_eq!(created.len(), 1, "{created:?}");
+    let pr = &created[0];
+    assert_eq!(pr["sourceRefName"], format!("refs/heads/{BRANCH}"));
+    assert_eq!(pr["targetRefName"], "refs/heads/main");
+    assert_eq!(
+        pr["lastMergeSourceCommit"]["commitId"],
+        world.signed.as_str()
+    );
+    assert_eq!(pr["title"], "Signed work");
+    let description = pr["description"].as_str().unwrap();
+    assert!(
+        description.contains("Opened by Proofkin for **boss**, as a pull request step"),
+        "{description}"
+    );
+    let commands = world.commands();
+    for wanted in [
+        "repos show",
+        "repos pr list",
+        "repos pr create",
+        "repos pr show",
+    ] {
+        assert!(commands.iter().any(|c| c == wanted), "{commands:?}");
+    }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1396: on Azure Repos, a plan's pull request step's review round answers a
+/// reviewer's thread through the pull requests' seam, and the boss merges the pull request
+/// itself once its blocking branch policy passes. The round's model fixes what the thread
+/// asks; its agent pushes the fix with the account, replies in the thread and resolves it.
+/// While the build policy runs the step waits for it; once it passes, the folder's checks run
+/// on the head merged with its base (Azure Pipelines aren't followed yet), and the boss,
+/// through its own connected account, completes the pull request at that head without
+/// bypassing a policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once_the_policies_pass()
+{
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        // The reviewer's thread on the pull request the step opens (az numbers it 7).
+        "threads": { "7": [{
+            "id": 1,
+            "status": "active",
+            "isDeleted": false,
+            "threadContext": { "filePath": "/README.md", "rightFileStart": { "line": 1 } },
+            "comments": [{
+                "id": 1,
+                "parentCommentId": 0,
+                "commentType": "text",
+                "content": "Say what the app does.",
+                "author": { "uniqueName": REVIEWER },
+            }],
+        }]},
+        // A blocking build validation, running until it was listed 8 times; an optional one
+        // that failed holds nothing.
+        "policies": [
+            {
+                "configuration": {
+                    "isBlocking": true,
+                    "isEnabled": true,
+                    "isDeleted": false,
+                    "type": { "displayName": "Build" },
+                    "settings": { "displayName": "CI" },
+                },
+                "status": "running",
+            },
+            {
+                "configuration": {
+                    "isBlocking": false,
+                    "isEnabled": true,
+                    "isDeleted": false,
+                    "type": { "displayName": "Comment requirements" },
+                    "settings": {},
+                },
+                "status": "rejected",
+            },
+        ],
+        "policiesPassAfter": 8,
+    }))
+    .await;
+    // The boss merges for its owner, with the account its owner connected the repository to.
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    let model = Arc::new(FixingModel::default());
+    let worker = world.worker(|worker| {
+        worker.executor = Some(model.clone());
+        worker
+            .shares
+            .set_review_from("app", &[REVIEWER.to_owned()])
+            .unwrap();
+        // Without CI to follow, the boss merges on the checks the folder's agent runs.
+        worker.shares.set_merge_without_ci("app", true).unwrap();
+    });
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, said) = world.run(&boss, "reviewers=none update=off ci=off").await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ) && output.contains("This repository has no CI: it merged on"),
+        "{output}"
+    );
+
+    // One round, shown the reviewer's thread on its file and line.
+    assert_eq!(model.rounds.load(Ordering::SeqCst), 1);
+    let shown = model.shown.lock().unwrap()[0].clone();
+    assert_eq!(shown.as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown[0]["id"], "7:1");
+    assert_eq!(shown[0]["path"], "README.md");
+    assert_eq!(shown[0]["comments"][0]["body"], "Say what the app does.");
+    // Its fix was pushed to the step's branch with the account.
+    let head = bare_git(
+        &world.origin,
+        &["rev-parse", &format!("refs/heads/{BRANCH}")],
+    );
+    assert_ne!(head, world.signed);
+    assert_eq!(
+        bare_git(&world.origin, &["show", &format!("{head}:README.md")]),
+        "valid reviewed work"
+    );
+    // It answered in the reviewer's thread, from the step's account, and resolved it.
+    let state = world.state();
+    let thread = &state["threads"]["7"][0];
+    assert_eq!(thread["status"], "fixed", "{thread}");
+    let reply = &thread["comments"][1];
+    assert_eq!(reply["parentCommentId"], 1);
+    assert_eq!(reply["author"]["uniqueName"], USER);
+    let short = &head[..7];
+    assert!(
+        reply["content"].as_str().unwrap().contains(&format!(
+            "Fixed in `{short}`: The README says what the app does."
+        )),
+        "{reply}"
+    );
+
+    // The step waited for the build; the boss completed the pull request once it passed, at
+    // the reviewed head, without bypassing a policy.
+    assert!(
+        said.iter()
+            .any(|text| text.contains("Azure DevOps' branch policies to pass")),
+        "{said:#?}"
+    );
+    assert!(
+        state["policyLists"].as_u64() >= state["policiesPassAfter"].as_u64(),
+        "{state}"
+    );
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        head.as_str()
+    );
+    assert!(merges[0]["bypassPolicy"].is_null(), "{}", merges[0]);
+    let pr = &state["prs"][0];
+    assert_eq!(pr["status"], "completed");
+    assert_eq!(pr["closedBy"]["uniqueName"], USER);
+    // The boss's audit names the Azure DevOps account it merged with.
+    let audits = AuditLog::read(&world.boss_profile.audit_path(), 10).unwrap();
+    assert!(
+        audits.iter().any(|audit| audit.automatic_merge
+            && audit.origin.as_deref().is_some_and(|text| text
+                .contains("Azure DevOps account worker@example.com")
+                && text.contains(&head))),
+        "{audits:?}"
+    );
+    // No token reached the profiles' files or the clone's git configuration.
+    for dir in [&world.boss_profile.dir, &world.worker_profile.dir] {
+        assert!(
+            !all_text(dir).contains("fake-aad-token"),
+            "{}",
+            dir.display()
+        );
+    }
+    let config = fs::read_to_string(world.clone.join(".git").join("config")).unwrap();
+    assert!(!config.contains("fake-aad-token"), "{config}");
+    // Strict, the boss made sure the base hadn't moved since the folder's checks ran.
+    let commands = world.commands();
+    for wanted in ["repos pr policy list", "repos ref list", "devops invoke"] {
+        assert!(commands.iter().any(|c| c == wanted), "{commands:?}");
+    }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}

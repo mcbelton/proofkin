@@ -1,5 +1,5 @@
-//! Connect a repository (#1396), GitHub first: an existing repository, its account (see
-//! [`crate::repo_account`]) and the digital workers or squad that work on it, taken through
+//! Connect a repository (#1396), on GitHub or Azure DevOps: an existing repository, its account
+//! (see [`crate::repo_account`]) and the digital workers or squad that work on it, taken through
 //! five stages. Each stage first says what it found and changes nothing ([`Connector::find`]);
 //! only the owner's OK makes its change ([`Connector::apply`]):
 //!
@@ -12,12 +12,16 @@
 //! 3. [`Stage::Skill`]: Learn this repository drafts its skill (see [`crate::repo_skill`]),
 //!    saved for the folder once the owner OKs it, as they edited it.
 //! 4. [`Stage::Ci`]: its CI: the GitHub Actions workflows it has, or Add CI's pull request
-//!    (see [`crate::add_ci`]) when it has none. Azure Pipelines come in part 3.
+//!    (see [`crate::add_ci`]) when it has none. Azure Pipelines come in part 3: until then a
+//!    repository on Azure Repos has nothing to add here.
 //! 5. [`Stage::Plan`]: a first plan, the `discover` playbook on the first worker's folder,
 //!    saved as one of the owner's playbooks.
 //!
-//! [`recognize`] reads the URL's host: GitHub (github.com or a GitHub Enterprise Server). It
-//! refuses Azure DevOps until part 2 adds it, and other hosts.
+//! [`recognize`] reads the URL's host: GitHub (github.com or a GitHub Enterprise Server), whose
+//! repositories connect to a gh auth account or a GitHub token, or Azure DevOps (dev.azure.com
+//! or an organization's visualstudio.com), whose repositories connect to an az login account
+//! or an Azure DevOps token and are reached with the Azure CLI ([`cli_for`]). It refuses other
+//! hosts.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,7 +41,7 @@ use crate::plan::{ANY_SQUAD, SquadStore};
 use crate::profile::{Profile, validate_name};
 use crate::repo_access::RepoPermission;
 use crate::repo_account::{
-    Checked, Cli, CredentialStore, Reach, RepoAccount, RepoAccounts, RepoRef,
+    AzureRepo, Checked, Cli, CredentialStore, Reach, RepoAccount, RepoAccounts, RepoHost, RepoRef,
 };
 use crate::repo_skill::{Draft, FolderSkill};
 use crate::{Access, EndpointId};
@@ -108,23 +112,30 @@ impl Stage {
     }
 }
 
-/// The repository at `url` (`https://host/owner/repo`, `git@host:owner/repo.git`,
-/// `host/owner/repo` or `owner/repo` on github.com), once its host is recognized as GitHub's
-/// (github.com or a GitHub Enterprise Server). Azure DevOps and other hosts are refused.
+/// The repository at `url`, once its host is recognized: GitHub's (github.com or a GitHub
+/// Enterprise Server: `https://host/owner/repo`, `git@host:owner/repo.git`, `host/owner/repo`
+/// or `owner/repo` on github.com), or Azure DevOps' (`https://dev.azure.com/<org>/<project>/
+/// _git/<repo>`, an organization's visualstudio.com, their ssh forms or a page of the
+/// repository; see [`AzureRepo::parse_remote`]). Other hosts are refused.
 pub fn recognize(url: &str) -> Result<RepoRef> {
     let input = url.trim();
     if input.is_empty() {
-        bail!("give the repository's URL, such as https://github.com/owner/repo");
+        bail!(
+            "give the repository's URL, such as https://github.com/owner/repo or \
+             https://dev.azure.com/organization/project/_git/repo"
+        );
     }
     let Some((host, path)) = split_url(input) else {
         return RepoRef::parse(input);
     };
-    if is_azure_devops(&host) {
-        bail!(
-            "{input} is an Azure DevOps repository: Connect a repository takes GitHub \
-             repositories for now, and Azure DevOps (az login, or an Azure DevOps token) comes \
-             next"
-        );
+    if RepoHost::of_host(&host) == RepoHost::AzureRepos {
+        // `dev.azure.com/...` without a scheme is an https URL.
+        let url = if input.contains("://") || input.contains('@') {
+            input.to_owned()
+        } else {
+            format!("https://{input}")
+        };
+        return AzureRepo::parse_remote(&url).map(|azure| azure.repo_ref());
     }
     if matches!(
         host.as_str(),
@@ -132,7 +143,7 @@ pub fn recognize(url: &str) -> Result<RepoRef> {
     ) {
         bail!(
             "{input} is on {host}: Connect a repository takes GitHub repositories (github.com \
-             or a GitHub Enterprise Server)"
+             or a GitHub Enterprise Server) and Azure DevOps repositories"
         );
     }
     // A page of the repository (`/tree/main`, `/pulls`) names it by its first two parts.
@@ -164,8 +175,10 @@ fn split_url(input: &str) -> Option<(String, String)> {
     Some((host.to_ascii_lowercase(), path.to_owned()))
 }
 
-fn is_azure_devops(host: &str) -> bool {
-    matches!(host, "dev.azure.com" | "ssh.dev.azure.com") || host.ends_with(".visualstudio.com")
+/// The command line tool that reaches the host of the repository at `url`: the GitHub CLI for
+/// GitHub, the Azure CLI for Azure DevOps.
+pub fn cli_for(url: &str) -> Result<Cli> {
+    Ok(Cli::for_host(recognize(url)?.host_kind()))
 }
 
 /// A repository to connect, as the owner asks for it.
@@ -304,7 +317,8 @@ pub struct AccountField {
     pub label: String,
     /// A secret: kept in the OS credential store, never in the profile's files.
     pub secret: bool,
-    /// The values to pick from (the GitHub CLI's accounts on the host); empty: it is typed.
+    /// The values to pick from (the GitHub CLI's accounts on the host, or the Azure CLI's
+    /// signed-in user); empty: it is typed.
     pub options: Vec<String>,
 }
 
@@ -327,18 +341,24 @@ pub struct StageTitle {
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountChoices {
     pub repo: RepoRef,
-    /// The host's service, as the owner knows it: `GitHub`.
+    /// The host's service, as the owner knows it: `GitHub` or `Azure DevOps`.
     pub service: &'static str,
     pub kept: Option<KeptAccount>,
     pub choices: Vec<AccountChoice>,
     pub stages: Vec<StageTitle>,
 }
 
-/// The accounts the flow offers for the repository at `url`, by its host (GitHub's; part 2
-/// adds Azure DevOps's), with the one the profile at `profile_dir` keeps for it. `gh` is the
-/// GitHub CLI's accounts on this machine: those on the repository's host are offered. Changes
-/// nothing.
-pub fn account_choices(profile_dir: &Path, url: &str, gh: &[GhAccount]) -> Result<AccountChoices> {
+/// The accounts the flow offers for the repository at `url`, by its host, with the one the
+/// profile at `profile_dir` keeps for it. `gh` is the GitHub CLI's accounts on this machine:
+/// those on a GitHub repository's host are offered. `az` is the user the Azure CLI signed in on
+/// this machine (see [`crate::repo_account::az_signed_in`]), offered for an Azure DevOps
+/// repository. Changes nothing.
+pub fn account_choices(
+    profile_dir: &Path,
+    url: &str,
+    gh: &[GhAccount],
+    az: Option<&str>,
+) -> Result<AccountChoices> {
     let repo = recognize(url)?;
     let kept = RepoAccounts::load(profile_dir)?
         .get(&repo)
@@ -347,6 +367,26 @@ pub fn account_choices(profile_dir: &Path, url: &str, gh: &[GhAccount]) -> Resul
             label: describe(&account, &repo),
             account,
         });
+    let (service, choices) = match repo.host_kind() {
+        RepoHost::Github => ("GitHub", github_choices(&repo, gh)),
+        RepoHost::AzureRepos => ("Azure DevOps", azure_choices(&repo, az)),
+    };
+    Ok(AccountChoices {
+        repo,
+        service,
+        kept,
+        choices,
+        stages: STAGES
+            .map(|s| StageTitle {
+                id: s.id(),
+                title: s.title(),
+            })
+            .to_vec(),
+    })
+}
+
+/// A GitHub repository's accounts: one the GitHub CLI signed in on its host, or a token.
+fn github_choices(repo: &RepoRef, gh: &[GhAccount]) -> Vec<AccountChoice> {
     let host = &repo.host;
     let logins: Vec<String> = gh
         .iter()
@@ -361,7 +401,7 @@ pub fn account_choices(profile_dir: &Path, url: &str, gh: &[GhAccount]) -> Resul
     } else {
         "gh keeps its token: Proofkin asks gh for it each time it uses it".to_owned()
     };
-    let choices = vec![
+    vec![
         AccountChoice {
             kind: "gh-auth",
             label: "An account the GitHub CLI signed in".to_owned(),
@@ -387,19 +427,48 @@ pub fn account_choices(profile_dir: &Path, url: &str, gh: &[GhAccount]) -> Resul
                 options: Vec::new(),
             }],
         },
-    ];
-    Ok(AccountChoices {
-        repo,
-        service: "GitHub",
-        kept,
-        choices,
-        stages: STAGES
-            .map(|s| StageTitle {
-                id: s.id(),
-                title: s.title(),
-            })
-            .to_vec(),
-    })
+    ]
+}
+
+/// An Azure DevOps repository's accounts: the one the Azure CLI signed in (`az`), or a
+/// personal access token.
+fn azure_choices(repo: &RepoRef, az: Option<&str>) -> Vec<AccountChoice> {
+    let az_hint = match az {
+        Some(_) => "az keeps its sign-in: Proofkin asks az for an Azure DevOps token each time \
+                    it uses it. The Azure CLI needs its azure-devops extension"
+            .to_owned(),
+        None => "The Azure CLI isn't signed in on this computer: sign in with az login (and add \
+                 its extension with az extension add --name azure-devops), or use a token"
+            .to_owned(),
+    };
+    vec![
+        AccountChoice {
+            kind: "az-login",
+            label: "The account the Azure CLI signed in".to_owned(),
+            hint: az_hint,
+            fields: vec![AccountField {
+                name: "user",
+                label: "Azure DevOps user name".to_owned(),
+                secret: false,
+                options: az.map(str::to_owned).into_iter().collect(),
+            }],
+        },
+        AccountChoice {
+            kind: "azure-token",
+            label: "An Azure DevOps token".to_owned(),
+            hint: format!(
+                "A personal access token that can read and write {repo}'s code (Code: read & \
+                 write), for its clones and pull requests. It is kept in the OS credential store, \
+                 never in the profile's files"
+            ),
+            fields: vec![AccountField {
+                name: "token",
+                label: "Token".to_owned(),
+                secret: true,
+                options: Vec::new(),
+            }],
+        },
+    ]
 }
 
 /// Connects repositories for `owner` (whose agent's id is `owner_id`), with the accounts kept
@@ -678,10 +747,10 @@ impl<'a> Connector<'a> {
         };
         let checked = self.account(&repo).await?;
         let creds = credentials(&checked, &repo);
-        let url = self
-            .clone_from
-            .clone()
-            .unwrap_or_else(|| creds.url(&repo.slug));
+        let url = match &self.clone_from {
+            Some(url) => url.clone(),
+            None => clone_url(&repo, &creds)?,
+        };
         let mut lines = Vec::new();
         for on in workers.iter().filter(|w| !w.linked) {
             let worker = crate::workers::worker_of(self.owner, &on.worker)?;
@@ -915,8 +984,29 @@ impl<'a> Connector<'a> {
     fn find_ci(&self, repo: RepoRef, request: &Request) -> Result<Found> {
         let linked = self.linked(&repo, request)?;
         let (first, clone) = &linked[0];
-        let workflows = workflows(&clone.path);
         let other = other_ci(&clone.path);
+        if repo.host_kind() == RepoHost::AzureRepos {
+            // GitHub Actions don't run on Azure Repos, and Add CI writes their workflows.
+            let mut lines = other.clone();
+            lines.push(
+                "Azure Repos: Proofkin doesn't follow its CI until part 3 brings Azure \
+                 Pipelines. Until then the boss merges a plan's pull request on the checks the \
+                 folder's agent ran, once its branch policies pass"
+                    .into(),
+            );
+            return Ok(Found {
+                stage: Stage::Ci,
+                repo,
+                lines,
+                ask: None,
+                detail: Detail::Ci {
+                    workflows: Vec::new(),
+                    other,
+                    add_ci: None,
+                },
+            });
+        }
+        let workflows = workflows(&clone.path);
         let mut lines = Vec::new();
         for w in &workflows {
             lines.push(if w.pull_requests {
@@ -974,6 +1064,12 @@ impl<'a> Connector<'a> {
     }
 
     async fn apply_ci(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
+        if repo.host_kind() == RepoHost::AzureRepos {
+            bail!(
+                "Add CI writes GitHub Actions workflows, which don't run on Azure Repos: Azure \
+                 Pipelines come in part 3"
+            );
+        }
         let found = self.find_ci(repo.clone(), request)?;
         if !matches!(
             &found.detail,
@@ -1131,21 +1227,29 @@ fn describe(account: &RepoAccount, repo: &RepoRef) -> String {
     match account {
         RepoAccount::GhAuth { user } => format!("gh auth account {user}"),
         RepoAccount::GithubToken => format!("the token kept for {repo}"),
+        RepoAccount::AzLogin { user } => format!("az login account {user}"),
+        RepoAccount::AzureToken => format!("the Azure DevOps token kept for {repo}"),
     }
 }
 
 /// git and the GitHub CLI's credentials for `repo`, with the account it uses (`x-access-token`
 /// names a token's user, as GitHub does).
 fn credentials(checked: &Checked, repo: &RepoRef) -> GithubCredentials {
-    let user = match &checked.account {
-        RepoAccount::GhAuth { user } => user.clone(),
-        RepoAccount::GithubToken => "x-access-token".to_owned(),
-    };
     GithubCredentials {
-        user,
+        user: checked.account.login(),
         host: repo.host.clone(),
         token: checked.token().to_owned(),
     }
+}
+
+/// The https URL each worker clones `repo` from: GitHub's `https://host/owner/repo.git`, or
+/// Azure Repos' `https://dev.azure.com/<org>/<project>/_git/<repo>`. git sends the account's
+/// token to that host as a header (see `creds`), never in the URL.
+fn clone_url(repo: &RepoRef, creds: &GithubCredentials) -> Result<String> {
+    Ok(match repo.host_kind() {
+        RepoHost::Github => creds.url(&repo.slug),
+        RepoHost::AzureRepos => AzureRepo::of_linked(&repo.host, &repo.slug)?.web_url(),
+    })
 }
 
 /// The name of the playbook the first plan for folder `folder` is saved as.
@@ -1453,7 +1557,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flow_takes_github_urls_and_refuses_azure_devops_until_part_2() {
+    fn the_flow_takes_github_and_azure_devops_urls_and_refuses_other_hosts() {
         for url in [
             "https://github.com/octo/app",
             "https://github.com/octo/app.git",
@@ -1465,22 +1569,30 @@ mod tests {
         ] {
             let repo = recognize(url).unwrap_or_else(|e| panic!("{url}: {e:#}"));
             assert_eq!(repo.to_string(), "github.com/octo/app", "{url}");
+            assert_eq!(repo.host_kind(), RepoHost::Github, "{url}");
         }
         let enterprise = recognize("https://ghe.example.com/team/svc").unwrap();
         assert_eq!(enterprise.to_string(), "ghe.example.com/team/svc");
         for url in [
             "https://dev.azure.com/org/proj/_git/app",
             "https://org@dev.azure.com/org/proj/_git/app",
+            "https://dev.azure.com/org/proj/_git/app/pullrequest/7",
+            "dev.azure.com/org/proj/_git/app",
             "git@ssh.dev.azure.com:v3/org/proj/app",
             "https://org.visualstudio.com/proj/_git/app",
         ] {
-            let err = format!("{:#}", recognize(url).unwrap_err());
-            assert!(
-                err.contains("is an Azure DevOps repository"),
-                "{url}: {err}"
-            );
-            assert!(err.contains("GitHub repositories for now"), "{url}: {err}");
+            let repo = recognize(url).unwrap_or_else(|e| panic!("{url}: {e:#}"));
+            assert_eq!(repo.to_string(), "dev.azure.com/org/proj/app", "{url}");
+            assert_eq!(repo.host_kind(), RepoHost::AzureRepos, "{url}");
         }
+        let project = format!(
+            "{:#}",
+            recognize("https://dev.azure.com/org/proj").unwrap_err()
+        );
+        assert!(
+            project.contains("isn't an Azure Repos repository's URL"),
+            "{project}"
+        );
         let gitlab = format!("{:#}", recognize("https://gitlab.com/o/r").unwrap_err());
         assert!(gitlab.contains("takes GitHub repositories"), "{gitlab}");
     }
@@ -1496,7 +1608,7 @@ mod tests {
         };
         let accounts = [gh("octo", "github.com"), gh("worker", "ghe.example.com")];
         let offered =
-            account_choices(dir.path(), "https://github.com/octo/app", &accounts).unwrap();
+            account_choices(dir.path(), "https://github.com/octo/app", &accounts, None).unwrap();
         assert_eq!(offered.repo.to_string(), "github.com/octo/app");
         assert_eq!(offered.service, "GitHub");
         assert_eq!(offered.kept, None);
@@ -1512,7 +1624,7 @@ mod tests {
 
         // Without gh's accounts on its host, the choice says how to sign one in.
         let enterprise =
-            account_choices(dir.path(), "ghe.example.com/team/svc", &accounts[..1]).unwrap();
+            account_choices(dir.path(), "ghe.example.com/team/svc", &accounts[..1], None).unwrap();
         assert!(enterprise.choices[0].fields[0].options.is_empty());
         assert!(
             enterprise.choices[0]
@@ -1528,7 +1640,7 @@ mod tests {
             r#"{"accounts":[{"host":"github.com","slug":"octo/app","account":{"kind":"gh-auth","user":"octo"}}]}"#,
         )
         .unwrap();
-        let kept = account_choices(dir.path(), "octo/app", &accounts)
+        let kept = account_choices(dir.path(), "octo/app", &accounts, None)
             .unwrap()
             .kept;
         assert_eq!(
@@ -1541,10 +1653,33 @@ mod tests {
             })
         );
 
-        // Azure DevOps is refused, before any account is offered.
+        // Azure DevOps: the account the Azure CLI signed in, or an Azure DevOps token kept as
+        // a secret; gh's accounts aren't offered.
+        let url = "https://dev.azure.com/acme/app/_git/app";
+        let azure = account_choices(dir.path(), url, &accounts, Some("ada@example.com")).unwrap();
+        assert_eq!(azure.repo.to_string(), "dev.azure.com/acme/app/app");
+        assert_eq!(azure.service, "Azure DevOps");
+        assert_eq!(azure.kept, None);
+        let kinds: Vec<&str> = azure.choices.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, ["az-login", "azure-token"]);
+        assert_eq!(azure.choices[0].fields[0].options, ["ada@example.com"]);
+        assert!(!azure.choices[0].fields[0].secret);
+        assert_eq!(azure.choices[1].fields[0].name, "token");
+        assert!(azure.choices[1].fields[0].secret);
+        assert_eq!(azure.stages.len(), STAGES.len());
+        // Without az's sign-in, the choice says how to sign in.
+        let signed_out = account_choices(dir.path(), url, &accounts, None).unwrap();
+        assert!(signed_out.choices[0].fields[0].options.is_empty());
+        assert!(
+            signed_out.choices[0].hint.contains("sign in with az login"),
+            "{}",
+            signed_out.choices[0].hint
+        );
+
+        // Other hosts are refused, before any account is offered.
         let err =
-            account_choices(dir.path(), "https://dev.azure.com/o/p/_git/a", &accounts).unwrap_err();
-        assert!(format!("{err:#}").contains("is an Azure DevOps repository"));
+            account_choices(dir.path(), "https://gitlab.com/o/r", &accounts, None).unwrap_err();
+        assert!(format!("{err:#}").contains("takes GitHub repositories"));
     }
 
     #[tokio::test]
@@ -1730,5 +1865,197 @@ mod tests {
             .unwrap();
         let saved = crate::playbooks::saved(&owner.playbooks_path()).unwrap();
         assert_eq!(saved[0].name, "connect-app");
+    }
+
+    /// The account the fake az has signed in.
+    const AZ_USER: &str = "worker@example.com";
+
+    /// The tests' fake Azure CLI (`tests/fixtures/azure_repos_az.cjs`) in `dir`, run with node:
+    /// az has signed in [`AZ_USER`], and Azure Repos has acme/app/app. Each call it gets is a
+    /// line of `dir/calls.jsonl`.
+    fn fake_az(dir: &Path) -> Cli {
+        std::fs::create_dir_all(dir).unwrap();
+        let script = dir.join("fake-az.cjs");
+        std::fs::write(
+            &script,
+            include_str!("../tests/fixtures/azure_repos_az.cjs"),
+        )
+        .unwrap();
+        let state = serde_json::json!({ "user": AZ_USER, "prs": [] });
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        Cli::az_with_program("node", vec![script.display().to_string()])
+    }
+
+    #[tokio::test]
+    async fn connecting_an_azure_devops_repository_with_az_login_clones_it_and_proposes_its_checks()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
+        owner.save().unwrap();
+        let worker = owner.create_digital_worker("builder", None).unwrap();
+        let repo_dir = tmp.path().join("origin");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        origin(&repo_dir);
+        std::fs::write(
+            repo_dir.join("azure-pipelines.yml"),
+            "steps:\n- script: make\n",
+        )
+        .unwrap();
+        git(&repo_dir, &["add", "-A"]);
+        git(&repo_dir, &["commit", "-q", "-m", "pipeline"]);
+        let az_dir = tmp.path().join("az");
+        let az = fake_az(&az_dir);
+        let mut connector =
+            Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        connector.clone_from = Some(repo_dir.display().to_string());
+        let request = Request {
+            url: "https://dev.azure.com/acme/app/_git/app".into(),
+            workers: vec!["builder".into()],
+            ..Request::default()
+        };
+
+        // The account: az's own sign-in reaches the repository, and keeps no token.
+        let az_login = RepoAccount::AzLogin {
+            user: AZ_USER.into(),
+        };
+        let (repo, reach) = connector
+            .connect_account(&request.url, az_login.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(repo.to_string(), "dev.azure.com/acme/app/app");
+        assert_eq!(reach.permission, RepoPermission::Write);
+        assert_eq!(
+            RepoAccounts::load(&owner.dir).unwrap().get(&repo),
+            Some(&az_login)
+        );
+        let calls: Vec<Value> = std::fs::read_to_string(az_dir.join("calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let commands: Vec<String> = calls
+            .iter()
+            .map(|call| {
+                let args: Vec<&str> = call["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.as_str().unwrap())
+                    .collect();
+                args.join(" ")
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "account show --output json".to_owned(),
+                "account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 \
+                 --output json"
+                    .to_owned(),
+                "repos show --organization=https://dev.azure.com/acme --project=app \
+                 --repository=app --output json"
+                    .to_owned(),
+            ]
+        );
+        assert!(calls.iter().all(|call| call["pat"].is_null()), "{calls:?}");
+
+        // Clone: it says what it would do, and clones on the worker only after the OK.
+        let found = connector
+            .find(Stage::Clone, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert_eq!(
+            found.lines[0],
+            "dev.azure.com/acme/app/app (private): az login account worker@example.com reaches \
+             it and can read and write it"
+        );
+        assert_eq!(
+            found.ask.as_deref(),
+            Some("Clone dev.azure.com/acme/app/app on builder and share it there as folder app?")
+        );
+        assert!(worker.shares().unwrap().get("app").is_none());
+        connector
+            .apply(Stage::Clone, &request, &Answer::default())
+            .await
+            .unwrap();
+        let share = worker.shares().unwrap().get("app").cloned().unwrap();
+        assert!(share.pull_requests);
+        assert!(share.path.join("Makefile").is_file());
+        // Linked as the Azure Repos repository, so its pull request steps go through az.
+        let linked = linked_on(&worker, &repo).unwrap().unwrap();
+        assert_eq!(
+            (linked.host.as_str(), linked.slug.as_str()),
+            ("dev.azure.com", "acme/app/app")
+        );
+        // Without a local stand-in, each worker clones the repository's https URL.
+        let creds = GithubCredentials {
+            user: AZ_USER.into(),
+            host: repo.host.clone(),
+            token: "fake-aad-token".into(),
+        };
+        assert_eq!(
+            clone_url(&repo, &creds).unwrap(),
+            "https://dev.azure.com/acme/app/_git/app"
+        );
+
+        // Checks: proposed from its build files, and saved only after the OK.
+        let found = connector
+            .find(Stage::Checks, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        let Detail::Checks { proposals, .. } = &found.detail else {
+            panic!("{found:?}");
+        };
+        let proposed: Vec<(&str, &str)> = proposals
+            .iter()
+            .map(|p| (p.name.as_str(), p.command.as_str()))
+            .collect();
+        assert_eq!(proposed, [("test", "make test"), ("lint", "make lint")]);
+        assert!(found.ask.is_some());
+        assert!(
+            worker
+                .shares()
+                .unwrap()
+                .get("app")
+                .unwrap()
+                .checks
+                .is_empty()
+        );
+        let kept = BTreeMap::from([("test".to_owned(), "make test".to_owned())]);
+        connector
+            .apply(
+                Stage::Checks,
+                &request,
+                &Answer {
+                    checks: Some(kept.clone()),
+                    text: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker.shares().unwrap().get("app").unwrap().checks, kept);
+
+        // CI: its Azure Pipelines are named; GitHub Actions don't run there, and Add CI has
+        // nothing to offer.
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        let Detail::Ci {
+            workflows, add_ci, ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(workflows.is_empty() && add_ci.is_none(), "{found:?}");
+        assert!(found.lines[0].starts_with("Azure Pipelines (azure-pipelines.yml)"));
+        assert!(found.ask.is_none());
+
+        // A first plan, as for a GitHub repository.
+        let found = connector
+            .find(Stage::Plan, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert!(found.ask.is_some(), "{found:?}");
     }
 }

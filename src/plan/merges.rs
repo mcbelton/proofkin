@@ -24,6 +24,7 @@ use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
 use crate::pulls::{ChecksVerdict, ChecksWait, CommitStatus, set_maintenance_status};
+use crate::repo_account::RepoHost;
 use crate::resume::ContinuedPull;
 use crate::retro::RoundKind;
 use crate::tracker::GhApi;
@@ -1226,20 +1227,23 @@ fn tell_hold(
             held,
         },
     );
-    let Some((_, slug)) = pr.repository() else {
+    let Some((host, slug)) = pr.repository() else {
         return;
     };
     let (profile, step) = (profile.clone(), step.to_owned());
     jobs.spawn(async move {
         let body = if held { HOLD_COMMENT } else { RELEASE_COMMENT };
         let commented = async {
-            let creds = profile.github()?;
-            let data = reviews::confirmed(creds.pull_request_state(&slug, pr.number).await?)?;
+            let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
+            let Some(github) = creds.github() else {
+                return creds.comment(&pr.number.to_string(), body).await;
+            };
+            let data = reviews::confirmed(github.pull_request_state(&slug, pr.number).await?)?;
             let id = data["repository"]["pullRequest"]["id"]
                 .as_str()
                 .context("GitHub didn't name the pull request")?
                 .to_owned();
-            creds.comment_on_pull_request(&id, body).await
+            github.comment_on_pull_request(&id, body).await
         }
         .await;
         if let Err(error) = commented {
@@ -1645,8 +1649,8 @@ async fn try_merge(
     {
         bail!("the folder's agent reported a different pull request from the one it took over");
     }
-    let creds = profile.github()?;
     let (host, slug) = repository(agent, sent, task)?;
+    let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
     if let Some(takeover) = &ask.takeover
         && !takeover.pull.in_repo(&host, &slug)
     {
@@ -1660,10 +1664,12 @@ async fn try_merge(
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the step ended before the boss could merge"),
-        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait, strict) => checked,
+        checked = creds.check_ready(&host, &slug, &ask.branch, ready, wait, strict) => checked,
     };
     // Its checks were slowed if the token's rate limit ran low: the feed says so (#1212).
-    agent.report_github_rate(&creds.host, &creds.user);
+    if let Some(github) = creds.github() {
+        agent.report_github_rate(&github.host, &github.user);
+    }
     let (id, without_ci) = match checked? {
         PlanMergeCheck::Ready(id) => (id, false),
         PlanMergeCheck::WithoutCi(id) => (id, true),
@@ -1672,7 +1678,7 @@ async fn try_merge(
     let merge = MergeFor {
         agent,
         profile: &profile,
-        creds: &creds,
+        creds: creds.as_ref(),
         run,
         step,
         task_id: sent.task_id,
@@ -1823,7 +1829,7 @@ enum MergeDone {
 struct MergeFor<'a> {
     agent: &'a Agent,
     profile: &'a Profile,
-    creds: &'a GithubCredentials,
+    creds: &'a dyn crate::pulls::MergeHost,
     run: Option<&'a str>,
     step: &'a str,
     task_id: u64,
@@ -1860,7 +1866,7 @@ impl MergeFor<'_> {
         let mut tries = 0;
         loop {
             if tries > 0 || moved {
-                match self.creds.plan_pull_merged(self.slug, self.ready).await? {
+                match self.creds.merged(self.slug, self.ready).await? {
                     Some(true) => {
                         line.merged();
                         self.record(&id, without_ci).await;
@@ -1877,7 +1883,7 @@ impl MergeFor<'_> {
             }
             self.confirm()?;
             tries += 1;
-            let error = match self.creds.merge_plan_pull(self.slug, &id, self.ready).await {
+            let error = match self.creds.merge(self.slug, &id, self.ready).await {
                 Ok(()) => {
                     line.merged();
                     self.record(&id, without_ci).await;
@@ -1893,7 +1899,7 @@ impl MergeFor<'_> {
             if passes.is_some() {
                 // A lost answer may hide a merge: found at once, it is recorded even if the
                 // step ends meanwhile.
-                match self.creds.plan_pull_merged(self.slug, self.ready).await {
+                match self.creds.merged(self.slug, self.ready).await {
                     Ok(Some(true)) => {
                         line.merged();
                         self.record(&id, without_ci).await;
@@ -1919,7 +1925,8 @@ impl MergeFor<'_> {
             };
             let why = passes.map_or_else(|| tried.clone(), |why| format!("{why}; {tried}"));
             bail!(
-                "GitHub refused the merge at {} ({why}): {}",
+                "{} refused the merge at {} ({why}): {}",
+                self.creds.host_name(),
                 at.format("%H:%M"),
                 refusal.said
             );
@@ -1952,7 +1959,7 @@ impl MergeFor<'_> {
                     strict,
                 } => {
                     creds
-                        .check_plan_merge(host, slug, branch, ready, wait, strict)
+                        .check_ready(host, slug, branch, ready, wait, strict)
                         .await
                 }
                 Recheck::Unattended {
@@ -1961,6 +1968,10 @@ impl MergeFor<'_> {
                     branch,
                     signed,
                 } => {
+                    // A pull request whose peer is gone is followed only on GitHub.
+                    let creds = creds
+                        .github()
+                        .context("the boss follows an adopted pull request only on GitHub")?;
                     let since = Instant::now();
                     let mut seen = UnattendedSeen::default();
                     loop {
@@ -2004,14 +2015,7 @@ impl MergeFor<'_> {
         if current.config.plan_merge != PlanMerge::Auto {
             bail!("automatic merges were turned off");
         }
-        if current.account_profile()?.config.github
-            != Some(GithubAuth::Gh {
-                user: self.creds.user.clone(),
-                host: self.creds.host.clone(),
-            })
-        {
-            bail!("the boss's GitHub account changed while it was checking the pull request");
-        }
+        self.creds.confirm_account(&current)?;
         if self.cancelled.requested()
             || self.stopped.is_some_and(RunCancellation::requested)
             || self.agent.standby()
@@ -2047,11 +2051,11 @@ impl MergeFor<'_> {
                 )
             });
         let mut text = format!(
-            "{}{} for its owner ({location}, head {}, GitHub account {}).",
+            "{}{} for its owner ({location}, head {}, {}).",
             crate::audit::MERGE_RECORD,
             ready.url,
             ready.head,
-            creds.user
+            creds.account_words()
         );
         let mut said = "The Proofkin boss merged this pull request for its owner.".to_owned();
         if let Some(decided) = &decided {
@@ -2070,11 +2074,12 @@ impl MergeFor<'_> {
         entry.origin = Some(text.clone());
         entry.automatic_merge = true;
         AuditLog::new(self.profile.audit_path()).record(&entry);
-        let comment = creds.comment_on_pull_request(id, &said).await;
+        let comment = creds.comment(id, &said).await;
         agent.report_automatic_merge(match comment {
             Ok(()) => text,
             Err(error) => format!(
-                "{text} It couldn't comment on GitHub: {}",
+                "{text} It couldn't comment on {}: {}",
+                creds.host_name(),
                 crate::redact::redact(&format!("{error:#}")).0
             ),
         });
@@ -2159,9 +2164,17 @@ async fn record_batch_merge(
 /// and records it in the queues at `path` (#1174). When the boss can't tell, its pull
 /// requests go one at a time.
 async fn check_batch_trigger(profile: &Profile, path: &Path, repo: &str, slug: &str) {
-    let found = match profile.github() {
-        Ok(creds) => creds.batch_trigger_missing(slug).await,
-        Err(error) => Err(error),
+    let host = repo.split_once('/').map_or(repo, |(host, _)| host);
+    let found = if RepoHost::of_host(host) == RepoHost::AzureRepos {
+        Ok(Some(
+            "the boss builds batches only on GitHub: Azure Repos' pull requests merge one at a time"
+                .to_owned(),
+        ))
+    } else {
+        match profile.github() {
+            Ok(creds) => creds.batch_trigger_missing(slug).await,
+            Err(error) => Err(error),
+        }
     };
     let missing = found.unwrap_or_else(|error| {
         let why = crate::redact::redact(&format!("{error:#}")).0;

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DOCS-AZURE-DEVOPS",
+      "area": "docs",
+      "claim": "The get-started guide connects a GitHub or an Azure DevOps repository (their URLs, gh auth and az login, --gh-user and --az-user) and links docs/azure-devops.md, which covers the account (az login, or a token in the OS credential store), the permissions it needs, and the branch policies (required reviewers, build validation) pull request steps and the boss's merge wait for; both pages' links to other documents and their headings resolve, and the options the Azure DevOps page names are the CLI's.",
+      "tests": [
+        "new_repo::the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page"
+      ]
+    }
+  ]
+}

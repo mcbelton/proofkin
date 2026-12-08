@@ -1101,3 +1101,108 @@ fn the_docs_name_each_repo_command_the_cli_has() {
     let guide = fs::read_to_string(root.join("docs/get-started.md")).unwrap();
     assert!(guide.contains("proofkin repo connect"));
 }
+
+/// The anchors a Markdown file's headings get on GitHub: lowercase, spaces as hyphens, and
+/// punctuation dropped.
+fn heading_anchors(text: &str) -> std::collections::BTreeSet<String> {
+    text.lines()
+        .filter(|line| line.starts_with('#'))
+        .map(|line| {
+            line.trim_start_matches('#')
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter_map(|c| match c {
+                    ' ' => Some('-'),
+                    c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The get-started guide connects a GitHub or an Azure DevOps repository and links the Azure
+/// DevOps page; their links to other documents, and to those documents' headings, resolve;
+/// and the options the Azure DevOps page names are the CLI's.
+#[test]
+fn the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &Path| fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let guide = read(&root.join("docs/get-started.md"));
+    for said in [
+        "https://github.com/owner/repo",
+        "https://dev.azure.com/",
+        "--gh-user",
+        "--az-user",
+        "az login",
+        "](azure-devops.md)",
+    ] {
+        assert!(
+            flat(&guide).contains(said),
+            "the guide doesn't say {said:?}"
+        );
+    }
+    let page = read(&root.join("docs/azure-devops.md"));
+    for said in [
+        "az login",
+        "OS credential store",
+        "Contribute to pull requests",
+        "Create branch",
+        "required reviewers",
+        "Build validation",
+        "## The boss's merge",
+    ] {
+        assert!(
+            flat(&page).contains(said),
+            "docs/azure-devops.md doesn't say {said:?}"
+        );
+    }
+
+    for doc in ["docs/get-started.md", "docs/azure-devops.md"] {
+        let text = read(&root.join(doc));
+        for link in text.split("](").skip(1) {
+            let target = link.split(')').next().unwrap();
+            if target.contains("://") {
+                continue;
+            }
+            let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+            let file = if file.is_empty() {
+                root.join(doc)
+            } else {
+                root.join("docs").join(file)
+            };
+            assert!(file.is_file(), "{doc} links {target}, which doesn't exist");
+            if !anchor.is_empty() {
+                assert!(
+                    heading_anchors(&read(&file)).contains(anchor),
+                    "{doc} links {target}, whose heading doesn't exist"
+                );
+            }
+        }
+    }
+
+    let help = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "proofkin {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let connect = help(&["repo", "connect", "--help"]);
+    let pull_requests = help(&["share", "pull-requests", "--help"]);
+    for (option, help) in [
+        ("--az-user", &connect),
+        ("--token", &connect),
+        ("--merge-without-ci", &pull_requests),
+        ("--review-from", &pull_requests),
+    ] {
+        assert!(
+            page.contains(option),
+            "docs/azure-devops.md doesn't name {option}"
+        );
+        assert!(help.contains(option), "the CLI has no {option}");
+    }
+}

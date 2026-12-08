@@ -1,10 +1,12 @@
 # Use Proofkin on your repository in 10 minutes
 
-This guide takes you from installing Proofkin to the first plan on your own repository. You
-sign in a model provider and GitHub, add a digital worker to do the work, and connect your
-GitHub repository: Proofkin clones it on the worker, finds how to build, test and lint it,
-drafts its skill, finds its CI and offers a first plan, and asks for your OK before each
-change. Then you say what you want to build, and approve the plan before anything runs.
+This guide takes you from installing Proofkin to the first plan on your own repository, on
+GitHub or on Azure DevOps. You sign in a model provider and the repository's host, add a
+digital worker to do the work, and connect your repository: Proofkin clones it on the worker,
+finds how to build, test and lint it, drafts its skill, finds its CI and offers a first plan,
+and asks for your OK before each change. Then you say what you want to build, and approve the
+plan before anything runs. [Azure DevOps](azure-devops.md) has what differs for a repository
+there: its account, the permissions it needs, and its branch policies.
 
 This guide uses the profile name `me` and a digital worker named `builder`. Use any names
 you like.
@@ -23,10 +25,14 @@ curl -fsSL https://github.com/mcbelton/proofkin/releases/latest/download/install
 
 Then install what the work uses:
 
-- **The GitHub CLI**, signed in to the account that can push to your repository:
+- **The GitHub CLI**, for a GitHub repository, signed in to the account that can push to it:
   `winget install GitHub.cli` (or see [cli.github.com](https://cli.github.com)), then
   `gh auth login`. Proofkin uses its sign-in, and keeps no GitHub token in its files: a
   token you give a repository goes to the OS credential store (see section 5).
+- **The Azure CLI**, for an Azure DevOps repository, with its `azure-devops` extension:
+  `winget install Microsoft.AzureCLI`, then `az extension add --name azure-devops`, and
+  `az login` with the account that can push to it. Proofkin uses its sign-in too, and keeps
+  no Azure DevOps token in its files (see [Azure DevOps](azure-devops.md#the-account)).
 - **A model provider.** For Copilot, install the Copilot CLI (`winget install
   GitHub.Copilot` or `npm install -g @github/copilot`) and use a GitHub account with
   Copilot. For Claude or Codex, install Node.js 18 or later, then run `proofkin setup`.
@@ -65,8 +71,11 @@ click. Do its first two steps:
    asks GitHub for what it lacks with a one-time code. In a terminal:
    `proofkin github login --gh-user <your-github-login> --profile me`.
 
-For a GitHub repository, leave Get started's next step, **Link a repository**, and connect
-it in section 5 instead. Get started counts only this agent's own folders, so its **Link a
+For an Azure DevOps repository, the account you connect it with in section 5 pushes branches,
+opens pull requests and merges them, not this one.
+
+For either host, leave Get started's next step, **Link a repository**, and connect it in
+section 5 instead. Get started counts only this agent's own folders, so its **Link a
 repository** step stays open once your workers have the repository. Leave the page whenever
 you like: **Get started** at the top brings it back.
 
@@ -85,23 +94,34 @@ several workers, put them in a squad (`proofkin squad create`) and pick the squa
 
 ## 5. Connect your repository (5 minutes)
 
-On **Settings** › **GitHub**, choose **Connect a repository**. Give it:
+On **Settings** › **GitHub**, choose **Connect a repository** (it takes Azure DevOps
+repositories too). Give it:
 
-- **The repository's URL**: `https://github.com/owner/repo`,
-  `git@github.com:owner/repo.git` or `owner/repo`. GitHub Enterprise Server works too.
-  Azure DevOps repositories are refused for now.
+- **The repository's URL**:
+  - on GitHub, `https://github.com/owner/repo`, `git@github.com:owner/repo.git` or
+    `owner/repo`. GitHub Enterprise Server works too.
+  - on Azure DevOps, `https://dev.azure.com/<organization>/<project>/_git/<repo>`, an
+    organization's `https://<organization>.visualstudio.com/<project>/_git/<repo>`, their ssh
+    forms, or a page of the repository.
+
+  Other hosts, such as GitLab, are refused.
 - **The account it uses.** Once you give the URL, the dialog offers the accounts its host
   takes (see [Repository accounts](repository-accounts.md)):
-  - **gh auth**: an account the GitHub CLI signed in on that host. gh keeps its token, and
-    Proofkin asks gh for it each time, keeping nothing itself.
-  - **A token** you give. It goes to the OS credential store (Windows Credential Manager,
-    macOS Keychain, Linux Secret Service) and is never written to the profile's files. A
-    profile that keeps its secrets in files can't keep one: use gh auth.
+  - **gh auth**, on GitHub: an account the GitHub CLI signed in on that host. gh keeps its
+    token, and Proofkin asks gh for it each time, keeping nothing itself.
+  - **az login**, on Azure DevOps: the account the Azure CLI signed in. az keeps its sign-in,
+    and Proofkin asks az for a token each time, keeping nothing itself. If az isn't signed
+    in, the dialog says to run `az login`.
+  - **A token** you give: a GitHub token, or an Azure DevOps personal access token. It goes to
+    the OS credential store (Windows Credential Manager, macOS Keychain, Linux Secret
+    Service) and is never written to the profile's files. A profile that keeps its secrets
+    in files can't keep one: use gh auth or az login.
 
   A repository connected before offers its account first, to keep. Before an account is
   kept, Proofkin checks it reaches the repository. When it can't, nothing is kept, and the
-  error says why: gh hasn't signed it in, GitHub refused the token or its permissions, or
-  the account can't see the repository.
+  error says why: gh or az hasn't signed it in, the host refused the token or its
+  permissions, or the account can't see the repository. On Azure DevOps, the account needs
+  the permissions [Azure DevOps](azure-devops.md#the-permissions-it-needs) lists.
 - **The workers or the squad** that work on it. Each worker clones it. A squad's members
   that aren't your digital workers are named and left out: link the repository on their
   agents.
@@ -116,7 +136,7 @@ and only that button changes it. **Skip: change nothing** goes on without it.
 | 1. Clone it on each worker | That the account reaches the repository, and which workers have it already | **Clone it**: each worker clones it with the account and shares it as a folder, with full access for you and pull request steps. A worker that has it keeps its folder. A running worker needs a restart before it lets you use the folder, and the stage says so. |
 | 2. Find how to build, test and lint it | The checks its build files propose, then a model task, following the `build-run-discovery` skill, that reads its docs, build and CI files read-only and proposes checks of its own, each with why | **Save the checks**: you keep, edit or drop each check, and only those you keep are saved on each worker's folder. A step's work counts only once its checks pass. |
 | 3. Draft its skill | [Learn this repository](../README.md#learn-this-repository)'s draft of the folder's skill | **Save the skill**, as you edited it, for every model task in the folder. |
-| 4. Find its CI | Its GitHub Actions workflows, and whether each runs on pull requests | Without a workflow, **Open the pull request**: [Add CI](../README.md#repositories-without-ci)'s pull request, opened with the repository's account. |
+| 4. Find its CI | Its GitHub Actions workflows, and whether each runs on pull requests. On Azure DevOps, its Azure Pipelines file, if it has one | Without a workflow on GitHub, **Open the pull request**: [Add CI](../README.md#repositories-without-ci)'s pull request, opened with the repository's account. On Azure DevOps it changes nothing: Azure Pipelines come later. |
 | 5. A first plan | The `discover` playbook on the first worker's folder | **Save the plan**, as your playbook `connect-<folder>`. A folder without checks gets no plan. |
 
 A stage with nothing to change offers **Next** (**Finish** at the end). A stage that fails
@@ -130,11 +150,14 @@ nothing. The dialog ends by saying how many stages made their change.
 ```powershell
 proofkin repo connect https://github.com/owner/repo --worker builder --gh-user <your-github-login> --profile me
 proofkin repo connect git@github.com:owner/repo.git --squad devs --token --profile me
+proofkin repo connect https://dev.azure.com/org/project/_git/repo --worker builder --az-user <your-az-user> --profile me
 ```
 
-- `--gh-user` uses an account the GitHub CLI signed in. `--token` asks for a token on a
-  hidden prompt (or reads it from stdin) and keeps it in the OS credential store. Without
-  either, the repository keeps the account it was connected with before.
+- `--gh-user` uses an account the GitHub CLI signed in, and `--az-user` the account the Azure
+  CLI signed in (`az login`), for an Azure DevOps repository. `--token` asks for a token on
+  a hidden prompt (or reads it from stdin): a GitHub token, or an Azure DevOps token for an
+  Azure DevOps repository. It is kept in the OS credential store. Without any of them, the
+  repository keeps the account it was connected with before.
 - `--worker` names a digital worker (repeat it, or separate names with commas), and
   `--squad` a squad.
 - `--as` names the folder, and `--using` picks the provider whose model finds the checks and
@@ -153,11 +176,18 @@ Then choose **Develop** in the composer, pick the worker's folder as its **Folde
 describe what you want in your words. The lead drafts the plan, and you approve it before
 anything runs.
 
+On Azure DevOps, its pull requests wait for the repository's required branch policies
+(required reviewers, build validation) to pass before the boss merges them, and until
+Proofkin follows Azure Pipelines, the boss merges them only on the folder's checks: turn that
+on with `proofkin share pull-requests <folder> --merge-without-ci`. See
+[Azure DevOps](azure-devops.md#branch-policies).
+
 ## Starting from nothing: a new repository
 
 No repository yet? Proofkin makes one with your GitHub account from a starter (a Node,
-Python, Go or .NET service, a static web app, or empty), with its checks and CI. It says
-what it will make, and nothing is created until you confirm.
+Python, Go or .NET service, a static web app, or empty), with its checks and CI. It makes
+GitHub repositories only. It says what it will make, and nothing is created until you
+confirm.
 
 - **New repository** (on **Settings** › **GitHub**, or **A new GitHub repository** in Get
   started's **Link a repository** step) makes it and links it on this agent, or, with
@@ -212,6 +242,8 @@ These still help where Connect a repository doesn't fit:
 ## Next
 
 - [Connect a repository](connect-repository.md): each stage, and the agent's API.
+- [Azure DevOps](azure-devops.md): the account of a repository on Azure DevOps, its
+  permissions, and the branch policies Proofkin waits for.
 - [Develop: lead sessions](../README.md#develop-lead-sessions): how the lead drafts,
   revises and runs plans.
 - [Add a worker on another machine](../README.md#add-a-worker-on-another-machine), with its

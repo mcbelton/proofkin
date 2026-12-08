@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::Opened;
 use crate::Profile;
 use crate::plan::StepState;
+use crate::repo_account::{AZURE_HOST, AzureRepo, RepoHost};
 use crate::runs::RunRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -24,9 +25,18 @@ impl PullRef {
     pub(crate) fn repository(&self) -> Option<(String, String)> {
         let (url, number) = pull_url(&self.url)?;
         let host = url.host_str()?;
+        if number != self.number || url.port().is_some() {
+            return None;
+        }
+        if RepoHost::of_host(host) == RepoHost::AzureRepos {
+            let azure = AzureRepo::parse_remote(url.as_str()).ok()?;
+            let canonical = azure.pull_request_url(number);
+            return canonical
+                .eq_ignore_ascii_case(url.as_str())
+                .then(|| (AZURE_HOST.to_owned(), azure.slug()));
+        }
         let (slug, _) = url.path().strip_prefix('/')?.rsplit_once("/pull/")?;
-        (number == self.number && url.port().is_none() && crate::github::valid_repo_slug(slug))
-            .then(|| (host.to_owned(), slug.to_owned()))
+        crate::github::valid_repo_slug(slug).then(|| (host.to_owned(), slug.to_owned()))
     }
 
     pub(crate) fn in_repo(&self, host: &str, slug: &str) -> bool {
@@ -56,7 +66,8 @@ fn pull_url(text: &str) -> Option<(reqwest::Url, u64)> {
     }
     let mut segments = url.path_segments()?;
     let number: u64 = segments.next_back()?.parse().ok()?;
-    (number > 0 && segments.next_back() == Some("pull")).then_some((url, number))
+    (number > 0 && matches!(segments.next_back(), Some("pull" | "pullrequest")))
+        .then_some((url, number))
 }
 
 #[derive(Debug, Deserialize, Serialize)]

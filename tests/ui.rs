@@ -26747,13 +26747,14 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 }
 
 /// Issue #1396: Connect a repository in the web UI. A URL's accounts are the ones the agent
-/// offers for its host (an Azure DevOps URL is refused inline, in the server's words), with the
+/// offers for its host (a host it doesn't take is refused inline, in the server's words), with the
 /// account the repository keeps offered first; a submit before they show connects nothing. The
 /// account is connected with its secret beside it, then each stage (clone, checks, skill, CI,
 /// first plan) says what it found and waits for the OK: the checks' OK saves just the checks
 /// kept, as edited, a refusal keeps them, a skipped or unconfirmed stage sends nothing that
-/// changes anything, and a failed stage can be tried again (tests/repo_connect.test.cjs, run in
-/// node).
+/// changes anything, and a failed stage can be tried again. An Azure DevOps URL offers the
+/// Azure CLI's signed-in account or a token, and connects with the one picked
+/// (tests/repo_connect.test.cjs, run in node).
 #[test]
 fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for()
  {

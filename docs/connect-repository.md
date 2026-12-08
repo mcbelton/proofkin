@@ -2,14 +2,25 @@
 
 **Connect a repository** (issue #1396) brings an existing repository into Proofkin: it is
 cloned on the digital workers that work on it, and Proofkin learns how to build, test and lint
-it, drafts its skill, finds its CI and offers a first plan. GitHub comes first (github.com or a
-GitHub Enterprise Server). Azure DevOps repositories come in part 2 and are refused until then,
-and Azure Pipelines come in part 3.
+it, drafts its skill, finds its CI and offers a first plan. It takes GitHub repositories
+(github.com or a GitHub Enterprise Server) and Azure DevOps repositories on Azure Repos. Azure
+Pipelines come in part 3.
 
-It takes the repository's URL (`https://github.com/owner/repo`, `git@github.com:owner/repo.git`
-or `owner/repo`), the account it uses (see [Repository accounts](repository-accounts.md)) and
-the digital workers or squad that work on it. A squad's members that aren't your digital
-workers are named and left out: link the repository on their agents.
+It takes the repository's URL, the account it uses (see
+[Repository accounts](repository-accounts.md)) and the digital workers or squad that work on
+it:
+
+- **GitHub**: `https://github.com/owner/repo`, `git@github.com:owner/repo.git` or
+  `owner/repo`, with an account the GitHub CLI signed in (gh auth) or a GitHub token.
+- **Azure DevOps**: `https://dev.azure.com/<organization>/<project>/_git/<repo>`, an
+  organization's `https://<organization>.visualstudio.com/<project>/_git/<repo>`, their ssh
+  forms or a page of the repository, with the account the Azure CLI signed in (`az login`) or
+  an Azure DevOps personal access token (Code: read and write). The Azure CLI needs its
+  `azure-devops` extension. [Azure DevOps](azure-devops.md) lists the permissions the account
+  needs, and the branch policies Proofkin waits for.
+
+A token goes to the OS credential store, never to the profile's files. A squad's members that
+aren't your digital workers are named and left out: link the repository on their agents.
 
 [Use Proofkin on your repository in 10 minutes](get-started.md) walks through it from
 installing Proofkin, with adding a digital worker first. To start from a new repository
@@ -38,7 +49,10 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
 4. **Find its CI.** Proofkin lists its GitHub Actions workflows and whether each runs on pull
    requests. A repository without one is offered [Add CI](../README.md#repositories-without-ci)'s
    pull request, opened with the repository's account. An `azure-pipelines.yml` is named, and
-   part 3 takes it up.
+   part 3 takes it up. On Azure Repos, GitHub Actions don't run and Add CI has nothing to offer:
+   the stage names its Azure Pipelines and changes nothing. Until part 3, the boss merges its
+   pull requests on the checks the folder's agent ran, once its branch policies pass (see
+   [Azure Repos](azure-repos.md)).
 5. **A first plan.** The `discover` playbook on the first worker's folder: it learns the
    repository into the knowledge base, proves its `test` check (or its first check) passes as
    documented, and asks you to confirm. Your OK saves it as your playbook `connect-<folder>`,
@@ -48,8 +62,9 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
 
 **Connect a repository** on Settings › GitHub opens the flow. Give the repository's URL, and
 the dialog shows the accounts the agent offers for its host: for GitHub, an account the GitHub
-CLI signed in on that host (picked from those it has), or a token, which goes to the OS
-credential store. The account the repository uses already comes first, to keep. Pick your
+CLI signed in on that host (picked from those it has), or a token; for Azure DevOps, the
+account the Azure CLI signed in on this computer, or an Azure DevOps token. A token goes to the
+OS credential store. The account the repository uses already comes first, to keep. Pick your
 digital workers, or a squad, and **Connect and review…** connects the account. Then the dialog
 lists the stages and shows each one's findings with its question. **OK** makes the change (its
 button says what: Clone it, Save the checks, and so on). **Skip: change nothing** goes on
@@ -65,12 +80,15 @@ keeps every proposed check):
 ```powershell
 proofkin repo connect https://github.com/acme/shop --worker builder --gh-user alice --profile alice
 proofkin repo connect git@github.com:acme/shop.git --squad devs --token --profile alice
+proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder --az-user alice@example.com --profile alice
 ```
 
-`--gh-user` connects the repository to an account the GitHub CLI signed in. `--token` asks for
-a token on a hidden prompt (or reads it from stdin) and keeps it in the OS credential store.
-Without either, the repository uses the account it was connected to before. `--using` picks
-the provider whose model runs the tasks.
+`--gh-user` connects a GitHub repository to an account the GitHub CLI signed in, and
+`--az-user` an Azure DevOps repository to the account the Azure CLI signed in (`az login`).
+`--token` asks for a token on a hidden prompt (or reads it from stdin): a GitHub token, or an
+Azure DevOps token for an Azure DevOps repository. It is kept in the OS credential store.
+Without any of them, the repository uses the account it was connected to before. `--using`
+picks the provider whose model runs the tasks.
 
 ## The agent API
 
@@ -80,9 +98,13 @@ The web UI uses these endpoints:
   host, changing nothing: `choices`, each an account `kind` with its `label`, `hint` and the
   `fields` the owner gives (a `secret` field goes beside the account, as `token`; `options`
   are the values to pick from); `kept`, the account the repository uses already; and the
-  `stages` with their titles. Azure DevOps adds its choices here, and the page needs no change.
+  `stages` with their titles. For an Azure DevOps URL, `service` is `Azure DevOps` and the
+  choices are `az-login` (its `user` picked from the Azure CLI's signed-in account) and
+  `azure-token`.
 - `POST /api/repo-connect/account` with `{url, account, token}` connects the repository to its
-  account (`{"kind": "gh-auth", "user": "alice"}`, or `{"kind": "github-token"}` with `token`).
+  account (`{"kind": "gh-auth", "user": "alice"}`, or `{"kind": "github-token"}` with `token`;
+  on Azure DevOps `{"kind": "az-login", "user": "alice@example.com"}`, or
+  `{"kind": "azure-token"}` with `token`).
 - `POST /api/repo-connect/{stage}`, where the stage is `clone`, `checks`, `skill`, `ci` or
   `plan`, with `{url, workers, squad, folder, provider}`, answers what the stage found:
   `found`, with its `lines`, the `ask` to confirm (`null` when there is nothing to change) and
@@ -91,11 +113,10 @@ The web UI uses these endpoints:
   it is given, else what they found. The checks and skill stages' progress comes as
   `repo-connect` events.
 
-Azure DevOps URLs are refused with a message saying they come next.
-
 ## Left for later
 
-- Azure DevOps repositories and accounts (part 2), and Azure Pipelines (part 3).
-- After the clone, the workers sync, push and open pull requests with the profile's GitHub
-  account, as for any linked repository. Only the clone and Add CI's pull request use the
-  repository's own account.
+- Azure Pipelines (part 3).
+- After the clone, the workers sync, push and open pull requests on GitHub with the profile's
+  GitHub account, as for any linked repository. Only the clone and Add CI's pull request use
+  the repository's own account. On Azure Repos, its own account does all of it (see
+  [Azure Repos](azure-repos.md)).

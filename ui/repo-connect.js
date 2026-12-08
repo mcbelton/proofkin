@@ -132,7 +132,7 @@ function syncRepoConnectChoice() {
 }
 
 /** Asks the agent which accounts it offers for the URL in the box; the answer, or null with
- * why inline (an Azure DevOps URL, until it is taken). */
+ * why inline (a host it doesn't take, or a URL that names no repository). */
 async function loadRepoConnectAccounts() {
   const url = $("#repo-connect-url").value.trim();
   const seq = ++repoConnect.seq;

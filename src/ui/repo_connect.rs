@@ -7,8 +7,9 @@
 //!   repository uses already (`kept`), and the `stages` (see
 //!   [`crate::repo_connect::account_choices`]). Changes nothing.
 //! - `POST /api/repo-connect/account` `{url, account, token?}`: connects the repository to the
-//!   account (`{"kind": "gh-auth", "user": "..."}` or `{"kind": "github-token"}` with `token`)
-//!   once the account reaches it.
+//!   account (`{"kind": "gh-auth", "user": "..."}` or `{"kind": "github-token"}` with `token`
+//!   on GitHub; `{"kind": "az-login", "user": "..."}` or `{"kind": "azure-token"}` with `token`
+//!   on Azure DevOps) once the account reaches it.
 //! - `POST /api/repo-connect/{stage}` (`clone`, `checks`, `skill`, `ci`, `plan`)
 //!   `{url, workers, squad?, folder?, provider?}`: what the stage found (`found`: its `lines`,
 //!   the `ask` to confirm, or null when there is nothing to change, and its `detail`). With
@@ -25,25 +26,34 @@ use serde_json::{Value, json};
 
 use super::{ApiError, AppState, bad_request, factory};
 use crate::llm::Provider;
-use crate::repo_account::{Cli, OsCredentialStore, RepoAccount};
-use crate::repo_connect::{Answer, Connector, Model, Request, Stage};
+use crate::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoHost, az_signed_in};
+use crate::repo_connect::{Answer, Connector, Model, Request, Stage, cli_for};
 
 #[derive(Deserialize)]
 struct UrlBody {
     url: String,
 }
 
-/// The accounts the flow offers for a repository's URL, by its host.
+/// The accounts the flow offers for a repository's URL, by its host: the GitHub CLI's
+/// accounts for a GitHub repository, the Azure CLI's signed-in user for an Azure DevOps one.
 pub(super) async fn accounts(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body: UrlBody = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     let profile = s.profile_now();
-    let gh = tokio::task::spawn_blocking(crate::github::gh_accounts)
-        .await
-        .unwrap_or_default();
-    let offered = crate::repo_connect::account_choices(&profile.dir, &body.url, &gh)
+    let repo =
+        crate::repo_connect::recognize(&body.url).map_err(|e| bad_request(format!("{e:#}")))?;
+    let (gh, az) = match repo.host_kind() {
+        RepoHost::Github => {
+            let gh = tokio::task::spawn_blocking(crate::github::gh_accounts)
+                .await
+                .unwrap_or_default();
+            (gh, None)
+        }
+        RepoHost::AzureRepos => (Vec::new(), az_signed_in(&Cli::az()).await),
+    };
+    let offered = crate::repo_connect::account_choices(&profile.dir, &body.url, &gh, az.as_deref())
         .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!(offered)))
 }
@@ -65,7 +75,7 @@ pub(super) async fn connect_account(
         serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     let profile = s.profile_now();
     let store = OsCredentialStore::new(profile.clone());
-    let cli = Cli::gh();
+    let cli = cli_for(&body.url).map_err(|e| bad_request(format!("{e:#}")))?;
     let connector = Connector::new(&profile, s.agent.id(), &store, &cli);
     let (repo, reach) = connector
         .connect_account(&body.url, body.account, body.token.as_deref())
@@ -106,7 +116,7 @@ pub(super) async fn stage(
     let body: StageBody = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     let profile = s.profile_now();
     let store = OsCredentialStore::new(profile.clone());
-    let cli = Cli::gh();
+    let cli = cli_for(&body.request.url).map_err(|e| bad_request(format!("{e:#}")))?;
     let connector = Connector::new(&profile, s.agent.id(), &store, &cli);
     let refused = |e: anyhow::Error| bad_request(format!("{e:#}"));
     if body.confirm {
