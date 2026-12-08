@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "FAC-TEAM-CHECK-FINAL-WORK-1482",
+      "area": "agent-factory",
+      "claim": "A team run's check passes only if a step of the team ran it on the team's final work, the lead's own commit (its last committing step's): a step whose signed commit is that one, or has the same changes from the same base (one whose work the last step applied with apply= and added nothing to). A run a step passed before a later step changed the work doesn't vouch for what the team hands back: the case fails, saying the check didn't run on the team's final work, which step committed it, and which steps ran it on other work (issue #1482).",
+      "tests": [
+        "lib::factory::runner::a_team_agents_check_passes_only_if_a_step_ran_it_on_the_teams_final_work"
+      ]
+    }
+  ]
+}

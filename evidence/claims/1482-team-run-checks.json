@@ -3,7 +3,7 @@
     {
       "id": "FAC-TEAM-RUN-CHECKS-1482",
       "area": "agent-factory",
-      "claim": "An agent that leads a team is graded on its team's work, as the team's signed evidence inside the lead's says (a team step runs no checks of its own: its team plan proves it). A case's check passes when the team's steps ran it (verify=), on every level below too, and it passed each time; it fails, naming the step, when a step failed it, and says no step of the team ran it when none did. A files-changed expectation is graded on every file the team's steps changed, not only the lead's own commit (its last committing step's). An agent that answers alone is still graded on its own evidence (issue #1482).",
+      "claim": "An agent that leads a team is graded on its team's work, as the team's signed evidence inside the lead's says (a team step runs no checks of its own: its team plan proves it). A case's check passes when the team's steps ran it (verify=), on every level below too, one of them on the team's final work, and it passed each time; it fails, naming the step, when a step failed it, and says no step of the team ran it when none did. A files-changed expectation is graded on every file the team's steps changed, not only the lead's own commit (its last committing step's). An agent that answers alone is still graded on its own evidence (issue #1482).",
       "tests": [
         "lib::factory::runner::a_team_agents_case_that_expects_a_check_is_graded_on_the_checks_its_team_ran",
         "lib::factory::runner::a_team_agents_case_that_expects_changed_files_is_graded_on_what_its_team_changed",

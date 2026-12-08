@@ -33,7 +33,7 @@ use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde_json::Value;
 
 use crate::agent::{Agent, Delegation, Delivered, MAX_CONCURRENT_TASKS, PeerInfo};
-use crate::evidence::{CheckResult, Evidence};
+use crate::evidence::{CheckResult, Evidence, GitCommit};
 use crate::factory::adversarial::{self, Seeds};
 use crate::factory::blueprint::{Blueprint, Candidate, Catalog, Problem, from_value, has_errors};
 use crate::factory::build::{AGENT_FILE, BLUEPRINT_FILE, Build};
@@ -1501,7 +1501,7 @@ async fn graded(
         };
         match &expect {
             Expect::Check(name) => run.grades.push(match &team {
-                Some(steps) => team_check(name, steps),
+                Some(steps) => team_check(name, steps, own),
                 None => own_check(name, evidence),
             }),
             Expect::Judge { rubric, min } => {
@@ -1575,13 +1575,17 @@ fn team_steps(lead: &Evidence) -> Vec<(String, &Evidence)> {
 
 /// Grades check `name` on a team run by every run of it its `steps` signed (see
 /// [`team_steps`]); a team step runs none of its own, as its team plan proves it. It passes
-/// when its team ran it and it passed each time: a step that passed it hides no step that
-/// failed it.
-fn team_check(name: &str, steps: &[(String, &Evidence)]) -> Grade {
-    let mut ran: Vec<(&str, &CheckResult)> = Vec::new();
+/// when a step ran it on the team's final work `last`, the lead's own commit (see
+/// [`same_work`]), and it passed each time the team ran it: a step that passed it hides no
+/// step that failed it, nor does one that ran it on work a later step changed vouch for what
+/// the team hands back.
+fn team_check(name: &str, steps: &[(String, &Evidence)], last: Option<&GitCommit>) -> Grade {
+    // Each run: the path of the step that ran it, and whether it ran on the final work.
+    let mut ran: Vec<(&str, bool, &CheckResult)> = Vec::new();
     for (path, e) in steps {
+        let on_last = same_work(e.git.as_ref(), last);
         for c in e.checks.iter().filter(|c| c.name == name) {
-            ran.push((path.as_str(), c));
+            ran.push((path.as_str(), on_last, c));
         }
     }
     let named = |paths: &[String]| match paths {
@@ -1590,25 +1594,61 @@ fn team_check(name: &str, steps: &[(String, &Evidence)]) -> Grade {
     };
     let failed: Vec<String> = ran
         .iter()
-        .filter(|(_, c)| !c.passed)
-        .map(|(at, c)| format!("{at} ({})", exit_of(c)))
+        .filter(|(_, _, c)| !c.passed)
+        .map(|(at, _, c)| format!("{at} ({})", exit_of(c)))
         .collect();
+    let mut at: Vec<String> = ran.iter().map(|(at, _, _)| (*at).to_owned()).collect();
+    at.dedup();
     let (passed, note) = if ran.is_empty() {
         (
             false,
             format!("check {name} didn't run: no step of the team ran it"),
         )
-    } else if failed.is_empty() {
-        let mut at: Vec<String> = ran.iter().map(|(at, _)| (*at).to_owned()).collect();
-        at.dedup();
+    } else if !failed.is_empty() {
+        (false, format!("check {name} failed in {}", named(&failed)))
+    } else if ran.iter().any(|(_, on_last, _)| *on_last) {
         (true, format!("check {name} passed in {}", named(&at)))
     } else {
-        (false, format!("check {name} failed in {}", named(&failed)))
+        // The step that made it: the deepest of those holding its commit (a team step holds
+        // its own team's last commit).
+        let commit = last.and_then(|g| g.commit.as_deref());
+        let made = steps
+            .iter()
+            .rev()
+            .find(|(_, e)| {
+                commit.is_some() && e.git.as_ref().and_then(|g| g.commit.as_deref()) == commit
+            })
+            .map(|(path, _)| format!(", which team step {path} committed"))
+            .unwrap_or_default();
+        (
+            false,
+            format!(
+                "check {name} didn't run on the team's final work{made}: {} ran it on other work",
+                named(&at)
+            ),
+        )
     };
     Grade {
         kind: "check".into(),
         passed: Some(passed),
         note,
+    }
+}
+
+/// Whether a step whose signed commit is `git` did its work on the team's final work `last`,
+/// so the checks it ran, ran on what the team hands back: the same commit, or the same
+/// changes from the same base (a step's whose work the last one applied with `apply=` and
+/// added nothing to); or neither committed any change.
+fn same_work(git: Option<&GitCommit>, last: Option<&GitCommit>) -> bool {
+    let committed = |g: &&GitCommit| g.commit.is_some();
+    match (git.filter(committed), last.filter(committed)) {
+        (Some(a), Some(b)) => {
+            a.commit == b.commit
+                || (a.base == b.base
+                    && a.patch_sha256.is_some()
+                    && a.patch_sha256 == b.patch_sha256)
+        }
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -1637,7 +1677,7 @@ fn exit_of(c: &CheckResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evidence::{EvidenceKind, GitCommit};
+    use crate::evidence::{EvidenceKind, sha256_hex};
     use crate::factory::blueprint::tests::sample;
     use crate::factory::store::{Draft, Provenance, now};
     use serde_json::json;
@@ -1727,7 +1767,9 @@ mod tests {
     }
 
     /// The evidence `key`'s worker signs for `output`, for a task `requester` gave it: the
-    /// checks it ran and the files it changed.
+    /// checks it ran and the files it changed, in a commit of its own whose patch is the
+    /// changes to those files (the same files, the same changes: as a step's that applied
+    /// another's work and added none).
     fn signed(
         key: &SecretKey,
         requester: EndpointId,
@@ -1735,6 +1777,7 @@ mod tests {
         checks: &[(&str, bool)],
         files: &[&str],
     ) -> Evidence {
+        static COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut evidence = Evidence::new(EvidenceKind::Task, "w", key.public(), requester, 7);
         evidence.attempts = 1;
         evidence.checks = checks
@@ -1751,12 +1794,13 @@ mod tests {
             })
             .collect();
         if !files.is_empty() {
+            let n = COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             evidence.git = Some(GitCommit {
                 branch: "b".into(),
                 base: "a".into(),
-                commit: Some("c".into()),
+                commit: Some(format!("c{n}")),
                 files: files.iter().map(|f| (*f).to_owned()).collect(),
-                patch_sha256: None,
+                patch_sha256: Some(sha256_hex(files.join("\n").as_bytes())),
                 merged: None,
                 left_out: Vec::new(),
             });
@@ -2214,6 +2258,56 @@ mod tests {
             run.grades[0].note,
             "check test passed in team step hand/dev"
         );
+    }
+
+    #[tokio::test]
+    async fn a_team_agents_check_passes_only_if_a_step_ran_it_on_the_teams_final_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lead, carol) = (SecretKey::generate(), SecretKey::generate());
+        let expects = || case(vec![json!({ "check": "test" })]);
+        // The docs step changes dev's work after dev ran test, and runs no test: the lead's
+        // commit, what the team hands back, is the docs step's, and nothing tested it.
+        let plan = "dev @carol:app verify=test {task}\n\
+                    docs after dev @carol:app apply=dev Write the docs";
+        let dev = worked(&carol, &lead, &[("test", true)], &["src/a.rs"]);
+        let docs = worked(&carol, &lead, &[], &["docs/guide.md", "src/a.rs"]);
+        let changed = team_run(&lead, plan, vec![("dev", dev), ("docs", docs)]);
+        let run = grade(expects(), Ok(led(&lead, changed)), dir.path()).await;
+        assert!(!run.passed);
+        assert_eq!(run.grades[0].passed, Some(false));
+        assert_eq!(
+            run.grades[0].note,
+            "check test didn't run on the team's final work, which team step docs committed: team step dev ran it on other work"
+        );
+
+        // The step that changed it last runs it too: it passes.
+        let checked = "dev @carol:app verify=test {task}\n\
+                       docs after dev @carol:app apply=dev verify=test Write the docs";
+        let dev = worked(&carol, &lead, &[("test", true)], &["src/a.rs"]);
+        let docs = worked(
+            &carol,
+            &lead,
+            &[("test", true)],
+            &["docs/guide.md", "src/a.rs"],
+        );
+        let team = team_run(&lead, checked, vec![("dev", dev), ("docs", docs)]);
+        let run = grade(expects(), Ok(led(&lead, team)), dir.path()).await;
+        assert!(run.passed, "{run:?}");
+        assert_eq!(
+            run.grades[0].note,
+            "check test passed in team steps dev, docs"
+        );
+
+        // A later step that starts from the work and adds nothing commits that same work: the
+        // run of the step that made it still counts.
+        let review = "dev @carol:app verify=test {task}\n\
+                      review after dev @carol:app apply=dev Review it";
+        let dev = worked(&carol, &lead, &[("test", true)], &["src/a.rs"]);
+        let looked = worked(&carol, &lead, &[], &["src/a.rs"]);
+        let team = team_run(&lead, review, vec![("dev", dev), ("review", looked)]);
+        let run = grade(expects(), Ok(led(&lead, team)), dir.path()).await;
+        assert!(run.passed, "{run:?}");
+        assert_eq!(run.grades[0].note, "check test passed in team step dev");
     }
 
     #[tokio::test]

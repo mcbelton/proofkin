@@ -5109,9 +5109,10 @@ proofkin factory list --profile alice                # delete NAME removes a dra
   evaluation worker leads its team with that plan (as a [team step](#team-steps-handing-work-down-a-level),
   so its team's peers must be on the worker's allowlist), and the run is graded on the lead's
   final answer, what a requester gets. Its checks and changed files are its team's: a case's
-  `check` passes when the team's steps ran it (`verify=` in the team plan) and it passed every
-  time, and `files-changed` is graded on every file the team changed. The report keeps each
-  team step's signed evidence inside the lead's; the steps aren't graded on their own.
+  `check` passes when the team's steps ran it (`verify=` in the team plan), one of them on the
+  team's final work (the lead's own commit, not work a later step changed), and it passed
+  every time, and `files-changed` is graded on every file the team changed. The report keeps
+  each team step's signed evidence inside the lead's; the steps aren't graded on their own.
 - A case its team runs can't grade, which would fail every run, is refused, saying why, in the
   draft's problems and when the evaluation is set up: a `check` no step of the team plan runs,
   or one that each step running it may leave to a pull request's CI (`checks: ci` or `auto` in
