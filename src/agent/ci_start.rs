@@ -1,0 +1,190 @@
+//! A pull request step whose CI didn't start on its head (#1367): its card and the feed say
+//! so, and the step, which holds the branch, starts CI again with an empty commit of the
+//! head's tree once GitHub's status page reports Actions operational, at most
+//! [`CI_RESTARTS`] times for a head and the empty commits it pushed on it; then it waits
+//! for its owner. Its owner's Run CI again pushes one at once. None of this is a CI
+//! failure: no CI fix round runs and no attempt is spent.
+
+use iroh::EndpointId;
+
+use super::Inner;
+use super::pull_rounds::pull_request_wait;
+use crate::github::{ActionsStatus, CiNotStarted};
+use crate::protocol::{Progress, Waiting};
+use crate::pulls::{Opened, PullHead, PullRequestAsk, PullRequests, Updated};
+use crate::shares::Share;
+
+/// How many empty commits a step pushes on its own to start CI again on a head, counting
+/// those it pushed on the empty commits before it, until its owner steps in.
+pub(super) const CI_RESTARTS: u32 = 2;
+
+/// The empty commits a pull request step pushed to start CI again.
+#[derive(Default)]
+pub(super) struct CiRestarts {
+    /// The last one it pushed, and how many it pushed in a row up to it: on any other head
+    /// (a round's or a person's push), the count starts again.
+    last: Option<(String, u32)>,
+    /// Which CI that didn't start the feed last heard of (its head and why).
+    told: String,
+}
+
+impl CiRestarts {
+    /// How many it pushed in a row up to `head`.
+    fn on(&self, head: &str) -> u32 {
+        match &self.last {
+            Some((commit, pushes)) if commit == head => *pushes,
+            _ => 0,
+        }
+    }
+}
+
+/// What a step does about CI that didn't start on its head.
+pub(super) enum CiStart {
+    /// It pushed this empty commit: CI starts again on it.
+    Pushed(String),
+    /// It waits, saying this.
+    Waiting(String, Waiting),
+}
+
+impl Inner {
+    /// What pull request step `task_id` of `id` does about `found`, CI that didn't start on
+    /// its head `tip`: it pushes an empty commit of the head's tree when its owner `asked`
+    /// (Run CI again), or on its own while it pushed fewer than [`CI_RESTARTS`] in a row up
+    /// to this head and GitHub's status page reports Actions operational (a host without a
+    /// status page Proofkin reads counts as operational). Otherwise it waits: for Actions to
+    /// be operational, for the status page to answer, or, after its pushes, for its owner.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_ci_again(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        ask: &PullRequestAsk,
+        tip: &PullHead,
+        found: &CiNotStarted,
+        asked: bool,
+        restarts: &mut CiRestarts,
+    ) -> CiStart {
+        let redact = |text: &str| crate::redact::redact(text).0;
+        let pushes = restarts.on(&tip.commit);
+        let status = pulls.actions_status(&share.name).await;
+        let mut said = found.describe();
+        if let Ok(Some(status)) = &status
+            && let Some(incident) = &status.incident
+        {
+            said += &format!("; GitHub's status page reports an open Actions incident: {incident}");
+        }
+        let said = redact(&said);
+        // Once for each head and why: a status page that answers only now and then mustn't
+        // repeat it in the feed.
+        let found_said = found.describe();
+        if restarts.told != found_said {
+            restarts.told = found_said;
+            self.pull_notice(id, task_id, opened, &said);
+        }
+        let operational = status
+            .as_ref()
+            .is_ok_and(|status| status.as_ref().is_none_or(ActionsStatus::operational));
+        if asked || (pushes < CI_RESTARTS && operational) {
+            let n = pushes + 1;
+            let why = if asked {
+                "its owner asked to run CI again".to_owned()
+            } else {
+                format!(
+                    "GitHub reports Actions operational; empty commit {n} of the {CI_RESTARTS} it \
+                     pushes on its own"
+                )
+            };
+            let short: String = tip.commit.chars().take(7).collect();
+            let message = format!(
+                "Start CI again\n\n{said}.\n\nProofkin pushed this empty commit, with the tree of \
+                 `{short}`, so that GitHub starts the pull request's CI again: {why}."
+            );
+            let pushed = async {
+                let record = serde_json::to_string(&Updated {
+                    branch: ask.branch.clone(),
+                    signed: ask.commit.clone(),
+                    number: opened.number,
+                })?;
+                let (repo, creds) = pulls.merge_repository(&share.name).await?;
+                creds
+                    .push_empty_commit(
+                        &repo,
+                        &ask.branch,
+                        &tip.commit,
+                        &message,
+                        crate::worktree::PR_UPDATES_REF,
+                        &record,
+                    )
+                    .await
+            }
+            .await;
+            return match pushed {
+                Ok((commit, unrecorded)) => {
+                    restarts.last = Some((commit.clone(), n));
+                    let new: String = commit.chars().take(7).collect();
+                    let mut note = format!(
+                        "pushed `{new}`, an empty commit with the tree of `{short}`, to start CI \
+                         again: {why}"
+                    );
+                    if let Some(unrecorded) = unrecorded {
+                        note +=
+                            &format!(" (couldn't record it in the folder's clone: {unrecorded})");
+                    }
+                    self.pull_notice(id, task_id, opened, &redact(&note));
+                    CiStart::Pushed(commit)
+                }
+                Err(error) => CiStart::Waiting(
+                    redact(&format!(
+                        "{said}; couldn't push an empty commit to start CI again: {error:#}"
+                    )),
+                    if asked {
+                        Waiting::Person
+                    } else {
+                        Waiting::Github
+                    },
+                ),
+            };
+        }
+        let (next, waiting) = if pushes >= CI_RESTARTS {
+            (
+                format!(
+                    "it pushed {pushes} empty commits to start CI again: waiting for you to run \
+                     CI again or push a commit"
+                ),
+                Waiting::Person,
+            )
+        } else {
+            match &status {
+                Err(error) => (
+                    format!(
+                        "couldn't read GitHub's status page ({error:#}): it starts CI again once \
+                         the page reports Actions operational, or when you run CI again"
+                    ),
+                    Waiting::Github,
+                ),
+                Ok(_) => (
+                    "it starts CI again once GitHub's status page reports Actions operational \
+                     with no open incident, or when you run CI again"
+                        .to_owned(),
+                    Waiting::Github,
+                ),
+            }
+        };
+        CiStart::Waiting(redact(&format!("{said}; {next}")), waiting)
+    }
+
+    /// Tells the step's card, and its requester's owner in the feed, `text` (#1367).
+    fn pull_notice(&self, id: &EndpointId, task_id: u64, opened: &Opened, text: &str) {
+        self.send_progress(
+            id,
+            task_id,
+            Progress {
+                notice: Some(format!("pull request #{}: {text}", opened.number)),
+                ..pull_request_wait(opened, text, Waiting::Github)
+            },
+        );
+    }
+}

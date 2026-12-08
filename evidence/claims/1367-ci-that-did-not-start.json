@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-STARTUP-FAILURE-1367",
+      "area": "plans",
+      "claim": "A pull request step whose head has no CI check reads the head's check suites, and so does the boss's watch of a pull request without a peer. When a GitHub Actions suite on it ended in startup_failure, the step's card and the boss's feed say CI didn't start and name the workflow, the commit and a link to the run (or only the commit when GitHub doesn't let it read the run), and the open Actions incident GitHub's status page reports, if any; the card offers Run CI again. The boss's watch without a peer says the same on its card and that no peer holds the branch to start it again. While the status page reports an incident (or can't be read), the step pushes nothing. Once it reports Actions operational, the agent that holds the branch pushes one empty commit with the head's tree, whose message says why, says so in the feed, and waits for GitHub checks to start on the new head. It isn't a CI failure: no CI fix round runs and no attempt is spent (issue #1367).",
+      "tests": [
+        "pull_reviews::ci_that_failed_to_start_is_named_on_the_card_and_in_the_feed_and_started_again_with_an_empty_commit",
+        "pull_updates::the_boss_says_ci_did_not_start_on_a_pull_request_no_peer_holds",
+        "lib::github::ci_start::the_status_page_says_whether_actions_is_operational_and_names_its_open_incident"
+      ]
+    },
+    {
+      "id": "PR-CI-NO-SUITE-1367",
+      "area": "plans",
+      "claim": "In a repository with GitHub Actions workflows, a pull request step whose head has no check suite 10 minutes after it first saw the head says on its card that CI didn't start, and starts it again with an empty commit of the head's tree. It counts the empty commits it pushed in a row on the heads they made: after the second it pushes no more and waits for its owner, saying it pushed 2 empty commits and that the owner can run CI again or push a commit. No CI fix round runs (issue #1367).",
+      "tests": [
+        "pull_reviews::ci_without_a_check_suite_is_started_again_twice_then_waits_for_the_owner"
+      ]
+    },
+    {
+      "id": "PR-RUN-CI-AGAIN-1367",
+      "area": "plans",
+      "claim": "Run CI again on the card of a pull request step whose CI didn't start asks through POST /api/pr/run-ci {pr} (\"Asking…\" meanwhile, the server's answer as a toast): the boss passes the ask to the live step's agent, which pushes the empty commit at once, even while GitHub's status page reports an Actions incident or after its own two pushes, and then waits for checks on the new head. A pull request no live step follows is refused with 400 (issue #1367).",
+      "tests": [
+        "pull_reviews::run_ci_again_pushes_the_empty_commit_from_the_card_and_through_the_api",
+        "ui::step_cards_offer_the_right_retry_or_link_to_the_resumed_run"
+      ]
+    }
+  ]
+}

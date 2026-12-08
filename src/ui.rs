@@ -106,8 +106,8 @@ use plan_controls::{
     resume_step_route, show_moves, show_pauses, stop_waiting_route,
 };
 use plan_runs::{
-    PlanStart, plan_overlaps, resume_plans, resume_run, retry_pull_request, running_plans,
-    spawn_plan, start_resumed, start_scheduler,
+    PlanStart, plan_overlaps, resume_plans, resume_run, retry_pull_request, run_pull_request_ci,
+    running_plans, spawn_plan, start_resumed, start_scheduler,
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
@@ -1760,7 +1760,9 @@ async fn start_inner(
                         ),
                     );
                 }
-                Event::UsageCapReached { text, .. } | Event::GithubRateLow { text } => {
+                Event::UsageCapReached { text, .. }
+                | Event::GithubRateLow { text }
+                | Event::PullRequestNotice { text } => {
                     pump.system("warn", text);
                 }
                 Event::UsageSummary { text } => pump.system("info", text),
@@ -1897,6 +1899,7 @@ async fn start_inner(
             post(release_step_route),
         )
         .route("/api/pr/retry", post(retry_pull_request))
+        .route("/api/pr/run-ci", post(run_pull_request_ci))
         .route("/api/pr/hold", post(hold_pull_request))
         .route("/api/pr/release", post(release_pull_request))
         .route("/api/pr/merge", post(merge_pull_request))

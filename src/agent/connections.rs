@@ -690,11 +690,12 @@ impl Inner {
                 .map(|(pull, ..)| pull.clone());
         }
         if progress.retro.is_none() {
-            // A round (or a chunk of a check's output) is reported once: a reconnect mustn't
-            // count it again.
+            // A round (or a chunk of a check's output, or a notice for the feed) is reported
+            // once: a reconnect mustn't count it again.
             let kept = Progress {
                 pull_round: None,
                 output: None,
+                notice: None,
                 ..progress.clone()
             };
             self.last_progress
@@ -1306,10 +1307,18 @@ async fn run_connection(
                     }
                 }
                 Message::PullUpdate { task_id } => {
-                    if let Some((_, signal, update)) =
+                    if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
                     {
-                        update.store(true, Ordering::SeqCst);
+                        asks.update.store(true, Ordering::SeqCst);
+                        signal.notify_one();
+                    }
+                }
+                Message::PullRunCi { task_id } => {
+                    if let Some((_, signal, asks)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        asks.run_ci.store(true, Ordering::SeqCst);
                         signal.notify_one();
                     }
                 }

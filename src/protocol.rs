@@ -222,6 +222,11 @@ pub enum Message {
     PullUpdate {
         task_id: u64,
     },
+    /// Ask this pull request step, whose CI didn't start on its head, to start it again now
+    /// with an empty commit of the head's tree (#1367). Older peers ignore it.
+    PullRunCi {
+        task_id: u64,
+    },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
         shares: Vec<ShareInfo>,
@@ -1430,6 +1435,14 @@ pub struct Progress {
     /// The pull request step needs a person after an unsuccessful maintenance round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
+    /// The pull request step's CI didn't start on its head: its owner may ask it to start
+    /// it again now (#1367).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_ci: bool,
+    /// For a pull request step: what its requester's owner should hear in the feed, as well
+    /// as on its card (#1367). Sent once, never kept for a reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     /// Open human threads whose latest comment is this worker's decline, when waiting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declined_reviews: Vec<DeclinedReview>,

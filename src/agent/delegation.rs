@@ -8,8 +8,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::chat::live_context;
 use super::{
-    Agent, Delivered, Inner, LeadCall, PeerGone, PendingTask, is_plan_step, pause, peer_control,
-    peer_upgrade,
+    Agent, Delivered, Event, Inner, LeadCall, PeerGone, PendingTask, is_plan_step, pause,
+    peer_control, peer_upgrade,
 };
 use crate::llm::LlmTask;
 use crate::protocol::{Message, Origin, Progress};
@@ -81,6 +81,36 @@ impl CancelOnDrop {
         self.send_to_peer(Message::PullRetry {
             task_id: self.task_id,
         })
+    }
+
+    /// Asks the peer to start this pull request step's CI again now (#1367).
+    fn send_pull_run_ci(&self) -> bool {
+        self.send_to_peer(Message::PullRunCi {
+            task_id: self.task_id,
+        })
+    }
+
+    /// Tells this agent's owner in the feed what the peer's pull request step says for it
+    /// (#1367): its CI didn't start, or it pushed an empty commit to start it again.
+    fn pull_notice(&self, progress: &Progress) {
+        let Some(text) = &progress.notice else {
+            return;
+        };
+        let peer = self
+            .inner
+            .trust
+            .lock()
+            .unwrap()
+            .get(&self.peer)
+            .map_or_else(|| self.peer.fmt_short().to_string(), |p| p.name.clone());
+        let text: String = text
+            .replace(char::is_control, " ")
+            .chars()
+            .take(600)
+            .collect();
+        let _ = self.inner.events.send(Event::PullRequestNotice {
+            text: format!("{peer}: {text}"),
+        });
     }
 
     /// Tells the peer whether this pull request step is paused (#1035).
@@ -185,11 +215,18 @@ impl Delegation {
                 result = &mut self.reply => break result,
                 Some(progress) = self.progress.recv() => {
                     watch = watch.or_else(|| keep(&progress));
+                    self.guard.pull_notice(&progress);
                     on_progress(progress);
                 }
                 _ = retry.tick(), if watch.is_some() => {
                     if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
                         watch.clear();
+                    }
+                    if let Some(watch) = &watch
+                        && watch.ci_asked()
+                        && self.guard.send_pull_run_ci()
+                    {
+                        watch.clear_ci();
                     }
                 }
                 changed = async { pause.as_mut().unwrap().changed().await },
@@ -217,6 +254,7 @@ impl Delegation {
         // for this task even when the reply was selected first.
         while let Ok(progress) = self.progress.try_recv() {
             watch = watch.or_else(|| keep(&progress));
+            self.guard.pull_notice(&progress);
             on_progress(progress);
         }
         self.guard.armed = false;

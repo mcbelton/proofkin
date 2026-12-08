@@ -700,7 +700,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::ApprovalClosed { .. } => {}
                 Event::AutomaticMerge { text } | Event::MergeHold { text } => println!("  {text}"),
                 Event::UsageSummary { text } => println!("  {text}"),
-                Event::UsageCapReached { text, .. } | Event::GithubRateLow { text } => {
+                Event::UsageCapReached { text, .. }
+                | Event::GithubRateLow { text }
+                | Event::PullRequestNotice { text } => {
                     println!("! {text}")
                 }
                 Event::NoticeFailed { title, error } => println!(

@@ -206,11 +206,25 @@ impl Watching {
             eprintln!("could not clear the pull request retry: {error}");
         }
     }
+
+    /// Its owner asked the step to start its CI again (#1367; see [`request_ci`]).
+    pub(crate) fn ci_asked(&self) -> bool {
+        self.request.with_extension("ci").is_file()
+    }
+
+    pub(crate) fn clear_ci(&self) {
+        if let Err(error) = std::fs::remove_file(self.request.with_extension("ci"))
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("could not clear the ask to run CI again: {error}");
+        }
+    }
 }
 
 impl Drop for Watching {
     fn drop(&mut self) {
         self.clear();
+        self.clear_ci();
     }
 }
 
@@ -222,6 +236,61 @@ pub enum Requested {
 /// Send a live step a retry, or find the stopped run to resume. Pull request numbers
 /// are unique only within a repository; a URL also works and resolves any ambiguity.
 pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
+    let (live, receipt) = latest(profile, pr)?;
+    let number = receipt.pull.number;
+    if live {
+        if receipt.merge_only {
+            bail!(
+                "the boss is watching pull request #{number} for merging only; stop the run and resume it on a peer to do maintenance"
+            );
+        }
+        let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("retry");
+        crate::store::write_atomic(&path, b"retry")?;
+        return Ok(Requested::Live(receipt.pull));
+    }
+    let run = RunRecord::load(&profile.runs_dir(), &receipt.run).with_context(|| {
+        format!(
+            "the pull request step is not running and run {} is not saved",
+            receipt.run
+        )
+    })?;
+    if !run.steps.iter().any(|record| {
+        record.step.id == receipt.step
+            && record.step.pr
+            && !matches!(record.state, StepState::Done { .. })
+    }) {
+        bail!(
+            "the pull request step of run {} already finished",
+            receipt.run
+        );
+    }
+    Ok(Requested::Stopped {
+        run: receipt.run,
+        pull: receipt.pull,
+    })
+}
+
+/// Asks the live step following pull request `pr` (a number or its URL, as [`request`]
+/// takes) to start its CI again now, with an empty commit of its head's tree (#1367). The
+/// step does so only while its CI didn't start on its head.
+pub fn request_ci(profile: &Profile, pr: &str) -> Result<PullRef> {
+    let (live, receipt) = latest(profile, pr)?;
+    let number = receipt.pull.number;
+    if !live {
+        bail!("the pull request step for #{number} isn't running: resume its run first");
+    }
+    if receipt.merge_only {
+        bail!(
+            "the boss is watching pull request #{number} for merging only: no peer holds its branch to start CI again"
+        );
+    }
+    let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("ci");
+    crate::store::write_atomic(&path, b"ci")?;
+    Ok(receipt.pull)
+}
+
+/// The latest step kept for pull request `pr`, and whether it is live.
+fn latest(profile: &Profile, pr: &str) -> Result<(bool, Receipt)> {
     let pr = pr.trim();
     let (url, number) = if let Some((url, number)) = pull_url(pr) {
         (Some(url), number)
@@ -284,38 +353,8 @@ pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
             urls.join(", ")
         );
     }
-    let (live, receipt) = matches
+    matches
         .into_iter()
         .max_by_key(|(live, receipt)| (*live, receipt.task))
-        .ok_or_else(missing)?;
-    if live {
-        if receipt.merge_only {
-            bail!(
-                "the boss is watching pull request #{number} for merging only; stop the run and resume it on a peer to do maintenance"
-            );
-        }
-        let path = receipt_path(&dir, receipt.task).with_extension("retry");
-        crate::store::write_atomic(&path, b"retry")?;
-        return Ok(Requested::Live(receipt.pull));
-    }
-    let run = RunRecord::load(&profile.runs_dir(), &receipt.run).with_context(|| {
-        format!(
-            "the pull request step is not running and run {} is not saved",
-            receipt.run
-        )
-    })?;
-    if !run.steps.iter().any(|record| {
-        record.step.id == receipt.step
-            && record.step.pr
-            && !matches!(record.state, StepState::Done { .. })
-    }) {
-        bail!(
-            "the pull request step of run {} already finished",
-            receipt.run
-        );
-    }
-    Ok(Requested::Stopped {
-        run: receipt.run,
-        pull: receipt.pull,
-    })
+        .ok_or_else(missing)
 }
