@@ -162,8 +162,10 @@ impl Run {
             .map(str::to_owned)
     }
 
-    /// Posts the plan record on the run's issue (see [`Run::record_text`]).
-    pub(super) async fn post_record(&mut self) {
+    /// Posts the plan record on the run's issue (see [`Run::record_text`]), waiting for the
+    /// account's pacer as `wait` says: one it holds back is posted later (see
+    /// [`Run::catch_up`]).
+    pub(super) async fn post_record(&mut self, wait: Wait) {
         let body = self.record_text();
         let ops = vec![Op {
             field: "addComment",
@@ -171,8 +173,9 @@ impl Run {
             input: json!({ "subjectId": self.issue.id, "body": body }),
             select: "commentEdge { node { id url } }",
         }];
-        let result = self.tracker.run_ops("PlanRecord", ops).await.pop();
-        match result {
+        let mut results = self.tracker.run_ops_by("PlanRecord", ops, wait).await;
+        self.late.record = false;
+        match results.pop() {
             Some(Ok(data)) => {
                 let node = &data["commentEdge"]["node"];
                 if let (Some(id), Some(url)) = (node["id"].as_str(), node["url"].as_str()) {
@@ -181,6 +184,10 @@ impl Run {
                         url: url.to_owned(),
                     });
                 }
+            }
+            Some(Err(e)) if e.is::<HeldBack>() => {
+                self.late.record = true;
+                return;
             }
             Some(Err(e)) => self.problem(format!("posting the plan record: {e:#}")),
             None => {}

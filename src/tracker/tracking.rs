@@ -204,7 +204,7 @@ async fn resume_with(
 ) -> Result<Tracking> {
     let mut run = taken_up(api, config, plan, run_id, agent, open_runs, tracked, info).await?;
     if run.record.comment.is_none() {
-        run.post_record().await;
+        run.post_record(Wait::Paced).await;
     } else {
         run.record.changed = true;
     }
@@ -249,7 +249,7 @@ pub(super) async fn take_up_with(
     // The problems the stopped run had tracking it were its own, and so is its record.
     run.problems.clear();
     run.record.comment = None;
-    run.post_record().await;
+    run.post_record(Wait::Paced).await;
     let mut ops = Vec::new();
     if !run.issue.open {
         ops.push(op(
@@ -350,8 +350,9 @@ async fn taken_up(
         problems: tracked.problems.clone(),
         last: HashMap::new(),
         open_runs,
-        _claim: claim,
+        claim,
         record: Record::new(plan, info, tracked.record.clone()),
+        late: Late::default(),
     };
     run.seed_record().await;
     Ok(run)
@@ -359,7 +360,9 @@ async fn taken_up(
 
 /// The [`Tracking`] that follows `run` of `plan`: its steps' states and its end. Its plan
 /// record is edited at most once every [`RECORD_EDIT_GAP`] while the run runs, each edit
-/// with every change since the last.
+/// with every change since the last. What the run's start left for later (see
+/// [`Run::catch_up`]) is done once the account's pacer lets it, and given up on when the run
+/// ends if it doesn't let it soon enough (see [`Run::end_late`]).
 pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
     let refs = issue_refs(plan, &run);
     let texts = run.texts.clone();
@@ -370,19 +373,21 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
         // The steps whose results held Microsoft 365 content, as they ended.
         let mut held = HashSet::new();
         loop {
-            let due = run
+            let edit = run
                 .record
                 .changed
                 .then(|| run.record.edited + RECORD_EDIT_GAP);
-            let msg = match due {
-                Some(at) => tokio::select! {
-                    msg = rx.recv() => msg,
-                    () = tokio::time::sleep_until(at) => {
-                        run.edit_record().await;
-                        continue;
-                    }
-                },
-                None => rx.recv().await,
+            let late = run.late_due();
+            let msg = tokio::select! {
+                msg = rx.recv() => msg,
+                () = until(edit) => {
+                    run.edit_record().await;
+                    continue;
+                }
+                () = until(late) => {
+                    run.catch_up(&plan, Wait::Paced).await;
+                    continue;
+                }
             };
             let Some(msg) = msg else {
                 break;
@@ -403,7 +408,10 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
                         run.record.changed = true;
                     }
                 }
-                Msg::Finish(record) => run.finish(&record).await,
+                Msg::Finish(record) => {
+                    run.end_late(&plan).await;
+                    run.finish(&record).await;
+                }
             }
         }
         if run.record.changed {
@@ -418,6 +426,14 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
         refs,
         texts,
         tracked,
+    }
+}
+
+/// Waits until `at`, or for ever without it.
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

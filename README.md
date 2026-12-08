@@ -5953,6 +5953,36 @@ a run's sub-issues on it by itself, so adding them again says "Content already e
 this project". So an add that fails is looked up on the board before it counts as a
 problem, and what is still missing is added again, five to a request. Queries (never
 changes) that GitHub answers with a 502, 503 or 504 are asked again, twice at most.
+A secondary rate limit (*was submitted too quickly*, or a 403 or 429 about one) is no
+server error, so a query GitHub refuses for one isn't asked again. The issues GitHub
+refused for one, and those of a batch it left unanswered beside the refusal, aren't sent
+again at once: a run's step issues are made once GitHub allows it (see below), and an issue
+filed for a lead session says so and how long GitHub asked to wait (*GitHub made no issue:
+was submitted too quickly (a secondary rate limit; GitHub asked to wait 1 minute)*).
+
+What tracking creates on GitHub is spaced across plans: issues, sub-issue and *blocked by*
+links, comments (the plan record among them) and labels. GitHub refuses content an account
+creates faster than about 80 a minute or 500 an hour, so the plans an agent runs with one
+GitHub account share one pacer. Each request that creates content waits its turn: 750 ms
+after the request before it for each issue, link or comment that one created, and no more
+than 80 in a minute or 500 in an hour, so plans submitted together make their issues over a
+minute or two rather than at once. When GitHub answers with a secondary rate limit, nothing
+more is created until the time it asked to wait, or for a minute when it didn't say (twice
+as long each time in a row, up to 15 minutes). Reads, and changes such as statuses, board
+items and assignees, aren't paced.
+
+A run's steps don't wait for their issues. When a run starts, the step issues the pacer
+would hold back, or GitHub refuses for a secondary rate limit, and whatever else the pacer
+would hold back (its plan record, links) are left for later, and the run's tracking problems
+say so once: *GitHub's limit for creating issues was reached; 3 step issues will be created
+when it allows*. Once GitHub allows it, the tracker makes them in the background under the
+run's issue, using an open sub-issue that has the step's marker instead of making another
+when one turned up meanwhile, so none is made twice, and a batch GitHub refuses again waits
+again rather than going without its assignees. Each issue made late is linked like the
+others and follows its step from where it is, even when the step has ended. When the run
+ends, what still waits gets a minute more at most; then the problems name the steps that
+have no issue (*steps api and ui have no issue: GitHub's limit for creating issues didn't
+allow them before the run ended*).
 
 Without the `project` scope tracking keeps to the issues (the `repo` scope is enough) and
 says how to grant it. Tracking never fails or holds up a plan: it runs beside it, and what

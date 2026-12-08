@@ -55,8 +55,16 @@
 //! Everything goes through GitHub's GraphQL API with the GitHub CLI (`gh api graphql`,
 //! the request on stdin and the profile's token in `GH_TOKEN`). Issues need the
 //! account's `repo` scope and the board its `project` scope: without it, tracking keeps
-//! to the issues and says how to grant it. Tracking never fails a plan or holds up its
-//! steps: what goes wrong is reported with the run.
+//! to the issues and says how to grant it. What tracking creates there (issues, links,
+//! comments, labels) is spaced across the plans of a GitHub account, within GitHub's limits
+//! for creating content (see [`Pacer`]). Tracking never fails a plan or holds up its
+//! steps: what goes wrong is reported with the run. A run's steps don't wait for their
+//! issues: when the run starts, the step issues the pacer would hold back or GitHub refuses
+//! for a secondary rate limit, and what else the pacer would hold back (the plan record,
+//! links), are left for later, and the run's problems say so once. The tracker does them in
+//! the background once GitHub's limit allows it (see [`Run::catch_up`]), and the issues it
+//! makes then follow their steps from where they are; what still waits when the run ends
+//! is given up after a minute at most, naming the steps that have no issue.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,6 +97,7 @@ mod issues;
 mod items;
 mod linking;
 mod marks;
+mod pace;
 mod record;
 mod run;
 mod settings;
@@ -112,6 +121,8 @@ pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_repo, plans_repository,
     prepare_link, unlink, work_repo_warning,
 };
+pub use pace::Pacer;
+use pace::{HeldBack, Wait};
 use settings::OpenRuns;
 pub(crate) use settings::github_host;
 pub use settings::{ProjectRef, Slot, TrackerConfig, closing_lines, parse_project, valid_ref};
@@ -145,6 +156,14 @@ const LOOKUP_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest the end of a run waits for its tracking to catch up.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(180);
+/// The longest the end of a run waits for GitHub's limit for creating content to allow what
+/// its tracking still has to do before it gives up on it (see [`Run::end_late`]): what
+/// follows has the rest of [`FINISH_TIMEOUT`].
+const LATE_WAIT: Duration = Duration::from_secs(60);
+/// How long a run's tracking waits to make its step issues again when it couldn't read the
+/// run's issue to look for them first, or GitHub refused them for a secondary rate limit
+/// without saying how long and there is no pacer to wait for.
+const LATE_RETRY: Duration = Duration::from_secs(60);
 /// The most problems a run keeps.
 const MAX_PROBLEMS: usize = 50;
 /// The most sub-issues GitHub lets an issue have.
@@ -328,6 +347,7 @@ impl IssueRef {
 }
 
 /// One mutation of a batch: `field(input: $m) { select }`.
+#[derive(Clone)]
 struct Op {
     field: &'static str,
     input_type: &'static str,
@@ -344,6 +364,15 @@ struct NewIssue {
     parent: Option<String>,
     labels: Vec<String>,
     issue_type: Option<String>,
+}
+
+/// What [`Tracker::place`] did: the issues it made, by position, why GitHub refused their
+/// labels and types, and the links the account's pacer held back (by position), which
+/// weren't sent.
+struct Placed {
+    made: Vec<Result<Issue>>,
+    refused: Option<String>,
+    held: Vec<usize>,
 }
 
 fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
@@ -395,10 +424,21 @@ fn refused_as_full(e: &anyhow::Error) -> bool {
         .is_some_and(|Refused(why)| parent_is_full(why))
 }
 
+/// Whether what `e` failed to make or change wasn't because GitHub's limit for creating
+/// content was reached: the account's pacer held its request back ([`HeldBack`]), or GitHub
+/// refused it for a secondary rate limit ([`api::RateLimited`]). GitHub made none of it, so
+/// it can be tried again later.
+fn held_back(e: &anyhow::Error) -> bool {
+    e.is::<HeldBack>() || e.is::<api::RateLimited>()
+}
+
 /// A tracker connected to GitHub with an account.
 #[derive(Clone)]
 pub struct Tracker {
     api: Arc<dyn Api>,
+    /// What spaces the content it creates with the other trackers of its account (see
+    /// [`Pacer`]); none: it isn't spaced.
+    pacer: Option<Arc<Pacer>>,
     pub config: TrackerConfig,
     /// The account's login (issues are assigned to it).
     pub login: String,
@@ -669,11 +709,45 @@ struct Run {
     last: HashMap<String, (Status, String)>,
     open_runs: Option<OpenRuns>,
     /// The step issues it works on, so a run at the same time doesn't share them.
-    _claim: Claim,
+    claim: Claim,
     /// The text of the issue each step that names one (`issue=#N`) works on, by step.
     texts: HashMap<String, String>,
     /// The run's plan record on GitHub.
     record: Record,
+    /// What it does once GitHub's limit for creating content allows it.
+    late: Late,
+}
+
+/// What a run's tracking does once GitHub's limit for creating content allows it (see
+/// [`Run::catch_up`]): what the account's pacer held back when the run started, which its
+/// steps don't wait for, and the step issues GitHub refused then for a secondary rate limit.
+#[derive(Default)]
+struct Late {
+    /// The plan record, to post.
+    record: bool,
+    /// Changes to make: their request's name, the changes, and what they do.
+    ops: Vec<(String, Vec<Op>, String)>,
+    /// The step issues to make, by step, in the plan's order.
+    issues: Vec<(String, NewIssue)>,
+    /// Issues steps name, to link as sub-issues of the run's issue, by step.
+    links: Vec<(String, Issue)>,
+    /// The last state of each step whose issue is still to make, and whether what it ended
+    /// with may hold Microsoft 365 content: its issue follows it from there once made.
+    states: HashMap<String, (StepState, bool)>,
+    /// Not before then: the run's issue couldn't be read to look for them, or GitHub
+    /// refused them with no pacer to wait for.
+    at: Option<tokio::time::Instant>,
+    /// Why they weren't made the last time, when it wasn't GitHub's limit.
+    why: Option<String>,
+    /// What the run's problems said of them when it started, and how many were made since.
+    note: Option<String>,
+    made: usize,
+}
+
+impl Late {
+    fn is_empty(&self) -> bool {
+        !self.record && self.ops.is_empty() && self.issues.is_empty() && self.links.is_empty()
+    }
 }
 
 /// A run's plan record: one comment on its issue with the plan's structure, text and
