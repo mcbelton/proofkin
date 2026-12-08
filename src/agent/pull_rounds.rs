@@ -257,15 +257,18 @@ pub(super) fn pushed_wait(commit: &str, what: &str) -> String {
 }
 
 /// GitHub's merge wait `why` and its kind. A wait for checks names the head they run on
-/// and, when a maintenance round here `pushed` that head, what the round was. Conflicts and
-/// a branch behind its base need a person: the step doesn't update either then.
+/// and, when a maintenance round here `pushed` that head, what the round was. Conflicts, a
+/// branch behind its base and a rejected Azure DevOps branch policy need a person: the step
+/// doesn't resolve them.
 pub(super) fn merge_wait_on(
     why: &str,
     head: &str,
     pushed: Option<&(String, String)>,
 ) -> (String, Waiting) {
     let kind = match why {
-        "merge conflicts to be resolved" | "the branch to be brought up to date" => Waiting::Person,
+        "merge conflicts to be resolved"
+        | "the branch to be brought up to date"
+        | crate::pulls::POLICY_REJECTED_WAIT => Waiting::Person,
         _ => Waiting::Github,
     };
     if !why.contains("checks") {

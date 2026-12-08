@@ -159,7 +159,7 @@ function shareChecksLine(s) {
   const named = (list) => list.flatMap((name, i) => [i ? ", " : "",
     el("span", { class: "mono", title: s.checks?.[name] ?? "", text: name })]);
   const reviewFrom = ["Copilot", "you", "the person who asked", "the step's reviewers",
-    ...(s.review_from ?? []).map((login) => `@${login}`)].join(", ");
+    ...(s.review_from ?? []).map((login) => (login.includes("@") ? login : `@${login}`))].join(", ");
   return el("div", { class: "small muted share-checks" },
     names.length ? el("div", {}, "Checks: ", ...named(names)) : el("div", { text: "Checks: only the built-in ones" }),
     s.pull_requests ? el("div", {}, "Pull request rounds also run: ",

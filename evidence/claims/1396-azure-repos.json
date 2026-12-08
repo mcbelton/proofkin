@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-REPOS-PR-STEP",
+      "area": "azure repos",
+      "claim": "A plan's pull request step on a repository on Azure Repos, connected to an az login account, goes through the Azure CLI: the account is checked with az's own sign-in (az account show, get-access-token, az repos show), the signed work is pushed with it, the pull request is opened with az repos pr create from the task branch into the repository's branch with the step's title and description, and followed with az repos pr show until it completes; no token reaches az's command line or environment.",
+      "tests": [
+        "azure_repos::a_plans_pull_request_step_on_an_azure_repos_repository_opens_its_pull_request_with_az"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-REMOTES",
+      "area": "azure repos",
+      "claim": "dev.azure.com, visualstudio.com and their ssh remotes are recognized as Azure Repos and name the repository as dev.azure.com and organization/project/repository, other remotes stay GitHub's, names az would read as an option or a file are refused, and each host's repositories connect only to its own kind of account.",
+      "tests": [
+        "lib::repo_account::azure_repos_remotes_are_recognized_and_pick_the_host_and_its_accounts"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-TOKEN-KEPT",
+      "area": "azure repos",
+      "claim": "An Azure DevOps token a repository is connected to is kept in the OS credential store under the repository's key, never in the profile's files, and reaches az only in its environment (AZURE_DEVOPS_EXT_PAT), never on its command line; disconnecting deletes it.",
+      "tests": [
+        "lib::repo_account::an_azure_devops_token_stays_out_of_the_profile_files_and_off_azs_command_line"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-STATUS",
+      "area": "azure repos",
+      "claim": "An Azure DevOps pull request reads as the step reads a GitHub one: active, completed and abandoned as open, merged and closed, its merge status as clean, conflicting (with both tips) or draft, a fork's as no head, and, until Azure Pipelines are followed, as waiting for checks to start.",
+      "tests": [
+        "lib::azure_repos::an_azure_pull_request_reads_as_github_states_and_merge_states"
+      ]
+    }
+  ]
+}

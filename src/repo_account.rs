@@ -11,10 +11,17 @@
 //! what is wrong when it can't. A token reaches the CLI in its environment, never on its
 //! command line.
 //!
-//! Azure DevOps (part 2) adds two variants to [`RepoAccount`], `az login` and an Azure DevOps
-//! token, each with its own way to get a token ([`token`]) and to reach the repository
-//! ([`Cli`] runs `az` as it runs `gh`). The credential store, the accounts file,
-//! [`connect`] and [`disconnect`] stay as they are.
+//! Azure DevOps (part 2) adds two more, for repositories on Azure Repos ([`RepoHost`], picked
+//! from the repository's remote):
+//!
+//! - [`RepoAccount::AzLogin`]: an account the Azure CLI signed in (`az login`). az keeps its
+//!   sign-in; Proofkin asks az for an Azure DevOps token (`az account get-access-token`)
+//!   each time it uses it.
+//! - [`RepoAccount::AzureToken`]: an Azure DevOps personal access token, kept in the OS
+//!   credential store as a GitHub token is. It reaches az in `AZURE_DEVOPS_EXT_PAT`.
+//!
+//! [`Cli`] runs `az` as it runs `gh`, and the reach check asks Azure Repos for the repository
+//! (`az repos show`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -33,7 +40,234 @@ pub const ACCOUNTS_FILE: &str = "repo-accounts.json";
 const MAX_TOKEN_CHARS: usize = 4096;
 const MAX_REASON_CHARS: usize = 300;
 
-/// A repository on a host: `github.com` and `owner/repo`.
+/// The host Azure Repos' repositories are kept under: a [`RepoRef`] of one names it, whatever
+/// form its remote takes.
+pub const AZURE_HOST: &str = "dev.azure.com";
+
+/// The resource Microsoft Entra tokens for Azure DevOps are for.
+const AZURE_DEVOPS_RESOURCE: &str = "499b84ac-1321-427f-aa17-267ca6975798";
+
+/// Where the Azure CLI's azure-devops extension reads a personal access token.
+pub(crate) const AZURE_PAT_VAR: &str = "AZURE_DEVOPS_EXT_PAT";
+
+/// The host a repository is on, which says which CLI reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoHost {
+    /// github.com or a GitHub Enterprise Server, through the GitHub CLI (`gh`).
+    Github,
+    /// Azure Repos (dev.azure.com, or an organization's visualstudio.com), through the
+    /// Azure CLI (`az repos`).
+    AzureRepos,
+}
+
+impl RepoHost {
+    /// The host of a repository on `host`: `dev.azure.com`, `ssh.dev.azure.com` and any
+    /// `visualstudio.com` host are Azure Repos', any other GitHub's.
+    pub fn of_host(host: &str) -> Self {
+        let host = host.trim().to_ascii_lowercase();
+        if matches!(host.as_str(), "dev.azure.com" | "ssh.dev.azure.com")
+            || host.ends_with(".visualstudio.com")
+        {
+            Self::AzureRepos
+        } else {
+            Self::Github
+        }
+    }
+
+    /// The host of the repository at remote `url` (an https or ssh URL, or scp-like
+    /// `user@host:path`); GitHub's when it names no host.
+    pub fn of_remote(url: &str) -> Self {
+        remote_host(url).map_or(Self::Github, |host| Self::of_host(&host))
+    }
+}
+
+/// The host, in lower case, that remote `url` names, if it names one.
+pub(crate) fn remote_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => {
+            let (user_host, _) = url.split_once(':')?;
+            if user_host.contains('/') || !user_host.contains('@') {
+                return None;
+            }
+            user_host
+        }
+    };
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// A repository on Azure Repos: its organization, project and name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AzureRepo {
+    pub organization: String,
+    pub project: String,
+    pub repository: String,
+}
+
+impl AzureRepo {
+    /// The repository at remote or web `url`: `https://dev.azure.com/<org>/<project>/_git/<repo>`
+    /// (maybe with a user before the host), `https://<org>.visualstudio.com/[DefaultCollection/]
+    /// <project>/_git/<repo>`, `git@ssh.dev.azure.com:v3/<org>/<project>/<repo>` or
+    /// `<org>@vs-ssh.visualstudio.com:v3/<org>/<project>/<repo>`. A page of the repository
+    /// (`.../_git/<repo>/pullrequest/7`) names it too. A repository named as its project
+    /// may leave the project out (`.../<org>/_git/<repo>`).
+    pub fn parse_remote(url: &str) -> Result<Self> {
+        let input = url.trim();
+        let host = remote_host(input)
+            .filter(|host| RepoHost::of_host(host) == RepoHost::AzureRepos)
+            .with_context(|| format!("{input:?} isn't an Azure Repos URL"))?;
+        let path = match input.split_once("://") {
+            Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+            None => input.split_once(':').map_or("", |(_, path)| path),
+        };
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let parts = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(percent_decode)
+            .collect::<Option<Vec<String>>>()
+            .with_context(|| format!("{input:?} isn't an Azure Repos URL"))?;
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let org_of_host = host.strip_suffix(".visualstudio.com");
+        let (organization, project, repository) = match (host.as_str(), parts.as_slice()) {
+            ("ssh.dev.azure.com" | "vs-ssh.visualstudio.com", ["v3", org, project, repo, ..]) => {
+                (*org, *project, *repo)
+            }
+            ("dev.azure.com", [org, "_git", repo, ..]) => (*org, *repo, *repo),
+            ("dev.azure.com", [org, project, "_git", repo, ..]) => (*org, *project, *repo),
+            (_, ["DefaultCollection", project, "_git", repo, ..] | [project, "_git", repo, ..])
+                if org_of_host.is_some() =>
+            {
+                (org_of_host.unwrap_or_default(), *project, *repo)
+            }
+            (_, ["_git", repo, ..]) if org_of_host.is_some() => {
+                (org_of_host.unwrap_or_default(), *repo, *repo)
+            }
+            _ => bail!(
+                "{input:?} isn't an Azure Repos repository's URL \
+                 (https://dev.azure.com/<organization>/<project>/_git/<repository>)"
+            ),
+        };
+        Self::new(organization, project, repository)
+            .with_context(|| format!("{input:?} isn't an Azure Repos repository's URL"))
+    }
+
+    /// The repository a linked repository's host and slug (`<org>/<project>/<repo>`) name.
+    pub fn of_linked(host: &str, slug: &str) -> Result<Self> {
+        if RepoHost::of_host(host) != RepoHost::AzureRepos {
+            bail!("{host} isn't Azure Repos");
+        }
+        match slug.split('/').collect::<Vec<_>>().as_slice() {
+            [organization, project, repository] => Self::new(organization, project, repository),
+            _ => {
+                bail!("{slug:?} isn't an Azure Repos repository (organization/project/repository)")
+            }
+        }
+    }
+
+    fn new(organization: &str, project: &str, repository: &str) -> Result<Self> {
+        let org_ok = !organization.is_empty()
+            && organization.len() <= 50
+            && !organization.starts_with('-')
+            && organization
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-');
+        if !org_ok {
+            bail!("{organization:?} isn't an Azure DevOps organization");
+        }
+        for (what, name) in [("project", project), ("repository", repository)] {
+            let ok = !name.trim().is_empty()
+                && name.chars().count() <= 255
+                && !matches!(name, "." | "..")
+                && !name.starts_with(['-', ' ', '@'])
+                && !name.ends_with(' ')
+                && !name
+                    .chars()
+                    .any(|c| c.is_control() || "/\\:*?\"<>|#%@=&+;,{}[]~`$".contains(c));
+            if !ok {
+                bail!("{name:?} isn't an Azure DevOps {what} name");
+            }
+        }
+        Ok(Self {
+            organization: organization.to_owned(),
+            project: project.to_owned(),
+            repository: repository.to_owned(),
+        })
+    }
+
+    /// `<org>/<project>/<repo>`: how a linked repository and a [`RepoRef`] name it.
+    pub fn slug(&self) -> String {
+        format!("{}/{}/{}", self.organization, self.project, self.repository)
+    }
+
+    /// The organization's URL, as `az --organization` takes it.
+    pub fn organization_url(&self) -> String {
+        format!("https://{AZURE_HOST}/{}", self.organization)
+    }
+
+    /// The repository's web and https clone URL.
+    pub fn web_url(&self) -> String {
+        format!(
+            "{}/{}/_git/{}",
+            self.organization_url(),
+            percent_encode(&self.project),
+            percent_encode(&self.repository)
+        )
+    }
+
+    /// The web URL of its pull request `number`.
+    pub fn pull_request_url(&self, number: u64) -> String {
+        format!("{}/pullrequest/{number}", self.web_url())
+    }
+
+    pub fn repo_ref(&self) -> RepoRef {
+        RepoRef {
+            host: AZURE_HOST.to_owned(),
+            slug: self.slug(),
+        }
+    }
+}
+
+/// Whether `slug` names an Azure Repos repository (`<org>/<project>/<repo>`).
+pub fn valid_azure_slug(slug: &str) -> bool {
+    AzureRepo::of_linked(AZURE_HOST, slug).is_ok()
+}
+
+/// `text` with each byte but letters, digits and `-._~` as `%XX`.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// `text` with its `%XX` escapes decoded; none when one isn't valid, or the text isn't UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A repository on a host: `github.com` and `owner/repo`, or [`AZURE_HOST`] and
+/// `<org>/<project>/<repo>` for one on Azure Repos.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRef {
     pub host: String,
@@ -48,6 +282,20 @@ impl RepoRef {
             bail!("{input:?} is not a GitHub repository (owner/repo)");
         }
         Ok(Self { host, slug })
+    }
+
+    /// The repository at remote `url`, on the host it names: Azure Repos' for a
+    /// dev.azure.com or visualstudio.com URL (see [`AzureRepo::parse_remote`]), else GitHub's
+    /// (see [`RepoRef::parse`]).
+    pub fn from_remote(url: &str) -> Result<Self> {
+        match RepoHost::of_remote(url) {
+            RepoHost::AzureRepos => Ok(AzureRepo::parse_remote(url)?.repo_ref()),
+            RepoHost::Github => Self::parse(url),
+        }
+    }
+
+    pub fn host_kind(&self) -> RepoHost {
+        RepoHost::of_host(&self.host)
     }
 }
 
@@ -65,38 +313,99 @@ pub enum RepoAccount {
     GhAuth { user: String },
     /// A GitHub token kept in the OS credential store under [`token_key`].
     GithubToken,
+    /// An account the Azure CLI signed in (`az login`), by its user name.
+    AzLogin { user: String },
+    /// An Azure DevOps personal access token kept in the OS credential store under
+    /// [`token_key`].
+    AzureToken,
 }
 
 impl RepoAccount {
     /// Whether its token is kept in the credential store.
     fn keeps_token(&self) -> bool {
-        matches!(self, Self::GithubToken)
+        matches!(self, Self::GithubToken | Self::AzureToken)
     }
 
-    fn describe(&self, repo: &RepoRef) -> String {
+    /// The host whose repositories it reaches.
+    pub fn host(&self) -> RepoHost {
         match self {
-            Self::GhAuth { user } => format!("gh auth account {user} on {}", repo.host),
-            Self::GithubToken => format!("the token for {repo}"),
+            Self::GhAuth { .. } | Self::GithubToken => RepoHost::Github,
+            Self::AzLogin { .. } | Self::AzureToken => RepoHost::AzureRepos,
         }
     }
 
-    fn validate(&self) -> Result<()> {
-        if let Self::GhAuth { user } = self {
-            let ok = !user.is_empty()
-                && user.len() <= 100
-                && !user.starts_with('-')
-                && user
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-            if !ok {
-                bail!("{user:?} isn't a GitHub login");
+    /// Who git and the pull requests name: the account's login, or for a token the name its
+    /// host gives a token's user.
+    pub fn login(&self) -> String {
+        match self {
+            Self::GhAuth { user } | Self::AzLogin { user } => user.clone(),
+            Self::GithubToken => "x-access-token".to_owned(),
+            Self::AzureToken => "azure-devops-token".to_owned(),
+        }
+    }
+
+    pub fn describe(&self, repo: &RepoRef) -> String {
+        match self {
+            Self::GhAuth { user } => format!("gh auth account {user} on {}", repo.host),
+            Self::GithubToken => format!("the token for {repo}"),
+            Self::AzLogin { user } => format!("az login account {user}"),
+            Self::AzureToken => format!("the Azure DevOps token for {repo}"),
+        }
+    }
+
+    /// The Azure CLI's environment for a call with this account and its `token`: a personal
+    /// access token in [`AZURE_PAT_VAR`]; nothing for az's own sign-in, which az uses itself.
+    pub(crate) fn az_env(&self, token: &str) -> Vec<(&'static str, String)> {
+        match self {
+            Self::AzureToken => vec![(AZURE_PAT_VAR, token.to_owned())],
+            _ => Vec::new(),
+        }
+    }
+
+    fn validate(&self, repo: &RepoRef) -> Result<()> {
+        match (self.host(), repo.host_kind()) {
+            (RepoHost::Github, RepoHost::AzureRepos) => bail!(
+                "{repo} is on Azure DevOps: connect it with az login or an Azure DevOps token"
+            ),
+            (RepoHost::AzureRepos, RepoHost::Github) => {
+                bail!("{repo} is on GitHub: connect it with gh auth or a GitHub token")
             }
+            _ => {}
+        }
+        match self {
+            Self::GhAuth { user } => {
+                let ok = !user.is_empty()
+                    && user.len() <= 100
+                    && !user.starts_with('-')
+                    && user
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+                if !ok {
+                    bail!("{user:?} isn't a GitHub login");
+                }
+            }
+            Self::AzLogin { user } => {
+                if !azure_user_ok(user) {
+                    bail!("{user:?} isn't an Azure CLI account's user name");
+                }
+            }
+            Self::GithubToken | Self::AzureToken => {}
         }
         Ok(())
     }
 }
 
-/// Where the token of a [`RepoAccount::GithubToken`] for `repo` is kept.
+/// Whether `user` can be an Azure DevOps user name, as az's sign-in and Azure DevOps' comment
+/// threads give it (`ada@example.com`): nothing az would read as an option or a file.
+pub(crate) fn azure_user_ok(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 256
+        && !user.starts_with(['-', '@'])
+        && !user.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Where the token of a [`RepoAccount::GithubToken`] or [`RepoAccount::AzureToken`] for
+/// `repo` is kept.
 pub fn token_key(repo: &RepoRef) -> String {
     format!("repo-token/{}/{}", repo.host, repo.slug)
 }
@@ -204,12 +513,22 @@ impl CredentialStore for OsCredentialStore {
     }
 }
 
-/// The command line tool an account signs in with: the GitHub CLI (`PROOFKIN_GH`
-/// overrides it, see [`crate::github::gh_program`]). Tests run a script in its place.
+/// The command line tool an account signs in with: the GitHub CLI (`PROOFKIN_GH` overrides
+/// it, see [`crate::github::gh_program`]), or the Azure CLI (`PROOFKIN_AZ` overrides it, see
+/// [`az_program`]). Tests run a script in its place.
 pub struct Cli {
     program: PathBuf,
     /// Arguments before the tool's own (tests run a script through its interpreter).
     prefix: Vec<String>,
+    host: RepoHost,
+}
+
+/// The Azure CLI (`PROOFKIN_AZ` overrides it, e.g. for tests). On Windows it is a batch file,
+/// which isn't found without its extension.
+pub fn az_program() -> PathBuf {
+    crate::profile::env_setting_os("AZ")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "az.cmd" } else { "az" }))
 }
 
 impl Cli {
@@ -217,15 +536,43 @@ impl Cli {
         Self::with_program(crate::github::gh_program(), Vec::new())
     }
 
+    pub fn az() -> Self {
+        Self::az_with_program(az_program(), Vec::new())
+    }
+
+    /// The CLI that reaches repositories on `host`.
+    pub fn for_host(host: RepoHost) -> Self {
+        match host {
+            RepoHost::Github => Self::gh(),
+            RepoHost::AzureRepos => Self::az(),
+        }
+    }
+
     pub fn with_program(program: impl Into<PathBuf>, prefix: Vec<String>) -> Self {
         Self {
             program: program.into(),
             prefix,
+            host: RepoHost::Github,
+        }
+    }
+
+    pub fn az_with_program(program: impl Into<PathBuf>, prefix: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            prefix,
+            host: RepoHost::AzureRepos,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self.host {
+            RepoHost::Github => "the GitHub CLI",
+            RepoHost::AzureRepos => "the Azure CLI",
         }
     }
 
     /// The tool with `args`, without the credentials this process inherited.
-    fn command(&self, args: &[&str]) -> tokio::process::Command {
+    pub(crate) fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.prefix)
             .args(args)
@@ -237,13 +584,18 @@ impl Cli {
         for var in INHERITED_CREDENTIAL_VARS {
             cmd.env_remove(var);
         }
+        if self.host == RepoHost::AzureRepos {
+            cmd.env_remove(AZURE_PAT_VAR)
+                .env("AZURE_CORE_ONLY_SHOW_ERRORS", "true")
+                .env("AZURE_CORE_NO_COLOR", "true");
+        }
         cmd
     }
 
-    async fn run(&self, cmd: &mut tokio::process::Command) -> Result<Output> {
+    pub(crate) async fn run(&self, cmd: &mut tokio::process::Command) -> Result<Output> {
         cmd.output()
             .await
-            .with_context(|| format!("running the GitHub CLI ({})", self.program.display()))
+            .with_context(|| format!("running {} ({})", self.name(), self.program.display()))
     }
 }
 
@@ -288,16 +640,24 @@ pub async fn connect(
     store: &dyn CredentialStore,
     cli: &Cli,
 ) -> Result<Reach> {
-    account.validate()?;
+    account.validate(repo)?;
     let token = match (&account, token) {
         (RepoAccount::GhAuth { user }, None) => gh_auth_token(cli, &repo.host, user).await?,
+        (RepoAccount::AzLogin { user }, None) => az_login_token(cli, user).await?,
         (RepoAccount::GhAuth { .. }, Some(_)) => {
             bail!("a gh auth account takes no token: gh keeps it")
         }
-        (RepoAccount::GithubToken, Some(token)) => clean_token(token)?.to_owned(),
-        (RepoAccount::GithubToken, None) => bail!("give the token for {repo}"),
+        (RepoAccount::AzLogin { .. }, Some(_)) => {
+            bail!("an az login account takes no token: az keeps its sign-in")
+        }
+        (RepoAccount::GithubToken | RepoAccount::AzureToken, Some(token)) => {
+            clean_token(token)?.to_owned()
+        }
+        (RepoAccount::GithubToken | RepoAccount::AzureToken, None) => {
+            bail!("give the token for {repo}")
+        }
     };
-    let reach = reach(cli, repo, &account.describe(repo), &token).await?;
+    let reach = reach(cli, repo, &account, &token).await?;
     let key = token_key(repo);
     if account.keeps_token() {
         store
@@ -327,12 +687,28 @@ pub async fn account_for(
         .with_context(|| format!("{repo} has no account; connect it first"))?
         .clone();
     let token = token(repo, &account, store, cli).await?;
-    let reach = reach(cli, repo, &account.describe(repo), &token).await?;
+    let reach = reach(cli, repo, &account, &token).await?;
     Ok(Checked {
         account,
         reach,
         token,
     })
+}
+
+/// `repo`'s kept account and its token, without reaching the repository again: for the
+/// pushes and pull requests of a repository [`connect`] checked, each time they need it.
+pub async fn kept_account(
+    profile_dir: &Path,
+    repo: &RepoRef,
+    store: &dyn CredentialStore,
+    cli: &Cli,
+) -> Result<(RepoAccount, String)> {
+    let account = RepoAccounts::load(profile_dir)?
+        .get(repo)
+        .with_context(|| format!("{repo} has no account; connect it first"))?
+        .clone();
+    let token = token(repo, &account, store, cli).await?;
+    Ok((account, token))
 }
 
 /// Forgets `repo`'s account and deletes its token. Whether it had one.
@@ -355,12 +731,75 @@ pub async fn token(
 ) -> Result<String> {
     match account {
         RepoAccount::GhAuth { user } => gh_auth_token(cli, &repo.host, user).await,
-        RepoAccount::GithubToken => store.get(&token_key(repo))?.ok_or_else(|| {
-            anyhow!(
-                "no token for {repo} is in the OS credential store; connect it again with a new token"
-            )
-        }),
+        RepoAccount::AzLogin { user } => az_login_token(cli, user).await,
+        RepoAccount::GithubToken | RepoAccount::AzureToken => {
+            store.get(&token_key(repo))?.ok_or_else(|| {
+                anyhow!(
+                    "no token for {repo} is in the OS credential store; connect it again with a new token"
+                )
+            })
+        }
     }
+}
+
+/// The user the Azure CLI signed in on this machine (`az account show`), if it has: the
+/// account Connect a repository offers for a repository on Azure Repos.
+pub async fn az_signed_in(cli: &Cli) -> Option<String> {
+    let mut cmd = cli.command(&["account", "show", "--output", "json"]);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), cli.run(&mut cmd))
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let shown: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let user = shown["user"]["name"].as_str()?.trim();
+    azure_user_ok(user).then(|| user.to_owned())
+}
+
+/// An Azure DevOps token for `user`, whom the Azure CLI must have signed in (`az login`).
+async fn az_login_token(cli: &Cli, user: &str) -> Result<String> {
+    let out = cli
+        .run(&mut cli.command(&["account", "show", "--output", "json"]))
+        .await?;
+    if !out.status.success() {
+        bail!(
+            "the Azure CLI isn't signed in ({}); sign {user} in with: az login",
+            shorten(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    let shown: Value =
+        serde_json::from_slice(&out.stdout).context("reading the Azure CLI's account")?;
+    let signed_in = shown["user"]["name"].as_str().unwrap_or_default();
+    if !signed_in.eq_ignore_ascii_case(user) {
+        let signed_in: String = signed_in.chars().filter(|c| !c.is_control()).collect();
+        bail!(
+            "the Azure CLI is signed in as {}, not {user}; sign {user} in with: az login",
+            shorten(&signed_in)
+        );
+    }
+    let out = cli
+        .run(&mut cli.command(&[
+            "account",
+            "get-access-token",
+            "--resource",
+            AZURE_DEVOPS_RESOURCE,
+            "--output",
+            "json",
+        ]))
+        .await?;
+    let token = serde_json::from_slice::<Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v["accessToken"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if !out.status.success() || token.is_empty() {
+        bail!(
+            "the Azure CLI has no Azure DevOps token for {user} ({}); sign in again with: az login",
+            shorten(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    Ok(token)
 }
 
 async fn gh_auth_token(cli: &Cli, host: &str, user: &str) -> Result<String> {
@@ -389,8 +828,87 @@ fn clean_token(token: &str) -> Result<&str> {
     Ok(token)
 }
 
+/// Asks `repo`'s host for `repo` with `account` and its `token`.
+async fn reach(cli: &Cli, repo: &RepoRef, account: &RepoAccount, token: &str) -> Result<Reach> {
+    let label = account.describe(repo);
+    match repo.host_kind() {
+        RepoHost::Github => reach_github(cli, repo, &label, token).await,
+        RepoHost::AzureRepos => reach_azure(cli, repo, account, &label, token).await,
+    }
+}
+
+/// Asks Azure Repos for `repo` (`az repos show`), with az's own sign-in or the token in az's
+/// environment. Azure DevOps doesn't say there whether the account may push: a push it
+/// refuses says so, so an account that sees the repository counts as one that writes.
+async fn reach_azure(
+    cli: &Cli,
+    repo: &RepoRef,
+    account: &RepoAccount,
+    label: &str,
+    token: &str,
+) -> Result<Reach> {
+    let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
+    let organization = format!("--organization={}", azure.organization_url());
+    let project = format!("--project={}", azure.project);
+    let repository = format!("--repository={}", azure.repository);
+    let mut cmd = cli.command(&[
+        "repos",
+        "show",
+        &organization,
+        &project,
+        &repository,
+        "--output",
+        "json",
+    ]);
+    cmd.envs(account.az_env(token));
+    let out = cli.run(&mut cmd).await?;
+    if !out.status.success() {
+        return Err(azure_unreachable(repo, label, &out));
+    }
+    let json: Value = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("reading Azure DevOps' answer about {repo}"))?;
+    Ok(Reach {
+        permission: RepoPermission::Write,
+        private: !json["project"]["visibility"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("public")),
+    })
+}
+
+/// What is wrong when `account` can't reach `repo`, from az's failed `az repos show`.
+fn azure_unreachable(repo: &RepoRef, account: &str, out: &Output) -> anyhow::Error {
+    let said = shorten(String::from_utf8_lossy(&out.stderr).trim());
+    let lower = said.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&["'repos' is misspelled", "az extension add"]) {
+        anyhow!(
+            "the Azure CLI can't reach Azure Repos ({said}); add its extension with: az extension \
+             add --name azure-devops"
+        )
+    } else if has(&["tf401019", "vs800075", "does not exist", "not found"]) {
+        anyhow!(
+            "{account} can't see {repo}: the repository doesn't exist, or the account has no \
+             access to it ({said})"
+        )
+    } else if has(&[
+        "tf400813",
+        "401",
+        "unauthorized",
+        "az login",
+        "authenticat",
+        "expired",
+    ]) {
+        anyhow!(
+            "Azure DevOps refused {account} for {repo}: its token is wrong, expired or revoked, \
+             or az's sign-in ended ({said})"
+        )
+    } else {
+        anyhow!("couldn't reach {repo} with {account}: {said}")
+    }
+}
+
 /// Asks GitHub for `repo` with `token`.
-async fn reach(cli: &Cli, repo: &RepoRef, account: &str, token: &str) -> Result<Reach> {
+async fn reach_github(cli: &Cli, repo: &RepoRef, account: &str, token: &str) -> Result<Reach> {
     let endpoint = format!("repos/{}", repo.slug);
     let mut cmd = cli.command(&["api", "--hostname", &repo.host, &endpoint]);
     cmd.envs([
@@ -605,6 +1123,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_azure_devops_token_stays_out_of_the_profile_files_and_off_azs_command_line() {
+        const PAT: &str = "azure_pat_fixture";
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&tmp.path().join("profiles"), "agent").unwrap();
+        profile.save().unwrap();
+        // The Azure Repos tests' fake az, which records each call and the token in its
+        // environment.
+        let dir = tmp.path().join("az");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-az.cjs");
+        std::fs::write(
+            &script,
+            include_str!("../tests/fixtures/azure_repos_az.cjs"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"prs":[]}"#).unwrap();
+        let az = Cli::az_with_program("node", vec![script.display().to_string()]);
+        let repo = RepoRef::from_remote("https://dev.azure.com/acme/app/_git/app").unwrap();
+        let store = FakeStore::default();
+
+        connect(
+            &profile.dir,
+            &repo,
+            RepoAccount::AzureToken,
+            Some(PAT),
+            &store,
+            &az,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get("repo-token/dev.azure.com/acme/app/app").unwrap(),
+            Some(PAT.to_owned())
+        );
+        let checked = account_for(&profile.dir, &repo, &store, &az).await.unwrap();
+        assert_eq!(checked.account, RepoAccount::AzureToken);
+        assert_eq!(checked.token(), PAT);
+
+        let saved = all_text(&profile.dir);
+        assert!(saved.contains("acme/app/app"), "{saved}");
+        assert!(saved.contains("azure-token"), "{saved}");
+        assert!(!saved.contains(PAT), "{saved}");
+        // az got the token in its environment, never on its command line.
+        let calls: Vec<Value> = std::fs::read_to_string(dir.join("calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        for call in &calls {
+            assert!(
+                call["args"][0] == "repos" && call["args"][1] == "show",
+                "{call}"
+            );
+            assert!(!call["args"].to_string().contains(PAT), "{call}");
+            assert_eq!(call["pat"], PAT, "{call}");
+        }
+
+        assert!(disconnect(&profile.dir, &repo, &store).unwrap());
+        assert!(store.keys().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_gh_auth_account_is_checked_with_gh_and_keeps_no_token() {
         let tmp = tempfile::tempdir().unwrap();
         let (store, log) = (FakeStore::default(), tmp.path().join("gh.log"));
@@ -699,6 +1280,67 @@ mod tests {
         // A token that can only read the repository reaches it, and says so.
         let reach = try_token("octo/app", "ghp_read_only").await.unwrap();
         assert_eq!(reach.permission, RepoPermission::Read);
+    }
+
+    #[test]
+    fn azure_repos_remotes_are_recognized_and_pick_the_host_and_its_accounts() {
+        for url in [
+            "https://dev.azure.com/acme/My%20Project/_git/app",
+            "https://acme@dev.azure.com/acme/My%20Project/_git/app",
+            "https://acme.visualstudio.com/My%20Project/_git/app",
+            "https://acme.visualstudio.com/DefaultCollection/My%20Project/_git/app",
+            "git@ssh.dev.azure.com:v3/acme/My%20Project/app",
+            "acme@vs-ssh.visualstudio.com:v3/acme/My%20Project/app",
+            "https://dev.azure.com/acme/My%20Project/_git/app/pullrequest/7",
+        ] {
+            assert_eq!(RepoHost::of_remote(url), RepoHost::AzureRepos, "{url}");
+            let repo = RepoRef::from_remote(url).unwrap();
+            assert_eq!(
+                (repo.host.as_str(), repo.slug.as_str()),
+                ("dev.azure.com", "acme/My Project/app"),
+                "{url}"
+            );
+        }
+        let azure = AzureRepo::parse_remote("https://dev.azure.com/acme/_git/app").unwrap();
+        assert_eq!(azure.slug(), "acme/app/app");
+        let azure = AzureRepo::of_linked("dev.azure.com", "acme/My Project/app").unwrap();
+        assert_eq!(
+            azure.pull_request_url(7),
+            "https://dev.azure.com/acme/My%20Project/_git/app/pullrequest/7"
+        );
+        for url in [
+            "https://github.com/octo/app",
+            "git@github.com:octo/app.git",
+            "octo/app",
+        ] {
+            assert_eq!(RepoHost::of_remote(url), RepoHost::Github, "{url}");
+        }
+        assert_eq!(
+            RepoRef::from_remote("https://github.com/octo/app").unwrap(),
+            app()
+        );
+        // Not a repository, or a name az would read as an option or a file to read.
+        for bad in [
+            "https://dev.azure.com/acme",
+            "https://dev.azure.com/acme/proj/_git/-x",
+            "https://dev.azure.com/acme/proj/_git/%40file",
+        ] {
+            assert!(AzureRepo::parse_remote(bad).is_err(), "{bad}");
+        }
+        // Each host's repositories connect only to its own accounts.
+        let on_azure = azure.repo_ref();
+        let octo = RepoAccount::GhAuth {
+            user: "octo".into(),
+        };
+        let az = RepoAccount::AzLogin {
+            user: "octo@example.com".into(),
+        };
+        assert!(octo.validate(&on_azure).is_err());
+        assert!(RepoAccount::GithubToken.validate(&on_azure).is_err());
+        assert!(az.validate(&on_azure).is_ok());
+        assert!(RepoAccount::AzureToken.validate(&on_azure).is_ok());
+        assert!(az.validate(&app()).is_err());
+        assert!(RepoAccount::AzureToken.validate(&app()).is_err());
     }
 
     #[test]

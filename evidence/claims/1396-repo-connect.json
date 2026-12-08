@@ -11,9 +11,9 @@
     {
       "id": "REPO-CONNECT-HOSTS",
       "area": "connect a repository",
-      "claim": "Connect a repository recognizes a repository URL's host: GitHub URLs in their https, scp-like, ssh, page and owner/repo forms on github.com or a GitHub Enterprise Server are taken, and Azure DevOps URLs (dev.azure.com, ssh.dev.azure.com and visualstudio.com) and other hosts are refused with a clear message until part 2 adds Azure DevOps.",
+      "claim": "Connect a repository recognizes a repository URL's host: GitHub URLs in their https, scp-like, ssh, page and owner/repo forms on github.com or a GitHub Enterprise Server are taken, and so are Azure DevOps URLs (dev.azure.com, with or without a scheme, ssh.dev.azure.com, visualstudio.com and a repository's pages), named as dev.azure.com and organization/project/repository; an Azure DevOps URL that names no repository and other hosts are refused with a clear message.",
       "tests": [
-        "lib::repo_connect::the_flow_takes_github_urls_and_refuses_azure_devops_until_part_2"
+        "lib::repo_connect::the_flow_takes_github_and_azure_devops_urls_and_refuses_other_hosts"
       ]
     }
   ]

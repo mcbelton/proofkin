@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-REPOS-REVIEW-ROUND",
+      "area": "azure repos",
+      "claim": "A review round on Azure Repos reads the pull request's active comment threads (az devops invoke) as review threads on their file and line, leaving out Azure DevOps' own threads such as votes, acts on those of the reviewers chosen for it by their Azure DevOps user names, answers each in its thread as Proofkin's own reply from the step's account, resolves the one it fixed, and leaves the one it declined active: the next round doesn't answer it again, and the boss doesn't merge while it is open.",
+      "tests": [
+        "lib::azure_repos::a_review_round_on_azure_repos_answers_a_reviewers_thread_and_resolves_it_once_fixed"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-BRANCH-POLICIES",
+      "area": "azure repos",
+      "claim": "On Azure Repos the step and the boss read the pull request's branch policy evaluations (az repos pr policy list). Only blocking, enabled policies count; a queued, running or expired one is pending, a rejected or broken one rejects it, and a rejection outweighs what is pending. While one is pending the step waits for the policies and the boss doesn't merge, naming them once its wait ends; once one rejected it the step waits for a person and the boss leaves it at once; once they all pass, during the boss's wait, the step reports it ready and the boss completes it at the ready head without bypassing a policy.",
+      "tests": [
+        "lib::azure_repos::only_blocking_branch_policies_hold_an_azure_pull_request_until_each_passes",
+        "lib::azure_repos::the_boss_merges_an_azure_pull_request_once_its_branch_policies_pass_and_not_while_one_is_pending_or_rejected"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-ROUND-AND-MERGE-THROUGH-THE-SEAM",
+      "area": "azure repos",
+      "claim": "On a repository on Azure Repos, a plan's pull request step goes through the pull requests' seam end to end: its review round shows the model a reviewer's comment thread on its file and line, pushes the fix with the step's account, replies in the thread as Proofkin and resolves it; while a blocking build policy runs the step says it waits for Azure DevOps' branch policies (an optional one that failed holds nothing); once it passes the folder's checks run on the head merged with its base, and the boss, with the account its owner connected the repository to, checks that the base hadn't moved and completes the pull request at the reviewed head without bypassing a policy, naming that Azure DevOps account in its audit. No token reaches the boss's or the worker's profile files or the clone's git configuration.",
+      "tests": [
+        "azure_repos::on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once_the_policies_pass"
+      ]
+    }
+  ]
+}

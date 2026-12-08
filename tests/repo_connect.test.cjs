@@ -142,13 +142,14 @@ function agent(r) {
   assert.deepEqual($("#repo-connect-squad").querySelectorAll("option").map((o) => o.textContent), ["None", "#devs (2 members)"]);
   assert.equal($("#repo-connect-choices").children.length, 0);
 
-  // An Azure DevOps URL: the agent refuses it, in its own words, and no account is offered.
-  answer = () => ({ status: 400, body: { error: "https://dev.azure.com/o/p/_git/a is an Azure DevOps repository: Connect a repository takes GitHub repositories for now" } });
-  await typeUrl("https://dev.azure.com/o/p/_git/a");
-  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/accounts", { url: "https://dev.azure.com/o/p/_git/a" }]]);
-  assert.match($("#repo-connect-error").textContent, /is an Azure DevOps repository/);
+  // A host the agent doesn't take: it refuses it, in its own words, and no account is offered.
+  answer = () => ({ status: 400, body: { error: "https://gitlab.com/o/r is on gitlab.com: Connect a repository takes GitHub repositories (github.com or a GitHub Enterprise Server) and Azure DevOps repositories" } });
+  await typeUrl("https://gitlab.com/o/r");
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/accounts", { url: "https://gitlab.com/o/r" }]]);
+  assert.match($("#repo-connect-error").textContent, /is on gitlab\.com/);
   assert.equal($("#repo-connect-error").getAttribute("role"), "alert");
   assert.equal(radios().length, 0);
+  assert.match($("#repo-connect-url-hint").textContent, /https:\/\/dev\.azure\.com\/organization\/project\/_git\/repo/);
 
   // A GitHub URL: the accounts the agent offers for its host, the first picked with its fields.
   answer = agent;
@@ -319,6 +320,41 @@ function agent(r) {
   assert.equal($("#repo-connect-dialog").open, false);
   assert.deepEqual(requests, []);
   assert.equal(confirmed().length, 2, "nothing more was confirmed");
+
+  // An Azure DevOps repository: the accounts the agent offers for it (the Azure CLI's signed-in
+  // user to pick, or a token kept as a secret), and the stages go on with the account picked.
+  const azure = { host: "dev.azure.com", slug: "acme/app/app" };
+  const azureUrl = "https://dev.azure.com/acme/app/_git/app";
+  answer = (r) => {
+    if (r.at.endsWith("/accounts")) {
+      return { body: offered({ repo: azure, service: "Azure DevOps", choices: [
+        { kind: "az-login", label: "The account the Azure CLI signed in", hint: "az keeps its sign-in",
+          fields: [{ name: "user", label: "Azure DevOps user name", secret: false, options: ["ada@example.com"] }] },
+        { kind: "azure-token", label: "An Azure DevOps token", hint: "Kept in the OS credential store",
+          fields: [{ name: "token", label: "Token", secret: true, options: [] }] },
+      ] }) };
+    }
+    if (r.at.endsWith("/account")) return { body: { repo: azure, reach: { permission: "write", private: true } } };
+    return { body: { found: { ...found.clone, repo: azure, ask: `Clone dev.azure.com/acme/app/app on builder and share it there as folder app?` } } };
+  };
+  await fire(opener, "click");
+  await typeUrl(azureUrl);
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/accounts", { url: azureUrl }]]);
+  assert.equal($("#repo-connect-error").textContent, "");
+  assert.deepEqual(radios().map((r) => [r.value, r.checked]), [["az-login", true], ["azure-token", false]]);
+  assert.deepEqual($("#repo-connect-az-login-user").querySelectorAll("option").map((o) => o.value), ["ada@example.com"]);
+  assert.equal($("#repo-connect-azure-token-token").getAttribute("type"), "password");
+  $("#repo-connect-workers").querySelector("input[value=builder]").checked = true;
+  await fire(form, "submit");
+  const azureRequest = { url: azureUrl, workers: ["builder"], squad: null, folder: null };
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [
+    ["POST /api/repo-connect/account", { url: azureUrl, account: { kind: "az-login", user: "ada@example.com" } }],
+    ["POST /api/repo-connect/clone", azureRequest],
+  ]);
+  assert.equal($("#repo-connect-run-h").textContent, "Connect dev.azure.com/acme/app/app");
+  assert.equal(steps()[0], "clone: Waits for your OK (shown)");
+  await fire($("#repo-connect-close"), "click");
+  assert.deepEqual(requests, []);
 
   // No markup from strings, and no style attributes (the page's CSP blocks them).
   assert.doesNotMatch(read("repo-connect.js"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.confirm|style:/);

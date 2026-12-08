@@ -442,7 +442,102 @@ pub(crate) async fn read(
 }
 
 pub(super) async fn reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
-    post_reply(api, thread, &format!("{body}\n\n{REPLY_MARKER}")).await
+    post_reply(api, thread, &reply_body(body)).await
+}
+
+/// A reply of a review round, marked as Proofkin's own.
+pub(crate) fn reply_body(body: &str) -> String {
+    format!("{body}\n\n{REPLY_MARKER}")
+}
+
+/// A review thread as a host other than GitHub reports it (Azure Repos, #1396).
+pub(crate) struct HostThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub comments: Vec<HostComment>,
+}
+
+/// A comment of a [`HostThread`], or of the pull request, and its author's login.
+pub(crate) struct HostComment {
+    pub id: String,
+    pub author: Option<String>,
+    pub body: String,
+}
+
+impl ReviewThreads {
+    /// The review threads of a pull request on a host other than GitHub, read as `viewer`,
+    /// the step's own account: its `open` threads, which people wrote (the host lets only
+    /// those who may read the repository comment), and with `history` the comments the
+    /// viewer wrote on it, for the records of its rounds.
+    pub(crate) fn from_host(
+        viewer: &str,
+        open: Vec<HostThread>,
+        history: Option<&[HostComment]>,
+    ) -> Self {
+        let mut reviews = ReviewThreads {
+            viewer: viewer.to_owned(),
+            ..ReviewThreads::default()
+        };
+        for thread in open {
+            if thread.comments.is_empty() {
+                reviews.ignored += 1;
+                continue;
+            }
+            reviews.unresolved += 1;
+            let comments: Vec<ReviewComment> = thread
+                .comments
+                .into_iter()
+                .map(|comment| ReviewComment {
+                    id: comment.id,
+                    author: comment.author.map(|login| Author {
+                        login,
+                        kind: "User".to_owned(),
+                    }),
+                    body: comment.body,
+                    diff_hunk: String::new(),
+                    original_commit: None,
+                })
+                .collect();
+            let last = comments.last().expect("a thread with comments");
+            let replied = last.body.trim_end().ends_with(REPLY_MARKER);
+            let latest_from_worker = last
+                .author
+                .as_ref()
+                .is_some_and(|author| author.login.eq_ignore_ascii_case(viewer));
+            let thread = ReviewThread {
+                id: thread.id,
+                path: thread.path,
+                line: thread.line,
+                is_outdated: false,
+                copilot: false,
+                latest_from_worker,
+                comments,
+            };
+            if replied {
+                reviews.replied.push(thread);
+            } else {
+                reviews.candidates.push(thread);
+            }
+        }
+        for comment in history.unwrap_or_default().iter().filter(|comment| {
+            comment
+                .author
+                .as_deref()
+                .is_some_and(|author| author.eq_ignore_ascii_case(viewer))
+        }) {
+            if let Some(round) = ReviewRound::from_comment(&comment.body) {
+                reviews.rounds.push(round);
+            }
+            if let Some(head) = commit_marker(&comment.body, CI_MARKER) {
+                reviews.ci_heads.push(head.to_owned());
+            }
+            if let Some(head) = commit_marker(&comment.body, READY_MARKER) {
+                reviews.ready.push(head.to_owned());
+            }
+        }
+        reviews
+    }
 }
 
 pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {

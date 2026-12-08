@@ -6,6 +6,10 @@
 //! allows this per folder (`proofkin share pull-requests`): the branch is pushed and the
 //! pull request opened with the owner's GitHub account, and only from a task branch whose
 //! signed record this agent made for the peer that asks.
+//!
+//! The repository is on GitHub or on Azure Repos, picked by its host: [`ProfilePulls`] and
+//! the boss's [`MergeHost`] do the same on each, through gh or through az (see
+//! [`crate::azure_repos`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,8 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command;
 
+use crate::azure_repos::AzureRepos;
 use crate::evidence::{Evidence, EvidenceKind};
-use crate::github::{CloneUpdate, GithubCredentials, Repo, TaskBase};
+use crate::github::{CloneUpdate, GithubCredentials, PlanMergeCheck, Repo, TaskBase};
+use crate::protocol::ReadyPullRequest;
+use crate::repo_account::RepoHost;
 use crate::tracker::Api;
 
 pub mod approvals;
@@ -530,6 +537,14 @@ pub(crate) fn ci_started(pr: &serde_json::Value) -> bool {
     })
 }
 
+/// What a step waits for while a blocking Azure DevOps branch policy still evaluates its pull
+/// request (a build running, a required reviewer yet to approve).
+pub(crate) const POLICIES_PENDING_WAIT: &str = "Azure DevOps' branch policies to pass";
+
+/// What a step waits for once a blocking Azure DevOps branch policy rejected its pull request:
+/// a person, who fixes what it rejected or changes their vote.
+pub(crate) const POLICY_REJECTED_WAIT: &str = "a rejected Azure DevOps branch policy to pass";
+
 /// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
 #[derive(Debug, Default)]
 pub struct Status {
@@ -578,6 +593,8 @@ impl Status {
             Some("UNSTABLE") if self.only_own_status_fails() => None,
             Some("UNSTABLE") => Some("GitHub checks to pass"),
             Some("HAS_HOOKS") => Some("GitHub's merge hooks"),
+            Some(crate::azure_repos::POLICIES_PENDING) => Some(POLICIES_PENDING_WAIT),
+            Some(crate::azure_repos::POLICY_REJECTED) => Some(POLICY_REJECTED_WAIT),
             _ if self.conflict.is_some() => Some("merge conflicts to be resolved"),
             _ => Some("GitHub to confirm it can be merged"),
         }
@@ -1046,10 +1063,12 @@ pub(crate) async fn check_own_work(
     })
 }
 
-/// The number of the pull request at `url` (`.../pull/12`).
+/// The number of the pull request at `url` (`.../pull/12` on GitHub, `.../pullrequest/12` on
+/// Azure Repos).
 pub fn number_of(url: &str) -> Option<u64> {
-    url.trim_end_matches('/')
-        .rsplit_once("/pull/")
+    let url = url.trim_end_matches('/');
+    url.rsplit_once("/pull/")
+        .or_else(|| url.rsplit_once("/pullrequest/"))
         .and_then(|(_, n)| n.parse().ok())
 }
 
@@ -1158,7 +1177,9 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
 }
 
 /// [`PullRequests`] with a profile's linked repositories (a folder is the repository linked
-/// under its name) and its GitHub account.
+/// under its name), on the host each is on: GitHub with the profile's GitHub account, or
+/// Azure Repos with the account its owner connected the repository to (see
+/// [`crate::azure_repos`]).
 pub struct ProfilePulls {
     profile: crate::Profile,
 }
@@ -1185,10 +1206,37 @@ impl ProfilePulls {
         Ok((Self::repository(&profile, share)?, profile.github()?))
     }
 
+    /// Whether folder `share` is a repository linked on Azure Repos (by its host).
+    fn on_azure(&self, share: &str) -> bool {
+        self.profile
+            .reload()
+            .and_then(|profile| Self::linked_repo(&profile, share))
+            .ok()
+            .flatten()
+            .is_some_and(|repo| RepoHost::of_host(&repo.host) == RepoHost::AzureRepos)
+    }
+
+    /// Folder `share`'s linked repository with its account, when it is on Azure Repos.
+    async fn azure(&self, share: &str) -> Result<Option<AzureRepos>> {
+        let profile = self.profile.reload()?;
+        match Self::linked_repo(&profile, share)? {
+            Some(repo) if RepoHost::of_host(&repo.host) == RepoHost::AzureRepos => {
+                Ok(Some(AzureRepos::for_linked(&profile, repo).await?))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The host and login of the GitHub account it asks with, if the profile has one.
     fn account(&self) -> Option<(String, String)> {
         self.profile.reload().ok()?.github_account()
     }
+}
+
+/// A pull request's number, from the ID Azure Repos' pull requests have in [`PullHead::id`].
+fn azure_number(id: &str) -> Result<u64> {
+    id.parse()
+        .with_context(|| format!("{id:?} isn't an Azure DevOps pull request's number"))
 }
 
 #[async_trait]
@@ -1200,6 +1248,10 @@ impl PullRequests for ProfilePulls {
         issues: &[String],
         asked: &Asked,
     ) -> Result<Opened> {
+        if let Some(azure) = self.azure(share).await? {
+            let profile = self.profile.reload()?;
+            return azure.open(&profile, ask, issues, asked).await;
+        }
         let (repo, creds) = self.linked(share)?;
         let api = crate::tracker::GhApi::new(creds.clone());
         if let Some(found) = opened_from(&api, &repo, ask).await? {
@@ -1241,11 +1293,17 @@ impl PullRequests for ProfilePulls {
     }
 
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.find(&ask.branch, &ask.commit).await;
+        }
         let (repo, creds) = self.linked(share)?;
         opened_from(&crate::tracker::GhApi::new(creds), &repo, ask).await
     }
 
     async fn status(&self, share: &str, number: u64) -> Result<Status> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.status(number).await;
+        }
         let (repo, creds) = self.linked(share)?;
         let reply = creds.pull_request_state(&repo.slug, number).await?;
         let pr = &reply.data["repository"]["pullRequest"];
@@ -1316,6 +1374,10 @@ impl PullRequests for ProfilePulls {
         number: u64,
         branch: &str,
     ) -> Result<Option<MergedPullRequest>> {
+        // Azure Pipelines come in part 3: until then no CI checks are read there.
+        if self.on_azure(share) {
+            return Ok(None);
+        }
         let (repo, creds) = self.linked(share)?;
         let api = crate::tracker::GhApi::new(creds);
         ci::merged_checks(&api, &repo.slug, number, branch)
@@ -1329,6 +1391,10 @@ impl PullRequests for ProfilePulls {
         id: &str,
         history: bool,
     ) -> Result<Option<ReviewThreads>> {
+        if let Some(azure) = self.azure(share).await? {
+            let threads = azure.review_threads(azure_number(id)?, history).await?;
+            return Ok(Some(threads));
+        }
         let (repo, creds) = self.linked(share)?;
         Ok(Some(reviews::read(&repo.slug, &creds, id, history).await?))
     }
@@ -1339,16 +1405,27 @@ impl PullRequests for ProfilePulls {
         number: u64,
         head: &str,
     ) -> Result<Option<FailedCheck>> {
+        if self.on_azure(share) {
+            return Ok(None);
+        }
         let (repo, creds) = self.linked(share)?;
         ci::failed_check(&repo, creds, number, head).await
     }
 
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {
+        if self.on_azure(share) {
+            return Ok(0);
+        }
         let (repo, creds) = self.linked(share)?;
         ci::cancel_runs(&repo, creds, head).await
     }
 
+    /// On Azure Repos, none until Proofkin follows Azure Pipelines (part 3): its folder's
+    /// checks decide, as in a GitHub repository without workflows (#1153).
     async fn has_workflows(&self, share: &str) -> Result<bool> {
+        if self.on_azure(share) {
+            return Ok(false);
+        }
         let (repo, creds) = self.linked(share)?;
         Ok(!creds.workflow_files(&repo.slug).await?.is_empty())
     }
@@ -1360,15 +1437,22 @@ impl PullRequests for ProfilePulls {
         waited: Duration,
         wait: Duration,
     ) -> Result<Option<crate::github::CiNotStarted>> {
+        if self.on_azure(share) {
+            return Ok(None);
+        }
         let (repo, creds) = self.linked(share)?;
         creds.ci_not_started(&repo.slug, head, waited, wait).await
     }
 
     async fn actions_status(&self, share: &str) -> Result<Option<crate::github::ActionsStatus>> {
+        if self.on_azure(share) {
+            return Ok(None);
+        }
         let (repo, _) = self.linked(share)?;
         crate::github::actions_status(&repo.host).await
     }
 
+    /// Copilot reviews only GitHub's pull requests.
     async fn copilot_review(
         &self,
         share: &str,
@@ -1376,6 +1460,9 @@ impl PullRequests for ProfilePulls {
         head: Option<&str>,
         boss_asks: bool,
     ) -> Result<(CopilotReview, Option<String>)> {
+        if self.on_azure(share) {
+            return Ok((CopilotReview::default(), None));
+        }
         let profile = self.profile.reload()?;
         let repo = Self::repository(&profile, share)?;
         copilot::update(&profile, &repo, number, head, boss_asks).await
@@ -1387,11 +1474,17 @@ impl PullRequests for ProfilePulls {
         id: &str,
         review: &CopilotReview,
     ) -> Result<bool> {
+        if self.on_azure(share) {
+            bail!("Copilot doesn't review Azure Repos' pull requests");
+        }
         let (_, creds) = self.linked(share)?;
         copilot::submitted(&crate::tracker::GhApi::new(creds), id, review).await
     }
 
     async fn mark_ready(&self, share: &str, id: &str) -> Result<()> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.mark_ready(azure_number(id)?).await;
+        }
         let (_, creds) = self.linked(share)?;
         let api = crate::tracker::GhApi::new(creds);
         let reply = api.graphql(
@@ -1407,20 +1500,32 @@ impl PullRequests for ProfilePulls {
     }
 
     async fn reply_to_review(&self, share: &str, thread: &str, body: &str) -> Result<()> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.reply_to_review(thread, body).await;
+        }
         let (_, creds) = self.linked(share)?;
         reviews::reply(&crate::tracker::GhApi::new(creds), thread, body).await
     }
 
     async fn resolve_review(&self, share: &str, thread: &str) -> Result<()> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.resolve_review(thread).await;
+        }
         let (_, creds) = self.linked(share)?;
         reviews::resolve(&crate::tracker::GhApi::new(creds), thread).await
     }
 
     async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
+        if let Some(azure) = self.azure(share).await? {
+            return Ok(azure.merge_repository().await);
+        }
         self.linked(share)
     }
 
     async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.comment(azure_number(id)?, body).await;
+        }
         let (_, creds) = self.linked(share)?;
         creds.comment_on_pull_request(id, body).await
     }
@@ -1432,6 +1537,9 @@ impl PullRequests for ProfilePulls {
         state: CommitStatus,
         description: &str,
     ) -> Result<()> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.set_commit_status(commit, state, description).await;
+        }
         let (repo, creds) = self.linked(share)?;
         set_maintenance_status(
             &crate::tracker::GhApi::new(creds),
@@ -1444,6 +1552,24 @@ impl PullRequests for ProfilePulls {
     }
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
+        if self.on_azure(share) {
+            let azure = match self.azure(share).await {
+                Ok(Some(azure)) => azure,
+                Ok(None) => return Vec::new(),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    return logins.iter().map(|l| Review::not_asked(l, &why)).collect();
+                }
+            };
+            let mut reviews = Vec::new();
+            for login in logins {
+                reviews.push(match azure.request_reviewer(number, login).await {
+                    Ok(()) => Review::asked(login),
+                    Err(e) => Review::not_asked(login, format!("{e:#}")),
+                });
+            }
+            return reviews;
+        }
         let (repo, creds) = match self.linked(share) {
             Ok(linked) => linked,
             Err(e) => {
@@ -1465,12 +1591,17 @@ impl PullRequests for ProfilePulls {
         reviews
     }
 
+    /// On Azure Repos, none: the step leaves approvals to Azure DevOps' merge state and its
+    /// branch policies.
     async fn approval_policy(
         &self,
         share: &str,
         number: u64,
         base: &str,
     ) -> Result<Option<approvals::Policy>> {
+        if self.on_azure(share) {
+            return Ok(None);
+        }
         let (repo, creds) = self.linked(share)?;
         let api = crate::tracker::GhApi::new(creds);
         approvals::read_policy(&api, &repo.slug, number, base)
@@ -1504,6 +1635,10 @@ impl PullRequests for ProfilePulls {
         let Some(repo) = Self::linked_repo(&profile, share)? else {
             return Ok(CloneUpdate::NotLinked);
         };
+        if RepoHost::of_host(&repo.host) == RepoHost::AzureRepos {
+            let azure = AzureRepos::for_linked(&profile, repo).await?;
+            return azure.update(max_age).await;
+        }
         profile.github()?.update_clone(&repo, max_age).await
     }
 
@@ -1512,6 +1647,10 @@ impl PullRequests for ProfilePulls {
         let Some(repo) = Self::linked_repo(&profile, share)? else {
             return Ok(TaskBase::Unchanged);
         };
+        if RepoHost::of_host(&repo.host) == RepoHost::AzureRepos {
+            let azure = AzureRepos::for_linked(&profile, repo).await?;
+            return azure.task_base(base).await;
+        }
         profile.github()?.task_base(&repo, base).await
     }
 
@@ -1527,6 +1666,116 @@ impl PullRequests for ProfilePulls {
         let (host, user) = self.account()?;
         crate::github::rate_limit::low_notice(&host, &user)
     }
+}
+
+/// Where the boss merges a pull request step's pull request for its owner (see
+/// [`merge_host`]): GitHub through gh with the owner's GitHub account, or Azure Repos through
+/// az with the account the owner connected the repository to.
+#[async_trait]
+pub(crate) trait MergeHost: Send + Sync {
+    /// The host's name, as the boss's words about the merge give it.
+    fn host_name(&self) -> &'static str;
+
+    /// The account it merges with, as the merge's record names it.
+    fn account_words(&self) -> String;
+
+    /// GitHub's credentials, for what only GitHub does (an adopted pull request's checks, the
+    /// rate limit of the token): none on another host.
+    fn github(&self) -> Option<&GithubCredentials> {
+        None
+    }
+
+    /// Fails when `profile` (the boss's, as it is now) no longer merges with this account.
+    fn confirm_account(&self, profile: &crate::Profile) -> Result<()>;
+
+    /// Waits while the ready pull request `ready` of repository `slug` on `host` can't be
+    /// merged yet, from step branch `branch`: what it found, with the ID to merge it by.
+    async fn check_ready(
+        &self,
+        host: &str,
+        slug: &str,
+        branch: &str,
+        ready: &ReadyPullRequest,
+        wait: ChecksWait,
+        strict: bool,
+    ) -> Result<PlanMergeCheck>;
+
+    /// Whether `ready` was merged: `Some(true)` by this account at the ready head (a merge
+    /// whose answer was lost), `Some(false)` otherwise, `None` while it isn't.
+    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>>;
+
+    /// Merges `ready` (ID `id`) at its ready head. A refusal, or no answer, is a
+    /// [`crate::github::MergeRefusal`].
+    async fn merge(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()>;
+
+    /// Comments on the pull request with ID `id`.
+    async fn comment(&self, id: &str, body: &str) -> Result<()>;
+}
+
+#[async_trait]
+impl MergeHost for GithubCredentials {
+    fn host_name(&self) -> &'static str {
+        "GitHub"
+    }
+
+    fn account_words(&self) -> String {
+        format!("GitHub account {}", self.user)
+    }
+
+    fn github(&self) -> Option<&GithubCredentials> {
+        Some(self)
+    }
+
+    fn confirm_account(&self, profile: &crate::Profile) -> Result<()> {
+        if profile.account_profile()?.config.github
+            != Some(crate::profile::GithubAuth::Gh {
+                user: self.user.clone(),
+                host: self.host.clone(),
+            })
+        {
+            bail!("the boss's GitHub account changed while it was checking the pull request");
+        }
+        Ok(())
+    }
+
+    async fn check_ready(
+        &self,
+        host: &str,
+        slug: &str,
+        branch: &str,
+        ready: &ReadyPullRequest,
+        wait: ChecksWait,
+        strict: bool,
+    ) -> Result<PlanMergeCheck> {
+        self.check_plan_merge(host, slug, branch, ready, wait, strict)
+            .await
+    }
+
+    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>> {
+        self.plan_pull_merged(slug, ready).await
+    }
+
+    async fn merge(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()> {
+        self.merge_plan_pull(slug, id, ready).await
+    }
+
+    async fn comment(&self, id: &str, body: &str) -> Result<()> {
+        self.comment_on_pull_request(id, body).await
+    }
+}
+
+/// Where the boss merges the pull requests of repository `slug` on `host`, picked by the host:
+/// with `profile`'s GitHub account, or on Azure Repos with the account its owner connected
+/// the repository to.
+pub(crate) async fn merge_host(
+    profile: &crate::Profile,
+    host: &str,
+    slug: &str,
+) -> Result<Box<dyn MergeHost>> {
+    Ok(match RepoHost::of_host(host) {
+        RepoHost::AzureRepos => Box::new(AzureRepos::for_boss(profile, host, slug).await?),
+        RepoHost::Github => Box::new(profile.github()?),
+    })
 }
 
 pub(crate) async fn set_maintenance_status(

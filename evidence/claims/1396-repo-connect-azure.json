@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-CONNECT-AZURE-FLOW",
+      "area": "connect a repository",
+      "claim": "Connect a repository takes an Azure DevOps repository's URL through the same stages as a GitHub one: connected to an az login account, it is checked with az's own sign-in (az account show, get-access-token, az repos show) and no token is kept or put in az's environment; each worker clones it from its Azure Repos https URL with that account only after the OK, linked as dev.azure.com and organization/project/repository so its pull request steps go through az; the checks its build files propose are saved only after the OK; the CI stage names its Azure Pipelines and offers no GitHub Actions workflow; and a first plan is offered.",
+      "tests": [
+        "lib::repo_connect::connecting_an_azure_devops_repository_with_az_login_clones_it_and_proposes_its_checks"
+      ]
+    }
+  ]
+}

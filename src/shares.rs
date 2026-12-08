@@ -71,9 +71,10 @@ pub struct Share {
     /// rounds run the folder's other checks and the failing tests CI's log names instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_checks: Vec<String>,
-    /// With `pull_requests`: GitHub accounts whose review comments its pull requests'
-    /// review rounds act on, besides the pull request's requester and its reviewers
-    /// (#1213). Other collaborators' threads wait for a person.
+    /// With `pull_requests`: GitHub accounts, or Azure DevOps user names on Azure Repos,
+    /// whose review comments its pull requests' review rounds act on, besides the pull
+    /// request's requester and its reviewers (#1213). Other collaborators' threads wait for a
+    /// person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_from: Vec<String>,
     /// With `pull_requests`: in a repository without a CI workflow, its pull request steps
@@ -228,6 +229,11 @@ impl ShareInfo {
         } else {
             (default_host(), repo)
         };
+        let on_azure = crate::repo_account::RepoHost::of_host(host)
+            == crate::repo_account::RepoHost::AzureRepos;
+        if on_azure {
+            return crate::repo_account::valid_azure_slug(slug).then_some((host, slug));
+        }
         valid_repo_slug(slug).then_some((host, slug))
     }
 
@@ -599,9 +605,10 @@ impl ShareStore {
         Ok(())
     }
 
-    /// Sets the GitHub accounts whose review comments the review rounds on share `share`'s
-    /// pull requests act on, besides each pull request's requester and reviewers (see
-    /// [`Share::review_from`]). None clears them.
+    /// Sets the GitHub accounts, or Azure DevOps user names (`ada@example.com`) on Azure
+    /// Repos, whose review comments the review rounds on share `share`'s pull requests act
+    /// on, besides each pull request's requester and reviewers (see [`Share::review_from`]).
+    /// None clears them.
     pub fn set_review_from(&mut self, share: &str, logins: &[String]) -> Result<()> {
         let share = self
             .shares
@@ -614,8 +621,8 @@ impl ShareStore {
         let mut kept: Vec<String> = Vec::new();
         for login in logins {
             let login = login.trim().trim_start_matches('@');
-            if !crate::github::login_ok(login) {
-                bail!("'{login}' isn't a GitHub login");
+            if !crate::github::login_ok(login) && !crate::repo_account::azure_user_ok(login) {
+                bail!("'{login}' isn't a GitHub login or an Azure DevOps user name");
             }
             if !kept.iter().any(|k| k.eq_ignore_ascii_case(login)) {
                 kept.push(login.to_owned());
@@ -1349,7 +1356,22 @@ mod tests {
         let refused = store
             .set_review_from("repo", &names(&["carol", "not a login"]))
             .unwrap_err();
-        assert_eq!(refused.to_string(), "'not a login' isn't a GitHub login");
+        assert_eq!(
+            refused.to_string(),
+            "'not a login' isn't a GitHub login or an Azure DevOps user name"
+        );
+        assert_eq!(store.get("repo").unwrap().review_from, ["alice", "bob"]);
+        // On Azure Repos, reviewers comment by their Azure DevOps user names.
+        store
+            .set_review_from("repo", &names(&["alice", "bob", "ada@example.com"]))
+            .unwrap();
+        assert_eq!(
+            store.get("repo").unwrap().review_from,
+            ["alice", "bob", "ada@example.com"]
+        );
+        store
+            .set_review_from("repo", &names(&["alice", "bob"]))
+            .unwrap();
         assert_eq!(store.get("repo").unwrap().review_from, ["alice", "bob"]);
         // Sharing it again keeps them; no longer taking pull request steps clears them.
         store

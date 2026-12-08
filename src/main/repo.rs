@@ -113,16 +113,19 @@ stages:
   checks   a task that follows the build-run-discovery skill finds how to build, test and
            lint it, starting from the checks its build files propose: keep, edit or drop each
   skill    Learn this repository drafts its skill: save it for the folder, or not
-  ci       its GitHub Actions workflows; without one, Add CI's pull request
+  ci       its GitHub Actions workflows; without one, Add CI's pull request (Azure
+           Pipelines come later)
   plan     a first plan (the discover playbook on the first worker), saved as your playbook
 
-The account it uses: --gh-user (an account the GitHub CLI signed in) or --token (kept in
-the OS credential store), or the one it was connected to before. Azure DevOps repositories
-come later: they are refused for now.
+The account it uses: on GitHub, --gh-user (an account the GitHub CLI signed in) or --token
+(kept in the OS credential store); on Azure DevOps, --az-user (the account the Azure CLI
+signed in with az login) or --token (an Azure DevOps token, kept in the OS credential
+store); or the one it was connected to before.
 
 examples:
   proofkin repo connect https://github.com/acme/shop --worker builder --gh-user alice --profile alice
-  proofkin repo connect git@github.com:acme/shop.git --squad devs --token --profile alice")]
+  proofkin repo connect git@github.com:acme/shop.git --squad devs --token --profile alice
+  proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder --az-user alice@example.com --profile alice")]
     Connect(Box<ConnectArgs>),
     /// Branches agents' tasks committed to, newest first.
     Branches {
@@ -186,8 +189,8 @@ examples:
 /// `proofkin repo connect`'s arguments.
 #[derive(ClapArgs)]
 pub(super) struct ConnectArgs {
-    /// The repository's URL: https://github.com/owner/repo, git@github.com:owner/repo.git or
-    /// owner/repo.
+    /// The repository's URL: https://github.com/owner/repo, git@github.com:owner/repo.git,
+    /// owner/repo, or on Azure DevOps https://dev.azure.com/org/project/_git/repo.
     url: String,
     /// A digital worker of yours that works on it (repeatable, or comma-separated).
     #[arg(long = "worker", value_delimiter = ',', value_name = "NAME")]
@@ -199,10 +202,15 @@ pub(super) struct ConnectArgs {
     #[arg(long = "as")]
     folder: Option<String>,
     /// Connect it with this account of the GitHub CLI (gh auth login) first.
-    #[arg(long, conflicts_with = "token", value_name = "LOGIN")]
+    #[arg(long, conflicts_with_all = ["token", "az_user"], value_name = "LOGIN")]
     gh_user: Option<String>,
-    /// Connect it with a GitHub token first, asked for on a hidden prompt (or read from stdin
-    /// when it is piped); it is kept in the OS credential store.
+    /// Connect an Azure DevOps repository with the account the Azure CLI signed in (az login)
+    /// first, by its user name.
+    #[arg(long, conflicts_with = "token", value_name = "NAME")]
+    az_user: Option<String>,
+    /// Connect it with a GitHub token, or an Azure DevOps token for an Azure DevOps
+    /// repository, first: asked for on a hidden prompt (or read from stdin when it is piped),
+    /// and kept in the OS credential store.
     #[arg(long)]
     token: bool,
     /// The provider whose model finds its checks and drafts its skill (default: the first
@@ -218,10 +226,10 @@ pub(super) struct ConnectArgs {
     bridge: BridgeArg,
 }
 
-/// A token from a hidden prompt, or from stdin when it is piped.
-fn read_token() -> Result<String> {
+/// A token from a hidden prompt asking for `what`, or from stdin when it is piped.
+fn read_token(what: &str) -> Result<String> {
     let token = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password("GitHub token: ")?
+        rpassword::prompt_password(format!("{what}: "))?
     } else {
         let mut text = String::new();
         std::io::stdin().read_line(&mut text)?;
@@ -238,7 +246,7 @@ fn read_token() -> Result<String> {
 /// says what it found and asks for the owner's OK at the terminal before it changes anything.
 async fn connect_repo(args: ConnectArgs) -> Result<()> {
     use proofkin::llm::{ExecutorConfig, SdkExecutor};
-    use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount};
+    use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoHost};
     use proofkin::repo_connect::{Answer, Connector, Detail, Model, Request, STAGES, Stage};
     let ConnectArgs {
         url,
@@ -246,6 +254,7 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
         squad,
         folder,
         gh_user,
+        az_user,
         token,
         using,
         yes,
@@ -253,7 +262,7 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
         bridge,
     } = args;
     let me = Profile::open(&profile.name)?;
-    proofkin::repo_connect::recognize(&url)?;
+    let host = proofkin::repo_connect::recognize(&url)?.host_kind();
     if !yes && !std::io::stdin().is_terminal() {
         bail!(
             "proofkin repo connect asks for your OK at each stage on the terminal: run it in \
@@ -261,12 +270,19 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
         );
     }
     let store = OsCredentialStore::new(me.clone());
-    let cli = Cli::gh();
+    let cli = Cli::for_host(host);
     let connector = Connector::new(&me, me.identity()?.public(), &store, &cli);
-    let account = match (gh_user, token) {
-        (Some(user), _) => Some((RepoAccount::GhAuth { user }, None)),
-        (None, true) => Some((RepoAccount::GithubToken, Some(read_token()?))),
-        (None, false) => None,
+    let account = match (gh_user, az_user, token, host) {
+        (Some(user), _, _, _) => Some((RepoAccount::GhAuth { user }, None)),
+        (None, Some(user), _, _) => Some((RepoAccount::AzLogin { user }, None)),
+        (None, None, true, RepoHost::Github) => {
+            Some((RepoAccount::GithubToken, Some(read_token("GitHub token")?)))
+        }
+        (None, None, true, RepoHost::AzureRepos) => Some((
+            RepoAccount::AzureToken,
+            Some(read_token("Azure DevOps token")?),
+        )),
+        (None, None, false, _) => None,
     };
     if let Some((account, token)) = account {
         let (repo, reach) = connector
