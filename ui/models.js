@@ -231,13 +231,14 @@ function modelPicker(prefix) {
   const nameField = $(`#${prefix}model-name-field`);
   const effort = $(`#${prefix}effort`);
   let agents = [], provider = "", local = false, listing = false;
-  function draw(redrawModel) {
-    const pick = modelPickerOptions(agents, provider, { model: model.value, name: name.value, effort: effort.value }, local, listing);
+  function draw(redrawModel, previous = { model: model.value, name: name.value, effort: effort.value }) {
+    const pick = modelPickerOptions(agents, provider, previous, local, listing);
     if (redrawModel) {
       model.replaceChildren(...modelOptionNodes(pick.models));
       model.value = pick.model;
       model.disabled = !provider;
     }
+    if (pick.model === OTHER_MODEL && name.value !== previous.name) name.value = previous.name;
     nameField.hidden = !provider || pick.model !== OTHER_MODEL;
     effort.replaceChildren(...modelOptionNodes(pick.efforts));
     effort.value = pick.effort;
@@ -255,6 +256,16 @@ function modelPicker(prefix) {
       local = localAgent;
       listing = listingModels;
       draw(true);
+    },
+    /** Chooses `pick` (a model and reasoning, as `selected` gives them) where it is offered: a
+     * model the list doesn't name as Another model… when one may be named, else the default;
+     * its reasoning if the model takes it, else the default. */
+    choose(pick) {
+      let previous = { model: pick?.model ?? "", name: "", effort: pick?.effort ?? "" };
+      if (previous.model && !modelPickerOptions(agents, provider, previous, local, listing).model) {
+        previous = { ...previous, model: OTHER_MODEL, name: previous.model };
+      }
+      draw(true, previous);
     },
     selected: () => ({
       model: provider ? namedModel(model.value, name.value) || null : null,

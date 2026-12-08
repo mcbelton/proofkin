@@ -172,7 +172,30 @@
       <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
 
       <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Microsoft 365 conversation" tabindex="0" hidden></div>
-      <div class="feed develop-feed" id="develop-feed" role="log" aria-live="polite" aria-label="Lead session" tabindex="0" hidden></div>
+      <div class="develop-view" id="develop-view" hidden>
+        <div class="develop-columns">
+          <section class="develop-list" id="develop-list" aria-labelledby="develop-list-h">
+            <h2 id="develop-list-h">Lead sessions</h2>
+            <button type="button" class="btn small primary develop-new" id="develop-new">New session</button>
+            <form class="develop-search" id="develop-search-form" role="search">
+              <label for="develop-search">Search sessions</label>
+              <input id="develop-search" type="search" maxlength="200" placeholder="e.g. parser tabs…" autocomplete="off" aria-describedby="develop-search-hint">
+              <p class="muted small" id="develop-search-hint">Finds the sessions, archived ones too, whose title or messages have these words.</p>
+            </form>
+            <p class="muted small" id="develop-kept"></p>
+            <div class="develop-undo" id="develop-undo" role="status"></div>
+            <p class="form-error" id="develop-list-error" role="alert"></p>
+            <p class="small" id="develop-found" role="status"></p>
+            <ul class="develop-session-list" id="develop-sessions" aria-labelledby="develop-list-h"></ul>
+            <button type="button" class="btn link small" id="develop-archived" aria-expanded="false" aria-controls="develop-shelf" hidden>Show archived</button>
+            <div class="develop-shelf" id="develop-shelf" hidden>
+              <h3 id="develop-shelf-h">Archived</h3>
+              <ul class="develop-session-list" id="develop-shelf-list" aria-labelledby="develop-shelf-h"></ul>
+            </div>
+          </section>
+          <div class="feed develop-feed" id="develop-feed" role="log" aria-live="polite" aria-label="Lead session" tabindex="0" hidden></div>
+        </div>
+      </div>
 
       <div class="composer-bar">
         <div class="composer-split" id="composer-split" role="separator" aria-orientation="horizontal" aria-controls="composer" aria-label="Resize the message box" tabindex="0"></div>
@@ -251,62 +274,65 @@
         </div>
         <section id="develop-pane" class="develop-pane" aria-labelledby="develop-h" hidden>
           <h2 id="develop-h" class="visually-hidden">Develop</h2>
-          <div class="develop-sessions">
-            <div class="develop-field">
-              <label for="develop-session">Session</label>
-              <select id="develop-session" aria-describedby="develop-session-hint"></select>
+          <div class="develop-head">
+            <div class="develop-summary" id="develop-summary" hidden>
+              <p class="small" id="develop-summary-text"></p>
+              <button type="button" class="btn small" id="develop-change" aria-expanded="false" aria-controls="develop-settings">Change</button>
             </div>
-            <button type="button" class="btn small" id="develop-new">New session</button>
-            <button type="button" class="btn small danger" id="develop-delete" aria-haspopup="dialog" hidden>Delete session…</button>
+            <details class="develop-about" id="develop-about">
+              <summary>About</summary>
+              <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, files issues, runs and resumes plans, and reviews pull requests for you. Its sessions are listed beside the conversation.</p>
+              <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
+              <p class="muted small" id="develop-project-hint" hidden>With a project, the lead learns its repositories in the order their changes land and the folders linked to each, and drafts plans for it: each step goes to the right repository, and their pull requests merge in that order.</p>
+              <p class="muted small" id="develop-mode-hint">Changes: filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once, except a plan that runs on another person's peer, which still waits for you; each change is in the activity and the audit log.</p>
+              <p class="muted small" id="develop-follow-hint">Follow-through: the lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes: what happens is gathered for 2 minutes, and it wakes at most 12 times an hour.</p>
+            </details>
           </div>
-          <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, files issues, runs and resumes plans, and reviews pull requests for you. The latest 20 sessions are kept.</p>
-          <fieldset class="develop-group" id="develop-lead">
-            <legend>Lead</legend>
-            <div class="develop-fields">
-              <div class="develop-field">
-                <label for="develop-provider">Provider</label>
-                <select id="develop-provider"></select>
+          <div class="develop-settings" id="develop-settings">
+            <fieldset class="develop-group" id="develop-lead">
+              <legend>Lead</legend>
+              <div class="develop-fields">
+                <div class="develop-field">
+                  <label for="develop-provider">Provider</label>
+                  <select id="develop-provider"></select>
+                </div>
+                <div class="develop-field">
+                  <label for="develop-where">Runs on</label>
+                  <select id="develop-where"><option value="local">This agent</option></select>
+                </div>
+                <div class="develop-field">
+                  <label for="develop-model">Model</label>
+                  <select id="develop-model"></select>
+                </div>
+                <div class="develop-field" id="develop-model-name-field" hidden>
+                  <label for="develop-model-name">Model name</label>
+                  <input id="develop-model-name" type="text" class="mono model-name" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off" maxlength="100">
+                </div>
+                <div class="develop-field">
+                  <label for="develop-effort">Reasoning</label>
+                  <select id="develop-effort"></select>
+                </div>
+                <div class="develop-field">
+                  <label for="develop-folder">Folder</label>
+                  <select id="develop-folder" aria-describedby="develop-lead-hint"></select>
+                </div>
+                <div class="develop-field" id="develop-project-field" hidden>
+                  <label for="develop-project">Project</label>
+                  <select id="develop-project" aria-describedby="develop-project-hint"><option value="">None</option></select>
+                </div>
               </div>
-              <div class="develop-field">
-                <label for="develop-where">Runs on</label>
-                <select id="develop-where"><option value="local">This agent</option></select>
-              </div>
-              <div class="develop-field">
-                <label for="develop-model">Model</label>
-                <select id="develop-model"></select>
-              </div>
-              <div class="develop-field" id="develop-model-name-field" hidden>
-                <label for="develop-model-name">Model name</label>
-                <input id="develop-model-name" type="text" class="mono model-name" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off" maxlength="100">
-              </div>
-              <div class="develop-field">
-                <label for="develop-effort">Reasoning</label>
-                <select id="develop-effort"></select>
-              </div>
-              <div class="develop-field">
-                <label for="develop-folder">Folder</label>
-                <select id="develop-folder" aria-describedby="develop-lead-hint"></select>
-              </div>
-              <div class="develop-field" id="develop-project-field" hidden>
-                <label for="develop-project">Project</label>
-                <select id="develop-project" aria-describedby="develop-project-hint"><option value="">None</option></select>
-              </div>
-            </div>
-            <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
-            <p class="muted small" id="develop-project-hint" hidden>With a project, the lead learns its repositories in the order their changes land and the folders linked to each, and drafts plans for it: each step goes to the right repository, and their pull requests merge in that order.</p>
-          </fieldset>
-          <p class="small develop-summary" id="develop-summary" hidden></p>
-          <fieldset class="develop-group develop-changes">
-            <legend>Changes</legend>
-            <label class="check"><input type="radio" name="develop-mode" value="ask_first" checked aria-describedby="develop-mode-hint"> Ask me first</label>
-            <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
-            <p class="muted small" id="develop-mode-hint">Filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once, except a plan that runs on another person's peer, which still waits for you; each change is in the activity and the audit log.</p>
-            <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
-          </fieldset>
+            </fieldset>
+            <p class="muted small" id="develop-lead-fixed" hidden></p>
+            <fieldset class="develop-group develop-changes">
+              <legend>Changes</legend>
+              <label class="check"><input type="radio" name="develop-mode" value="ask_first" checked aria-describedby="develop-mode-hint"> Ask me first</label>
+              <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
+              <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
+            </fieldset>
+          </div>
           <fieldset class="develop-group develop-follow" id="develop-follow" hidden>
             <legend>Follow-through</legend>
             <button type="button" class="btn small" id="develop-follow-toggle" aria-describedby="develop-follow-hint">Pause follow-through</button>
-            <p class="muted small" id="develop-follow-hint">The lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes: what happens is gathered for 2 minutes, and it wakes at most 12 times an hour.</p>
             <p class="muted small" id="develop-follow-now" aria-live="polite"></p>
           </fieldset>
           <div class="develop-made" id="develop-made" hidden>

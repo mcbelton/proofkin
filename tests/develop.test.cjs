@@ -1,6 +1,6 @@
 // Cases for the composer's Develop tab (ui/develop.js), run by tests/ui.rs: the pure helpers,
 // then the pane as the page draws it (ui/index.html's markup, app.js's own $, el, api,
-// confirmDialog, externalLink, usageText and taskActivityNode, on the small fake page of
+// externalLink, usageText and taskActivityNode, on the small fake page of
 // tests/fake-page.cjs), with the agent's answers played by a fake fetch.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -90,10 +90,9 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Send as"');
 mount(index, "section", 'id="develop-pane"');
-mount(index, "div", 'class="feed develop-feed" id="develop-feed"');
+mount(index, "div", 'class="develop-view" id="develop-view"');
 mount(index, "label", 'for="develop-input"');
 mount(index, "textarea", 'id="develop-input"');
-mount(index, "dialog", 'id="confirm-dialog"');
 mount(index, "section", 'id="develop-after"');
 const editor = new Element("dialog");
 editor.id = "plan-editor";
@@ -112,9 +111,6 @@ document.body.append(composer);
 // app.js's own: however the editor closes, its text goes back to the composer (before
 // ui/develop.js puts the composer's own text back, its listener being added later).
 editor.addEventListener("close", () => { composer.value = $("#plan-editor-text").value; });
-const confirmCancel = app.split(/\r?\n/).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
-assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
-vm.runInContext(confirmCancel, sandbox);
 D.initDevelop();
 
 // ---------- the agent's sessions ----------
@@ -144,8 +140,9 @@ function helperCases() {
   assert.match(providers[1].why, /lead tools/);
 
   // Where a lead may run, as Run task lists it: This agent when it runs the provider, then
-  // each peer that runs lead turns and serves it, not on standby, sharing a folder linked to
-  // a repository; there, Folder lists those folders, the tracker's first.
+  // each peer that runs lead turns and serves it, sharing a folder linked to a repository (one
+  // on standby is marked offline, and can't be chosen); there, Folder lists those folders, the
+  // tracker's first.
   const peers = [
     { name: "worker", providers: ["claude", "copilot"], folders: [{ name: "docs", repo: "acme/docs" }, { name: "api", repo: "ACME/API" }] },
     { name: "idle", providers: ["copilot"], folders: [{ name: "web", repo: "acme/web" }] },
@@ -158,7 +155,8 @@ function helperCases() {
   const here = leadOn("", "");
   assert.deepEqual(here.providers.map((p) => [p.value, p.usable]), [["copilot", true], ["codex", false], ["claude", true]]);
   assert.equal(here.provider, "copilot", "the first that may lead");
-  assert.deepEqual(here.targets, [{ value: "local", text: "This agent" }, { value: "worker", text: "worker" }]);
+  const offline = { value: "idle", text: "idle (offline)", disabled: true, why: "Offline: a lead can run there once it is back online." };
+  assert.deepEqual(here.targets, [{ value: "local", text: "This agent" }, { value: "worker", text: "worker" }, offline]);
   assert.equal(here.where, "local");
   assert.equal(here.peer, null);
   assert.deepEqual(here.folders.map((f) => f.name), ["web", "api"]);
@@ -170,7 +168,7 @@ function helperCases() {
   assert.deepEqual(there.folders, [{ name: "docs", slug: "acme/docs" }, { name: "api", slug: "ACME/API" }]);
   assert.equal(there.preferred, "api");
   assert.equal(leadOn("copilot", "worker").peer, "worker");
-  assert.equal(leadOn("copilot", "idle").where, "local", "a peer on standby isn't listed");
+  assert.equal(leadOn("copilot", "idle").where, "local", "a peer on standby isn't chosen");
   assert.equal(leadOn("copilot", "plain").where, "local", "nor one without a linked folder");
   assert.equal(leadOn("codex", "").provider, "copilot", "Codex can't lead");
   assert.deepEqual(json(D.developTargets("copilot", [], peers, [])),
@@ -178,7 +176,7 @@ function helperCases() {
   assert.deepEqual(json(D.developTargets("", ["copilot"], peers, [])), []);
   const nowhere = json(D.developLead({ provider: "copilot", where: "", local: [], peers: [peers[1]], known, repos: [] }));
   assert.equal(nowhere.where, "");
-  assert.match(D.developBlocked({ session: null, ...nowhere }), /peers that run it are on standby/);
+  assert.match(D.developBlocked({ session: null, ...nowhere }), /peers that run it are paused or offline/);
 
   // A change's result: one made on the lead's own is wrapped in {done, result}; one cut at
   // its size limit is read by its fields; a request for approval is a sentence.
@@ -256,8 +254,8 @@ async function newSessionCases() {
   assert.equal(D.developComposer(true), "");
   assert.ok(!$("#develop-pane").hidden && !feed.hidden && !$("#develop-label").hidden);
   assert.ok(!sandbox.mdPreview.boxOf($("#develop-input")).hidden);
-  assert.equal($("#develop-session").value, "", "a new session");
-  assert.ok($("#develop-delete").hidden);
+  assert.equal($("#develop-new").getAttribute("aria-current"), "true", "a new session");
+  assert.equal($("#develop-sessions").textContent, "No sessions yet: New session starts one.");
   assert.equal(feed.querySelector("h2").textContent, "A new lead session");
 
   // The lead: This agent, its providers (Codex listed, but not usable), Run task's model
@@ -305,10 +303,15 @@ async function newSessionCases() {
     ["POST", "/api/develop/sessions", { folder: "api", provider: "copilot", model: "gpt-5.5", effort: "high", mode: "on_its_own" }],
     ["POST", "/api/develop/sessions/s1/messages", { text: "Plan the open sub-issues of #811" }],
   ]);
-  assert.equal($("#develop-session").value, "s1");
-  assert.match($("#develop-session").querySelectorAll("option")[1].textContent, /^Plan the open sub-issues of #811 · T200 · answering$/);
+  const row = $("#develop-sessions").querySelector('[data-session="s1"]');
+  assert.equal(row.querySelector(".develop-item-open").getAttribute("aria-current"), "true");
+  assert.equal($("#develop-new").getAttribute("aria-current"), null);
+  assert.equal(row.querySelector(".develop-item-title").textContent, "Plan the open sub-issues of #811");
+  assert.equal(row.querySelector(".develop-item-meta").textContent, "api · active T210");
+  assert.equal(row.querySelector(".badge").textContent, "Answering");
   assert.ok($("#develop-lead").hidden, "an open session shows its lead in a line");
-  assert.equal($("#develop-summary").textContent, "This agent · Copilot · gpt-5.5 · high reasoning · reads api");
+  assert.equal($("#develop-summary-text").textContent, "Copilot · This agent · gpt-5.5 · high · api · Act on its own");
+  assert.ok($("#develop-settings").hidden, "its settings fold into the line");
   assert.match($("#develop-mode-now").textContent, /acts on its own/);
   assert.equal(feed.children.length, 1);
   assert.match(feed.children[0].className, /\bself\b/);
@@ -375,7 +378,7 @@ async function approvalCases() {
   const asking = lead("I'll file it.", 300, { approval: request, tools: [{ name: "file_issue", arguments: request.arguments, result: "The owner is asked to approve this" }] });
   D.developShow(view({ mode: "ask_first", messages: [...before, asking], waiting: request }));
   assert.ok(!$("#develop-waiting").hidden, "the tab says a session needs you");
-  assert.match($("#develop-session").querySelectorAll("option")[1].textContent, /needs your approval$/);
+  assert.equal($("#develop-sessions").querySelector(".badge.warn").textContent, "Needs your approval");
   assert.match(D.developComposer(true), /approve or reject it first/);
   const [card] = cards();
   assert.equal(card.getAttribute("role"), "group");
@@ -631,7 +634,7 @@ async function followCases() {
   assert.equal(toasts.at(-1), "Follow-through resumed");
 }
 
-async function cancelTaskAndDeleteCases() {
+async function cancelTaskAndListCases() {
   // A request to cancel a task names it, with a way to its card in Tasks.
   const task = new Element("li");
   task.setAttribute("data-task", "4");
@@ -649,36 +652,28 @@ async function cancelTaskAndDeleteCases() {
   assert.match(cards().at(-1).textContent, /No longer asked/);
   assert.equal(button(cards().at(-1), "Approve"), undefined);
 
-  // Delete session asks first, then goes back to a new session.
-  routes = { "DELETE /api/develop/sessions/s1": () => ({ body: { deleted: true } }) };
-  const deleting = fire($("#develop-delete"), "click");
-  const dialog = $("#confirm-dialog");
-  assert.ok(dialog.open);
-  assert.equal($("#confirm-h").textContent, "Delete this session?");
-  dialog.returnValue = "ok";
-  dialog.close();
-  await deleting;
-  assert.equal($("#develop-session").value, "");
-  assert.equal($("#develop-session").querySelectorAll("option").length, 1);
+  // New session (at the top of the list) goes back to a new session.
+  await fire($("#develop-new"), "click");
   assert.equal(feed.querySelector("h2").textContent, "A new lead session");
   assert.ok($("#develop-made").hidden);
-  assert.equal(toasts.at(-1), "Session deleted");
-  assert.equal(document.activeElement, $("#develop-session"));
+  assert.equal($("#develop-new").getAttribute("aria-current"), "true");
+  assert.equal(document.activeElement, $("#develop-input"));
 
-  // Another session's change reloads the list; the latest 20 show, latest first.
+  // Another session's change reloads the list: the latest active first, each with its title,
+  // folder, last activity and whether it waits for approval.
   routes = {
     "GET /api/develop/sessions": () => ({ body: { sessions: [
-      { id: "a", title: "Older", updated_ms: 50, waiting: false, running: false },
-      { id: "b", title: "", updated_ms: 90, waiting: true, running: false },
+      { id: "a", title: "Older", folder: "api", updated_ms: 50, last_activity_ms: 50, state: "idle", waiting: false, running: false },
+      { id: "b", title: "", folder: "web", updated_ms: 90, last_activity_ms: 90, state: "waiting", waiting: true, running: false },
     ], limits: {} } }),
     "GET /api/develop/settings": () => ({ body: settings }),
   };
   D.onDevelopEvent({ type: "develop", session: "b" });
   await tick();
   await tick();
-  assert.deepEqual($("#develop-session").querySelectorAll("option").map((o) => o.textContent),
-    ["New session", "Untitled · T90 · needs your approval", "Older · T50"]);
-  assert.equal($("#develop-session").value, "", "the open (new) session stays open");
+  assert.deepEqual($("#develop-sessions").querySelectorAll(".develop-item-open").map((b) => b.textContent),
+    ["Untitledweb · active T90Needs your approval", "Olderapi · active T50"]);
+  assert.equal($("#develop-new").getAttribute("aria-current"), "true", "the open (new) session stays open");
 }
 
 async function newToolCases() {
@@ -930,14 +925,15 @@ async function peerCases() {
   requests.length = 0;
   await D.developSend("What does api do?");
   assert.deepEqual(requests[0].body, { peer: "worker", folder: "api", provider: "claude", model: "gpt-5.5", effort: "high", mode: D.developState.newMode });
-  assert.equal($("#develop-summary").textContent, "On worker · Claude · gpt-5.5 · high reasoning · reads api");
+  assert.equal($("#develop-summary-text").textContent, "Claude · worker · gpt-5.5 · high · api · Act on its own");
 
-  // A new session again: once worker is on standby, it isn't offered, as in Run task.
+  // A new session again: once worker is on standby, it is marked offline and not chosen.
   await D.developOpen(null);
   assert.ok(!$("#develop-lead").hidden);
   worker.availability = { standby: true };
   assert.equal(D.developComposer(true), "");
-  assert.deepEqual(choices(where), [["local", "This agent"]]);
+  assert.deepEqual(choices(where), [["local", "This agent"], ["worker", "worker (offline)"]]);
+  assert.equal(where.value, "local");
   assert.match($("#develop-lead-hint").textContent, /^A folder this agent shares/);
   worker.availability = {};
 
@@ -971,7 +967,7 @@ async function peerCases() {
   await approvalCases();
   await planCases();
   await followCases();
-  await cancelTaskAndDeleteCases();
+  await cancelTaskAndListCases();
   await peerCases();
   await newToolCases();
   await releaseCases();

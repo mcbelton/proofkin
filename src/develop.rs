@@ -10,9 +10,14 @@
 //! publishing a release, upgrading peers) always ask first.
 //!
 //! Sessions are kept in the profile's `develop` folder, one owner-only JSON file each,
-//! written atomically under a lock: at most [`MAX_SESSIONS`] sessions of at most
-//! [`MAX_MESSAGES`] messages each. The folder also holds the lead's [`Settings`] and how
-//! many turns ran today (see [`Sessions::take_turn`]).
+//! written atomically under a lock: at most [`MAX_SESSIONS`] sessions at hand, of at most
+//! [`MAX_MESSAGES`] messages each. Starting one past that archives the one least recently
+//! active that isn't pinned (into `develop/archive`, at most [`MAX_ARCHIVED`]), so none is
+//! dropped. A deleted session waits in `develop/deleted` for [`UNDO_MS`], in case the owner
+//! undoes it; then it is removed, whether the page is opened again or not (see
+//! [`Sessions::purge_deleted`]). The lead names a session after its first answer (see
+//! [`take_title`]), unless the owner named it. The folder also holds the lead's [`Settings`]
+//! and how many turns ran today (see [`Sessions::take_turn`]).
 //!
 //! A session follows through on what it made (see [`FollowThrough`]): the plans it ran (and
 //! the runs that resume them), their steps and pull requests, and the issues it filed and
@@ -31,8 +36,18 @@ use crate::llm::{Provider, Usage};
 use crate::profile::Profile;
 use crate::store::{FileLock, write_atomic_private};
 
-/// The most sessions a profile keeps.
+/// The most sessions a profile keeps at hand; starting one past it archives the one least
+/// recently active that isn't pinned.
 pub const MAX_SESSIONS: usize = 20;
+/// The most archived sessions a profile keeps; past it, a session that would archive another
+/// is refused (none is dropped).
+pub const MAX_ARCHIVED: usize = 1_000;
+/// How long a deleted session can be brought back.
+pub const UNDO_MS: u64 = 10 * 60 * 1000;
+/// The most sessions a search finds.
+pub const MAX_FOUND: usize = 50;
+/// The longest search, in characters.
+pub const MAX_QUERY_CHARS: usize = 200;
 /// The most messages (the owner's and the lead's) a session keeps.
 pub const MAX_MESSAGES: usize = 200;
 /// The longest message the owner may send, in characters.
@@ -47,6 +62,8 @@ pub const MAX_TOOL_CALLS: usize = 40;
 /// messages are left out first.
 pub const CONVERSATION_CHARS: usize = 60_000;
 const MAX_TITLE_CHARS: usize = 80;
+/// How long the lead is asked to keep the title it gives a session.
+const LEAD_TITLE_CHARS: usize = 60;
 /// How long what happens to what a session made is gathered before it wakes the lead.
 pub const BATCH_MS: u64 = 2 * 60 * 1000;
 /// The most turns what happened may give a session's lead in an hour.
@@ -100,6 +117,31 @@ pub struct Session {
     /// What it follows of what it made, and what happened to it since its last wake.
     #[serde(default, skip_serializing_if = "FollowThrough::is_empty")]
     pub follow: FollowThrough,
+    /// Who gave it its title.
+    #[serde(default)]
+    pub named_by: NamedBy,
+    /// The owner pinned it: it is never archived to make room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// When it was archived; none while it is at hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_ms: Option<u64>,
+    /// When it was deleted, while the owner may still undo it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_ms: Option<u64>,
+}
+
+/// Who gave a session its title.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamedBy {
+    /// Its first message, cut short, until the lead names it.
+    #[default]
+    Message,
+    /// The lead, after its first answer.
+    Lead,
+    /// The owner, when they started or renamed it.
+    Owner,
 }
 
 /// What a session follows through on: the runs of the plans it ran and the issues it made,
@@ -551,6 +593,12 @@ pub struct Summary {
     pub usage: Option<Usage>,
     /// Its lead waits for the owner to approve a change.
     pub waiting: bool,
+    pub named_by: NamedBy,
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_ms: Option<u64>,
+    /// When its last message was written (when it started, before any).
+    pub last_activity_ms: u64,
 }
 
 impl Session {
@@ -570,7 +618,30 @@ impl Session {
             mode: self.mode,
             usage: self.usage(),
             waiting: self.waiting().is_some(),
+            named_by: self.named_by,
+            pinned: self.pinned,
+            archived_ms: self.archived_ms,
+            last_activity_ms: self.last_activity_ms(),
         }
+    }
+
+    /// When its last message was written (when it started, before any).
+    pub fn last_activity_ms(&self) -> u64 {
+        self.messages
+            .iter()
+            .map(|m| m.at_ms)
+            .max()
+            .unwrap_or(self.created_ms)
+    }
+
+    /// Whether the lead names the session with its next answer: no one named it but its
+    /// first message, and the lead hasn't answered yet.
+    pub fn lead_names_it(&self) -> bool {
+        self.named_by == NamedBy::Message
+            && !self
+                .messages
+                .iter()
+                .any(|m| m.role == Role::Lead && m.ended.is_none() && m.approval.is_none())
     }
 
     /// What the session's turns used, all together; none if their providers said nothing.
@@ -637,9 +708,21 @@ impl Session {
         Ok(())
     }
 
-    /// Adds the lead's answer (or how its turn ended), if the session has room.
-    pub fn answer(&mut self, message: Message) {
+    /// Adds the lead's answer (or how its turn ended), if the session has room. The lead's
+    /// first answer names the session (see [`take_title`]) unless the owner named it; the
+    /// line that does is left out of the answer.
+    pub fn answer(&mut self, mut message: Message) {
         if self.messages.len() < MAX_MESSAGES {
+            if message.role == Role::Lead
+                && message.ended.is_none()
+                && message.approval.is_none()
+                && self.lead_names_it()
+                && let (text, Some(title)) = take_title(&message.text)
+            {
+                message.text = text;
+                self.title = title;
+                self.named_by = NamedBy::Lead;
+            }
             self.updated_ms = message.at_ms;
             self.messages.push(message);
         }
@@ -697,6 +780,44 @@ fn title_of(text: &str) -> String {
     }
     let head: String = line.chars().take(MAX_TITLE_CHARS - 1).collect();
     format!("{}…", head.trim_end())
+}
+
+/// The title the lead gave in `answer` (its last line, `Title: …`, as the prompt asks of its
+/// first answer), and the answer without that line; the answer as it is when it gave none.
+pub fn take_title(answer: &str) -> (String, Option<String>) {
+    let text = answer.trim_end();
+    let (before, last) = text.rsplit_once('\n').unwrap_or(("", text));
+    let line = last.trim().trim_matches(|c| c == '*' || c == '_').trim();
+    let named = line
+        .get(..6)
+        .filter(|head| head.eq_ignore_ascii_case("title:"))
+        .map(|_| {
+            line[6..].trim_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"' | '“' | '”')
+            })
+        })
+        .filter(|title| !title.is_empty());
+    match named {
+        Some(title) => (before.trim_end().to_owned(), Some(title_of(title))),
+        None => (answer.to_owned(), None),
+    }
+}
+
+/// A title the owner gives a session, trimmed; refused when empty, longer than one line or
+/// than the most a title may have.
+pub fn check_title(title: &str) -> Result<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        bail!("the title is empty");
+    }
+    if title.contains(['\n', '\r']) {
+        bail!("a title is one line");
+    }
+    let chars = title.chars().count();
+    if chars > MAX_TITLE_CHARS {
+        bail!("the title has {chars} characters; a title may have at most {MAX_TITLE_CHARS}");
+    }
+    Ok(title.to_owned())
 }
 
 /// `text` cut at `max` characters, saying how much was cut.
@@ -806,7 +927,8 @@ pub fn asked(message: &Message) -> String {
 /// plans in (`project`: what [`crate::project::prompt_text`] says of the session's project,
 /// none when this agent no longer has it), the conversation so far (`earlier`, cut to
 /// [`CONVERSATION_CHARS`]) and the owner's new message, or for a wake (the session's last
-/// message is an event) what happened.
+/// message is an event) what happened. Until the lead names the session (see
+/// [`Session::lead_names_it`]), it is asked to with its answer.
 pub fn prompt(
     session: &Session,
     checkout: &str,
@@ -860,9 +982,20 @@ pub fn prompt(
         ),
         (None, _) => String::new(),
     };
+    let naming = if session.lead_names_it() {
+        format!(
+            "\n\nName this session: end your answer with a line of its own, `Title: ` and a \
+             short summary of what the owner asks of you, in a few words (at most \
+             {LEAD_TITLE_CHARS} characters). The owner sees it in the list of sessions, not \
+             in your answer."
+        )
+    } else {
+        String::new()
+    };
     format!(
         "{}{}\n\n## This session\n\nFolder: {} ({checkout}). It is read-only.{project}\n\n\
-         {changes}\n\n## The conversation so far\n\n{conversation}\n\n{heading}\n\n{question}",
+         {changes}{naming}\n\n## The conversation so far\n\n{conversation}\n\n{heading}\n\n\
+         {question}",
         boundary::DIRECTIVE,
         instructions(),
         session.folder,
@@ -872,6 +1005,125 @@ pub fn prompt(
 /// A profile's lead sessions.
 pub struct Sessions {
     dir: PathBuf,
+}
+
+/// Where a session's file is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shelf {
+    /// At hand: listed, and its lead may take turns.
+    Hand,
+    /// Archived to make room, or by the owner: read, found and renamed, until restored.
+    Archive,
+    /// Deleted, for [`UNDO_MS`].
+    Deleted,
+}
+
+/// How a profile keeps its sessions: those past [`MAX_SESSIONS`] are archived (`how`), and
+/// how many are at hand and archived now; a deleted one can be brought back for `undo_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Kept {
+    pub how: &'static str,
+    pub at_hand: usize,
+    pub most_at_hand: usize,
+    pub archived: usize,
+    pub most_archived: usize,
+    pub undo_ms: u64,
+}
+
+/// A session a search found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Found {
+    pub session: Summary,
+    /// Its title has what was searched.
+    pub in_title: bool,
+    /// How many of its messages have it.
+    pub messages: usize,
+    /// The latest of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<FoundMessage>,
+}
+
+/// A message a search found: when it was written, by whom, and its words around what was
+/// found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FoundMessage {
+    pub at_ms: u64,
+    pub role: Role,
+    pub snippet: String,
+}
+
+/// How many characters a found message's snippet shows before what was found, and after.
+const SNIPPET_BEFORE: usize = 40;
+const SNIPPET_AFTER: usize = 80;
+
+impl Found {
+    /// What `session` has of `needle` (lowercase); none when nothing.
+    fn of(session: &Session, needle: &str) -> Option<Self> {
+        let in_title = session.title.to_lowercase().contains(needle);
+        let mut matching = session
+            .messages
+            .iter()
+            .filter_map(|m| snippet(&m.text, needle).map(|snippet| (m, snippet)));
+        let latest = matching.next_back();
+        let messages = matching.count() + usize::from(latest.is_some());
+        if !in_title && latest.is_none() {
+            return None;
+        }
+        Some(Self {
+            session: session.summary(),
+            in_title,
+            messages,
+            latest: latest.map(|(m, snippet)| FoundMessage {
+                at_ms: m.at_ms,
+                role: m.role,
+                snippet,
+            }),
+        })
+    }
+}
+
+/// `text`'s words around the first place it has `needle` (lowercase), whatever its case, on
+/// one line; none when it hasn't.
+fn snippet(text: &str, needle: &str) -> Option<String> {
+    if needle.is_empty() {
+        return None;
+    }
+    // Each byte of the lowercased text, with the character of `text` it came from.
+    let mut folded = String::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len());
+    for (i, c) in text.chars().enumerate() {
+        for lower in c.to_lowercase() {
+            folded.push(lower);
+            from.extend(std::iter::repeat_n(i, lower.len_utf8()));
+        }
+    }
+    let at = folded.find(needle)?;
+    let first = from[at];
+    let last = from[at + needle.len().max(1) - 1];
+    let chars: Vec<char> = text.chars().collect();
+    let start = first.saturating_sub(SNIPPET_BEFORE);
+    let end = (last + 1 + SNIPPET_AFTER).min(chars.len());
+    let words: String = chars[start..end].iter().collect();
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(format!(
+        "{}{words}{}",
+        if start > 0 { "…" } else { "" },
+        if end < chars.len() { "…" } else { "" }
+    ))
+}
+
+/// What the owner searches for, trimmed; refused when empty or longer than
+/// [`MAX_QUERY_CHARS`].
+pub fn check_query(query: &str) -> Result<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("say what to search for");
+    }
+    let chars = query.chars().count();
+    if chars > MAX_QUERY_CHARS {
+        bail!("the search has {chars} characters; a search may have at most {MAX_QUERY_CHARS}");
+    }
+    Ok(query.to_owned())
 }
 
 impl Sessions {
@@ -897,8 +1149,20 @@ impl Sessions {
     }
 
     fn path(&self, id: &str) -> Result<PathBuf> {
+        self.path_in(Shelf::Hand, id)
+    }
+
+    fn shelf_dir(&self, shelf: Shelf) -> PathBuf {
+        match shelf {
+            Shelf::Hand => self.dir.clone(),
+            Shelf::Archive => self.dir.join("archive"),
+            Shelf::Deleted => self.dir.join("deleted"),
+        }
+    }
+
+    fn path_in(&self, shelf: Shelf, id: &str) -> Result<PathBuf> {
         check_id(id)?;
-        Ok(self.dir.join(format!("{id}.json")))
+        Ok(self.shelf_dir(shelf).join(format!("{id}.json")))
     }
 
     fn read(path: &Path) -> Result<Option<Session>> {
@@ -912,16 +1176,46 @@ impl Sessions {
     }
 
     fn write(&self, session: &Session) -> Result<()> {
-        let path = self.path(&session.id)?;
+        self.write_in(Shelf::Hand, session)
+    }
+
+    fn write_in(&self, shelf: Shelf, session: &Session) -> Result<()> {
+        let path = self.path_in(shelf, &session.id)?;
+        if shelf != Shelf::Hand {
+            let dir = self.shelf_dir(shelf);
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
         write_atomic_private(&path, &serde_json::to_vec_pretty(session)?)
     }
 
-    /// The sessions' ids, from their files' names.
+    fn remove(path: &Path) -> Result<bool> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
+        }
+    }
+
+    /// Moves `session` from shelf `from` to shelf `to`: written there first, so a failure
+    /// loses nothing.
+    fn shelve(&self, from: Shelf, to: Shelf, session: &Session) -> Result<()> {
+        self.write_in(to, session)?;
+        Self::remove(&self.path_in(from, &session.id)?)?;
+        Ok(())
+    }
+
+    /// The sessions' ids at hand, from their files' names.
     fn ids(&self) -> Result<Vec<String>> {
-        let entries = match std::fs::read_dir(&self.dir) {
+        self.ids_in(Shelf::Hand)
+    }
+
+    /// The ids of the sessions on `shelf`, from their files' names.
+    fn ids_in(&self, shelf: Shelf) -> Result<Vec<String>> {
+        let dir = self.shelf_dir(shelf);
+        let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", self.dir.display())),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
         };
         let mut ids = Vec::new();
         for entry in entries {
@@ -935,36 +1229,63 @@ impl Sessions {
         Ok(ids)
     }
 
-    /// The sessions, the latest changed first. A file that can't be read is left out.
+    /// The sessions at hand, the latest changed first. A file that can't be read is left out.
     pub fn list(&self) -> Result<Vec<Session>> {
+        self.read_all(Shelf::Hand)
+    }
+
+    /// The archived sessions, the latest changed first.
+    pub fn archived(&self) -> Result<Vec<Session>> {
+        self.read_all(Shelf::Archive)
+    }
+
+    fn read_all(&self, shelf: Shelf) -> Result<Vec<Session>> {
         let mut sessions: Vec<Session> = self
-            .ids()?
+            .ids_in(shelf)?
             .iter()
-            .filter_map(|id| Self::read(&self.path(id).ok()?).ok().flatten())
+            .filter_map(|id| Self::read(&self.path_in(shelf, id).ok()?).ok().flatten())
             .collect();
         sessions.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(b.id.cmp(&a.id)));
         Ok(sessions)
     }
 
+    /// Session `id`, at hand or archived.
     pub fn get(&self, id: &str) -> Result<Option<Session>> {
-        Self::read(&self.path(id)?)
+        match Self::read(&self.path(id)?)? {
+            Some(session) => Ok(Some(session)),
+            None => Self::read(&self.path_in(Shelf::Archive, id)?),
+        }
     }
 
-    /// Starts a session; refused when the profile has [`MAX_SESSIONS`] already.
+    /// Starts a session (see [`Sessions::start`]).
     pub fn create(&self, new: NewSession, now_ms: u64) -> Result<Session> {
+        self.start(new, now_ms, |_| false)
+            .map(|(session, _)| session)
+    }
+
+    /// Starts a session. When [`MAX_SESSIONS`] are at hand, the one least recently active
+    /// that isn't pinned, answering (`busy`) or waiting for the owner's approval is archived
+    /// to make room; refused when none can be, or [`MAX_ARCHIVED`] are archived already.
+    /// Returns it, and the id of the session archived.
+    pub fn start(
+        &self,
+        new: NewSession,
+        now_ms: u64,
+        busy: impl Fn(&str) -> bool,
+    ) -> Result<(Session, Option<String>)> {
         let _lock = self.lock()?;
-        let ids = self.ids()?;
-        if ids.len() >= MAX_SESSIONS {
-            bail!(
-                "this agent keeps at most {MAX_SESSIONS} lead sessions: delete one to start \
-                 another"
-            );
-        }
+        self.purge(now_ms)?;
+        let archived = self.make_room(&busy, now_ms)?;
         let id = loop {
             let id = new_id();
-            if !ids.contains(&id) {
+            if !self.exists(&id)? {
                 break id;
             }
+        };
+        let named_by = if new.title.trim().is_empty() {
+            NamedBy::Message
+        } else {
+            NamedBy::Owner
         };
         let session = Session {
             id,
@@ -980,20 +1301,230 @@ impl Sessions {
             mode: new.mode,
             messages: Vec::new(),
             follow: FollowThrough::default(),
+            named_by,
+            pinned: false,
+            archived_ms: None,
+            deleted_ms: None,
         };
         self.write(&session)?;
-        Ok(session)
+        Ok((session, archived))
     }
 
-    /// Deletes session `id`; whether there was one.
-    pub fn delete(&self, id: &str) -> Result<bool> {
-        let path = self.path(id)?;
-        let _lock = self.lock()?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
+    /// Whether a session `id` is kept on any shelf.
+    fn exists(&self, id: &str) -> Result<bool> {
+        for shelf in [Shelf::Hand, Shelf::Archive, Shelf::Deleted] {
+            if self.path_in(shelf, id)?.exists() {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    /// Under the lock: when [`MAX_SESSIONS`] are at hand, archives the one least recently
+    /// active that isn't pinned, `busy` or waiting for the owner's approval, and returns
+    /// its id.
+    fn make_room(&self, busy: &dyn Fn(&str) -> bool, now_ms: u64) -> Result<Option<String>> {
+        let ids = self.ids()?;
+        if ids.len() < MAX_SESSIONS {
+            return Ok(None);
+        }
+        if self.ids_in(Shelf::Archive)?.len() >= MAX_ARCHIVED {
+            bail!(
+                "this agent keeps {MAX_SESSIONS} lead sessions at hand and {MAX_ARCHIVED} \
+                 archived ones, the most it keeps: delete one to start another"
+            );
+        }
+        let oldest = ids
+            .iter()
+            .filter_map(|id| Self::read(&self.path(id).ok()?).ok().flatten())
+            .filter(|s| !s.pinned && s.waiting().is_none() && !busy(&s.id))
+            .min_by(|a, b| (a.last_activity_ms(), &a.id).cmp(&(b.last_activity_ms(), &b.id)));
+        let Some(mut oldest) = oldest else {
+            bail!(
+                "this agent keeps {MAX_SESSIONS} lead sessions at hand, and none of them can be \
+                 archived to make room: each is pinned, answering or waiting for your approval. \
+                 Unpin, archive or delete one to start another"
+            );
+        };
+        oldest.archived_ms = Some(now_ms);
+        self.shelve(Shelf::Hand, Shelf::Archive, &oldest)?;
+        Ok(Some(oldest.id))
+    }
+
+    /// Under the lock: forgets the deleted sessions that can't be brought back any more, and
+    /// returns when the first of those left can't be (none when none is left).
+    fn purge(&self, now_ms: u64) -> Result<Option<u64>> {
+        let mut next: Option<u64> = None;
+        for id in self.ids_in(Shelf::Deleted)? {
+            let path = self.path_in(Shelf::Deleted, &id)?;
+            let deleted = Self::read(&path).ok().flatten().and_then(|s| s.deleted_ms);
+            match deleted.map(|at| at.saturating_add(UNDO_MS)) {
+                Some(until) if until > now_ms => {
+                    next = Some(next.map_or(until, |next| next.min(until)));
+                }
+                _ => {
+                    Self::remove(&path)?;
+                }
+            }
+        }
+        Ok(next)
+    }
+
+    /// Forgets the deleted sessions that can't be brought back any more as of `now_ms`, as
+    /// starting, deleting and undeleting one do; returns when the first of those left can't
+    /// be (none when none is left). With no session ever deleted, it makes nothing on the
+    /// disk.
+    pub fn purge_deleted(&self, now_ms: u64) -> Result<Option<u64>> {
+        if !self.shelf_dir(Shelf::Deleted).is_dir() {
+            return Ok(None);
+        }
+        let _lock = self.lock()?;
+        self.purge(now_ms)
+    }
+
+    /// Deletes session `id` (at hand or archived) at `now_ms`: it can be brought back for
+    /// [`UNDO_MS`] (see [`Sessions::undelete`]). Whether there was one.
+    pub fn delete(&self, id: &str, now_ms: u64) -> Result<bool> {
+        check_id(id)?;
+        let _lock = self.lock()?;
+        self.purge(now_ms)?;
+        for shelf in [Shelf::Hand, Shelf::Archive] {
+            if let Some(mut session) = Self::read(&self.path_in(shelf, id)?)? {
+                session.deleted_ms = Some(now_ms);
+                self.shelve(shelf, Shelf::Deleted, &session)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Brings session `id` back where it was, if it was deleted less than [`UNDO_MS`]
+    /// before `now_ms`; at hand, that may archive another (see [`Sessions::start`]). Returns
+    /// it and the id of the session archived; none if it can't be brought back.
+    pub fn undelete(
+        &self,
+        id: &str,
+        now_ms: u64,
+        busy: impl Fn(&str) -> bool,
+    ) -> Result<Option<(Session, Option<String>)>> {
+        check_id(id)?;
+        let _lock = self.lock()?;
+        self.purge(now_ms)?;
+        let Some(mut session) = Self::read(&self.path_in(Shelf::Deleted, id)?)? else {
+            return Ok(None);
+        };
+        session.deleted_ms = None;
+        let (shelf, archived) = if session.archived_ms.is_some() {
+            (Shelf::Archive, None)
+        } else {
+            (Shelf::Hand, self.make_room(&busy, now_ms)?)
+        };
+        self.shelve(Shelf::Deleted, shelf, &session)?;
+        Ok(Some((session, archived)))
+    }
+
+    /// Archives session `id` (refused while it is `busy` or waits for the owner's approval),
+    /// or brings an archived one back at hand, which may archive another (see
+    /// [`Sessions::start`]). Returns it and the id of the other session archived; none if
+    /// there is no such session.
+    pub fn set_archived(
+        &self,
+        id: &str,
+        archived: bool,
+        now_ms: u64,
+        busy: impl Fn(&str) -> bool,
+    ) -> Result<Option<(Session, Option<String>)>> {
+        check_id(id)?;
+        let _lock = self.lock()?;
+        let (from, to) = if archived {
+            (Shelf::Hand, Shelf::Archive)
+        } else {
+            (Shelf::Archive, Shelf::Hand)
+        };
+        let Some(mut session) = Self::read(&self.path_in(from, id)?)? else {
+            if Self::read(&self.path_in(to, id)?)?.is_some() {
+                bail!(
+                    "this session {} archived",
+                    if archived { "is" } else { "isn't" }
+                );
+            }
+            return Ok(None);
+        };
+        let other = if archived {
+            if busy(id) {
+                bail!("the lead is answering in this session: wait for its answer or cancel it");
+            }
+            if session.waiting().is_some() {
+                bail!("the lead waits for your approval in this session: answer it first");
+            }
+            session.archived_ms = Some(now_ms);
+            session.pinned = false;
+            None
+        } else {
+            session.archived_ms = None;
+            self.make_room(&busy, now_ms)?
+        };
+        self.shelve(from, to, &session)?;
+        Ok(Some((session, other)))
+    }
+
+    /// Renames session `id` (at hand or archived), as the owner asks (see [`check_title`]);
+    /// none if there is no such session.
+    pub fn rename(&self, id: &str, title: &str) -> Result<Option<Session>> {
+        let title = check_title(title)?;
+        let renamed = self.update_any(id, |session| {
+            session.title = title;
+            session.named_by = NamedBy::Owner;
+            Ok(())
+        })?;
+        Ok(renamed.map(|(session, ())| session))
+    }
+
+    /// Pins session `id`, so it is never archived to make room, or unpins it; refused when it
+    /// is archived. None if there is no such session.
+    pub fn pin(&self, id: &str, pinned: bool) -> Result<Option<Session>> {
+        let pinned = self.update_any(id, |session| {
+            if session.archived_ms.is_some() {
+                bail!("this session is archived: restore it to pin it");
+            }
+            session.pinned = pinned;
+            Ok(())
+        })?;
+        Ok(pinned.map(|(session, ())| session))
+    }
+
+    /// How sessions are kept, as of `now_ms` (forgetting the deleted ones that can't be
+    /// brought back any more).
+    pub fn kept(&self, now_ms: u64) -> Result<Kept> {
+        let _lock = self.lock()?;
+        self.purge(now_ms)?;
+        Ok(Kept {
+            how: "archive",
+            at_hand: self.ids()?.len(),
+            most_at_hand: MAX_SESSIONS,
+            archived: self.ids_in(Shelf::Archive)?.len(),
+            most_archived: MAX_ARCHIVED,
+            undo_ms: UNDO_MS,
+        })
+    }
+
+    /// The sessions, at hand and archived, whose title or messages have `query` (see
+    /// [`check_query`]), whatever its case; the latest active first.
+    pub fn search(&self, query: &str) -> Result<Vec<Found>> {
+        let needle = query.to_lowercase();
+        let mut found = Vec::new();
+        for shelf in [Shelf::Hand, Shelf::Archive] {
+            found.extend(
+                self.read_all(shelf)?
+                    .iter()
+                    .filter_map(|session| Found::of(session, &needle)),
+            );
+        }
+        found.sort_by(|a, b| {
+            (b.session.last_activity_ms, &b.session.id)
+                .cmp(&(a.session.last_activity_ms, &a.session.id))
+        });
+        Ok(found)
     }
 
     /// Changes session `id` with `change` under the lock, and saves it unless `change`
@@ -1011,6 +1542,24 @@ impl Sessions {
         let value = change(&mut session)?;
         self.write(&session)?;
         Ok(Some((session, value)))
+    }
+
+    /// As [`Sessions::update`], for a session at hand or archived.
+    fn update_any<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Session) -> Result<T>,
+    ) -> Result<Option<(Session, T)>> {
+        check_id(id)?;
+        let _lock = self.lock()?;
+        for shelf in [Shelf::Hand, Shelf::Archive] {
+            if let Some(mut session) = Self::read(&self.path_in(shelf, id)?)? {
+                let value = change(&mut session)?;
+                self.write_in(shelf, &session)?;
+                return Ok(Some((session, value)));
+            }
+        }
+        Ok(None)
     }
 
     /// The session whose lead asked for approval `id`, and that request.
@@ -1203,7 +1752,7 @@ mod tests {
         let got = store.get(&first.id).unwrap().unwrap();
         assert_eq!(got.title, "What is left to do?");
         assert_eq!(got.messages, [Message::owner("What is left to do?", 3)]);
-        assert!(store.delete(&second.id).unwrap());
+        assert!(store.delete(&second.id, 4).unwrap());
         assert!(store.get(&second.id).unwrap().is_none());
         // A name that isn't a session's id reaches no file.
         assert!(store.get("../../profile").is_err());
@@ -1216,13 +1765,8 @@ mod tests {
         let sessions: Vec<_> = (0..MAX_SESSIONS)
             .map(|i| store.create(new("app"), i as u64).unwrap())
             .collect();
-        let refused = store.create(new("app"), 99).unwrap_err();
-        assert!(
-            format!("{refused}").contains("at most 20 lead sessions"),
-            "{refused}"
-        );
-        assert!(store.delete(&sessions[0].id).unwrap());
-        store.create(new("app"), 100).unwrap();
+        store.create(new("app"), 99).unwrap();
+        assert_eq!(store.list().unwrap().len(), MAX_SESSIONS);
 
         let mut session = sessions[1].clone();
         for i in 0..MAX_MESSAGES / 2 {
@@ -1304,6 +1848,10 @@ mod tests {
             mode: Mode::AskFirst,
             messages: messages.clone(),
             follow: FollowThrough::default(),
+            named_by: NamedBy::Owner,
+            pinned: false,
+            archived_ms: None,
+            deleted_ms: None,
         };
         let prompt = prompt(&session, "origin/main at abc", None, &messages, "And now?");
         assert!(prompt.starts_with(boundary::DIRECTIVE), "{prompt}");
@@ -1489,5 +2037,259 @@ mod tests {
         kept.follow.add(event("more", 12), None, BATCH_MS);
         assert!(!kept.wake(13));
         assert!(kept.follow.paused);
+    }
+
+    fn approval(id: &str) -> Approval {
+        Approval {
+            id: id.to_owned(),
+            tool: "cancel_task".to_owned(),
+            arguments: serde_json::json!({ "task_id": 9 }),
+            summary: "cancel task 9".to_owned(),
+            state: Decision::Waiting,
+            why: None,
+            note: None,
+            outcome: None,
+            decided_ms: None,
+        }
+    }
+
+    /// Past the most sessions at hand, starting one archives the one least recently active
+    /// that isn't pinned, answering or waiting for approval: it is still read, and restoring
+    /// it archives the next. None is dropped; when none can be archived, it is refused.
+    #[test]
+    fn past_the_most_at_hand_the_least_recently_active_unpinned_session_is_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let ids: Vec<String> = (0..MAX_SESSIONS)
+            .map(|i| store.create(new("app"), i as u64).unwrap().id)
+            .collect();
+        store.pin(&ids[0], true).unwrap().unwrap();
+        store
+            .update(&ids[1], |s| {
+                s.answer(Message::asking(approval(&new_id()), Vec::new(), 1));
+                Ok(())
+            })
+            .unwrap();
+        let (_, archived) = store.start(new("app"), 100, |id| id == ids[2]).unwrap();
+        assert_eq!(archived.as_deref(), Some(ids[3].as_str()));
+        assert_eq!(store.list().unwrap().len(), MAX_SESSIONS);
+        let kept = store.get(&ids[3]).unwrap().unwrap();
+        assert_eq!(kept.archived_ms, Some(100));
+        assert_eq!(store.archived().unwrap()[0].id, ids[3]);
+        let counts = store.kept(100).unwrap();
+        assert_eq!(
+            (counts.how, counts.at_hand, counts.archived),
+            ("archive", 20, 1)
+        );
+        let refused = store.pin(&ids[3], true).unwrap_err();
+        assert!(format!("{refused}").contains("archived"), "{refused}");
+
+        let (restored, other) = store
+            .set_archived(&ids[3], false, 200, |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.archived_ms, None);
+        assert_eq!(other.as_deref(), Some(ids[2].as_str()));
+        assert!(store.list().unwrap().iter().any(|s| s.id == ids[3]));
+        let refused = store
+            .set_archived(&ids[1], true, 201, |_| false)
+            .unwrap_err();
+        assert!(format!("{refused}").contains("approval"), "{refused}");
+
+        for session in store.list().unwrap() {
+            store.pin(&session.id, true).unwrap().unwrap();
+        }
+        let refused = store.create(new("app"), 300).unwrap_err();
+        assert!(
+            format!("{refused}").contains("none of them can be archived"),
+            "{refused}"
+        );
+        assert_eq!(store.kept(300).unwrap().archived, 1);
+    }
+
+    /// A deleted session, at hand or archived, can be brought back where it was for the undo
+    /// time, and not after; then it is gone from the disk.
+    #[test]
+    fn a_deleted_session_comes_back_where_it_was_until_the_undo_time_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let at_hand = store.create(new("app"), 1).unwrap();
+        let archived = store.create(new("lib"), 2).unwrap();
+        store
+            .set_archived(&archived.id, true, 3, |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(store.delete(&at_hand.id, 10).unwrap());
+        assert!(store.delete(&archived.id, 20).unwrap());
+        assert!(!store.delete(&archived.id, 21).unwrap());
+        assert!(store.get(&at_hand.id).unwrap().is_none());
+        assert!(store.list().unwrap().is_empty() && store.archived().unwrap().is_empty());
+
+        let (back, _) = store
+            .undelete(&archived.id, 25, |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((back.deleted_ms, back.archived_ms), (None, Some(3)));
+        assert_eq!(store.archived().unwrap()[0].id, archived.id);
+        assert!(
+            store
+                .undelete(&at_hand.id, 10 + UNDO_MS, |_| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get(&at_hand.id).unwrap().is_none());
+        let trash = dir.path().join("develop").join("deleted");
+        assert!(!trash.join(format!("{}.json", at_hand.id)).exists());
+
+        let again = store.create(new("app"), 30).unwrap();
+        store.delete(&again.id, 31).unwrap();
+        let (back, _) = store
+            .undelete(&again.id, 31 + UNDO_MS - 1, |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.archived_ms, None);
+        assert_eq!(store.list().unwrap()[0].id, again.id);
+    }
+
+    /// The lead's first answer names the session with its last line, which the owner doesn't
+    /// see in the answer; a later answer, or one in a session the owner named, doesn't. The
+    /// owner renames it within the title's rules, and neither moves its last activity.
+    #[test]
+    fn the_lead_names_the_session_after_its_first_answer_unless_the_owner_did() {
+        assert_eq!(
+            take_title("It is open.\n\nTitle: Fix the parser\n"),
+            ("It is open.".to_owned(), Some("Fix the parser".to_owned()))
+        );
+        assert_eq!(
+            take_title("**Title:** \"Ship v2\"").1.as_deref(),
+            Some("Ship v2")
+        );
+        assert_eq!(take_title("No title.\nTitle:").1, None);
+        assert_eq!(take_title("The title: it is fine").1, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let id = store.create(new("app"), 1).unwrap().id;
+        let (session, ()) = store
+            .update(&id, |s| s.ask("Why does the parser fail on tabs?", 2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.named_by, NamedBy::Message);
+        let asked = prompt(&session, "main", None, &[], "Why?");
+        assert!(
+            asked.contains("Name this session: end your answer"),
+            "{asked}"
+        );
+        let answer = Message::answer(
+            "Tabs aren't split.\nTitle: Parser and tabs",
+            None,
+            vec![],
+            5,
+        );
+        let (session, ()) = store
+            .update(&id, |s| {
+                s.answer(answer);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (session.title.as_str(), session.named_by),
+            ("Parser and tabs", NamedBy::Lead)
+        );
+        assert_eq!(session.messages[1].text, "Tabs aren't split.");
+        assert!(!prompt(&session, "main", None, &[], "And?").contains("Name this session"));
+        let mut later = session.clone();
+        later.answer(Message::answer("Done.\nTitle: Other", None, vec![], 6));
+        assert_eq!(later.title, "Parser and tabs");
+        assert_eq!(later.messages[2].text, "Done.\nTitle: Other");
+
+        let renamed = store.rename(&id, "  Tabs in the parser ").unwrap().unwrap();
+        assert_eq!(
+            (renamed.title.as_str(), renamed.named_by),
+            ("Tabs in the parser", NamedBy::Owner)
+        );
+        assert_eq!(
+            (renamed.updated_ms, renamed.summary().last_activity_ms),
+            (5, 5)
+        );
+        store.pin(&id, true).unwrap().unwrap();
+        assert_eq!(store.get(&id).unwrap().unwrap().updated_ms, 5);
+        for wrong in ["  ", "one\ntwo", "x".repeat(MAX_TITLE_CHARS + 1).as_str()] {
+            assert!(store.rename(&id, wrong).is_err(), "{wrong:?}");
+        }
+        assert!(store.rename(&new_id(), "Gone").unwrap().is_none());
+
+        let named = store
+            .create(
+                NewSession {
+                    title: "Release".to_owned(),
+                    ..new("app")
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(named.named_by, NamedBy::Owner);
+        let mut named = named;
+        named.ask("Ship it", 11).unwrap();
+        named.answer(Message::answer("Shipping.\nTitle: Other", None, vec![], 12));
+        assert_eq!(named.title, "Release");
+        assert_eq!(named.messages[1].text, "Shipping.\nTitle: Other");
+    }
+
+    /// A search finds sessions at hand and archived by their title or messages, whatever the
+    /// case (beyond ASCII too), with the latest matching message's words around the match.
+    #[test]
+    fn a_search_finds_sessions_by_title_and_message_whatever_the_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let titled = store
+            .create(
+                NewSession {
+                    title: "Parser work".to_owned(),
+                    ..new("app")
+                },
+                1,
+            )
+            .unwrap();
+        let archived = store.create(new("lib"), 2).unwrap();
+        let other = store.create(new("app"), 3).unwrap();
+        let long = format!("{} The PARSER fails {}", "a ".repeat(60), "b ".repeat(80));
+        store.update(&titled.id, |s| s.ask("Hello", 4)).unwrap();
+        store.update(&archived.id, |s| s.ask(&long, 5)).unwrap();
+        store
+            .update(&archived.id, |s| {
+                s.answer(Message::answer("Die STRAẞE parser", None, vec![], 6));
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(&other.id, |s| s.ask("Nothing here", 7))
+            .unwrap();
+        store
+            .set_archived(&archived.id, true, 8, |_| false)
+            .unwrap();
+
+        let found = store.search("parser").unwrap();
+        let ids: Vec<_> = found.iter().map(|f| f.session.id.as_str()).collect();
+        assert_eq!(ids, [archived.id.as_str(), titled.id.as_str()]);
+        assert_eq!(found[0].session.archived_ms, Some(8));
+        assert_eq!((found[0].in_title, found[0].messages), (false, 2));
+        let latest = found[0].latest.as_ref().unwrap();
+        assert_eq!((latest.at_ms, latest.role), (6, Role::Lead));
+        assert_eq!((found[1].in_title, found[1].messages), (true, 0));
+
+        let found = store.search("straße").unwrap();
+        assert_eq!(
+            found[0].latest.as_ref().unwrap().snippet,
+            "Die STRAẞE parser"
+        );
+        let cut = snippet(&long, "parser").unwrap();
+        assert!(cut.starts_with('…') && cut.ends_with('…'), "{cut}");
+        assert!(cut.contains("The PARSER fails"), "{cut}");
+        assert!(store.search("nowhere").unwrap().is_empty());
+        assert!(check_query("  ").is_err());
+        assert!(check_query(&"q".repeat(MAX_QUERY_CHARS + 1)).is_err());
+        assert_eq!(check_query(" tabs ").unwrap(), "tabs");
     }
 }

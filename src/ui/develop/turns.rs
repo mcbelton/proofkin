@@ -9,6 +9,11 @@ use super::*;
 /// session made (see [`follow`]). It counts in the lead's turns today.
 pub(super) fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiError> {
     let session = find(s, id)?;
+    if session.archived_ms.is_some() {
+        return Err(bad_request(
+            "this session is archived: restore it to go on with it",
+        ));
+    }
     if text.is_some() && session.waiting().is_some() {
         return Err(bad_request(
             "the lead waits for you to approve or reject its request: answer it first",
@@ -671,6 +676,7 @@ mod tests {
                 "name": "worker",
                 "providers": ["copilot"],
                 "folders": [{ "name": "app", "repo": "acme/app" }],
+                "state": "ready",
             }])
         );
         let id = f.session_on(Some("worker"), Mode::AskFirst).await;

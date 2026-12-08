@@ -1522,6 +1522,7 @@ async fn start_inner(
     settle_tracked_runs(&shared);
     develop::follow::resume(&shared);
     develop::after::watch(&shared);
+    develop::kept::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
     releases::start(&shared);
@@ -2204,6 +2205,18 @@ async fn start_inner(
         .route("/api/develop/sessions/{id}/messages", post(develop::send))
         .route("/api/develop/sessions/{id}/cancel", post(develop::cancel))
         .route("/api/develop/sessions/{id}/mode", post(develop::set_mode))
+        .route("/api/develop/sessions/{id}/title", post(develop::rename))
+        .route("/api/develop/sessions/{id}/pin", post(develop::pin))
+        .route(
+            "/api/develop/sessions/{id}/archive",
+            post(develop::set_archived),
+        )
+        .route(
+            "/api/develop/sessions/{id}/undelete",
+            post(develop::undelete),
+        )
+        .route("/api/develop/archive", get(develop::list_archived))
+        .route("/api/develop/search", get(develop::search))
         .route(
             "/api/develop/sessions/{id}/follow",
             post(develop::follow::set_follow),

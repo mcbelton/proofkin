@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-LIST-1",
+      "area": "lead sessions",
+      "claim": "The Develop tab lists its lead sessions beside the conversation, or above it when the conversation's room is narrow (a container query), with New session at the top of the list, aligned with it, and no session select. Pinned sessions come first, then the latest active; each shows its title, its folder (and the peer it runs on), its last activity and whether its lead is answering or waiting for approval, and opens on a click, marked as current. Rename edits the title in place (Enter saves, Escape cancels, a refusal shows under it in the agent's words keeping what was typed); Pin and Unpin keep the focus; Delete removes the session at once and offers Undo, focused, which brings it back (a refused Undo says why) until the agent's undo time ends; a search, once typing pauses or on submit, lists the sessions at hand and archived whose title or messages have the words, saying where; the list says how many sessions are kept and that the least recently active are archived, not deleted, and shows the archived ones, each with Restore, naming one archived to make room. An archived session opens to be read, and Send says to restore it first.",
+      "tests": [
+        "ui::the_develop_session_list_renames_pins_deletes_with_undo_searches_and_says_what_is_kept",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

@@ -14474,6 +14474,78 @@ fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Develop tab's session list, beside the conversation (above it when it is narrow), with
+/// New session at its top: each session's title, folder, last activity and whether its lead
+/// answers or waits for approval; rename in place, pin, archive and restore, delete with an
+/// undo, a search over titles and messages, and how sessions are kept, the least recently
+/// active archived (tests/develop_sessions.test.cjs, run in node).
+#[test]
+fn the_develop_session_list_renames_pins_deletes_with_undo_searches_and_says_what_is_kept() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_sessions.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop session list tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Develop tab's lead settings: New session starts with those the last session started
+/// with (Provider, Runs on, Model, Reasoning, Folder and Changes), kept in the browser; Runs
+/// on marks the peers paused or offline and never chooses one, even the one the last session
+/// ran on (tests/develop_lead.test.cjs, run in node, with ui/models.js's model picker).
+#[test]
+fn new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_lead.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop lead settings tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Develop tab puts the conversation first: once a session has started, its lead settings
+/// fold into a one-line summary ("Copilot · peer · model · reasoning · folder · Ask me first")
+/// with Change, which opens them again (Changes, and the lead the session keeps); the help
+/// text is under an About disclosure (tests/develop_fold.test.cjs, run in node).
+#[test]
+fn develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_opens_them() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_fold.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop settings summary tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Each Develop turn's cost line says, beside its tokens in and out, what a premium request is
+/// for its model (its multiplier, or that Proofkin doesn't know it) and the session's total so
+/// far (tests/develop_cost.test.cjs, run in node).
+#[test]
+fn develop_turn_cost_lines_say_the_models_multiplier_and_the_session_total() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_cost.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop cost line tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Plan step badges and chips name and color waits, with text contrast in both themes.
 /// Pull request cards show when the wait began and the last maintenance round's report, and
 /// list the review threads their rounds leave for a person (#1213); a model's activity shows

@@ -536,6 +536,15 @@ pub(super) fn forget(s: &Shared, id: &str) {
     index(s, |index| index.remove(id));
 }
 
+/// Session `session` is back at hand (restored, or its deletion undone): it follows what it
+/// did, and what waited wakes its lead when it is due.
+pub(super) fn restored(s: &AppState, session: &Session) {
+    index(s, |index| index.put(session));
+    if let Some(at) = session.follow.wake_at() {
+        schedule(s, &session.id, at);
+    }
+}
+
 /// What the page shows of a session's follow-through: whether it is paused, how many plans
 /// and issues it follows, how many events wait and when they wake its lead (`held`: later
 /// than they are due, for the hourly limit).
