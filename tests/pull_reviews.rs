@@ -986,8 +986,10 @@ impl Fixture {
         });
         setup(&mut worker, boss_key.public());
         let boss = boss_config(boss_key.clone(), worker.secret_key.public(), boss_model);
-        let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
-        let (boss, boss_events) = Agent::bind(boss).await.unwrap();
+        // Boxed: an agent's future is large, and in a debug build each async function's stack
+        // frame holds copies of the futures it awaits, up the whole chain of them (#1532).
+        let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
+        let (boss, boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
         boss.connect(worker.addr()).await.unwrap();
         wait_for("peer handshake", || {
             !boss.peers().is_empty() && !worker.peers().is_empty()
@@ -1353,10 +1355,7 @@ exec node '{}' "$@"
         // And the boss tries a refused merge again 50 ms later, not 10 s.
         .env("PROOFKIN_TEST_MERGE_RETRY_MS", "50")
         // And a refused push waits 10 ms for each second it reports: 50 ms for "5 s".
-        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10")
-        // The test thread there gets 16 MiB, not 2: the agents' futures the test awaits
-        // inline are large in debug builds, and boxing its own future wasn't enough (#1204).
-        .env("RUST_MIN_STACK", "16777216");
+        .env("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S", "10");
     if fake_git {
         child.env("PROOFKIN_GIT", &fake);
     }
@@ -2308,7 +2307,7 @@ impl Fixture {
     }
 
     async fn rebind_boss_config(&mut self, config: AgentConfig) {
-        let (boss, events) = Agent::bind(config).await.unwrap();
+        let (boss, events) = Box::pin(Agent::bind(config)).await.unwrap();
         boss.connect(self.worker.addr()).await.unwrap();
         self.boss = boss;
         self.boss_events = events;
