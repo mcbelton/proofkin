@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "DEVELOP-COST-1",
+      "area": "lead sessions",
+      "claim": "Each turn's cost line on the Develop page says, beside its tokens in and out, what a premium request is for the turn's model on a Copilot session (\"each request to claude-opus-5.5 counts as 3 premium requests\", from the multiplier the account of the agent the session runs on lists), or, where Proofkin doesn't know that multiplier, says so rather than guess one; and the session's total up to and including the turn (its premium requests and cost where reported, else its tokens). The server gives each message that used something its cost in the session's view; a Claude session's turns have no premium requests, only the session's total.",
+      "tests": [
+        "lib::ui::develop::cost::a_sessions_view_gives_each_turn_its_cost_from_the_agents_listed_models",
+        "lib::ui::develop::cost::a_copilot_turn_costs_its_models_multiplier_and_the_session_total_so_far",
+        "lib::ui::develop::cost::a_multiplier_proofkin_does_not_know_is_null_never_guessed",
+        "lib::ui::develop::cost::a_claude_turn_has_no_premium_requests_only_the_session_total_so_far",
+        "ui::develop_turn_cost_lines_say_the_models_multiplier_and_the_session_total"
+      ]
+    }
+  ]
+}

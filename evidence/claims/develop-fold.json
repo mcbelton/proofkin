@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "DEVELOP-FOLD-1",
+      "area": "lead sessions",
+      "claim": "The Develop tab puts the conversation first. Once a session has started, its lead settings fold into a one-line summary (provider · where it runs · model · reasoning · folder · Ask me first or Act on its own, the whole line in its tooltip) with Change, a button with aria-expanded that opens them again: Changes, saved at once, and the lead the session keeps, in words; Done folds them. Another session opens folded, and New session shows the settings in full. The help text (what a lead does, its folder, project, Changes and Follow-through) is under an About disclosure, still named by the fields it describes.",
+      "tests": [
+        "ui::develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_opens_them",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

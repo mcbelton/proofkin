@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-SETTINGS-1",
+      "area": "lead sessions",
+      "claim": "New session in the Develop tab starts with the lead settings the last session started with, kept in the browser: Provider, Runs on, Model, Reasoning, Folder and Changes (Ask me first or Act on its own), whatever the form showed meanwhile, and on a page opened again. Each applies once its list has it (the providers, peers and folders load on their own); what the owner changes is theirs from then on, and a model or reasoning is kept only for the provider it was chosen with. A model the list doesn't name is chosen as Another model… with its name, where one may be named. When the peer the last session ran on can't be chosen, its folder isn't kept: the new session gets the default folder where it runs.",
+      "tests": [
+        "ui::new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer"
+      ]
+    },
+    {
+      "id": "LEAD-SETTINGS-2",
+      "area": "lead sessions",
+      "claim": "Runs on, in the Develop tab's Lead, marks a peer that is paused (by the owner or its own owner) or offline (on standby, or not connected) as \"worker (paused)\" or \"worker (offline)\", with why it takes no lead turn, and never chooses one, even when the last session ran there: the first ready target is chosen, or None ready, and Send says the peers that run the provider are paused or offline. A peer that resumes may be chosen again, and the choice stays the owner's. The page's peers say a peer's state as it is now; GET /api/develop/sessions lists each lead peer with its state (ready, paused or offline), and the trusted peers the sessions ran on that aren't connected now as offline, with the providers those sessions used.",
+      "tests": [
+        "ui::new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests",
+        "lib::ui::develop::routes::a_paused_or_offline_peer_is_listed_for_a_lead_with_its_state"
+      ]
+    }
+  ]
+}

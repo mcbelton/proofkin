@@ -4,7 +4,13 @@
 // reviews pull requests; while its session asks first, each change waits for the owner's
 // approval on a card in the conversation (Approve, Reject with a note, or Edit a plan in the
 // plan editor, whose Run approves it). Tasks shows the plans leads keep to run after an issue
-// or a pull request, under Waiting to start, each with Cancel.
+// or a pull request, under Waiting to start, each with Cancel. The sessions are listed beside
+// the conversation (above it when it is narrow): New session, each session's title (renamed
+// in place), folder, last activity and whether its lead answers or waits for approval, with
+// Pin, Archive or Restore, and Delete with an Undo; a search over titles and messages; and
+// how the agent keeps sessions, archiving the least recently active. The conversation comes
+// first: once a session has started, its lead settings fold into a line with Change, and the
+// help text is under About.
 // Loaded before app.js; it uses app.js's helpers ($, el, api, stamp, toast…) once the page
 // has started: initDevelop() is called from app.js's init().
 "use strict";
@@ -32,6 +38,13 @@ const developState = {
   projectKey: "",
   // The new session's lead as last drawn (developLead).
   lead: null,
+  // The open session whose settings the owner opened with Change (null: they fold into its
+  // summary line).
+  unfolded: null,
+  // The lead settings the last session started with (developLastLead), for New session: each
+  // until it is drawn, or the owner changes it; the model and reasoning (`pick`, with the
+  // provider they were for) while their provider is chosen and the owner keeps them.
+  want: null,
   deciding: null,
   cancelling: false,
   // A plan request's check, by request id: its result, or its error.
@@ -52,6 +65,25 @@ const developState = {
   cancellingWaiting: new Set(),
   waitingErrors: new Map(),
   waitingSeq: 0,
+  // The session list: how the agent keeps sessions (`kept`), the archived sessions while
+  // shown (null when not), a search's answer (null when none) and the latest search or
+  // archive load (drops answers a later one overtook), a rename being edited, what runs for
+  // each session (pin, unpin, archive, restore, delete), each session's error, and the
+  // latest deletion, which can be undone.
+  kept: null,
+  shelf: null,
+  shelfLoading: false,
+  shelfSeq: 0,
+  found: null,
+  searching: false,
+  searchSeq: 0,
+  searchTimer: null,
+  listError: "",
+  renaming: null,
+  busy: new Map(),
+  errors: new Map(),
+  undo: null,
+  undoKey: "",
 };
 
 const DEVELOP_TOOLS = {
@@ -71,6 +103,11 @@ const DEVELOP_EVENTS = {
   release_published: "Release published", release_not_published: "Release not published",
 };
 const DEVELOP_NO_CODEX = "a lead reads through the lead tools, which Codex tasks can't use here";
+// How long a deletion can be undone when the agent doesn't say (it does: `undo_ms`).
+const DEVELOP_UNDO_MS = 10 * 60 * 1000;
+const DEVELOP_BUSY = {
+  pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
+};
 const DEVELOP_HINT_HERE = "A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.";
 const developHintOn = (peer) => `A folder ${peer} shares with this agent that is linked to a repository. The lead runs on ${peer} and reads its clone of the folder, read-only, as a task there does; its tool calls run on this agent, which asks you first as the session says and keeps the session's budgets.`;
 
@@ -106,16 +143,17 @@ function developProviders(providers) {
 /** The lead's choices, as Run task lists them: the providers (this agent's, then those of the
  * peers in `peers`, as the agent lists those a lead may run on), the one chosen (`provider`
  * if it may lead, else the first that may); where it may run with it (`developTargets`),
- * the one chosen (`where` if listed, else the first); and the folders there, linked to a
- * repository, the tracker's first choice. `local`: this agent's providers; `known`: the
- * page's peers. */
+ * the one chosen (`where` if listed and ready, else the first that is: never a peer paused
+ * or offline); and the folders there, linked to a repository, the tracker's first choice.
+ * `local`: this agent's providers; `known`: the page's peers. */
 function developLead({ provider, where, local, peers, known, repos, trackerRepo }) {
   const names = [...(local ?? [])];
   for (const p of peers ?? []) for (const name of p.providers ?? []) if (!names.includes(name)) names.push(name);
   const providers = developProviders(names);
   const chosen = providers.find((p) => p.usable && p.value === provider) ?? providers.find((p) => p.usable);
   const targets = developTargets(chosen?.value ?? "", local, peers, known);
-  const target = targets.find((t) => t.value === where) ?? targets[0];
+  const ready = targets.filter((t) => !t.disabled);
+  const target = ready.find((t) => t.value === where) ?? ready[0];
   const peer = target && target.value !== "local" ? (peers ?? []).find((p) => p.name === target.value) : null;
   const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.repo })) : repos;
   return {
@@ -125,19 +163,87 @@ function developLead({ provider, where, local, peers, known, repos, trackerRepo 
 }
 
 /** Where a lead with `provider` may run, as Run task's Run on lists it: This agent when it
- * runs the provider (`local`), then each peer of `peers` (those that run lead turns) that
- * serves it, isn't on standby (as `known`, the page's peers, says) and shares with this agent
- * a folder linked to a repository. */
+ * runs the provider (`local`), then each peer of `peers` (those that run lead turns, and those
+ * sessions ran on) that serves it and shares with this agent a folder linked to a repository;
+ * a peer paused or offline (as `known`, the page's peers, says now, else as the agent said)
+ * is marked so, and can't be chosen: it takes no lead turn. */
 function developTargets(provider, local, peers, known) {
   if (!provider) return [];
   const targets = (local ?? []).includes(provider) ? [{ value: "local", text: "This agent" }] : [];
   for (const p of peers ?? []) {
-    const standby = (known ?? []).find((k) => k.name === p.name)?.availability?.standby;
-    if ((p.providers ?? []).includes(provider) && !standby && (p.folders ?? []).some((f) => f.repo)) {
+    if (!(p.providers ?? []).includes(provider)) continue;
+    const now = developPeerState(p, known);
+    if (now !== "ready") {
+      targets.push({ value: p.name, text: `${p.name} (${now})`, disabled: true, why: DEVELOP_PEER_WHY[now] });
+    } else if ((p.folders ?? []).some((f) => f.repo)) {
       targets.push({ value: p.name, text: p.name });
     }
   }
   return targets;
+}
+
+/** Whether peer `p` (as the agent lists it for a lead) takes a lead turn now: "ready",
+ * "paused" (by you or its owner) or "offline" (on standby, or not connected). The page's
+ * peers (`known`) say it as it is now; one they don't list is as the agent said. */
+function developPeerState(p, known) {
+  const now = (known ?? []).find((k) => k.name === p.name);
+  if (!now) return ["paused", "offline"].includes(p.state) ? p.state : "ready";
+  if (now.availability?.standby) return "offline";
+  return now.paused || peerReportsPause(now) ? "paused" : "ready";
+}
+
+const DEVELOP_PEER_WHY = {
+  paused: "Paused: it takes no new work, so a lead can't run there until it resumes.",
+  offline: "Offline: a lead can run there once it is back online.",
+};
+
+/** Where this browser keeps the lead settings the last session started with. */
+const DEVELOP_LEAD_KEY = "proofkin-develop-lead";
+
+/** The lead settings the last session started with, as this browser kept them: its provider,
+ * where it ran ("local" or a peer's name), its folder, model and reasoning (null: the
+ * default) and its mode; null when it kept none. */
+function developLastLead() {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(DEVELOP_LEAD_KEY) ?? "null");
+  } catch {
+    // Storage is blocked, or what it kept isn't JSON: New session starts with the defaults.
+    return null;
+  }
+  if (!saved || typeof saved !== "object") return null;
+  const text = (value) => (typeof value === "string" && value ? value : null);
+  return {
+    provider: text(saved.provider), where: text(saved.where), folder: text(saved.folder),
+    model: text(saved.model), effort: text(saved.effort),
+    mode: ["ask_first", "on_its_own"].includes(saved.mode) ? saved.mode : null,
+  };
+}
+
+/** Keeps the settings a session started with (`lead`, as developLastLead gives them) for the
+ * next New session. */
+function developRememberLead(lead) {
+  try {
+    localStorage.setItem(DEVELOP_LEAD_KEY, JSON.stringify(lead));
+  } catch {
+    // Storage is blocked or full: the next New session starts with the defaults.
+  }
+}
+
+/** A new session's lead starts with the settings the last session started with. */
+function developStartNew() {
+  const last = developLastLead();
+  developState.want = last && {
+    provider: last.provider, where: last.where, folder: last.folder,
+    pick: { provider: last.provider, model: last.model, effort: last.effort },
+  };
+  if (last?.mode) developState.newMode = last.mode;
+  developState.leadKey = "";
+}
+
+/** The owner chose these lead settings (`keys` of developState.want) for the new session. */
+function developUnwant(...keys) {
+  for (const key of keys) delete developState.want?.[key];
 }
 
 /** A tool call's result as JSON: the change's own result (a made change's, or one made on
@@ -213,12 +319,13 @@ function developPlanStatus(plan, tasks) {
 function developBlocked({ session, folders, providers, where = "local", peer = null }) {
   if (session?.turn) return "The lead is answering. Wait for its reply, or cancel the turn.";
   if (session?.waiting) return "The lead waits for your answer to its request: approve or reject it first.";
+  if (session?.archived_ms) return "This session is archived: restore it in the list to talk to its lead again.";
   if (session) return "";
   if (!providers.some((p) => p.usable)) {
     return "To start a session, sign this agent in to Copilot or Claude: a lead runs on one of them.";
   }
   if (!where) {
-    return "No agent can take a lead with this provider now: the peers that run it are on standby. Choose another provider.";
+    return "No agent can take a lead with this provider now: the peers that run it are paused or offline. Choose another provider.";
   }
   if (peer && !folders.length) {
     return `To start a session on ${peer}, ask its owner to share a folder linked to a repository with this agent: the lead reads it there.`;
@@ -239,6 +346,20 @@ function developSessionWords(session) {
     session.effort ? `${session.effort} reasoning` : null,
     `reads ${session.folder}`,
     session.project ? `project ${session.project}` : null,
+  ].filter(Boolean).join(" · ");
+}
+
+/** A started session's lead settings in one line, as the new session's form asks them:
+ * provider, where it runs, model, reasoning, folder (and project), and how it makes changes. */
+function developSummaryWords(session) {
+  return [
+    providerLabel(session.provider),
+    session.peer ?? "This agent",
+    session.model ?? "default model",
+    session.effort ?? "default reasoning",
+    session.folder,
+    session.project ? `project ${session.project}` : null,
+    session.mode === "on_its_own" ? "Act on its own" : "Ask me first",
   ].filter(Boolean).join(" · ");
 }
 
@@ -275,19 +396,89 @@ function developKeys(messages) {
   });
 }
 
+/** What a session's lead does now, as the list says it: `answering`, `waiting` (for the
+ * owner's approval) or `idle`; from the list's `state`, else from a session as opened. */
+function developSessionState(s) {
+  if (s.state) return s.state;
+  if (s.running || s.turn) return "answering";
+  return s.waiting ? "waiting" : "idle";
+}
+
+/** When a session was last active: its last message, else when it started. */
+function developLastActivity(s) {
+  if (s.last_activity_ms != null) return s.last_activity_ms;
+  const last = Array.isArray(s.messages) ? s.messages.at(-1)?.at_ms : null;
+  return last ?? s.created_ms ?? s.updated_ms ?? 0;
+}
+
+/** The sessions as the list shows them: pinned first, then the latest active. */
+function developOrdered(sessions) {
+  return [...sessions].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+    || developLastActivity(b) - developLastActivity(a) || String(a.id).localeCompare(String(b.id)));
+}
+
+/** How the agent keeps sessions (the list's `kept`), in plain words. */
+function developKeptWords(kept) {
+  if (!kept) return "";
+  if (kept.how !== "archive") return `${kept.at_hand} of at most ${kept.most_at_hand} sessions kept.`;
+  const archived = kept.archived
+    ? `${kept.archived} session${kept.archived === 1 ? "" : "s"} archived so far` : "none archived yet";
+  return `Keeps ${kept.most_at_hand} sessions here (${kept.at_hand} now). Past that, the least recently active one that isn't pinned is archived, not deleted: ${archived}.`;
+}
+
+/** What a search found, in a line: how many sessions have the words; "" with no search. */
+function developFoundWords(found, searching) {
+  if (searching) return "Searching…";
+  if (!found) return "";
+  const n = found.found?.length ?? 0;
+  if (!n) return `No session has “${found.query}”.`;
+  return `${n} session${n === 1 ? " has" : "s have"} “${found.query}”${found.more ? `: the ${n} latest active` : ""}.`;
+}
+
+/** Where a session a search found has the words: its title, its messages (the latest's
+ * words around them). */
+function developFoundLine(f) {
+  const parts = [];
+  if (f.in_title) parts.push("In its title");
+  if (f.messages) {
+    parts.push(`${f.messages} message${f.messages === 1 ? "" : "s"}${f.latest?.snippet ? `: ${f.latest.snippet}` : ""}`);
+  }
+  return parts.join(" · ");
+}
+
+/** A session as the agent answers with it (with its messages), as the list shows it. */
+function developSummary(session) {
+  return {
+    ...session,
+    messages: Array.isArray(session.messages) ? session.messages.length : session.messages,
+    waiting: Boolean(session.waiting),
+    running: Boolean(session.turn),
+    state: session.turn ? "answering" : session.waiting ? "waiting" : "idle",
+    last_activity_ms: developLastActivity(session),
+  };
+}
+
 // ---------- loading ----------
 
-/** Loads the sessions, the budgets and the open session (at first, the latest one). */
+/** Loads the sessions, how they are kept, the budgets and the open session (at first, the
+ * latest one; an archived one stays open), and again the archived sessions and the search
+ * while the list shows them. */
 async function loadDevelop() {
   const seq = ++developState.seq;
   developState.peersKey = developPeersKey();
   try {
     const [list, settings] = await Promise.all([api("/api/develop/sessions"), api("/api/develop/settings")]);
     const wanted = developState.chosen ? developState.open?.id : list.sessions[0]?.id;
-    const listed = wanted && list.sessions.some((s) => s.id === wanted);
-    const open = listed ? await api(`/api/develop/sessions/${encodeURIComponent(wanted)}`) : null;
+    const listed = wanted && (list.sessions.some((s) => s.id === wanted) || developState.open?.archived_ms);
+    const open = listed
+      ? await api(`/api/develop/sessions/${encodeURIComponent(wanted)}`).catch((err) => {
+        if (err.status === 404) return null;
+        throw err;
+      })
+      : null;
     if (seq !== developState.seq) return;
     developState.sessions = list.sessions;
+    developState.kept = list.kept ?? null;
     developState.limits = list.limits;
     developState.peers = list.peers ?? [];
     developState.settings = settings;
@@ -296,16 +487,23 @@ async function loadDevelop() {
     renderDevelop();
   } catch (err) {
     if (seq === developState.seq && !authLost) $("#develop-error").textContent = err.message;
+    return;
   }
+  await Promise.all([
+    developState.shelf ? developLoadShelf(true) : null,
+    developState.found ? developSearch(developState.found.query, true) : null,
+  ]);
 }
 
 /** Opens session `id`, or a new one (null). */
 async function developOpen(id) {
   const seq = ++developState.seq;
   developState.chosen = true;
+  developState.unfolded = null;
   $("#develop-error").textContent = "";
   if (!id) {
     developState.open = null;
+    developStartNew();
     renderDevelop();
     return;
   }
@@ -324,11 +522,42 @@ function developShow(session) {
   developState.seq++;
   developState.chosen = true;
   developState.open = session;
-  const i = developState.sessions.findIndex((s) => s.id === session.id);
-  const summary = { ...session, messages: session.messages.length, waiting: Boolean(session.waiting), running: Boolean(session.turn) };
-  if (i < 0) developState.sessions.unshift(summary);
-  else developState.sessions[i] = summary;
+  developRemember(session);
   renderDevelop();
+}
+
+/** Puts `session` (as the agent answered with it) in the lists that show it: at hand (where a
+ * new one is added), archived while shown, or found by the search. */
+function developRemember(session) {
+  const summary = developSummary(session);
+  const archived = Boolean(summary.archived_ms);
+  const put = (list) => {
+    const i = list.findIndex((s) => s.id === summary.id);
+    if (i >= 0) list[i] = summary;
+    return i >= 0;
+  };
+  developState.sessions = developState.sessions.filter((s) => s.id !== summary.id || !archived);
+  if (!archived && !put(developState.sessions)) developState.sessions.unshift(summary);
+  if (developState.shelf) {
+    developState.shelf = developState.shelf.filter((s) => s.id !== summary.id || archived);
+    if (archived && !put(developState.shelf)) developState.shelf.unshift(summary);
+  }
+  for (const f of developState.found?.found ?? []) if (f.session.id === summary.id) f.session = summary;
+}
+
+/** Session `id` as the list shows it, wherever it is: at hand, archived or found. */
+function developFindSession(id) {
+  return developState.sessions.find((s) => s.id === id)
+    ?? developState.shelf?.find((s) => s.id === id)
+    ?? developState.found?.found?.find((f) => f.session.id === id)?.session
+    ?? null;
+}
+
+/** Drops session `id` from the lists. */
+function developForget(id) {
+  developState.sessions = developState.sessions.filter((s) => s.id !== id);
+  if (developState.shelf) developState.shelf = developState.shelf.filter((s) => s.id !== id);
+  if (developState.found) developState.found.found = developState.found.found.filter((f) => f.session.id !== id);
 }
 
 /** A live update: a session changed (a message, a turn's start or end, an answer), a turn's
@@ -365,31 +594,183 @@ function developSetText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+/** The session list: New session, how sessions are kept, the latest deletion's Undo, the
+ * sessions at hand (pinned first, then the latest active) or those a search found, and the
+ * archived ones while shown. Drawn again whole: the focus stays on the control it was on. */
 function renderDevelopSessions() {
-  const select = $("#develop-session");
-  const open = developState.open;
-  const option = (s) => el("option", { value: s.id },
-    `${s.title || "Untitled"} · ${stamp(s.updated_ms)}${s.waiting ? " · needs your approval" : s.running ? " · answering" : ""}`);
-  const latest = [...developState.sessions].sort((a, b) => b.updated_ms - a.updated_ms);
-  select.replaceChildren(el("option", { value: "" }, "New session"), ...latest.map(option));
-  select.value = open?.id ?? "";
-  $("#develop-delete").hidden = !open;
-  $("#develop-waiting").hidden = !developState.sessions.some((s) => s.waiting);
+  const list = $("#develop-list");
+  const active = document.activeElement;
+  const focused = active && list.contains(active) ? active.getAttribute?.("data-focus") : null;
+  $("#develop-waiting").hidden = !developState.sessions.some((s) => developSessionState(s) === "waiting");
+  const newButton = $("#develop-new");
+  if (developState.open) newButton.removeAttribute("aria-current");
+  else newButton.setAttribute("aria-current", "true");
+  developSetText($("#develop-kept"), developKeptWords(developState.kept));
+  developSetText($("#develop-list-error"), developState.listError);
+  renderDevelopUndo();
+  const found = developState.found;
+  developSetText($("#develop-found"), developFoundWords(found, developState.searching));
+  const rows = found
+    ? found.found.map((f) => developSessionNode(f.session, f))
+    : developOrdered(developState.sessions).map((s) => developSessionNode(s));
+  if (!found && !rows.length) rows.push(el("li", { class: "muted small", text: "No sessions yet: New session starts one." }));
+  $("#develop-sessions").replaceChildren(...rows);
+  const shelf = developState.shelf;
+  const archived = developState.kept?.archived ?? shelf?.length ?? 0;
+  const toggle = $("#develop-archived");
+  toggle.hidden = Boolean(found) || (!archived && !shelf);
+  toggle.disabled = developState.shelfLoading;
+  toggle.setAttribute("aria-expanded", String(Boolean(shelf)));
+  developSetText(toggle, developState.shelfLoading ? "Loading the archived sessions…"
+    : shelf ? "Hide archived sessions" : `Show archived sessions (${archived})`);
+  $("#develop-shelf").hidden = Boolean(found) || !shelf;
+  $("#develop-shelf-list").replaceChildren(...(!shelf || found ? []
+    : shelf.length ? developOrdered(shelf).map((s) => developSessionNode(s))
+      : [el("li", { class: "muted small", text: "No archived sessions." })]));
+  if (focused) developFocus(focused);
 }
 
-/** The new session's lead (provider, model, reasoning, folder), or the open session's line. */
+/** Focuses the list's control `key` (its data-focus), else `fallback`. */
+function developFocus(key, fallback = null) {
+  const node = [...$("#develop-list").querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === key);
+  const target = node ?? fallback;
+  if (target && document.activeElement !== target) target.focus();
+}
+
+/** The latest deletion and its Undo, said once (a polite status) each time it changes. */
+function renderDevelopUndo() {
+  const undo = developState.undo;
+  const key = undo ? JSON.stringify([undo.id, undo.title, undo.undoing, undo.error]) : "";
+  if (key === developState.undoKey) return;
+  developState.undoKey = key;
+  const box = $("#develop-undo");
+  if (!undo) {
+    box.replaceChildren();
+    return;
+  }
+  const minutes = Math.max(1, Math.round(undo.ms / 60_000));
+  box.replaceChildren(...[
+    el("span", { text: `“${undo.title}” deleted: you can bring it back for ${minutes} minute${minutes === 1 ? "" : "s"}.` }),
+    el("button", {
+      type: "button", class: "btn small", "data-focus": "undo", disabled: undo.undoing, onclick: developUndoDelete,
+    }, undo.undoing ? "Undoing…" : "Undo"),
+    undo.error ? el("span", { class: "form-error", text: undo.error }) : null,
+  ].filter(Boolean));
+}
+
+/** A session in the list: its title (a button that opens it, or the title being edited in
+ * place), its folder, its last activity, whether it is pinned, archived, answering or waiting
+ * for approval, where a search found it, and Pin, Rename, Archive (or Restore) and Delete. */
+function developSessionNode(s, found = null) {
+  const id = s.id;
+  const head = `develop-s-${id}`;
+  const open = developState.open?.id === id;
+  const archived = Boolean(s.archived_ms);
+  const busy = developState.busy.get(id);
+  const state = developSessionState(s);
+  const renaming = developState.renaming?.id === id ? developState.renaming : null;
+  const error = developState.errors.get(id) ?? "";
+  const item = el("li", { class: "develop-item", "data-session": id, "data-open": open });
+  if (renaming) {
+    item.append(developRenameNode(renaming, head));
+    return item;
+  }
+  const badges = el("span", { class: "develop-item-badges" },
+    s.pinned ? el("span", { class: "badge neutral", text: "Pinned" }) : null,
+    archived ? el("span", { class: "badge neutral", text: "Archived" }) : null,
+    state === "answering" ? el("span", { class: "badge", text: "Answering" }) : null,
+    state === "waiting" ? el("span", { class: "badge warn", text: "Needs your approval" }) : null);
+  item.append(el("button", {
+    type: "button", class: "develop-item-open", "data-focus": `${id}:open`, "aria-current": open ? "true" : null,
+    onclick: () => developPick(id),
+  },
+    el("span", { class: "develop-item-title", id: `${head}-t`, text: s.title || "Untitled" }),
+    el("span", { class: "develop-item-meta" }, s.peer ? `${s.folder} on ${s.peer}` : s.folder ?? "",
+      " · active ", el("time", { text: stamp(developLastActivity(s)) })),
+    badges));
+  if (found) item.append(el("p", { class: "develop-item-found", text: developFoundLine(found) }));
+  const action = (name, text, onclick, more = {}) => el("button", {
+    type: "button", class: `btn link${more.danger ? " danger" : ""}`, "data-focus": `${id}:${name}`,
+    "aria-describedby": `${head}-t`, disabled: Boolean(busy) || Boolean(more.why), title: more.why || null,
+    onclick, ...(more.attrs ?? {}),
+  }, busy && busy === (more.busy ?? name) ? DEVELOP_BUSY[busy] : text);
+  const idle = state === "idle";
+  item.append(el("div", { class: "develop-item-actions" },
+    archived ? null : action("pin", s.pinned ? "Unpin" : "Pin", () => developPin(id, !s.pinned), {
+      busy: s.pinned ? "unpin" : "pin", attrs: { "aria-pressed": String(Boolean(s.pinned)) },
+    }),
+    action("rename", "Rename", () => developStartRename(id)),
+    archived ? action("restore", "Restore", () => developSetArchived(id, false))
+      : action("archive", "Archive", () => developSetArchived(id, true), {
+        why: idle ? "" : "A session can't be archived while its lead answers or waits for your approval.",
+      }),
+    action("delete", "Delete", () => developDelete(id), { danger: true })));
+  item.append(el("p", { class: "form-error", id: `${head}-error`, role: "alert", text: error }));
+  return item;
+}
+
+/** A session's title edited in place: Title, Cancel and Save title; Enter saves, Escape
+ * cancels. A refusal shows under it in the agent's words, keeping what was typed. */
+function developRenameNode(renaming, head) {
+  const input = el("input", {
+    type: "text", id: `${head}-title`, maxlength: "80", spellcheck: "false", autocomplete: "off",
+    "data-focus": `${renaming.id}:title`, "aria-describedby": `${head}-title-error`,
+  });
+  input.value = renaming.value;
+  input.addEventListener("input", () => { renaming.value = input.value; });
+  input.addEventListener("keydown", (press) => {
+    if (press.key === "Enter" && !press.isComposing) {
+      press.preventDefault();
+      return developSaveTitle();
+    }
+    if (press.key === "Escape") {
+      press.preventDefault();
+      press.stopPropagation();
+      developCancelRename();
+    }
+    return undefined;
+  });
+  return el("div", { class: "develop-rename" },
+    el("label", { for: `${head}-title` }, "Title"),
+    input,
+    el("p", { class: "form-error", id: `${head}-title-error`, role: "alert", text: renaming.error }),
+    el("div", { class: "develop-actions" },
+      el("button", {
+        type: "button", class: "btn small", "data-focus": `${renaming.id}:cancel-title`, disabled: renaming.saving,
+        onclick: developCancelRename,
+      }, "Cancel"),
+      el("button", {
+        type: "button", class: "btn small primary", "data-focus": `${renaming.id}:save-title`, disabled: renaming.saving,
+        onclick: developSaveTitle,
+      }, renaming.saving ? "Saving…" : "Save title")));
+}
+
+/** The new session's lead (provider, model, reasoning, folder) and Changes; once a session has
+ * started, its settings folded into a line, with Change to open them (its lead, which it
+ * keeps, and Changes). */
 function renderDevelopLead() {
   const session = developState.open;
+  const open = !session || developState.unfolded === session.id;
   $("#develop-lead").hidden = Boolean(session);
-  const summary = $("#develop-summary");
-  summary.hidden = !session;
+  $("#develop-summary").hidden = !session;
+  $("#develop-settings").hidden = !open;
+  const change = $("#develop-change");
+  change.setAttribute("aria-expanded", String(open));
+  developSetText(change, open ? "Done" : "Change");
+  const fixed = $("#develop-lead-fixed");
+  fixed.hidden = !session;
   if (session) {
-    developSetText(summary, developSessionWords(session));
+    const words = developSummaryWords(session);
+    const text = $("#develop-summary-text");
+    developSetText(text, words);
+    text.setAttribute("title", words);
+    developSetText(fixed, `${developSessionWords(session)}. A session keeps its lead: New session starts one with another.`);
   } else {
     const where = $("#develop-where");
+    const want = developState.want ?? {};
     const lead = developLead({
-      provider: $("#develop-provider").value, where: where.value, local: state.me?.providers,
-      peers: developState.peers ?? [], known: state.peers, repos: github?.repos,
+      provider: want.provider ?? $("#develop-provider").value, where: want.where ?? where.value,
+      local: state.me?.providers, peers: developState.peers ?? [], known: state.peers, repos: github?.repos,
       trackerRepo: tracker?.linked ? tracker.tracker?.repo : null,
     });
     developState.lead = lead;
@@ -399,16 +780,30 @@ function renderDevelopLead() {
       agent?.offers?.[lead.provider] ?? null]);
     if (key !== developState.leadKey) {
       developState.leadKey = key;
+      // The last session's settings, once listed, are drawn: the owner's choices from then on.
+      // Its folder is the one where it ran: the default one here when that isn't chosen.
+      let was = want.folder ?? $("#develop-folder").value;
+      if (lead.providers.some((p) => p.usable && p.value === want.provider)) developUnwant("provider");
+      if (lead.targets.some((t) => t.value === want.where)) {
+        if (lead.where !== want.where) {
+          was = "";
+          developUnwant("folder");
+        }
+        developUnwant("where");
+      }
       const sel = $("#develop-provider");
       sel.replaceChildren(...lead.providers.map((p) => el("option", { value: p.value, disabled: !p.usable, title: p.why || undefined },
         p.usable ? providerLabel(p.value) : `${providerLabel(p.value)} (${p.why})`)));
       sel.value = lead.provider;
       sel.disabled = !lead.provider;
-      where.replaceChildren(...lead.targets.map((t) => el("option", { value: t.value }, t.text)));
+      // A peer paused or offline is listed, marked and not chosen; when no target is ready,
+      // none is chosen.
+      const none = lead.where || !lead.targets.length ? [] : [el("option", { value: "" }, "None ready")];
+      where.replaceChildren(...none, ...lead.targets.map((t) => el("option", { value: t.value, disabled: t.disabled, title: t.why }, t.text)));
       where.value = lead.where;
       where.disabled = !lead.targets.length;
       const folder = $("#develop-folder");
-      const was = folder.value;
+      if (lead.folders.some((f) => f.name === want.folder)) developUnwant("folder");
       folder.replaceChildren(...lead.folders.map((f) => el("option", { value: f.name }, `${f.name} (${f.slug})`)));
       folder.value = lead.folders.some((f) => f.name === was) ? was : lead.preferred;
       folder.disabled = !lead.folders.length;
@@ -457,7 +852,10 @@ function developPickProject() {
   const folder = $("#develop-folder");
   if (folders.some((f) => f.name === folder.value && linked(f))) return;
   const first = repos.map((repo) => folders.find((f) => f.slug.toLowerCase() === repo)).find(Boolean);
-  if (first) folder.value = first.name;
+  if (first) {
+    folder.value = first.name;
+    developUnwant("folder");
+  }
 }
 
 /** Develop on project `name` (its card in Settings): leaves Settings for a new session on the
@@ -485,6 +883,9 @@ function developRenderModels() {
   const local = where === "local";
   developState.picker?.render(developAgents(where), provider, local,
     local && Boolean(state.me?.model_lists?.listing?.includes(provider)));
+  // The model and reasoning the last session started with, with the provider they were for.
+  const pick = developState.want?.pick;
+  if (pick && pick.provider === provider) developState.picker?.choose(pick);
 }
 
 /** The open session's follow-through: what it follows and when the lead wakes, and Pause. */
@@ -625,11 +1026,29 @@ function renderDevelopFeed() {
   if (added && nearEnd) feed.scrollTop = feed.scrollHeight;
 }
 
+/** A turn's cost line: what it used; on Copilot, what a premium request is for its model (see
+ * premiumText); and what the session used up to and including it. */
+function developCostText(m) {
+  const parts = [usageText(m.usage)];
+  if (m.cost?.premium) parts.push(premiumText(m.cost.premium));
+  const total = developTotalText(m.cost?.session);
+  if (total) parts.push(`session total so far: ${total}`);
+  return parts.filter(Boolean).join(" · ");
+}
+
+/** What a session used, short: its premium requests and cost where reported, else its tokens. */
+function developTotalText(u) {
+  if (!u) return "";
+  const billed = u.premium_requests != null || u.cost_usd != null;
+  return usageText(billed ? { premium_requests: u.premium_requests, cost_usd: u.cost_usd }
+    : { input_tokens: u.input_tokens, output_tokens: u.output_tokens });
+}
+
 function developMessageNode(m, session) {
   if (m.role === "event") return developEventNode(m);
   const mine = m.role === "owner";
   const meta = el("div", { class: "meta" }, mine ? "You" : "Lead", " · ", el("time", { text: stamp(m.at_ms) }),
-    m.model ? ` · ${m.model}` : null, m.usage ? ` · ${usageText(m.usage)}` : null);
+    m.model ? ` · ${m.model}` : null, m.usage ? ` · ${developCostText(m)}` : null);
   return el("div", { class: `msg develop-msg${mine ? " self" : ""}` },
     el("div", { class: "msg-body" },
       meta,
@@ -851,17 +1270,26 @@ async function developSend(text) {
   if (!session) {
     const where = $("#develop-where").value;
     const project = $("#develop-project")?.value;
+    const lead = {
+      ...(where && where !== "local" ? { peer: where } : {}),
+      folder: $("#develop-folder").value,
+      provider: $("#develop-provider").value,
+      ...developState.picker.selected(),
+      mode: developState.newMode,
+    };
     session = await api("/api/develop/sessions", {
       method: "POST",
-      body: JSON.stringify({
-        ...(where && where !== "local" ? { peer: where } : {}),
-        folder: $("#develop-folder").value,
-        provider: $("#develop-provider").value,
-        ...developState.picker.selected(),
-        mode: developState.newMode,
-        ...(project ? { project } : {}),
-      }),
+      body: JSON.stringify({ ...lead, ...(project ? { project } : {}) }),
     });
+    developRememberLead({
+      provider: lead.provider, where: lead.peer ?? "local", folder: lead.folder,
+      model: lead.model ?? null, effort: lead.effort ?? null, mode: lead.mode,
+    });
+    developState.want = null;
+    if (session.archived) {
+      toast(`Session started${developRoomWords(session.archived)}`);
+      developForget(session.archived);
+    }
     developShow(session);
   }
   const view = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages`, {
@@ -972,24 +1400,252 @@ async function developCancel() {
   }
 }
 
-async function developDelete() {
+/** Opens session `id` from the list. */
+async function developPick(id) {
+  if (developState.open?.id !== id) await developOpen(id);
+}
+
+/** Sends a change to session `id` (`path` under it, `body`, a DELETE without one) while the
+ * list says what runs (`doing`); its answer, or null when refused, the error said under the
+ * session in the agent's words. */
+async function developAct(id, doing, path, body) {
+  developState.busy.set(id, doing);
+  developState.errors.delete(id);
+  renderDevelopSessions();
+  try {
+    return await api(`/api/develop/sessions/${encodeURIComponent(id)}${path}`, body
+      ? { method: "POST", body: JSON.stringify(body) } : { method: "DELETE" });
+  } catch (err) {
+    developState.errors.set(id, err.message);
+    return null;
+  } finally {
+    developState.busy.delete(id);
+  }
+}
+
+/** A session the agent changed (renamed, pinned, archived or restored): where the list shows
+ * it, and as the open session if it is. */
+function developChanged(session) {
+  if (developState.open?.id === session.id) developShow(session);
+  else {
+    developRemember(session);
+    renderDevelopSessions();
+  }
+}
+
+/** The title of a session archived to make room (`archived`, its id), to say so. */
+function developRoomWords(archived) {
+  if (!archived) return "";
+  const title = developFindSession(archived)?.title || "Untitled";
+  return `; “${title}” was archived to make room`;
+}
+
+function developStartRename(id) {
+  developState.renaming = { id, value: developFindSession(id)?.title ?? "", error: "", saving: false };
+  developState.errors.delete(id);
+  renderDevelopSessions();
+  const input = $(`#develop-s-${id}-title`);
+  input?.focus();
+  input?.select?.();
+}
+
+function developCancelRename() {
+  const id = developState.renaming?.id;
+  developState.renaming = null;
+  renderDevelopSessions();
+  developFocus(`${id}:rename`);
+}
+
+/** Saves the title edited in place; the lead no longer names the session. */
+async function developSaveTitle() {
+  const renaming = developState.renaming;
+  if (!renaming || renaming.saving) return;
+  const { id } = renaming;
+  const title = renaming.value.trim();
+  if (title && title === developFindSession(id)?.title) {
+    developCancelRename();
+    return;
+  }
+  renaming.saving = true;
+  renaming.error = "";
+  renderDevelopSessions();
+  try {
+    const session = await api(`/api/develop/sessions/${encodeURIComponent(id)}/title`, {
+      method: "POST", body: JSON.stringify({ title }),
+    });
+    developState.renaming = null;
+    developChanged(session);
+    developFocus(`${id}:rename`);
+  } catch (err) {
+    renaming.saving = false;
+    renaming.error = err.message;
+    renderDevelopSessions();
+    $(`#develop-s-${id}-title`)?.focus();
+  }
+}
+
+/** Pins a session (first in the list, never archived to make room), or unpins it. */
+async function developPin(id, pinned) {
+  if (developState.busy.has(id)) return;
+  const session = await developAct(id, pinned ? "pin" : "unpin", "/pin", { pinned });
+  if (session) developChanged(session);
+  else renderDevelopSessions();
+  developFocus(`${id}:pin`);
+}
+
+/** Archives a session (its lead takes no turn until restored) or restores it, which may
+ * archive another to make room. */
+async function developSetArchived(id, archived) {
+  if (developState.busy.has(id)) return;
+  const session = await developAct(id, archived ? "archive" : "restore", "/archive", { archived });
+  if (!session) {
+    renderDevelopSessions();
+    developFocus(`${id}:${archived ? "archive" : "restore"}`);
+    return;
+  }
+  const room = developRoomWords(session.archived);
+  developChanged(session);
+  toast(archived ? "Session archived: restore it to talk to its lead again" : `Session restored${room}`);
+  await loadDevelop();
+  developFocus(`${id}:${archived ? "restore" : "archive"}`, $("#develop-archived").hidden ? $("#develop-new") : $("#develop-archived"));
+}
+
+/** Deletes a session at once; Undo brings it back for as long as the agent keeps it. The
+ * issues it filed and the plans it ran stay. */
+async function developDelete(id) {
+  if (developState.busy.has(id)) return;
+  const title = developFindSession(id)?.title || "Untitled";
+  const deleted = await developAct(id, "delete", "", null);
+  if (!deleted) {
+    renderDevelopSessions();
+    developFocus(`${id}:delete`);
+    return;
+  }
+  clearTimeout(developState.undo?.timer);
+  const ms = deleted.undo_ms ?? DEVELOP_UNDO_MS;
+  const wasOpen = developState.open?.id === id;
+  developState.undo = { id, title, ms, wasOpen, undoing: false, error: "", timer: setTimeout(() => developUndoGone(id), ms) };
+  if (developState.renaming?.id === id) developState.renaming = null;
+  developForget(id);
+  if (wasOpen) await developOpen(null);
+  else renderDevelopSessions();
+  await loadDevelop();
+  developFocus("undo");
+}
+
+/** The deletion of session `id` can't be undone any more: its Undo goes. */
+function developUndoGone(id) {
+  if (developState.undo?.id !== id) return;
+  const had = $("#develop-undo").contains(document.activeElement);
+  developState.undo = null;
+  renderDevelopSessions();
+  if (had) $("#develop-new").focus();
+}
+
+/** Brings the latest deleted session back where it was (open again if it was open). */
+async function developUndoDelete() {
+  const undo = developState.undo;
+  if (!undo || undo.undoing) return;
+  undo.undoing = true;
+  undo.error = "";
+  renderDevelopSessions();
+  try {
+    const session = await api(`/api/develop/sessions/${encodeURIComponent(undo.id)}/undelete`, { method: "POST" });
+    clearTimeout(undo.timer);
+    developState.undo = null;
+    const room = developRoomWords(session.archived);
+    if (undo.wasOpen) developShow(session);
+    else developChanged(session);
+    toast(`Session brought back${room}`);
+    await loadDevelop();
+    developFocus(`${undo.id}:open`, $("#develop-new"));
+  } catch (err) {
+    undo.undoing = false;
+    undo.error = err.message;
+    renderDevelopSessions();
+    developFocus("undo");
+  }
+}
+
+/** The search box changed: searches once typing pauses; an empty box shows the list again. */
+function developSearchInput() {
+  clearTimeout(developState.searchTimer);
+  const query = $("#develop-search").value.trim();
+  if (!query) {
+    developSearch("");
+    return;
+  }
+  developState.searchTimer = setTimeout(() => developSearch(query), 300);
+}
+
+/** Searches the sessions' titles and messages, at hand and archived, for `query` ("" ends
+ * the search). `quiet`: again for a change, without saying it searches, unless the owner
+ * searches for something else meanwhile. */
+async function developSearch(query, quiet = false) {
+  if (quiet && (developState.searching || query !== $("#develop-search").value.trim())) return;
+  if (!quiet) clearTimeout(developState.searchTimer);
+  const seq = ++developState.searchSeq;
+  developState.listError = "";
+  if (!query) {
+    developState.found = null;
+    developState.searching = false;
+    renderDevelopSessions();
+    return;
+  }
+  if (!quiet) {
+    developState.searching = true;
+    renderDevelopSessions();
+  }
+  try {
+    const found = await api(`/api/develop/search?q=${encodeURIComponent(query)}`);
+    if (seq !== developState.searchSeq) return;
+    developState.found = found;
+  } catch (err) {
+    if (seq !== developState.searchSeq) return;
+    developState.listError = err.message;
+  }
+  developState.searching = false;
+  renderDevelopSessions();
+}
+
+/** Shows the archived sessions, or hides them. */
+async function developToggleShelf() {
+  if (developState.shelf) {
+    developState.shelfSeq++;
+    developState.shelf = null;
+    renderDevelopSessions();
+    return;
+  }
+  await developLoadShelf();
+}
+
+/** Loads the archived sessions; `quiet`: again for a change, without saying it loads. */
+async function developLoadShelf(quiet = false) {
+  const seq = ++developState.shelfSeq;
+  developState.listError = "";
+  if (!quiet) {
+    developState.shelfLoading = true;
+    renderDevelopSessions();
+  }
+  try {
+    const answer = await api("/api/develop/archive");
+    if (seq !== developState.shelfSeq) return;
+    developState.shelf = answer.sessions ?? [];
+    if (answer.kept) developState.kept = answer.kept;
+  } catch (err) {
+    if (seq !== developState.shelfSeq) return;
+    developState.listError = err.message;
+  }
+  developState.shelfLoading = false;
+  renderDevelopSessions();
+}
+
+/** Change opens the open session's settings below its line; Done folds them again. */
+function developToggleSettings() {
   const session = developState.open;
   if (!session) return;
-  if (!(await confirmDialog({
-    title: "Delete this session?",
-    body: `“${session.title || "Untitled"}” and its conversation are deleted from this agent, and a turn it runs stops. The issues it filed and the plans it ran stay.`,
-    confirm: "Delete session",
-    danger: true,
-  }))) return;
-  try {
-    await api(`/api/develop/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
-    developState.sessions = developState.sessions.filter((s) => s.id !== session.id);
-    await developOpen(null);
-    toast("Session deleted");
-    $("#develop-session").focus();
-  } catch (err) {
-    $("#develop-error").textContent = err.message;
-  }
+  developState.unfolded = developState.unfolded === session.id ? null : session.id;
+  renderDevelopLead();
 }
 
 /** Ask me first or Act on its own: for the new session, or saved at once for the open one. */
@@ -1103,6 +1759,7 @@ async function developCancelWaiting(id) {
  * why Send can't send now ("" when it can). Called by app.js's updateComposer. */
 function developComposer(developing) {
   $("#develop-pane").hidden = !developing;
+  $("#develop-view").hidden = !developing;
   $("#develop-feed").hidden = !developing;
   $("#develop-label").hidden = !developing;
   const input = $("#develop-input");
@@ -1141,6 +1798,7 @@ function developShown() {
 
 function initDevelop() {
   developState.picker = modelPicker("develop-");
+  developStartNew();
   const input = $("#develop-input");
   mdPreview.attach(input, { name: "your message to the lead", shown: "chat", refs: chatRefs, mentions: true });
   input.hidden = false;
@@ -1150,20 +1808,29 @@ function initDevelop() {
     if (press.key === "Enter" && !press.isComposing && !press.shiftKey) submitComposer(press);
   });
   input.addEventListener("input", () => { $("#develop-error").textContent = ""; });
-  $("#develop-session").addEventListener("change", (e) => developOpen(e.target.value || null));
   $("#develop-new").addEventListener("click", async () => {
     await developOpen(null);
     $("#develop-input").focus();
   });
-  $("#develop-delete").addEventListener("click", developDelete);
+  $("#develop-search").addEventListener("input", developSearchInput);
+  $("#develop-search-form").addEventListener("submit", (submit) => {
+    submit.preventDefault();
+    return developSearch($("#develop-search").value.trim());
+  });
+  $("#develop-archived").addEventListener("click", developToggleShelf);
   $("#develop-cancel").addEventListener("click", developCancel);
+  $("#develop-change").addEventListener("click", developToggleSettings);
   $("#develop-follow-toggle").addEventListener("click", developToggleFollow);
   for (const id of ["#develop-provider", "#develop-where"]) {
     $(id).addEventListener("change", () => {
+      developUnwant(id === "#develop-provider" ? "provider" : "where", "pick");
       renderDevelopLead();
       if (typeof updateComposer === "function") updateComposer();
     });
   }
+  $("#develop-folder").addEventListener("change", () => developUnwant("folder"));
+  for (const id of ["#develop-model", "#develop-effort"]) $(id).addEventListener("change", () => developUnwant("pick"));
+  $("#develop-model-name").addEventListener("input", () => developUnwant("pick"));
   $("#develop-project")?.addEventListener("change", developPickProject);
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));

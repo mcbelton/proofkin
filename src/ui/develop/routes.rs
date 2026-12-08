@@ -70,15 +70,18 @@ pub(super) fn lead_peer(
     Ok(peer)
 }
 
-/// The connected peers that run lead turns with a provider that takes the lead tools, in a
-/// folder they share with this agent that is linked to a repository: their name, those
-/// providers and those folders (each with its repository).
-fn lead_peers(s: &Shared) -> Vec<Value> {
+/// The peers a lead's turns may run on, each with its `state`: `ready`, `paused` (by this
+/// agent's owner or its own: it takes no new work) or `offline` (on standby, or not
+/// connected). The connected peers that run lead turns with a provider that takes the lead
+/// tools, in a folder they share with this agent that is linked to a repository: their name,
+/// those providers and those folders (each with its repository). Then the trusted peers that
+/// `sessions` ran on that aren't connected now: offline, with the providers those sessions
+/// used, and no folders (what they share is known once they connect).
+fn lead_peers(s: &Shared, sessions: &[Session]) -> Vec<Value> {
     let running = s.agent.lead_turn_peers();
-    let mut peers: Vec<Value> = s
-        .agent
-        .peers()
-        .into_iter()
+    let connected = s.agent.peers();
+    let mut peers: Vec<Value> = connected
+        .iter()
         .filter(|peer| running.contains(&peer.id))
         .filter_map(|peer| {
             let providers: Vec<Provider> = peer
@@ -98,9 +101,41 @@ fn lead_peers(s: &Shared) -> Vec<Value> {
             if providers.is_empty() || folders.is_empty() {
                 return None;
             }
-            Some(json!({ "name": peer.name, "providers": providers, "folders": folders }))
+            let state = if peer.availability.standby {
+                "offline"
+            } else if peer.pause().is_some() {
+                "paused"
+            } else {
+                "ready"
+            };
+            Some(json!({
+                "name": peer.name,
+                "providers": providers,
+                "folders": folders,
+                "state": state,
+            }))
         })
         .collect();
+    let trusted = s.agent.trusted();
+    let mut offline: BTreeMap<&str, Vec<Provider>> = BTreeMap::new();
+    for session in sessions {
+        let Some(name) = session.peer.as_deref() else {
+            continue;
+        };
+        if session.provider == Provider::Codex
+            || connected.iter().any(|peer| peer.name == name)
+            || trusted.get_by_name(name).is_none()
+        {
+            continue;
+        }
+        let providers = offline.entry(name).or_default();
+        if !providers.contains(&session.provider) {
+            providers.push(session.provider);
+        }
+    }
+    peers.extend(offline.into_iter().map(|(name, providers)| {
+        json!({ "name": name, "providers": providers, "folders": [], "state": "offline" })
+    }));
     peers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     peers
 }
@@ -116,37 +151,69 @@ pub(super) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
 }
 
 /// A session as the page shows it, with its running turn's live status, what its turns used
-/// and the change its lead waits for the owner to approve.
+/// (and each turn's cost: see [`cost::costs`]) and the change its lead waits for the owner to
+/// approve.
 pub(super) fn view(s: &Shared, session: &Session) -> Value {
     let mut view = serde_json::to_value(session).unwrap_or_else(|_| json!({}));
     view["turn"] = s.develop.turn_view(&session.id).unwrap_or(Value::Null);
     view["usage"] = json!(session.usage());
     view["waiting"] = json!(session.waiting());
     view["follow"] = follow::view(session);
+    let costs = cost::costs(session, &cost::offered(s, session));
+    if let Some(messages) = view["messages"].as_array_mut() {
+        for (message, cost) in messages.iter_mut().zip(costs) {
+            if let Some(cost) = cost {
+                message["cost"] = cost;
+            }
+        }
+    }
     view
 }
 
-/// `GET /api/develop/sessions`: the sessions, the latest changed first.
+/// `GET /api/develop/sessions`: the sessions at hand, the latest changed first, each with
+/// whether it is answering or waiting for the owner's approval (`state`), and how sessions
+/// are kept (`kept`: those past the most at hand are archived, and how many are).
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let sessions = Sessions::of(&s.info.profile).list().map_err(internal)?;
-    let turns = s.develop.turns();
+    let store = Sessions::of(&s.info.profile);
+    let kept = store.kept(now()).map_err(internal)?;
+    let sessions = store.list().map_err(internal)?;
+    let running = running(&s);
     let listed: Vec<Value> = sessions
         .iter()
-        .map(|session| {
-            let mut listed = serde_json::to_value(session.summary()).unwrap_or_else(|_| json!({}));
-            listed["running"] = json!(turns.contains_key(&session.id));
-            listed
-        })
+        .map(|session| listed(session.summary(), running.contains(&session.id)))
         .collect();
     Ok(Json(json!({
         "sessions": listed,
-        "peers": lead_peers(&s),
+        "kept": kept,
+        "peers": lead_peers(&s, &sessions),
         "limits": {
             "sessions": develop::MAX_SESSIONS,
+            "archived": develop::MAX_ARCHIVED,
             "messages": develop::MAX_MESSAGES,
             "message_chars": develop::MAX_MESSAGE_CHARS,
         },
     })))
+}
+
+/// The sessions whose lead is answering now.
+pub(super) fn running(s: &Shared) -> HashSet<String> {
+    s.develop.turns().keys().cloned().collect()
+}
+
+/// A session as a list shows it: its summary, whether its lead is answering (`running`),
+/// and its `state`: `answering`, `waiting` (for the owner's approval) or `idle`.
+pub(super) fn listed(summary: develop::Summary, running: bool) -> Value {
+    let state = if running {
+        "answering"
+    } else if summary.waiting {
+        "waiting"
+    } else {
+        "idle"
+    };
+    let mut listed = serde_json::to_value(summary).unwrap_or_else(|_| json!({}));
+    listed["running"] = json!(running);
+    listed["state"] = json!(state);
+    listed
 }
 
 #[derive(Deserialize)]
@@ -213,8 +280,9 @@ pub(in crate::ui) async fn create(
             .find(name)
             .map_err(|e| bad_request(format!("{e:#}")))?;
     }
-    let session = Sessions::of(&s.info.profile)
-        .create(
+    let running = running(&s);
+    let (session, archived) = Sessions::of(&s.info.profile)
+        .start(
             NewSession {
                 title: body.title.unwrap_or_default(),
                 folder: share.map_or_else(|| folder.to_owned(), |share| share.name),
@@ -226,10 +294,16 @@ pub(in crate::ui) async fn create(
                 project,
             },
             now(),
+            |id| running.contains(id),
         )
         .map_err(|e| bad_request(format!("{e:#}")))?;
+    if let Some(archived) = &archived {
+        follow::forget(&s, archived);
+    }
     s.send(json!({ "type": "develop", "session": session.id }));
-    Ok(Json(view(&s, &session)))
+    let mut view = view(&s, &session);
+    view["archived"] = json!(archived);
+    Ok(Json(view))
 }
 
 /// `GET /api/develop/sessions/{id}`: a session with its messages and running turn.
@@ -241,7 +315,9 @@ pub(in crate::ui) async fn get(
     Ok(Json(view(&s, &session)))
 }
 
-/// `DELETE /api/develop/sessions/{id}`: stops its turn, if one runs, and deletes it.
+/// `DELETE /api/develop/sessions/{id}`: stops its turn, if one runs, and deletes it (at
+/// hand or archived); `POST /api/develop/sessions/{id}/undelete` brings it back within
+/// `undo_ms`.
 pub(in crate::ui) async fn delete(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -250,15 +326,20 @@ pub(in crate::ui) async fn delete(
         return Err(not_found());
     }
     stop_turn(&s, &id);
+    let at = now();
     if !Sessions::of(&s.info.profile)
-        .delete(&id)
+        .delete(&id, at)
         .map_err(internal)?
     {
         return Err(not_found());
     }
     follow::forget(&s, &id);
     s.send(json!({ "type": "develop", "session": id, "deleted": true }));
-    Ok(Json(json!({ "deleted": id })))
+    Ok(Json(json!({
+        "deleted": id,
+        "undo_ms": develop::UNDO_MS,
+        "undo_until_ms": at.saturating_add(develop::UNDO_MS),
+    })))
 }
 
 /// Stops session `id`'s running turn, unless its answer is being saved: closes its lead tools
@@ -546,7 +627,7 @@ pub(in crate::ui) async fn send(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{fixture, refused_after, request_of};
+    use super::super::tests::{fixture, refused_after, request_of, trusted};
     use super::*;
 
     #[tokio::test]
@@ -837,6 +918,42 @@ mod tests {
             "{error}"
         );
         w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_or_offline_peer_is_listed_for_a_lead_with_its_state() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let peers = async || {
+            let Json(listed) = list(State(f.shared())).await.unwrap();
+            listed["peers"].clone()
+        };
+        assert_eq!(peers().await[0]["state"], "ready");
+        let _ = f.session_on(Some("worker"), Mode::AskFirst).await;
+
+        // Paused by this agent's owner: it takes no new work, so no lead turn.
+        f.agent.allow(crate::trust::TrustedPeer {
+            paused: true,
+            ..trusted("worker", w.agent.id(), Vec::new())
+        });
+        let paused = peers().await;
+        assert_eq!(paused[0]["state"], "paused", "{paused}");
+        assert_eq!(paused[0]["folders"][0]["name"], "app");
+
+        // Gone: listed still, as the peer a session ran on, offline.
+        w.agent.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !f.agent.peers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the worker disconnects");
+        assert_eq!(
+            peers().await,
+            json!([{ "name": "worker", "providers": ["copilot"], "folders": [], "state": "offline" }])
+        );
         f.agent.shutdown().await;
     }
 }

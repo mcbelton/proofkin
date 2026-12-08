@@ -32,8 +32,10 @@
 
 pub(super) mod after;
 mod changes;
+mod cost;
 pub(super) mod follow;
 mod github;
+mod kept;
 mod reads;
 mod release;
 mod routes;
@@ -84,6 +86,7 @@ use changes::{
     repo_arg, text_arg,
 };
 use github::{LeadGithub, LiveGithub};
+pub(super) use kept::{list_archived, pin, rename, search, set_archived, undelete};
 use reads::{get_plan, get_run, lessons, state};
 pub(super) use routes::{
     Answer, approve, cancel, create, decide, delete, get, list, send, set_mode, set_settings,

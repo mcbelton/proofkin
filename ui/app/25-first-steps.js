@@ -501,6 +501,18 @@ function usageText(u) {
   return parts.join(", ");
 }
 
+/** What a request to a Copilot model counts as, by its multiplier as the server knows it:
+ * "each request to claude-opus-5.5 counts as 3 premium requests". Where the multiplier isn't
+ * known, it says so rather than guess one. */
+function premiumText(premium) {
+  const model = premium.model ?? "the default model";
+  if (premium.multiplier == null) {
+    return `Proofkin doesn't know how many premium requests a request to ${model} counts as`;
+  }
+  const x = Number(premium.multiplier.toFixed(2));
+  return `each request to ${model} counts as ${x.toLocaleString()} premium request${x === 1 ? "" : "s"}`;
+}
+
 function taskActivityNode(activity) {
   const count = (value, word) => `${value} ${word}${value === 1 ? "" : "s"}`;
   const parts = [activity.edits

@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-KEPT-1",
+      "area": "lead sessions",
+      "claim": "Lead sessions past the 20 kept at hand are archived, not dropped: starting one archives the session least recently active that isn't pinned, answering or waiting for the owner's approval (into develop/archive, at most 1,000), and refuses in plain words when none can be. An archived session is still read, found and renamed, its lead takes no turn until it is restored, and restoring it archives the next one if needed. GET /api/develop/sessions says how sessions are kept (kept: how \"archive\", at_hand, most_at_hand, archived, most_archived, undo_ms); GET /api/develop/archive lists the archived ones; POST /api/develop/sessions/{id}/archive archives or restores one.",
+      "tests": [
+        "lib::develop::past_the_most_at_hand_the_least_recently_active_unpinned_session_is_archived",
+        "lib::ui::develop::kept::the_owner_renames_pins_archives_deletes_with_undo_and_searches_sessions"
+      ]
+    },
+    {
+      "id": "LEAD-KEPT-2",
+      "area": "lead sessions",
+      "claim": "A deleted lead session, at hand or archived, waits in develop/deleted for ten minutes: POST /api/develop/sessions/{id}/undelete brings it back where it was within that time, and is refused (404) after it, when the session's file is gone from the disk.",
+      "tests": [
+        "lib::develop::a_deleted_session_comes_back_where_it_was_until_the_undo_time_ends",
+        "lib::ui::develop::kept::the_owner_renames_pins_archives_deletes_with_undo_and_searches_sessions"
+      ]
+    },
+    {
+      "id": "LEAD-KEPT-3",
+      "area": "lead sessions",
+      "claim": "A lead session's title is the lead's short summary: until the lead first answers, its prompt asks it to end the answer with a line `Title: …`, which names the session (named_by \"lead\") and is left out of the answer; later answers, or a session the owner named, keep their title. The owner renames a session with POST /api/develop/sessions/{id}/title (one line of at most 80 characters, refused in plain words otherwise), and pins one with POST /api/develop/sessions/{id}/pin so it is never archived; neither moves its last activity.",
+      "tests": [
+        "lib::develop::the_lead_names_the_session_after_its_first_answer_unless_the_owner_did",
+        "lib::ui::develop::kept::the_owner_renames_pins_archives_deletes_with_undo_and_searches_sessions"
+      ]
+    },
+    {
+      "id": "LEAD-KEPT-4",
+      "area": "lead sessions",
+      "claim": "GET /api/develop/search?q= finds the lead sessions, at hand and archived, whose title or messages have the words, whatever their case (beyond ASCII too), the latest active first: each with whether its title has them, how many of its messages do, and the latest of those with its words around the match. An empty or over-long search is refused in plain words.",
+      "tests": [
+        "lib::develop::a_search_finds_sessions_by_title_and_message_whatever_the_case",
+        "lib::ui::develop::kept::the_owner_renames_pins_archives_deletes_with_undo_and_searches_sessions"
+      ]
+    },
+    {
+      "id": "LEAD-KEPT-5",
+      "area": "lead sessions",
+      "claim": "The session list gives each lead session its title, who named it, its folder, whether it is pinned, its last activity (when its last message was written) and its state: answering while its lead's turn runs, waiting while the lead waits for the owner's approval, idle otherwise. A session answering or waiting isn't archived.",
+      "tests": [
+        "lib::ui::develop::kept::the_owner_renames_pins_archives_deletes_with_undo_and_searches_sessions",
+        "lib::ui::develop::kept::the_list_says_whether_a_session_is_answering_or_waiting_for_approval"
+      ]
+    }
+  ]
+}

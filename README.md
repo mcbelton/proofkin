@@ -8347,11 +8347,35 @@ like "add X", "why is PR #N failing?", "review PR #N" or "plan the open sub-issu
 ### The Develop tab
 
 Choose **Develop** in the composer, after **Plan** (the arrow keys move between the tabs).
+The conversation takes most of the pane. Its sessions are listed beside it (above it when
+the window is narrow), with **New session** at the top of the list. Pinned sessions come
+first, then the latest active. Each shows:
+
+- its **title**: a short summary the lead writes after its first answer (until then, your
+  first message, cut short). A title you gave the session is kept;
+- its folder (and the peer its lead runs on), and when it was last active;
+- whether its lead is **Answering** or **Needs your approval** (and so does the tab), and
+  whether it is **Pinned** or **Archived**.
+
+What you can do with them:
+
+- **Rename** edits the title in place: Enter saves it, Escape leaves it.
+- **Pin** keeps a session at the top, and it is never archived to make room; **Unpin**
+  undoes it.
+- **Delete** removes a session at once, with an **Undo** for ten minutes (the issues and
+  plans it made stay).
+- **Search sessions** finds sessions, archived ones too, by the words in their titles and
+  messages.
+
+**How many are kept**: the list says it. An agent keeps 20 sessions at hand. Starting one
+more archives the least recently active instead of dropping it, unless it is pinned,
+answering or waiting for your approval. **Show archived sessions** lists the archived ones
+(up to 1,000), each with **Restore**. An archived session can still be read, renamed,
+searched and deleted, but its lead takes no turn until you restore it. See
+[Keeping lead sessions](docs/develop-sessions.md).
+
 The pane above the text box has:
 
-- **Session**: **New session**, or one of the latest 20 sessions (title and time; one that
-  waits for you says "needs your approval", and so does the tab). **Delete session…** asks
-  first; the issues and plans it made stay.
 - **Lead**, for a new session, in **Run task**'s order: **Provider** (those this agent is
   signed in to, then those of the peers a lead may run on; Codex is listed but can't be
   chosen, because its tasks can't use the lead tools), **Runs on** (**This agent** when it
@@ -8359,8 +8383,19 @@ The pane above the text box has:
   on** lists them; see **A lead on a peer** below), **Model** and **Reasoning** as **Run
   task** lists them for where it runs, and **Folder**: a folder linked to a repository that
   this agent shares or, on a peer, that the peer shares with this agent, the tracker's
-  repository by default. An open session shows these in a line instead, starting with where
-  it runs ("On worker · Claude · …").
+  repository by default.
+  - **New session** starts with the settings the last session started with: **Provider**,
+    **Runs on**, **Model**, **Reasoning**, **Folder** and **Changes**, as this browser kept
+    them. A model and reasoning are kept only with the provider they were chosen for.
+  - **Runs on** marks a peer that is paused (by you or its owner) or offline as "worker
+    (paused)" or "worker (offline)", and it can't be chosen. It never chooses one by
+    default, even the peer the last session ran on: the new session then runs on the first
+    agent that is ready, in its default folder there, or **Runs on** says **None ready**.
+  - Once a session has started, its settings fold into one line above the text box, like
+    "Copilot · worker · claude-opus-5.5 · high · proofkin · Ask me first", so the
+    conversation keeps the room. **Change** opens them again: **Changes**, and the lead the
+    session keeps (**New session** starts one with another lead). **Done** folds them.
+  - The help text, what a lead does and what each setting means, is under **About**.
 - **Project**, once the profile has a
   [project of several repositories](#projects-an-app-of-several-repositories): the lead
   learns its repositories in the order their changes land, with the folders linked to each,
@@ -8381,7 +8416,16 @@ The pane above the text box has:
   and the budgets.
 
 The conversation takes the feed's place: your messages and the lead's answers in Markdown,
-each answer with the lead tools it called, folded. The text box has **@** and **#**
+each answer with the lead tools it called, folded. Above each answer, its cost line says
+what the turn used (tokens in and out, and premium requests or cost where the provider
+reports them), then:
+
+- on Copilot, how many premium requests a request to the turn's model counts as, from the
+  model's multiplier: "each request to claude-opus-5.5 counts as 3 premium requests". Where
+  Proofkin doesn't know the multiplier, the line says so rather than guess one;
+- the session's total so far, up to and including that turn.
+
+See [what each turn cost](docs/develop-sessions.md#what-each-turn-cost). The text box has **@** and **#**
 suggestions and **Write / Preview**, as Chat has; Enter sends, Shift+Enter starts a new
 line. The first message starts the session with the lead you chose. Send waits, saying why,
 while a turn runs or a request waits for your answer.
@@ -8425,10 +8469,11 @@ the rest of it, with the same request checks as its other POST routes.
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/develop/sessions` | Lists the sessions, the latest changed first, with the limits and the peers a lead may run on (`peers`: each with its `name`, its `providers` and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
+| `GET /api/develop/sessions` | Lists the sessions at hand, the latest changed first, each with its `title`, `named_by` (`message`, `lead` or `owner`), `folder`, `pinned`, `last_activity_ms` and `state` (`answering`, `waiting` or `idle`), with how sessions are kept (`kept`), the limits and the peers a lead may run on (`peers`: each with its `name`, its `providers`, its `state` (`ready`, `paused` or `offline`) and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
 | `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?, "project"?}`, `mode` being `ask_first` (the default) or `on_its_own`, `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent, and `project` a [project](#projects-an-app-of-several-repositories) it plans in. |
-| `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`). |
-| `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it. |
+| `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
+| `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
+| `POST /api/develop/sessions/{id}/title`, `/pin`, `/archive`; `GET /api/develop/archive`, `GET /api/develop/search?q=` | Rename, pin, archive or restore a session, list the archived ones, and search titles and messages: see [Keeping lead sessions](docs/develop-sessions.md). |
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
@@ -8455,7 +8500,9 @@ kept plans change.
   Codex.
 - **What it is told**: [skills/lead.md](skills/lead.md), then the conversation so far.
   When the conversation is too long, the oldest messages are left out first, and a note
-  says how many.
+  says how many. Until it has answered once, it is also asked to end its answer with a line
+  `Title: …`: that line becomes the session's title (unless you named it) and is left out
+  of the answer.
 - **Its tools**: the lead tools, from an MCP server of the turn's own on `127.0.0.1`:
   - `state`: what the peers and the plans are doing now, in about a line per peer and per
     plan, so its answer stays short. A plan's line has its id, title, issue and state, with
@@ -8533,7 +8580,8 @@ kept plans change.
 - **Where sessions are kept**: in the profile's `develop` folder, one file per session,
   readable only by the profile's user and written atomically.
 - **Limits**:
-  - At most 20 sessions, of at most 200 messages each.
+  - At most 20 sessions at hand, of at most 200 messages each; older ones are archived (at
+    most 1,000), not dropped.
   - A message is at most 20,000 characters.
   - An answer is cut to 40,000 characters.
   - Each tool result kept with an answer is cut to 4,000 characters.
@@ -8542,8 +8590,11 @@ kept plans change.
 
 A session's turns can run on a peer instead: choose the provider, then the peer under
 **Runs on**. It lists, as **Run task**'s **Run on** does, the connected peers you trust that
-serve the provider and aren't on standby, among those that run lead turns and let you run
-tasks in a folder linked to a repository (one they share with this agent). **Model** and
+serve the provider, among those that run lead turns and let you run tasks in a folder linked
+to a repository (one they share with this agent). A peer that is paused (by you or its owner)
+or offline (on standby, or gone since a session ran there) is listed as "worker (paused)" or
+"worker (offline)" and can't be chosen until it is back; when only such peers serve the
+provider, **Runs on** says **None ready**. **Model** and
 **Reasoning** then list what that peer allows, as **Run task** lists them for it, and
 **Folder** those folders, with their repositories. The list follows the page: a peer that
 connects, leaves or changes what it offers is listed again. A peer with an older Proofkin

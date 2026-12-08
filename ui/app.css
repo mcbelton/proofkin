@@ -531,13 +531,72 @@ textarea { resize: vertical; }
 .composer[data-mode="plan"] .input-row > .btn { align-self: flex-end; }
 .input-row .plan-problems { margin: 0; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); }
-/* The Develop tab (ui/develop.js): the lead's settings above, the conversation in the feed. */
+/* The Develop tab (ui/develop.js): the lead's settings above (once a session has started,
+   folded into a line with Change), the help under About, the conversation in the feed. */
 .develop-pane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .develop-pane[hidden], #develop-why:empty, #develop-error:empty, #develop-usage:empty, #develop-mode-now:empty,
 #plan-editor-develop-error:empty { display: none; }
 .develop-pane p { margin: 0; }
-.develop-sessions { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
-.develop-sessions select { max-width: min(480px, 100%); text-overflow: ellipsis; }
+.develop-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.develop-summary { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.develop-summary[hidden], .develop-settings[hidden], #develop-lead-fixed[hidden] { display: none; }
+#develop-summary-text { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.develop-summary .btn { flex: none; }
+.develop-about { margin-inline-start: auto; font-size: 13px; }
+.develop-about[open] { flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; }
+.develop-about summary { cursor: pointer; color: var(--muted); width: max-content; }
+.develop-settings { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+/* The session list beside the conversation, a quarter of the room at most, so the
+   conversation keeps most of it; above it when the conversation's room is narrow. */
+.develop-view { flex: 1; min-height: 0; display: flex; container-type: inline-size; }
+.develop-view[hidden] { display: none; }
+.develop-columns { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.develop-columns > .develop-feed { flex: 1; min-width: 0; }
+.develop-list {
+  flex: none; width: clamp(180px, 24%, 280px); display: flex; flex-direction: column; gap: 8px; padding: 12px 10px 12px 18px;
+  border-inline-end: 1px solid var(--border); overflow-y: auto; overscroll-behavior: contain;
+}
+.develop-list p { margin: 0; }
+.develop-list h2 { margin: 0; font-size: 14px; }
+.develop-list h3 { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
+.develop-list .develop-new { align-self: stretch; }
+.develop-search { display: flex; flex-direction: column; gap: 4px; }
+.develop-search label { font-size: 13px; font-weight: 600; }
+.develop-search input, .develop-rename input {
+  width: 100%; font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px;
+}
+#develop-kept:empty, #develop-list-error:empty, #develop-found:empty, .develop-undo:empty, .develop-item .form-error:empty { display: none; }
+.develop-shelf[hidden] { display: none; }
+.develop-undo {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 8px; font-size: 13px;
+  background: var(--surface-2); border-radius: var(--radius-sm); overflow-wrap: anywhere;
+}
+.develop-undo .btn { flex: none; }
+.develop-session-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.develop-item {
+  display: flex; flex-direction: column; gap: 2px; padding: 4px 8px;
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+}
+.develop-item:hover { background: var(--surface-2); }
+.develop-item[data-open] { background: var(--accent-soft); border-color: var(--accent); }
+.develop-item-open {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: 2px 0;
+  border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer;
+}
+.develop-item-title { font-weight: 600; overflow-wrap: anywhere; }
+.develop-item-meta, .develop-item-found { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.develop-item-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.develop-item-badges:empty { display: none; }
+.develop-item-actions { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.develop-item-actions .btn.link { padding: 0; font-size: 12.5px; }
+.develop-item-actions .btn.link.danger { color: var(--danger); }
+.develop-rename { display: flex; flex-direction: column; gap: 4px; }
+.develop-rename label { font-size: 13px; font-weight: 600; }
+@container (max-width: 640px) {
+  .develop-columns { flex-direction: column; }
+  .develop-list { width: auto; max-height: 40%; padding: 10px 18px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
+}
 .develop-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
 .develop-field > label { font-size: 13px; font-weight: 600; }
 .develop-field select { max-width: 100%; text-overflow: ellipsis; }
@@ -552,7 +611,7 @@ textarea { resize: vertical; }
 .develop-follow { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .develop-follow > p { flex-basis: 100%; }
 #develop-follow-now:empty { display: none; }
-.develop-summary { color: var(--muted); overflow-wrap: anywhere; }
+#develop-summary-text { color: var(--muted); }
 .develop-made[hidden] { display: none; }
 .develop-made h3 { margin: 0 0 4px; font-size: 13px; }
 .develop-chips { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
