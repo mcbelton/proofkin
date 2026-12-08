@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLANS-VIEW-OPEN-1499",
+      "area": "ui",
+      "claim": "The Plans button in the Tasks pane's header (issue #1499) opens the Plans view in its dialog the way View graph opens a plan's view (#1399): titled and described, laid out for the dialog's width at 100% in a dialog that uses the window, the focus on its first card, and the focus back on the Plans button when Escape or Close closes it. A plan's card is a button that opens that plan's view over the Plans view, live, with the focus going back to the card when it closes, even after the Plans view was drawn again. Enter on a step there shows its task in Tasks and closes both dialogs. A wait's or a peer's card opens nothing.",
+      "tests": [
+        "ui::the_plans_button_in_tasks_opens_the_plans_view_and_a_plans_card_opens_its_plan_view"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-ACTIONS-1499",
+      "area": "ui",
+      "claim": "Each plan's card in the Plans view (issue #1499) offers the buttons its card in Tasks offers, and only when the plan's status allows them: Pause plan, or Resume plan once it is paused, while it runs, waits or is paused, and Start now while waits hold it. An ended plan, a team run this agent leads and a wait no plan will meet get none. Pause plan and Resume plan send the same requests as in Tasks (POST /api/plans/{id}/pause and /resume). While a request runs, the button says so, here and in Tasks, sends nothing more and keeps the focus. Start now first asks, naming the plan's waits, then sends DELETE /api/plans/{id}/waits as Start without waiting does in Tasks. Declined, it sends nothing.",
+      "tests": [
+        "ui::the_plans_view_pauses_and_resumes_a_plan_with_the_requests_its_tasks_card_sends",
+        "ui::start_now_on_a_plans_card_asks_naming_its_waits_then_drops_them"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-LIVE-1499",
+      "area": "ui",
+      "claim": "The Plans view (issue #1499), while its dialog is open, is drawn again as the page's state changes, as the plan cards in Tasks are: each task the agent sends and each change to the peers shows at once, in place, with the focus kept, and with no polling, timer or request of the view's own. Closed, it isn't drawn; opened again, it shows the latest state.",
+      "tests": [
+        "ui::the_plans_view_is_drawn_again_as_the_state_changes_with_no_requests_of_its_own"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-REACH-1499",
+      "area": "ui",
+      "claim": "The Plans view's cards and buttons (issue #1499) are reached by keyboard and named as the plan view's are. Tab goes through the peers, then each plan's card, its issue and its buttons. A plan's card is a button that opens its plan view on Enter, Space or a click; the other cards are images. Each button is pressed by Enter, Space or a click and named for what it does to its plan. While its request runs it says so, is aria-disabled and does nothing. Drawn again, the focus stays on a button, or goes to its card once the button is gone. At 760, 1440 and 1920 px the buttons are targets at least 24 px square inside their cards, overlap nothing, and wrap onto a second row when they don't fit side by side.",
+      "tests": [
+        "ui::the_plans_views_cards_and_buttons_are_reached_by_keyboard_and_named_as_the_plan_views"
+      ]
+    }
+  ]
+}

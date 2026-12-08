@@ -1,0 +1,411 @@
+// The Plans view's graph (issue #1499): every plan running, waiting or paused here, and each
+// that ended in the last day, as one graph, with the chains their waits make, what holds each
+// and which peers run their steps. Worked out from the page's state with no DOM: the Plans
+// view draws it, and works it out again as the state changes, as the plan cards in Tasks do.
+// - Each plan is a node: its title and the issue it is for, its steps by status for its
+//   progress strip, its running steps with the peers they run on, when it started or when it
+//   ended and how, and its wait: lines.
+// - Plan B gets an arrow from plan A for each of its wait: lines on an issue A works on (one
+//   its steps name with issue= or are tracked on, or its run's, from track:) or on A itself,
+//   or the run that resumes A; the arrow says what B waits for, as its card in Tasks words it
+//   ("#1399 to merge"). A plan that waits for two issues gets two arrows.
+// - A wait no plan will meet is a node of its own, with an arrow to each plan it holds,
+//   flagged as holding their chain: an open issue no running, waiting or paused plan works on
+//   (one whose plan failed, was cancelled, or ended while the issue stayed open too), one
+//   closed as not planned, or a plan that failed or was cancelled.
+// - Plans joined by arrows make a chain, each plan after those it waits for.
+// - The squad's peers, each with the plan steps it runs now and its free slots.
+// It reads a plan's family with ui/plan-family.js and its steps' statuses as the plan view's
+// cards show them (ui/plan-graph.js), so the page loads it after both.
+"use strict";
+
+const plansGraph = (() => {
+  /// How long an ended plan stays in the graph, in ms.
+  const DAY = 24 * 60 * 60 * 1000;
+  /// The statuses a plan's steps are counted by, in this order (any other after them), as the
+  /// plan view's summary strip counts them.
+  const STATUSES = ["done", "running", "paused", "waiting", "failed", "skipped", "cancelled", "resumed"];
+  /// The states of a wait: line that still holds its plan: it waits, or waits for its owner.
+  const HOLDING = new Set(["waiting", "blocked"]);
+  /// How the agent starts the words of a wait that holds its plan for its owner.
+  const FOR_YOU = "Waiting for you: ";
+  /// The most characters of a step's task a plan's title takes when nothing else names it.
+  const TITLE_CHARS = 80;
+
+  /// Whether step task `t` hasn't ended.
+  const going = (t) => t.status === "running" || t.status === "waiting";
+
+  /// Whether a plan that ended `how` met what waits for it.
+  const endedWell = (how) => how === "merged" || how === "done";
+
+  /// The repository of a GitHub issue's or pull request's link, in lower case, if it names one.
+  function repoOf(url) {
+    const m = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(?:issues|pull)\/\d+/.exec(String(url ?? ""));
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  /// What the value of a wait: line names: { plan } for "plan N", { repo, number } for "#N"
+  /// (repo null) or "owner/repo#N"; null for anything else.
+  function named(text) {
+    const s = String(text ?? "").trim();
+    const plan = /^plan\s+(\d+)$/i.exec(s);
+    if (plan) return { plan: Number(plan[1]) };
+    const issue = /^(?:([^\s#/]+\/[^\s#/]+))?#(\d+)$/.exec(s);
+    return issue ? { repo: issue[1] ? issue[1].toLowerCase() : null, number: Number(issue[2]) } : null;
+  }
+
+  /// The peer step task `t` runs or ran on: its card's, else its target's (`peer:folder`);
+  /// none for a step no peer runs (Microsoft 365, availability) or a squad's no member has yet.
+  function peerOf(t) {
+    if (t.workiq || t.availability) return null;
+    const who = t.card?.peer || String(t.target ?? "").split(":")[0];
+    return who && !who.startsWith("#") ? who.replace(/^@/, "") : null;
+  }
+
+  /// The first line of the first of `steps`' tasks with words in it, as a plan's title when
+  /// nothing else names it: TITLE_CHARS at most, ending with "…" when cut.
+  function firstLine(steps) {
+    for (const t of steps) {
+      const line = String(t.prompt ?? "").split("\n").map((l) => l.trim()).find(Boolean);
+      if (!line) continue;
+      const chars = [...line.replace(/\s+/g, " ")];
+      return chars.length > TITLE_CHARS ? `${chars.slice(0, TITLE_CHARS - 1).join("")}…` : chars.join("");
+    }
+    return "";
+  }
+
+  /// Plan `steps`' wait: lines in order (plan_run.waits: its wait: lines, then the waits its
+  /// owner added), each { wait, state, text, open, by }, with any its cards still wait for
+  /// (paused.waits) that plan_run doesn't list, as an older agent's don't.
+  function waitLines(steps) {
+    const lines = (steps.find((t) => t.plan_run?.waits?.length)?.plan_run.waits ?? []).map((w) => ({
+      wait: String(w.wait ?? ""),
+      state: String(w.state ?? "waiting"),
+      text: String(w.text ?? ""),
+      open: typeof w.open === "boolean" ? w.open : null,
+      by: Number.isFinite(w.by?.plan) ? w.by.plan : null,
+    }));
+    for (const w of steps.find((t) => t.paused?.waits?.length)?.paused.waits ?? []) {
+      if (lines.some((l) => l.wait === String(w.wait))) continue;
+      lines.push({ wait: String(w.wait ?? ""), state: w.blocked ? "blocked" : "waiting", text: String(w.text ?? ""), open: null, by: null });
+    }
+    return lines.filter((l) => l.wait);
+  }
+
+  /// How plan `p` (planFamilies's) ended, from its steps: "resumed" when a later run took it
+  /// up, "cancelled", "failed" (a step failed or was skipped, or its pull request was closed
+  /// without being merged), "merged" (its pull requests merged) or "done".
+  function endedHow(p) {
+    const steps = p.steps;
+    if (p.children.length) return "resumed";
+    if (steps.some((t) => t.status === "cancelled")) return "cancelled";
+    if (steps.some((t) => t.status === "failed" || t.status === "skipped" || t.card?.pull?.state === "closed")) return "failed";
+    return steps.some((t) => t.pull_request) ? "merged" : "done";
+  }
+
+  /// Plan `p` (planFamilies's: its steps' tasks, in plan order, and the runs that resume it)
+  /// as its node shows it, and the issues it works on; `runs` are the saved runs, which name
+  /// an ended plan whose steps don't say what it is about.
+  function planOf(p, runs) {
+    const steps = p.steps;
+    const run = (key) => steps.map((t) => t.plan_run?.[key]).find((v) => v != null && v !== "");
+    const live = steps.some(going);
+    // Once one of its steps has started, or asks a person to approve it, it runs.
+    const started = steps.some((t) => t.status !== "waiting" || t.approval_wait);
+    const pause = live ? steps.find((t) => t.paused?.plan)?.paused.plan ?? null : null;
+    const statuses = steps.map((t) => planFamilyStatus(t, p, planGraph.liveStatus));
+    const order = [...STATUSES, ...new Set(statuses.filter((s) => !STATUSES.includes(s)))];
+    const finished = steps.map((t) => t.finished_ms).filter(Number.isFinite);
+    const startedAt = steps.map((t) => t.started_ms).filter(Number.isFinite);
+    const lead = steps.find((t) => t.for_peer)?.for_peer ?? null;
+    const runId = steps.find((t) => t.run)?.run ?? null;
+    const saved = runId ? runs.find((r) => r.id === runId)?.title : null;
+    const own = steps.find((t) => t.shape?.named_issue && t.issue)?.issue ?? null;
+    const record = steps.find((t) => t.plan_issue)?.plan_issue ?? null;
+    const works = [];
+    for (const issue of steps.flatMap((t) => [t.issue, t.plan_issue])) {
+      if (!Number.isFinite(issue?.number)) continue;
+      const repo = repoOf(issue.url);
+      if (!works.some((w) => w.number === issue.number && w.repo === repo)) works.push({ number: issue.number, repo });
+    }
+    const how = live ? null : endedHow(p);
+    const node = {
+      type: "plan",
+      key: `plan:${p.id}`,
+      id: p.id,
+      title: run("title") || saved || (lead ? `Team run for ${lead}'s team step` : firstLine(steps)),
+      issue: own ?? record,
+      state: !live ? "ended" : pause ? "paused" : started ? "running" : "waiting",
+      live,
+      paused: pause,
+      lead,
+      resumes: p.parent ?? null,
+      startedMs: run("started_ms") ?? (startedAt.length ? Math.min(...startedAt) : null),
+      endedMs: live ? null : run("ended_ms") ?? (finished.length ? Math.max(...finished) : null),
+      ended: how ? { how, resumedIn: how === "resumed" ? p.children.at(-1) : null } : null,
+      total: steps.length,
+      steps: steps.map((t, i) => ({ step: t.step, task: t.id, status: statuses[i] })),
+      counts: order.map((status) => ({ status, count: statuses.filter((s) => s === status).length })).filter((c) => c.count),
+      running: steps.filter((_, i) => statuses[i] === "running").map((t) => ({
+        step: t.step,
+        task: t.id,
+        peer: peerOf(t),
+        since: t.card?.started_ms ?? t.started_ms ?? null,
+        doing: t.progress?.text || null,
+      })),
+      waits: waitLines(steps).map((w) => ({ ...w, label: labelOf(w, null), from: [], hold: null })),
+      holding: [],
+      after: [],
+      heldBy: [],
+      chain: null,
+    };
+    node.holding = live ? node.waits.filter((w) => HOLDING.has(w.state)).map((w) => w.wait) : [];
+    // Its bare #N waits are in the plans' tracker repository, where its own record is.
+    return { node, works, repo: repoOf(record?.url) };
+  }
+
+  /// The plans of `plans` (by id: { node, works, repo }) that work on what wait `w` of plan
+  /// `b` waits for: for "plan N", the newest run of N's family (`families`), the one that goes
+  /// on with it; for an issue, each plan whose steps work on it or whose run is tracked on it.
+  /// When none of them runs, the plan the agent says works on it (`by`), if it runs.
+  function workersOf(w, b, plans, families) {
+    const what = named(w.wait);
+    const found = [];
+    if (what?.plan != null) {
+      let id = what.plan;
+      for (const seen = new Set([id]); ;) {
+        const next = families.get(id)?.children.at(-1);
+        if (next == null || seen.has(next)) break;
+        seen.add(next);
+        id = next;
+      }
+      if (plans.has(id)) found.push(plans.get(id));
+    } else if (what) {
+      const repo = what.repo ?? b.repo;
+      for (const p of plans.values()) {
+        if (p.works.some((i) => i.number === what.number && (!repo || !i.repo || i.repo === repo))) found.push(p);
+      }
+    }
+    const by = w.by != null ? plans.get(w.by) : null;
+    if (by?.node.live && !found.some((p) => p.node.live) && !found.includes(by)) found.push(by);
+    return found.filter((p) => p.node.id !== b.node.id).map((p) => p.node);
+  }
+
+  /// What plan `from` (none: a wait no plan will meet) gives wait `w`, as an arrow's label:
+  /// what the plan waits for, as its card in Tasks says it without the title: "#1399 to merge",
+  /// "plan 752 to finish and merge its pull requests", or, when a later run goes on with that
+  /// plan, "plan 752, resumed as plan 760, to finish and merge its pull requests".
+  function labelOf(w, from) {
+    const what = named(w.wait);
+    if (what?.plan == null) return `${w.wait} to merge`;
+    const resumed = from && from.id !== what.plan ? `, resumed as plan ${from.id},` : "";
+    return `${w.wait}${resumed} to finish and merge its pull requests`;
+  }
+
+  /// What the node of wait `w`, which no plan will meet, says (`why`: "no-plan", "blocked",
+  /// "failed" or "cancelled"): "#1398: open, and no plan works on it"; for one that holds its
+  /// plan for its owner, the agent's words for it ("#1455 (Old idea) was closed as not
+  /// planned"); "plan 650: failed, and no run resumes it".
+  function holdText(w, why) {
+    if (why === "blocked") {
+      const said = w.text.startsWith(FOR_YOU) ? w.text.slice(FOR_YOU.length) : w.text;
+      return said || `${w.wait}: it waits for you`;
+    }
+    if (why === "failed" || why === "cancelled") return `${w.wait}: ${why}, and no run resumes it`;
+    return `${w.wait}: ${w.open === true ? "open, and " : ""}no plan works on it`;
+  }
+
+  /// Chain `members` (nodes) in order: each after the nodes whose arrows (of `arrows`) go to
+  /// it, the oldest plan first of those that can come next, a wait no plan will meet just
+  /// before the first plan it holds. Should waits go round in a ring, the oldest left breaks it.
+  function ordered(members, arrows) {
+    const rank = (n) => (n.type === "plan" ? n.id : Math.min(...n.holds) - 0.5);
+    const first = (a, b) => rank(a) - rank(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    const left = new Map(members.map((n) => [n.key, 0]));
+    const out = new Map(members.map((n) => [n.key, []]));
+    for (const a of arrows) {
+      if (!left.has(a.to)) continue;
+      left.set(a.to, left.get(a.to) + 1);
+      out.get(a.from).push(a.to);
+    }
+    const order = [];
+    const placed = new Set();
+    while (order.length < members.length) {
+      const open = members.filter((n) => !placed.has(n.key));
+      const free = open.filter((n) => left.get(n.key) === 0);
+      const next = [...(free.length ? free : open)].sort(first)[0];
+      placed.add(next.key);
+      order.push(next);
+      for (const to of out.get(next.key)) left.set(to, left.get(to) - 1);
+    }
+    return order;
+  }
+
+  /// The Plans view's graph of the page's `state` (`tasks`, `runLinks`, `runs` and `peers`, as
+  /// GET /api/state, GET /api/runs and the live messages give them), as of `now` (ms):
+  /// - `nodes`, chain by chain, each chain's in order (see ordered): a plan's (`type` "plan")
+  ///   for each plan running, waiting or paused, and each that ended in the last day:
+  ///   - `key` ("plan:752"), `id`, `title` (what it is about), `issue` ({ number, url }: the
+  ///     one its steps name with issue=, else its run's), `lead` (the peer whose team step it
+  ///     runs, for a team run this agent leads) and `resumes` (the plan whose run it resumes);
+  ///   - `state`: "running" (one of its steps started), "waiting", "paused" (`paused`: who
+  ///     paused it and when, { by, at_ms }) or "ended", and `live` (it hasn't ended);
+  ///   - `startedMs`, `endedMs` and `ended`: { how, resumedIn }, `how` being "merged" (its
+  ///     pull requests merged), "done", "failed", "cancelled" or "resumed" (in plan
+  ///     `resumedIn`);
+  ///   - its progress: `total`, `steps` ({ step, task, status } in plan order, each status as
+  ///     its card in the plan view shows it) and `counts` ({ status, count } by status, in the
+  ///     order of STATUSES);
+  ///   - `running`: each running step, { step, task, peer, since, doing }: the peer it runs
+  ///     on, since when and what it is doing now;
+  ///   - `waits`: its wait: lines in order, { wait, state, text, open, by, label, from, hold }:
+  ///     what it waits for ("#1399", "plan 752"), "waiting", "blocked" (it waits for its
+  ///     owner), "met" or "dropped" (started without it), the card's words, whether the issue
+  ///     is open, the plan the agent says works on it, what it waits for in words (its arrows'
+  ///     label), the keys of the plans its arrows come from, and the key of its node if no plan
+  ///     will meet it;
+  ///   - `holding`: the waits that still hold it, which Start now drops;
+  ///   - `after`: the keys of the nodes its arrows come from, in wait order; `heldBy`: the
+  ///     keys of the waits no plan will meet that hold it, directly or through the plans it
+  ///     waits for; `chain`: its chain's index.
+  ///   A wait no plan will meet is a node (`type` "hold") of its own: `key` ("wait:#1398"),
+  ///   `wait`, `why` ("no-plan", "blocked", "failed" or "cancelled"), `text` (what it says:
+  ///   "#1398: open, and no plan works on it"), `open`, `plans` (the plans here that work or
+  ///   worked on what it waits for), `holds` (the plans it holds), `held` (those and the plans
+  ///   that wait for them), `flagged` (always: it holds its chain), `after` and `chain`.
+  /// - `arrows`, chain by chain, by the node they go to, in its wait order: { from, to (node
+  ///   keys), wait, label, text, state (the wait's), flagged (from a wait no plan will meet),
+  ///   chain }. A met wait keeps its arrow from the plan that met it; a dropped one has none.
+  /// - `chains`: each chain's node keys, in order: the chains with a plan that hasn't ended
+  ///   first, then by their oldest plan.
+  /// - `peers`: each of the squad's peers (`peers`), { id, name, machine, steps, slots, running,
+  ///   queued, free, paused }: the plan steps it runs now ({ plan, step, task }), its task
+  ///   slots, how many tasks it runs and has queued, its free slots (when it says its load) and
+  ///   whether it is paused.
+  function of(state, { now = Date.now() } = {}) {
+    const families = planFamilies(state?.tasks ?? [], state?.runLinks ?? []);
+    const runs = state?.runs ?? [];
+    const plans = new Map([...families.values()].sort((a, b) => a.id - b.id).map((p) => [p.id, planOf(p, runs)]));
+    const shown = [...plans.values()].filter(({ node: n }) => n.live || (n.endedMs != null && now - n.endedMs <= DAY));
+    const isShown = new Set(shown.map((p) => p.node.id));
+    const holds = new Map();
+    const arrows = [];
+    const hold = (w, why, workers, b) => {
+      const key = `wait:${w.wait}`;
+      let h = holds.get(key);
+      if (!h) {
+        h = { type: "hold", key, wait: w.wait, why, text: holdText(w, why), open: w.open, plans: [], holds: [], held: [], flagged: true, after: [], chain: null };
+        holds.set(key, h);
+      } else if (why === "blocked" && h.why !== "blocked") {
+        Object.assign(h, { why, text: holdText(w, why) });
+      }
+      for (const p of workers) if (!h.plans.includes(p.id)) h.plans.push(p.id);
+      if (!h.holds.includes(b.id)) h.holds.push(b.id);
+      return h;
+    };
+    for (const b of shown) {
+      for (const w of b.node.waits) {
+        if (w.state === "dropped" || (!b.node.live && w.state !== "met")) continue;
+        const workers = workersOf(w, b, plans, families);
+        let from = [];
+        let held = null;
+        if (w.state === "met") {
+          from = workers.filter((p) => isShown.has(p.id) && endedWell(p.ended?.how));
+        } else if (w.state === "blocked") {
+          held = hold(w, "blocked", workers, b.node);
+        } else if (workers.some((p) => p.live)) {
+          from = workers.filter((p) => p.live);
+        } else if (named(w.wait)?.plan != null) {
+          // The plan it waits for ended: met once its pull requests merged, never otherwise.
+          const [p] = workers;
+          if (p && endedWell(p.ended?.how)) from = isShown.has(p.id) ? [p] : [];
+          else if (p) held = hold(w, p.ended?.how === "cancelled" ? "cancelled" : "failed", workers, b.node);
+        } else {
+          held = hold(w, "no-plan", workers, b.node);
+        }
+        w.label = labelOf(w, from[0] ?? null);
+        w.from = from.map((p) => p.key);
+        w.hold = held?.key ?? null;
+        const arrow = (source) => arrows.push({
+          from: source.key, to: b.node.key, wait: w.wait, label: w.label, text: w.text, state: w.state,
+          flagged: source.type === "hold", chain: null, seq: arrows.length,
+        });
+        for (const p of from) arrow(p);
+        if (held) arrow(held);
+      }
+    }
+
+    // Chains: the nodes joined by arrows, each in order.
+    const all = [...shown.map((p) => p.node), ...holds.values()];
+    const root = new Map(all.map((n) => [n.key, n.key]));
+    const find = (key) => {
+      let k = key;
+      while (root.get(k) !== k) k = root.get(k);
+      return k;
+    };
+    for (const a of arrows) root.set(find(a.from), find(a.to));
+    const groups = new Map();
+    for (const n of all) {
+      const k = find(n.key);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(n);
+    }
+    const chains = [...groups.values()].map((members) => ({
+      members,
+      live: members.some((n) => n.type === "hold" || n.live),
+      oldest: Math.min(...members.filter((n) => n.type === "plan").map((n) => n.id)),
+    })).sort((a, b) => Number(b.live) - Number(a.live) || a.oldest - b.oldest)
+      .map(({ members }) => ordered(members, arrows));
+    const nodes = chains.flat();
+    const at = new Map(nodes.map((n, i) => [n.key, i]));
+    chains.forEach((chain, i) => {
+      for (const n of chain) n.chain = i;
+    });
+    arrows.sort((a, b) => at.get(a.to) - at.get(b.to) || a.seq - b.seq);
+    for (const a of arrows) {
+      delete a.seq;
+      a.chain = nodes[at.get(a.to)].chain;
+      const to = nodes[at.get(a.to)];
+      if (!to.after.includes(a.from)) to.after.push(a.from);
+    }
+
+    // What each wait no plan will meet holds: its plans, and those that wait for them.
+    const byKey = new Map(nodes.map((n) => [n.key, n]));
+    for (const h of holds.values()) {
+      const held = new Set();
+      const queue = h.holds.map((id) => `plan:${id}`);
+      while (queue.length) {
+        const key = queue.shift();
+        if (held.has(key)) continue;
+        held.add(key);
+        for (const a of arrows) if (a.from === key && HOLDING.has(a.state)) queue.push(a.to);
+      }
+      const keys = [...held].sort((x, y) => at.get(x) - at.get(y));
+      h.held = keys.map((key) => byKey.get(key).id);
+      for (const key of keys) byKey.get(key).heldBy.push(h.key);
+    }
+
+    const running = nodes.filter((n) => n.type === "plan" && n.live)
+      .flatMap((n) => n.running.map((r) => ({ plan: n.id, step: r.step, task: r.task, peer: r.peer })));
+    const count = (n) => (Number.isFinite(n) ? n : null);
+    const peers = (state?.peers ?? []).map((p) => {
+      const load = p.load ?? null;
+      const [slots, busy] = [count(load?.slots), count(load?.running)];
+      const report = p.availability?.pause;
+      return {
+        id: p.id ?? null,
+        name: p.name,
+        machine: p.machine?.id ?? null,
+        steps: running.filter((r) => r.peer === p.name).map(({ plan, step, task }) => ({ plan, step, task })),
+        slots,
+        running: busy,
+        queued: count(load?.queued),
+        free: slots == null ? null : Math.max(0, slots - (busy ?? 0)),
+        paused: Boolean(p.paused || p.availability?.standby || (report != null ? report !== "online" : load?.paused)),
+      };
+    });
+    return { now, nodes, arrows, chains: chains.map((chain) => chain.map((n) => n.key)), peers };
+  }
+
+  return { DAY, STATUSES, of };
+})();

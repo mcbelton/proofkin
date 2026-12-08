@@ -212,7 +212,10 @@ pub(super) fn start_resumed(
     let repos = project_repos(s, &resumed.plan);
     let peers = s.agent.peers();
     // It waits for nothing: the run it resumes did.
-    let plan_run = PlanRunView::starting(now_ms(), &[]);
+    let plan_run = PlanRunView {
+        title: crate::plan::waits::plan_title(&resumed.plan),
+        ..PlanRunView::starting(now_ms(), &[])
+    };
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
         view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
@@ -1241,14 +1244,22 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
         .map_err(|e| format!("{e:#}"))?;
     let work = crate::plan::work_context(profile, &running).map_err(|e| format!("{e:#}"))?;
     let recipients = crate::plan::Recipients::of(&shared.agent, profile);
-    // Its tasks kept when it started, unless they were kept by an older release (#1399).
+    // Its tasks kept when it started, unless they were kept by an older release (#1399), with
+    // what it is about, which an older one didn't keep (#1499).
     let started = u128::from(progress.started) * 1000;
+    let title = crate::plan::waits::plan_title(&plan);
+    let kept = |t: &mut TaskView| {
+        t.plan_run.started_ms.get_or_insert(started);
+        if t.plan_run.title.is_empty() {
+            t.plan_run.title.clone_from(&title);
+        }
+    };
     let mut open = 0;
     for (step, id) in &progress.steps {
         match progress.finished.get(step) {
             // It ended after the tasks were last kept: shown as it ended.
             Some(state) => shared.update_task(*id, |t| {
-                t.plan_run.started_ms.get_or_insert(started);
+                kept(t);
                 if t.output.as_deref() == Some(STOPPED) {
                     apply_state(shared, t, state);
                 }
@@ -1256,7 +1267,7 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
             None => {
                 open += 1;
                 shared.update_task(*id, |t| {
-                    t.plan_run.started_ms.get_or_insert(started);
+                    kept(t);
                     t.status = "waiting";
                     t.output = None;
                     t.finished_ms = None;

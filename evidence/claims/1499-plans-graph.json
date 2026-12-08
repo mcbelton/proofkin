@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLANS-GRAPH-NODES-1499",
+      "area": "ui",
+      "claim": "The Plans view's graph (ui/plans-graph.js, issue #1499, served and loaded after the plan graph and plan family scripts it reads plans with) works out from the page's state, with no DOM, one node per plan running, waiting or paused, and per plan that ended in the last day (not one that ended before): its id, title and the issue it is for (the one its steps name, else its run's), its state, its steps counted by status as the plan view's cards show them (a pull request step that only waits for CI is waiting), its running steps each with the peer it runs on, since when and what it is doing, when it started or when it ended and how (merged, done, failed, cancelled, or resumed in a later plan), and its wait: lines, those that still hold it apart for Start now. It lists each of the squad's peers with the plan steps it runs now, its machine, its free slots and whether it is paused.",
+      "tests": [
+        "ui::the_plans_graph_has_a_node_per_plan_with_its_progress_and_its_running_steps_peers",
+        "ui::the_plans_graph_lists_each_peer_with_the_plan_steps_it_runs_and_its_free_slots",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    },
+    {
+      "id": "UI-PLANS-GRAPH-ARROWS-1499",
+      "area": "ui",
+      "claim": "In the Plans view's graph (issue #1499), plan B gets an arrow from plan A for each of B's wait: lines on an issue A works on (one its steps name or are tracked on, or its run's) or on A itself, or the run that resumes A, in wait order, each saying what B waits for as its card in Tasks words it (\"#1399 to merge\"): a plan that waits for two issues gets two. Plans joined by arrows make one chain, each plan after those it waits for. A wait no plan will meet is a node of its own with an arrow to each plan it holds, flagged as holding their chain, which those plans and the plans that wait for them say: an open issue no running, waiting or paused plan works on (\"#1053: open, and no plan works on it\", as when its plan failed, was cancelled, or ended while it stayed open), one closed as not planned, or a plan that failed or was cancelled. A met wait keeps its arrow from the plan that met it; a dropped one has none.",
+      "tests": [
+        "ui::the_plans_graph_draws_an_arrow_per_wait_in_wait_order_saying_what_it_waits_for",
+        "ui::a_wait_no_plan_will_meet_is_a_node_of_its_own_flagged_as_holding_its_chain"
+      ]
+    },
+    {
+      "id": "PLAN-RUN-TITLE-1499",
+      "area": "web-ui",
+      "claim": "Each step of a plan carries what the plan is about for the Plans view (issue #1499) in its plan_run: its about: line, else its first claim, else its first step's task, in a line, set when the plan starts or a run resumes it, and kept in tasks.json after a restart.",
+      "tests": [
+        "lib::ui::plan_view::a_plans_steps_say_what_the_plan_is_about",
+        "lib::ui::kept_tasks::a_plan_steps_card_and_its_plans_run_are_kept_after_a_restart"
+      ]
+    }
+  ]
+}

@@ -198,6 +198,8 @@ const BRANCHES_JS: &str = include_str!("../ui/branches.js");
 const RESUME_JS: &str = include_str!("../ui/resume.js");
 const TASK_CLEAR_JS: &str = include_str!("../ui/task-clear.js");
 const PLAN_FAMILY_JS: &str = include_str!("../ui/plan-family.js");
+const PLANS_GRAPH_JS: &str = include_str!("../ui/plans-graph.js");
+const PLANS_VIEW_JS: &str = include_str!("../ui/plans-view.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const MENU_JS: &str = include_str!("../ui/menu.js");
@@ -2327,6 +2329,14 @@ async fn start_inner(
         .route(
             "/plan-family.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
+        )
+        .route(
+            "/plans-graph.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLANS_GRAPH_JS) }),
+        )
+        .route(
+            "/plans-view.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLANS_VIEW_JS) }),
         )
         .route(
             "/m365.js",

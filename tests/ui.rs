@@ -14291,6 +14291,8 @@ async fn the_page_follows_the_ux_guidelines() {
         "/resume.js",
         "/task-clear.js",
         "/plan-family.js",
+        "/plans-graph.js",
+        "/plans-view.js",
         "/m365.js",
         "/link.js",
         "/menu.js",
@@ -14997,6 +14999,185 @@ fn the_plan_layout_stacks_parallel_steps_and_draws_each_needed_arrow_once() {
 #[test]
 fn the_plan_layout_never_shrinks_and_wraps_long_names_so_nothing_is_cut() {
     plan_layout_cases("sizes");
+}
+
+/// Runs one section of the Plans view's cases (tests/plans_graph.test.cjs, #1499) in node, which
+/// loads ui/plan-graph.js, ui/plan-family.js and ui/plans-graph.js after app.js's functions
+/// (tests/app-loader.cjs), as the page does, then ui/plans-view.js, which draws on the small fake
+/// page of tests/fake-page.cjs, and reads a fake state of the plans the boss ran on 2026-12-07.
+/// The page's sections draw it in app.js's own Tasks pane and the dialogs of ui/index.html.
+fn plans_graph_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plans_graph.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Plans view's graph tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Plans view's graph (#1499) has one node per plan running, waiting or paused, and per
+/// plan that ended in the last day (not one that ended before), with its title, the issue it
+/// is for and its state; its steps counted by status, as the plan view's cards show them; its
+/// running steps, each with the peer it runs on (a pull request that waits for CI runs
+/// nowhere); when it started, or when it ended and how; and its waits, those that still hold
+/// it apart. The page loads it after the scripts it reads plans with.
+#[test]
+fn the_plans_graph_has_a_node_per_plan_with_its_progress_and_its_running_steps_peers() {
+    plans_graph_cases("plans");
+}
+
+/// The Plans view's graph (#1499) gives a plan an arrow from each plan that works on an issue
+/// it waits for, in wait order, each saying what it waits for as the plan's card in Tasks
+/// words it ("#1399 to merge"); a plan that waits for two issues gets two. Plans joined by
+/// arrows make one chain, each plan after those it waits for; two plans that wait for each
+/// other are both in it, the older first.
+#[test]
+fn the_plans_graph_draws_an_arrow_per_wait_in_wait_order_saying_what_it_waits_for() {
+    plans_graph_cases("arrows");
+}
+
+/// In the Plans view's graph (#1499) a wait no plan will meet is a node of its own with an
+/// arrow to each plan it holds, flagged as holding their chain: an open issue no running,
+/// waiting or paused plan works on (its plan failed, was cancelled, or ended while it stayed
+/// open, or the plans on its number work in another repository), one closed as not planned, a
+/// plan that failed or was cancelled. A wait on a plan that was resumed comes from its resume,
+/// and one the agent says a running plan works on from that plan; a met wait keeps its arrow
+/// from the plan that met it, and a dropped one has none.
+#[test]
+fn a_wait_no_plan_will_meet_is_a_node_of_its_own_flagged_as_holding_its_chain() {
+    plans_graph_cases("holds");
+}
+
+/// The Plans view's graph (#1499) lists each peer with the plan steps it runs now, its machine,
+/// its free slots and whether it is paused; each running step names the same peer on its
+/// plan's node.
+#[test]
+fn the_plans_graph_lists_each_peer_with_the_plan_steps_it_runs_and_its_free_slots() {
+    plans_graph_cases("peers");
+}
+
+/// The Plans view (#1499, ui/plans-view.js) draws a card per plan running, waiting or paused and
+/// per plan that ended in the last day, and one for a wait no plan will meet, as the plan view's
+/// cards are drawn: each plan's id, title and issue (a link that opens a new tab), its status as
+/// an icon, a stripe and words saying when it started or when and how it ended (an ended plan's
+/// card dimmed), a progress strip with a segment per step in plan order in its status's color
+/// and its steps counted by status in words, and its running steps each naming its peer.
+#[test]
+fn the_plans_view_draws_a_card_per_plan_with_its_progress_strip_and_its_running_steps_peers() {
+    plans_graph_cases("cards");
+}
+
+/// The Plans view (#1499) draws an arrow per wait, in wait order, each ending at its label: the
+/// line of the card it goes to that says what that plan waits for ("Waits for #1399 to merge"),
+/// two lines and two arrows for a plan that waits for two issues; a met wait keeps its dotted
+/// arrow and a dropped one has none, their lines saying so.
+#[test]
+fn the_plans_view_draws_an_arrow_per_wait_in_wait_order_ending_at_its_label() {
+    plans_graph_cases("labels");
+}
+
+/// The Plans view (#1499) puts each wait no plan will meet on a card of its own, flagged as
+/// holding its chain ("Holds its chain: plans 761 and 762"), with a dashed arrow to the line of
+/// each plan it holds; the plans it holds, directly or through the plans they wait for, say what
+/// holds them. A wait on an open issue whose plan failed or was cancelled is flagged as one no
+/// plan works on, its card naming the plan that worked on it.
+#[test]
+fn the_plans_view_flags_each_wait_no_plan_will_meet_on_a_card_of_its_own() {
+    plans_graph_cases("flagged");
+}
+
+/// The Plans view (#1499) draws a row of the squad's peers over the plans, side by side and
+/// wrapping, each with its state, its free slots and the plan steps it runs now; hovering a plan
+/// lights up the peer its running step is on, and focusing a peer the plans it runs steps of.
+#[test]
+fn the_plans_view_draws_a_row_of_the_peers_with_the_plan_steps_they_run_and_their_free_slots() {
+    plans_graph_cases("row");
+}
+
+/// The Plans view (#1499) is laid out with the plan view's layout: a chain of plans reads left
+/// to right and wraps onto rows like the plan view's steps (six places a row at 1440 px, three at
+/// 760, eight at 1920), the plans of a layer that can run at once stacked, and independent plans
+/// side by side, where the plan view's layout on its own would stack them in one layer.
+#[test]
+fn the_plans_view_reads_chains_left_to_right_and_puts_independent_plans_side_by_side() {
+    plans_graph_cases("places");
+}
+
+/// The Plans view (#1499) at 760, 1440 and 1920 px, as the plan view's cases check it: at 100%,
+/// as wide as its view and never shrunk; no text under 12 px, each line inside its card, none cut;
+/// no card or heading overlapping another; every arrow straight lines through the gaps only, from
+/// its plan's card to its label; each card a focusable image named for screen readers, and the
+/// arrows said in the names of the cards they go to, as in the plan view.
+#[test]
+fn the_plans_view_reads_at_760_1440_and_1920_px_with_nothing_overlapping_or_under_12_px() {
+    plans_graph_cases("sizes");
+}
+
+/// The Plans view (#1499) is used by keyboard as the plan view is: Tab through the peers, then
+/// the plans chain by chain, each plan's issue after its card; the arrow keys along the arrows
+/// and in a layer's stack, Home and End; zoom never under 100%; and the focus kept on its card or
+/// link as the view is drawn again.
+#[test]
+fn the_plans_view_moves_along_its_arrows_by_keyboard_and_keeps_focus_when_drawn_again() {
+    plans_graph_cases("keys");
+}
+
+/// The Plans button in the Tasks pane's header (#1499) opens the Plans view in its dialog, as
+/// View graph opens a plan's view (#1399): titled and described, laid out for the dialog's width
+/// at 100%, in a dialog that uses the window, the focus on its first card; Escape and Close close
+/// it, the focus back on the Plans button. A plan's card is a button that opens that plan's view
+/// over it, live, the focus back on the card as it closes, even once the Plans view was drawn
+/// again; Enter on a step there shows its task in Tasks, closing both. A wait's or a peer's card
+/// opens nothing.
+#[test]
+fn the_plans_button_in_tasks_opens_the_plans_view_and_a_plans_card_opens_its_plan_view() {
+    plans_graph_cases("open");
+}
+
+/// Each plan's card in the Plans view (#1499) offers the buttons its card in Tasks offers: Pause
+/// plan, or Resume plan once paused, while it runs, waits or is paused, and Start now while waits
+/// hold it; none for an ended plan, a team run it leads or a wait no plan will meet. Pause plan
+/// and Resume plan send what they send in Tasks (POST /api/plans/{id}/pause and .../resume),
+/// say so while the request runs, there and in Tasks, sending nothing more, and keep the focus.
+#[test]
+fn the_plans_view_pauses_and_resumes_a_plan_with_the_requests_its_tasks_card_sends() {
+    plans_graph_cases("pause");
+}
+
+/// Start now on a plan's card in the Plans view (#1499) asks first, naming what the plan waits
+/// for, then sends DELETE /api/plans/{id}/waits, as Start without waiting on its card in Tasks
+/// does; declined (Cancel or Escape), it sends nothing, the focus back on it. Once the plan's
+/// waits are dropped, Start now is gone and its card has the focus.
+#[test]
+fn start_now_on_a_plans_card_asks_naming_its_waits_then_drops_them() {
+    plans_graph_cases("start");
+}
+
+/// The Plans view (#1499), open, is drawn again as the page's state changes, as the plan cards
+/// in Tasks are: a task the agent sends (a plan starts, or is paused elsewhere) and a peer's
+/// change show at once, in place, the focus kept, with no request or timer of its own; closed,
+/// it isn't drawn, and opened again it shows the latest.
+#[test]
+fn the_plans_view_is_drawn_again_as_the_state_changes_with_no_requests_of_its_own() {
+    plans_graph_cases("live");
+}
+
+/// The Plans view's cards and buttons (#1499) are reached by keyboard and named as the plan
+/// view's are: Tab through the peers, then each plan's card, its issue and its buttons; a plan's
+/// card a button that opens its plan view (Enter, Space or a click), the others images; each
+/// button pressed by Enter, Space or a click, named for what it does to its plan, saying when
+/// its request runs (aria-disabled, doing nothing); the focus kept on a button as the view is
+/// drawn again, or on its card once it is gone. At 760, 1440 and 1920 px its buttons are targets
+/// 24 px square at least inside their cards, overlapping nothing, wrapping when they don't fit.
+#[test]
+fn the_plans_views_cards_and_buttons_are_reached_by_keyboard_and_named_as_the_plan_views() {
+    plans_graph_cases("reach");
 }
 
 /// Runs one section of the workflow designer's cases (tests/plan_designer.test.cjs) in node,

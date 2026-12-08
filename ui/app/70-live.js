@@ -303,6 +303,8 @@ function applyEvent(msg) {
     if (typeof developRenderProjects === "function") developRenderProjects();
     renderWorkers();
     redrawChats();
+    // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
+    renderPlansDialog();
   }
 }
 
@@ -534,6 +536,9 @@ function init() {
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
   $("#graph-dialog").addEventListener("close", closedGraphDialog);
+  $("#plans-btn").addEventListener("click", (e) => openPlansDialog(e.currentTarget));
+  $("#plans-close").addEventListener("click", () => $("#plans-dialog").close());
+  $("#plans-dialog").addEventListener("close", closedPlansDialog);
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
   $("#pull-form").addEventListener("submit", submitPull);
   $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
@@ -658,7 +663,7 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
   initDevelop();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
