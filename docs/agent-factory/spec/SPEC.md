@@ -120,9 +120,16 @@ audit, operations). It lacks the factory around it.
 - Agents that change their own instructions, tools or models while they run.
 - Billing for provider usage beyond what providers report to the agent.
 
+## Decisions
+
+- The default gate is the same for every agent, with or without edit access: a 90% pass rate
+  overall and every requirement passing 2 of 3 repetitions, unless its blueprint sets a
+  stricter gate. Edit access doesn't make the default stricter, because a blueprint can
+  already ask for a stricter gate.
+- An agent with its own team plan (a multi-agent workflow) is evaluated as one case per team
+  run, scored on the lead's final result, what a requester gets. Each team step's result is
+  kept in the evaluation report as evidence; the steps aren't scored as cases of their own.
+
 ## Open questions
 
-- Should the default gate be a 90% pass rate overall, or 2 of 3 repetitions per requirement?
-- How is an agent with its own team plan (a multi-agent workflow) evaluated: as one case, or
-  step by step?
 - Should imported agents keep the publisher's version numbers, or get a local suffix?

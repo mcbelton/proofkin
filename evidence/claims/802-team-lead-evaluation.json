@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "FAC-TEAM-LEAD-EVAL-802",
+      "area": "agent-factory",
+      "claim": "An agent whose blueprint brings a team plan is evaluated as one case run per team run: the folder its evaluation worker shares for the evaluation has that team plan, and each run's task is a team step there (like a plan's team step: no checks, attempts or MCP servers of its own), so the run is graded on the lead's final answer, what a requester gets, and the report keeps the lead's signed evidence with each team step's signed evidence inside; the steps aren't runs of their own. An agent without a team plan still answers each case itself (issue #802).",
+      "tests": [
+        "lib::factory::runner::an_agent_that_leads_a_team_is_evaluated_as_one_team_run_per_case",
+        "lib::factory::runner::tasks_carry_the_builds_instructions_the_case_and_the_candidate"
+      ]
+    }
+  ]
+}

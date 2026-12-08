@@ -653,7 +653,8 @@ fn folder(
         worktrees,
         task_limit: None,
         mcp,
-        team: None,
+        // An agent that leads a team runs its team plan on each case.
+        team: bp.team.clone(),
         team_model: false,
         team_approval: false,
         pull_requests: false,
@@ -974,7 +975,9 @@ fn first_line(text: &str) -> &str {
     text.trim().lines().next().unwrap_or_default()
 }
 
-/// Run `run`'s task: the build's instructions, then its case's input.
+/// Run `run`'s task: the build's instructions, then its case's input. For an agent that leads
+/// a team (`share` has its team plan) it is a team step: one team run of that plan, whose
+/// lead's answer is graded, with each step's signed evidence inside the lead's.
 fn task_of(
     evaluation: &Evaluation,
     run: &EvalRun,
@@ -984,7 +987,8 @@ fn task_of(
     attempts: Option<u32>,
 ) -> LlmTask {
     let candidate = &evaluation.candidates[run.candidate];
-    let mut own = case.input.replace("{run}", &run.tag());
+    let brief = case.input.replace("{run}", &run.tag());
+    let mut own = brief.clone();
     if !case.fixtures.is_empty() {
         own += &format!(
             "\n\nThe files for this task are in your folder: {}.",
@@ -1003,11 +1007,21 @@ fn task_of(
     task.model = candidate.model.clone();
     task.effort = candidate.effort.clone();
     task.share = Some(SHARE.into());
-    task.checks = check_names(case);
-    if !task.checks.is_empty() {
-        task.attempts = attempts;
+    if share.team.is_some() {
+        // As a plan's team step: its team plan does the work, without checks, attempts or
+        // MCP servers of its own, and may go as far down as the plan says.
+        task.team = Some(crate::team::TeamRequest {
+            levels: crate::team::MAX_LEVELS,
+            chain: Vec::new(),
+            brief,
+        });
+    } else {
+        task.checks = check_names(case);
+        if !task.checks.is_empty() {
+            task.attempts = attempts;
+        }
+        task.mcp = share.mcp.keys().cloned().collect();
     }
-    task.mcp = share.mcp.keys().cloned().collect();
     task.title = Some(format!(
         "Evaluate {} on {} ({})",
         evaluation.agent,
@@ -1828,5 +1842,61 @@ mod tests {
             (task.checks.clone(), task.attempts),
             (vec!["test".to_owned()], Some(2))
         );
+        assert_eq!(
+            task.team, None,
+            "an agent that leads no team answers itself"
+        );
+    }
+
+    #[test]
+    fn an_agent_that_leads_a_team_is_evaluated_as_one_team_run_per_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(tmp.path().join("factory"));
+        let bp = blueprint(|v| {
+            v["team"] = json!("review @carol {task}");
+            v["capabilities"]["delegate"] = json!(true);
+            v["capabilities"]["access"] = json!("workspace-write");
+            v["capabilities"]["mcp"] = json!([]);
+        });
+        let fixtures = store.fixtures_dir(&bp.name);
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::write(fixtures.join("q3.pdf"), "Q3").unwrap();
+        let mut evaluation = crate::factory::report::tests::evaluation();
+        evaluation.agent = bp.name.clone();
+        evaluation.cases = cases(&bp, &evaluation.seeds, &store.evaluation_dir());
+        // Its evaluation's folder has its team plan, so its worker leads the team there.
+        let share = folder(&store, &evaluation, &bp, &ShareStore::default()).unwrap();
+        assert_eq!(share.team.as_deref(), Some("review @carol {task}"));
+        assert!(
+            !share.team_model,
+            "the blueprint's plan, not one a model writes"
+        );
+        let mut case = evaluation.case("E1").cloned().unwrap();
+        case.expect.push(json!({ "check": "test" }));
+        let run = EvalRun::new(0, "E1", 2);
+        let task = task_of(
+            &evaluation,
+            &run,
+            &case,
+            "\n### Agent: x\n",
+            &share,
+            Some(2),
+        );
+        // Each run is one team step: the whole team run is the case's run, graded on the
+        // lead's answer; its steps aren't runs of their own.
+        let request = task.team.clone().expect("a team step");
+        assert_eq!(request.brief, "Analyze q3.pdf");
+        assert!(request.chain.is_empty());
+        assert!(
+            task.prompt
+                .starts_with("Follow these instructions:\n\n### Agent: x\n"),
+            "{}",
+            task.prompt
+        );
+        assert!(task.prompt.contains("Analyze q3.pdf"), "{}", task.prompt);
+        assert_eq!(task.share.as_deref(), Some(SHARE));
+        // As a plan's team step: its team plan does the work and proves it.
+        assert!(task.checks.is_empty() && task.mcp.is_empty());
+        assert_eq!(task.attempts, None);
     }
 }
