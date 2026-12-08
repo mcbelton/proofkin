@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SKILLS-1",
+      "area": "plans",
+      "claim": "A repository's own skills (Markdown with front matter in `.proofkin/skills/` at the folder's top, tracked by git) go with every plan step in that folder: the worker that runs the step reads them from the step's workspace and puts them first among its instructions, and its signed output names each by its SHA-256. A profile skill of the same name that the step follows gives way to the repository's, which takes its place, unless the profile's owner says it overrides it (`overrides: repository` in its front matter): then the repository's is left out and the signed output says why. A step in another folder follows the profile's skill.",
+      "tests": [
+        "agents::a_repository_skill_goes_with_steps_in_its_folder_over_a_profile_skill_unless_told"
+      ]
+    },
+    {
+      "id": "REPO-SKILLS-2",
+      "area": "plans",
+      "claim": "A repository skill file that can't be used is left out, and the worker's signed output says which and why: a link (never followed, so a skill can't bring in a file from elsewhere on the worker), a file over 64 KB, one with no instructions, or a second file with the same skill's name. Files that aren't Markdown are not skills.",
+      "tests": [
+        "lib::repository_skills::unusable_repository_skill_files_are_left_out_and_said_so"
+      ]
+    }
+  ]
+}

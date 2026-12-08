@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|try|log|answer|accessibility> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|skills|try|log|answer|listening|accessibility> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -15,9 +15,9 @@ const contrastOf = require("./factory-contrast.cjs");
 const { app, loadApp } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
+const SECTIONS = ["card", "general", "general-kept", "skills", "try", "log", "answer", "listening", "accessibility"];
 const [section, base, token] = process.argv.slice(2);
-assert.ok(["card", "try", "log", "answer", "accessibility"].includes(section) && base && token,
-  "usage: standin.test.cjs <card|try|log|answer|accessibility> BASE_URL TOKEN");
+assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
 // ---------- the page: the card, its dialog and the confirmation dialog ----------
 const ui = path.join(__dirname, "..", "ui");
@@ -25,6 +25,8 @@ const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 
 const toasts = [];
 const requests = [];
+// What each request sent, as `requests` lists them.
+const bodies = [];
 const stamp = (ms) => new Date(ms).toISOString();
 const sandbox = Object.assign(loadApp({}), {
   document,
@@ -39,6 +41,7 @@ const sandbox = Object.assign(loadApp({}), {
   showAuthError: () => assert.fail("the agent refused the page's token"),
   fetch: (p, options) => {
     requests.push({ method: options?.method ?? "GET", path: p });
+    bodies.push(options?.body === undefined ? undefined : JSON.parse(options.body));
     return fetch(base + p, options);
   },
   toast: (message) => toasts.push(message),
@@ -109,6 +112,16 @@ function tick(sel, on = true) {
   assert.ok(box, `missing ${sel}`);
   box.checked = on;
 }
+
+/// Picks the option `value` of the select `sel`, which must offer it, as the browser does.
+async function pickFrom(sel, value) {
+  assert.ok($(sel).querySelectorAll("option").some((o) => o.value === value), `${sel} offers ${value}`);
+  $(sel).value = value;
+  await fire($(sel), "change");
+}
+
+/// The options of the select `sel`: each one's value and text.
+const optionsOf = (sel) => $(sel).querySelectorAll("option").map((o) => [o.value, o.textContent]);
 
 /// Submits the form `sel`, checking its button says `busy` and is disabled while it sends.
 async function submit(sel, button, busy) {
@@ -214,22 +227,22 @@ async function cardCases() {
   assert.equal($("#standin-label").value, "Alice's helper", "what was typed stays");
   assert.equal((await saved()).label.set, null, "a refused change saves nothing");
 
-  await type("#standin-model", "not a model");
-  await type("#standin-retention", "45d");
-  why = await refusal("PUT", "/api/standin", { label: "Alice's helper", model: "not a model", retention: "45d" }, "model");
-  await submit("#standin-general-form");
-  shownAt("standin-model", why);
-  assert.equal($("#standin-retention").getAttribute("aria-invalid"), null, "a field that passes is no longer invalid");
-
-  await type("#standin-model", "");
+  // The pickers: what the lists offer comes later (the general cases); a refusal of what is
+  // picked shows next to it, like an agent gone from the factory after the list was made.
+  await S.standinState.choosing;
+  assert.equal($("#standin-model").value, "");
+  assert.equal($("#standin-agent").value, "");
   assert.ok(textOf("#standin-agent-now").startsWith("Now: none: it answers by the built-in instructions"), textOf("#standin-agent-now"));
-  await type("#standin-agent", "no-such-agent");
-  why = await refusal("PUT", "/api/standin", { label: "Alice's helper", agent: "no-such-agent", retention: "45d" }, "agent");
-  await submit("#standin-general-form");
+  $("#standin-agent").append(S.el("option", { value: "gone-helper", text: "gone-helper 1.0.0" }));
+  await pickFrom("#standin-agent", "gone-helper");
+  await type("#standin-retention", "45d");
+  why = await refusal("PUT", "/api/standin", { label: "Alice's helper", agent: "gone-helper", retention: "45d" }, "agent");
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
   shownAt("standin-agent", why);
+  assert.equal($("#standin-retention").getAttribute("aria-invalid"), null, "a field that passes is no longer invalid");
   assert.equal((await saved()).agent.set, null, "a refused agent saves nothing");
 
-  await type("#standin-agent", "");
+  await pickFrom("#standin-agent", "");
   await pick("standin-away", "on");
   await submit("#standin-general-form", "#standin-general-submit", "Saving…");
   assert.equal(lastToast(), "Stand-in settings saved");
@@ -250,7 +263,7 @@ async function cardCases() {
   assert.equal(textOf("#standin-topic-list"), "No topics yet: add one below, and it answers questions on it.");
   const offered = (cls) => document.querySelectorAll(`#standin-topic-form input.${cls}`).map((c) => c.value);
   assert.deepEqual(offered("standin-knowledge"), info.offer.knowledge.map((k) => k.name));
-  assert.deepEqual(offered("standin-skill"), info.offer.skills.map((s) => s.name));
+  assert.deepEqual(offered("standin-skill").sort(), info.offer.skills.map((s) => s.name).sort());
   assert.deepEqual(offered("standin-mcp-tool"), ["get_ticket", "search_tickets"]);
   assert.deepEqual(document.querySelectorAll("#standin-topic-form input.standin-mcp-tools").map((i) => i.dataset.server), ["team-wiki"]);
   assert.deepEqual(document.querySelectorAll("#standin-topic-mcp-list legend").map((l) => l.textContent), ["team-wiki", "tickets"]);
@@ -266,6 +279,8 @@ async function cardCases() {
   shownAt("standin-topic-knowledge", why);
 
   tick('input.standin-knowledge[value="payments-release"]');
+  // release-notes isn't for answering questions: the search finds it.
+  await type("#standin-skill-search", "release-notes");
   tick('input.standin-skill[value="release-notes"]');
   tick('input.standin-mcp-tool[data-server="tickets"][value="get_ticket"]');
   await type('input.standin-mcp-tools[data-server="team-wiki"]', "search_pages, list_pages");
@@ -801,6 +816,422 @@ async function answerCases() {
   assert.ok(!bob.includes("sent to the asker"), bob);
 }
 
+// ---------- Where it listens ----------
+// tests/ui.rs signs alice in to the fake Work IQ CLI in its teams mode (the teams Payments and
+// Platform; the group chats Design review and Megan Bowen, Sam Lee, and the meeting chat
+// Weekly sync), watches the channel Platform / General through `proofkin standin channel
+// add`, and writes polls that read the Design review chat, that channel and a 1:1 chat.
+async function listeningCases() {
+  const PAYMENTS = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+  const PLATFORM = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+  const listeningPath = "/api/standin/listening";
+  const listening = async () => (await raw("GET", listeningPath)).body;
+  const modeOf = (name) => $(`select[aria-label="Mode in ${name}"]`);
+  const whenOf = (name) => $(`select[aria-label="When it answers in ${name}"]`);
+  /// Picks `value` in the select `select`, as the browser does.
+  const choose = async (select, value) => {
+    assert.ok(select.querySelectorAll("option").some((o) => o.value === value), `${select.getAttribute("aria-label")} offers ${value}`);
+    select.value = value;
+    await fire(select, "change");
+  };
+  /// The listed chats, teams and channels as the tab shows them: name, mode, when.
+  const listed = () => document.querySelectorAll("#standin-listened-list li.standin-entry").map((li) => [
+    li.querySelector(".standin-entry-head").textContent,
+    li.querySelector("select.standin-listen-mode").value,
+    li.querySelector("select.standin-listen-when").value,
+  ]);
+  const found = () => document.querySelectorAll("#standin-find-list li.standin-found .standin-entry-head").map((n) => n.textContent);
+  const readIn = (polls) => polls.read.map((place) => `${place.name} read ${stamp(place.at_ms)}`);
+
+  // The card's Last poll says which chats and channels the polls read, and when.
+  await S.loadStandin();
+  let info = await saved();
+  const read = info.polls.read;
+  assert.deepEqual(read.map((place) => place.name), ["a group chat", "Platform / General", "a 1:1 chat"]);
+  let shown = textOf("#standin");
+  assert.ok(shown.includes(`Last poll ${stamp(info.polls.last_ms)}, by an agent you started yourself`), shown);
+  assert.ok(shown.includes(`It read, last first: ${read.map((place) => `${place.name}, ${stamp(place.at_ms)}`).join("; ")}.`), shown);
+
+  // The tab sits beside the others and shows the settings as saved: the default for chats not
+  // listed, no mention names, and the channel `channel add` watches, as the CLI set it.
+  await fire($("#standin-open"), "click");
+  assert.deepEqual(document.querySelectorAll("#standin-tabs [role=tab]").map((t) => t.textContent),
+    ["General", "Topics", "Where it listens", "Who and limits", "Try it"]);
+  await fire($("#standin-tab-listening"), "click");
+  assert.ok(!$("#standin-panel-listening").hidden && $("#standin-panel-general").hidden);
+  assert.equal($("#standin-tab-listening").getAttribute("aria-selected"), "true");
+  assert.equal(document.querySelector('input[name="standin-unlisted"]:checked').value, "one-on-one-and-mentions");
+  assert.equal($("#standin-mention-names").value, "");
+  assert.equal(textOf("#standin-mention-names-hint"), "Names besides your display name, Alice Smith, separated by commas. Once you "
+    + "add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as "
+    + "mentioning you; without any, only Teams @mentions count.");
+  assert.deepEqual(info.listening.channels.map((c) => [c.team, c.channel, c.team_id, c.looked_up]),
+    [["Platform", "General", PLATFORM, true]]);
+  assert.deepEqual(listed(), [["Platform / General", "mentioned", "away"]]);
+  assert.equal(textOf("#standin-listened-list li.standin-entry p"), "Channel of the team Platform");
+  assert.deepEqual(modeOf("Platform / General").querySelectorAll("option").map((o) => [o.value, o.textContent]),
+    [["off", "Off"], ["mentioned", "When I'm mentioned"], ["any-question", "Any question to the group (labeled AI)"]]);
+  assert.deepEqual(whenOf("Platform / General").querySelectorAll("option").map((o) => [o.value, o.textContent]),
+    [["away", "While I'm away"], ["always", "Always (labeled AI)"]]);
+  // Last poll, in the tab: when, and each chat and channel read with when.
+  assert.equal(textOf("#standin-read-when"), `${stamp(info.polls.last_ms)}, by an agent you started yourself.`);
+  assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), readIn(info.polls));
+  assert.equal(await submit("#standin-listening-form"), 0, "an unchanged form sends nothing");
+  assert.equal(lastToast(), "Nothing to save: no setting changed");
+
+  // Search lists your group and meeting chats through Work IQ; what is typed narrows them.
+  let sent = requests.length;
+  await submit("#standin-find-form", "#standin-find-submit", "Searching…");
+  assert.deepEqual(requests.slice(sent), [{ method: "GET", path: "/api/standin/chats" }]);
+  const chats = (await raw("GET", "/api/standin/chats")).body.chats;
+  assert.deepEqual(found(), chats.map((chat) => chat.name));
+  assert.deepEqual(found(), ["Design review", "Weekly sync", "Megan Bowen, Sam Lee"]);
+  assert.deepEqual(document.querySelectorAll("#standin-find-list li.standin-found p").map((p) => p.textContent),
+    ["Group chat", "Meeting chat", "Group chat"]);
+  assert.equal(textOf("#standin-find-status"), "3 chats found.");
+  await type("#standin-find-text", "MEGAN");
+  sent = requests.length;
+  await submit("#standin-find-form", "#standin-find-submit", "Searching…");
+  assert.deepEqual(requests.slice(sent), [{ method: "GET", path: "/api/standin/chats?search=MEGAN" }]);
+  assert.deepEqual(found(), ["Megan Bowen, Sam Lee"]);
+  assert.equal(textOf("#standin-find-status"), "1 chat found.");
+  await type("#standin-find-text", "design");
+  await submit("#standin-find-form");
+  assert.deepEqual(found(), ["Design review"]);
+
+  // Add lists it, listening when you're mentioned while you're away, saving nothing yet;
+  // its mode and when it answers are then set in the list.
+  await fire($('button[aria-label="Add Design review"]'), "click");
+  assert.deepEqual(listed(), [["Design review", "mentioned", "away"], ["Platform / General", "mentioned", "away"]]);
+  assert.equal(document.activeElement, modeOf("Design review"));
+  assert.equal(textOf("#standin-listened-status"), "Design review added: set how it listens there, then save changes.");
+  const added = $('button[aria-label="Design review is listed"]');
+  assert.ok(added.disabled && added.textContent === "Listed", "a listed chat can't be added twice");
+  assert.deepEqual((await listening()).chats, [], "adding saves nothing");
+  await choose(modeOf("Design review"), "any-question");
+  await choose(whenOf("Design review"), "always");
+
+  // Teams: one found by a search, its channels shown under it, one of them added; and the
+  // team itself, set to Off.
+  await pick("standin-find-what", "teams");
+  await type("#standin-find-text", "pay");
+  sent = requests.length;
+  await submit("#standin-find-form", "#standin-find-submit", "Searching…");
+  assert.deepEqual(requests.slice(sent), [{ method: "GET", path: "/api/standin/teams?search=pay" }]);
+  assert.deepEqual(found(), ["Payments"]);
+  assert.equal(textOf("#standin-find-status"), "1 team found.");
+  assert.equal($('button[aria-label="Channels of Payments"]').getAttribute("aria-expanded"), "false");
+  sent = requests.length;
+  await fire($('button[aria-label="Channels of Payments"]'), "click");
+  assert.deepEqual(requests.slice(sent), [{ method: "GET", path: `/api/standin/teams/${PAYMENTS}/channels` }]);
+  assert.equal($('button[aria-label="Channels of Payments"]').getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, $('button[aria-label="Channels of Payments"]'));
+  assert.deepEqual(document.querySelectorAll("#standin-find-list li.standin-found-channel .standin-grow").map((n) => n.textContent),
+    ["General", "Releases"]);
+  assert.equal(textOf("#standin-find-status"), "Payments has 2 channels you can see.");
+  await fire($('button[aria-label="Add Payments / Releases"]'), "click");
+  await choose(modeOf("Payments / Releases"), "any-question");
+  await choose(whenOf("Payments / Releases"), "always");
+  await fire($('button[aria-label="Add the team Payments"]'), "click");
+  assert.ok(!whenOf("Payments").disabled);
+  await choose(modeOf("Payments"), "off");
+  assert.ok(whenOf("Payments").disabled, "when it answers means nothing where it is off");
+  assert.deepEqual(listed(), [
+    ["Design review", "any-question", "always"],
+    ["Payments", "off", "away"],
+    ["Platform / General", "mentioned", "away"],
+    ["Payments / Releases", "any-question", "always"],
+  ]);
+
+  // Remove takes one out of the list, and it can be added again.
+  await fire($('button[aria-label="Remove Payments"]'), "click");
+  assert.deepEqual(listed().map(([name]) => name), ["Design review", "Platform / General", "Payments / Releases"]);
+  assert.equal(textOf("#standin-listened-status"), "Payments removed: save changes to stop listening there.");
+  assert.equal(document.activeElement, modeOf("Platform / General"), "focus goes to the next one");
+  await fire($('button[aria-label="Add the team Payments"]'), "click");
+  await choose(modeOf("Payments"), "off");
+
+  // The default for chats not listed, and mention names: one the server refuses shows next
+  // to the field in its words, keeping what was typed and saving nothing.
+  await pick("standin-unlisted", "one-on-one");
+  await type("#standin-mention-names", "Belton, B");
+  const why = await refusal("PUT", listeningPath, { mention_names: ["Belton", "B"] }, "mention_names");
+  await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
+  shownAt("standin-mention-names", why);
+  assert.equal($("#standin-mention-names").value, "Belton, B", "what was typed stays");
+  assert.equal(listed().length, 4, "the list stays as set");
+  assert.deepEqual((await listening()).mention_names, [], "a refused change saves nothing");
+
+  // Saved: the request the settings' channel test sends, each setting whole, the channel
+  // `channel add` set among the channels as the API gave it.
+  await type("#standin-mention-names", "Belton, BA");
+  sent = requests.length;
+  await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
+  assert.deepEqual(requests[sent], { method: "PUT", path: listeningPath });
+  assert.deepEqual(bodies[sent], {
+    unlisted_chats: "one-on-one",
+    mention_names: ["Belton", "BA"],
+    chats: [{ id: "19:design@thread.v2", name: "Design review", kind: "group", mode: "any-question", when: "always" }],
+    teams: [{ id: PAYMENTS, name: "Payments", mode: "off", when: "away" }],
+    channels: [
+      { team: "Platform", team_id: PLATFORM, channel: "General", channel_id: "19:platgeneral@thread.tacv2", mode: "mentioned", when: "away" },
+      { team: "Payments", team_id: PAYMENTS, channel: "Releases", channel_id: "19:releases0a1b2c@thread.tacv2", mode: "any-question", when: "always" },
+    ],
+  });
+  assert.equal(lastToast(), "Where it listens saved");
+  assert.equal(dialog.querySelectorAll('[aria-invalid="true"]').length, 0);
+  const now = await listening();
+  assert.equal(now.unlisted_chats, "one-on-one");
+  assert.deepEqual(now.mention_names, ["Belton", "BA"]);
+  assert.deepEqual(now.chats.map((c) => [c.name, c.kind, c.mode, c.when]), [["Design review", "group", "any-question", "always"]]);
+  assert.deepEqual(now.teams.map((t) => [t.id, t.mode]), [[PAYMENTS, "off"]]);
+  assert.deepEqual(now.channels.map((c) => [c.team, c.channel, c.mode, c.when]),
+    [["Platform", "General", "mentioned", "away"], ["Payments", "Releases", "any-question", "always"]]);
+  assert.deepEqual(listed(), [
+    ["Design review", "any-question", "always"],
+    ["Payments", "off", "away"],
+    ["Platform / General", "mentioned", "away"],
+    ["Payments / Releases", "any-question", "always"],
+  ]);
+  assert.equal($("#standin-mention-names").value, "Belton, BA");
+  assert.equal(document.querySelector('input[name="standin-unlisted"]:checked').value, "one-on-one");
+  assert.equal(await submit("#standin-listening-form"), 0, "a saved form sends nothing");
+
+  // Last poll now names the chat it read by its name, as it is listed.
+  info = await saved();
+  assert.equal(info.polls.read[0].name, "Design review");
+  assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), readIn(info.polls));
+  shown = textOf("#standin");
+  assert.ok(shown.includes(`It read, last first: Design review, ${stamp(read[0].at_ms)};`), shown);
+
+  // Cancel drops what wasn't saved: the dialog opens again on what is.
+  await choose(modeOf("Design review"), "off");
+  await fire($("#standin-listening-cancel"), "click");
+  assert.ok(!dialog.open);
+  assert.equal(document.activeElement, $("#standin-open"));
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-listening"), "click");
+  assert.equal(modeOf("Design review").value, "any-question");
+  assert.equal(found().length, 0, "a new search starts afresh");
+  await fire($("#standin-listening-cancel"), "click");
+}
+
+// ---------- General's Model and Stand-in agent pickers ----------
+const NONE = ["", "None: the built-in instructions"];
+
+async function generalCases() {
+  // tests/ui.rs: Copilot offers standin-big and standin-small, the profile's default model is
+  // standin-small, and the factory has helper, released from the stand-in template.
+  let info = await saved();
+  assert.equal(info.model.set, null);
+  assert.equal(info.agent.set, null);
+  const choices = (await raw("GET", "/api/standin/choices")).body;
+  assert.deepEqual([choices.model.provider, choices.model.default, choices.model.error], ["copilot", "standin-small", null]);
+  assert.deepEqual(choices.model.models.map((m) => m.id), ["standin-big", "standin-small"]);
+  assert.deepEqual(choices.agents.map((a) => a.name), ["helper"]);
+  const helper = choices.agents[0].release;
+  assert.ok(helper.startsWith("helper "), helper);
+
+  // The dialog fits its tab: no fixed height, its tab's panel as tall as what it holds.
+  assert.ok(!dialog.className.split(/\s+/).includes("tall"), dialog.className);
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  assert.match(css, /^#standin-dialog \.tab-panel \{ flex: 0 1 auto; \}/m, "the Stand-in dialog's panels take their content's height");
+
+  // The dialog opens without waiting for the lists: the pickers offer the default and none.
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  assert.ok(dialog.open);
+  assert.equal(S.standinState.choices, null);
+  for (const id of ["standin-model", "standin-agent"]) {
+    assert.equal($(`#${id}`).localName, "select", `#${id} is a picker`);
+    assert.ok($(`#${id}`).getAttribute("aria-describedby").split(/\s+/).includes(`${id}-error`), `#${id} is described by its error`);
+  }
+  assert.deepEqual(optionsOf("#standin-model"), [["", "Profile's default"]]);
+  assert.deepEqual(optionsOf("#standin-agent"), [NONE]);
+  assert.ok(textOf("#standin-model-hint").includes(" Listing the models it offers… It uses standin-small (copilot) now."), textOf("#standin-model-hint"));
+  assert.ok(textOf("#standin-agent-hint").endsWith(" Listing the factory's stand-in agents…"), textOf("#standin-agent-hint"));
+
+  // Listed: the profile's default named, the models Copilot offers, none and the agent.
+  await S.standinState.choosing;
+  assert.equal(S.standinState.choicesError, null);
+  assert.deepEqual(optionsOf("#standin-model"),
+    [["", "Profile's default (standin-small)"], ["standin-big", "standin-big"], ["standin-small", "standin-small"]]);
+  assert.equal($("#standin-model").value, "");
+  assert.deepEqual(optionsOf("#standin-agent"), [NONE, ["helper", helper]]);
+  assert.equal($("#standin-agent").value, "");
+  assert.ok(!textOf("#standin-model-hint").includes("Listing"), textOf("#standin-model-hint"));
+  assert.ok(!textOf("#standin-agent-hint").includes("Listing"), textOf("#standin-agent-hint"));
+  assert.equal(await submit("#standin-general-form"), 0, "an unchanged form sends nothing");
+
+  // Save changes saves what is picked.
+  await pickFrom("#standin-model", "standin-big");
+  await pickFrom("#standin-agent", "helper");
+  let sent = requests.length;
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  assert.deepEqual(requests.slice(sent), [{ method: "PUT", path: "/api/standin" }]);
+  assert.deepEqual(bodies[sent], { model: "standin-big", agent: "helper" });
+  assert.equal(lastToast(), "Stand-in settings saved");
+  info = await saved();
+  assert.deepEqual([info.model.set, info.agent.set], ["standin-big", "helper"]);
+  assert.equal($("#standin-model").value, "standin-big");
+  assert.equal($("#standin-agent").value, "helper");
+  assert.ok(textOf("#standin-model-hint").endsWith(" It uses standin-big (copilot) now."), textOf("#standin-model-hint"));
+  assert.ok(textOf("#standin-agent-now").startsWith(`Now: ${helper}, its active release`), textOf("#standin-agent-now"));
+
+  // Back to the profile's default: only the model changes.
+  await pickFrom("#standin-model", "");
+  sent = requests.length;
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  assert.deepEqual(bodies[sent], { model: "" });
+  info = await saved();
+  assert.deepEqual([info.model.set, info.agent.set], [null, "helper"]);
+  assert.equal($("#standin-model").value, "");
+  assert.equal($("#standin-agent").value, "helper");
+  await fire($("#standin-general-cancel"), "click");
+  assert.ok(!dialog.open);
+}
+
+async function generalKeptCases() {
+  // tests/ui.rs set a model Copilot doesn't offer and an agent the factory doesn't have.
+  let info = await saved();
+  assert.deepEqual([info.model.set, info.agent.set], ["retired-model", "old-helper"]);
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  // Shown and chosen while the lists load, and once they are listed.
+  assert.equal(S.standinState.choices, null);
+  assert.deepEqual(optionsOf("#standin-model"), [["", "Profile's default"], ["retired-model", "retired-model (not offered)"]]);
+  assert.equal($("#standin-model").value, "retired-model");
+  assert.deepEqual(optionsOf("#standin-agent"), [NONE, ["old-helper", "old-helper (not offered)"]]);
+  assert.equal($("#standin-agent").value, "old-helper");
+  await S.standinState.choosing;
+  const helper = (await raw("GET", "/api/standin/choices")).body.agents[0].release;
+  assert.deepEqual(optionsOf("#standin-model"), [["", "Profile's default (standin-small)"], ["standin-big", "standin-big"],
+    ["standin-small", "standin-small"], ["retired-model", "retired-model (not offered)"]]);
+  assert.equal($("#standin-model").value, "retired-model");
+  assert.deepEqual(optionsOf("#standin-agent"), [NONE, ["helper", helper], ["old-helper", "old-helper (not offered)"]]);
+  assert.equal($("#standin-agent").value, "old-helper");
+  assert.ok(textOf("#standin-agent-now").startsWith("Now: old-helper: it can't be used, so the stand-in takes a message"),
+    textOf("#standin-agent-now"));
+
+  // Saving another setting leaves them as they are.
+  await type("#standin-retention", "40d");
+  const sent = requests.length;
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  assert.deepEqual(bodies[sent], { retention: "40d" });
+  info = await saved();
+  assert.deepEqual([info.model.set, info.agent.set, info.retention.days], ["retired-model", "old-helper", 40]);
+  assert.equal($("#standin-model").value, "retired-model");
+  assert.equal($("#standin-agent").value, "old-helper");
+  await fire($("#standin-general-cancel"), "click");
+}
+
+// ---------- Topics' skill picker ----------
+// The skills for answering questions, knowledge and review, of those tests/ui.rs's profile
+// has (the built-in ones), in the order the profile lists them (by name).
+const ANSWERING = ["build-run-discovery", "code-review", "compliance-check", "diagnose", "incident-debugging",
+  "ops-insights", "privacy-review", "production-readiness", "reverse-engineer", "risk-review", "security-review",
+  "stakeholder-simulation"];
+
+async function skillsCases() {
+  // tests/ui.rs: the profile has the built-in skills and its own release-notes; its topic
+  // payments-release has release-notes and code-review.
+  let info = await saved();
+  const names = info.offer.skills.map((s) => s.name);
+  for (const s of [...ANSWERING, "release-notes", "threat-modeling"]) assert.ok(names.includes(s), `the profile offers ${s}`);
+  const rest = names.filter((s) => !ANSWERING.includes(s));
+  assert.ok(rest.length > 20, rest.join(", "));
+  const rows = () => document.querySelectorAll("#standin-topic-skills-list label.check");
+  const value = (row) => row.querySelector("input").value;
+  const shown = () => rows().filter((r) => !r.hidden).map(value);
+  const ticked = () => rows().filter((r) => r.querySelector("input").checked).map(value);
+  const all = $("#standin-skill-all");
+
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-topics"), "click");
+
+  // A new topic: the skills for answering questions show first, and only they; each says what
+  // it does. The others are there to find.
+  assert.deepEqual(shown(), ANSWERING);
+  assert.deepEqual(rows().map(value), [...ANSWERING, ...rest]);
+  const about = info.offer.skills.find((s) => s.name === "code-review").description;
+  assert.equal(words(rows().find((r) => value(r) === "code-review")), `code-review ${about}`);
+  assert.ok(!$("#standin-skill-find").hidden);
+  assert.equal($("#standin-skill-search").value, "");
+  assert.equal(textOf("#standin-skill-status"), "");
+  assert.ok(!all.hidden);
+  assert.equal(all.textContent, `Show all ${names.length} skills`);
+  assert.equal(all.getAttribute("aria-expanded"), "false");
+
+  // The search finds any skill, by its name or what it does, in any case; Enter only searches.
+  await type("#standin-skill-search", "Release notes");
+  assert.deepEqual(shown(), ["release-notes"], "found by what it does: Write release notes");
+  assert.equal(textOf("#standin-skill-status"), '1 skill matches "Release notes".');
+  await type("#standin-skill-search", "threat-model");
+  assert.deepEqual(shown(), ["threat-modeling"]);
+  const sent = requests.length;
+  assert.ok((await fire($("#standin-skill-search"), "keydown", { key: "Enter" })).defaultPrevented,
+    "Enter in the search doesn't add the topic");
+  assert.equal(requests.length, sent);
+  await type("#standin-skill-search", "review");
+  const reviews = shown();
+  assert.ok(reviews.length > 3 && reviews.includes("security-review") && reviews.includes("review-product"), reviews.join(", "));
+  assert.equal(textOf("#standin-skill-status"), `${reviews.length} skills match "review".`);
+
+  // A skill ticked from the search stays shown once the search is cleared, and when nothing
+  // matches.
+  await type("#standin-skill-search", "threat-model");
+  tick('input.standin-skill[value="threat-modeling"]');
+  await type("#standin-skill-search", "no-such-skill");
+  assert.deepEqual(shown(), ["threat-modeling"]);
+  assert.equal(textOf("#standin-skill-status"), 'No skill matches "no-such-skill".');
+  await type("#standin-skill-search", "");
+  assert.deepEqual(shown(), [...ANSWERING, "threat-modeling"]);
+  assert.equal(textOf("#standin-skill-status"), "");
+
+  // Show all skills shows the rest after them, clearing the search; then back.
+  await type("#standin-skill-search", "threat-model");
+  await fire(all, "click");
+  assert.equal(all.getAttribute("aria-expanded"), "true");
+  assert.equal(all.textContent, "Show only skills for answering");
+  assert.equal($("#standin-skill-search").value, "");
+  assert.deepEqual(shown(), [...ANSWERING, ...rest]);
+  await fire(all, "click");
+  assert.equal(all.getAttribute("aria-expanded"), "false");
+  assert.deepEqual(shown(), [...ANSWERING, "threat-modeling"]);
+
+  // Adding the topic saves what is ticked, found or not; the form is new again.
+  await type("#standin-topic-name", "onboarding");
+  await type("#standin-topic-about", "Joining the team");
+  tick('input.standin-knowledge[value="onboarding"]');
+  tick('input.standin-skill[value="diagnose"]');
+  let at = requests.length;
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.equal(lastToast(), "Topic onboarding added");
+  assert.deepEqual(requests.slice(at, at + 1), [{ method: "PUT", path: "/api/standin/topics/onboarding" }]);
+  assert.deepEqual(bodies[at].skills, ["diagnose", "threat-modeling"]);
+  assert.deepEqual(shown(), ANSWERING);
+  assert.deepEqual(ticked(), []);
+
+  // A topic's skills stay shown and chosen, for answering or not, ticked or not; saving
+  // keeps them.
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  assert.deepEqual(ticked(), ["code-review", "release-notes"]);
+  assert.deepEqual(shown(), [...ANSWERING, "release-notes"]);
+  tick('input.standin-skill[value="release-notes"]', false);
+  await type("#standin-skill-search", "");
+  assert.deepEqual(shown(), [...ANSWERING, "release-notes"], "a skill the topic has stays shown, unticked too");
+  tick('input.standin-skill[value="release-notes"]');
+  at = requests.length;
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.equal(lastToast(), "Topic payments-release saved");
+  assert.deepEqual(bodies[at].skills, ["code-review", "release-notes"]);
+  info = await saved();
+  assert.deepEqual(info.topics.map((t) => [t.name, [...t.skills].sort()]),
+    [["payments-release", ["code-review", "release-notes"]], ["onboarding", ["diagnose", "threat-modeling"]]]);
+  await fire($("#standin-close"), "click");
+}
+
 // ---------- labels, keyboard and contrast ----------
 const controls = 'button, input:not([type="hidden"]), select, textarea, a[href], summary';
 const named = `${controls}, progress, [tabindex], [role=tab], [role=radio], [role=tablist], [role=radiogroup]`;
@@ -954,7 +1385,8 @@ async function accessibilityCases() {
   audit(dialog);
   inOrder(dialog, "#standin-tab-topics", "#standin-panel-topics", 'button[aria-label="Change payments-release"]',
     'button[aria-label="Remove payments-release"]', "#standin-topic-name", "#standin-topic-about",
-    "input.standin-knowledge", "input.standin-skill", "input.standin-mcp-tools", "input.standin-mcp-tool",
+    "input.standin-knowledge", "#standin-skill-search", "input.standin-skill", "#standin-skill-all",
+    "input.standin-mcp-tools", "input.standin-mcp-tool",
     'input[name="standin-topic-mode"]', "#standin-topic-cancel", "#standin-topic-submit");
   await fire($('button[aria-label="Change payments-release"]'), "click");
   audit(dialog);
@@ -979,6 +1411,15 @@ async function accessibilityCases() {
   await pick("standin-audience", "allow");
   audit(dialog);
 
+  // Where it listens: its fields labelled and tied to their errors, in order.
+  $("#standin-tab-rules").focus();
+  await key("ArrowLeft");
+  assert.deepEqual(selected(), ["standin-tab-listening"]);
+  audit(dialog);
+  inOrder(dialog, "#standin-tab-listening", "#standin-panel-listening", 'input[name="standin-unlisted"]',
+    "#standin-mention-names", "#standin-listening-cancel", "#standin-listening-submit",
+    'input[name="standin-find-what"]', "#standin-find-text", "#standin-find-submit");
+
   // Escape closes the dialog, and focus goes back to the button that opened it.
   await key("Escape");
   assert.ok(!dialog.open);
@@ -999,7 +1440,10 @@ async function accessibilityCases() {
   assert.equal(document.activeElement, $("#standin-try-open"));
 }
 
-const cases = { card: cardCases, try: tryCases, log: logCases, answer: answerCases, accessibility: accessibilityCases };
+const cases = {
+  card: cardCases, general: generalCases, "general-kept": generalKeptCases, skills: skillsCases, try: tryCases,
+  log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
+};
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),
   (err) => {

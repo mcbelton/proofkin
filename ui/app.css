@@ -2225,7 +2225,17 @@ dialog .tool-form .field-inline select { width: auto; }
 .field-error:empty { display: none; }
 #standin-dialog form { padding: 0; }
 #standin-dialog fieldset { min-width: 0; }
+/* The dialog is as tall as its tab, with nothing under its buttons; past the window's height
+   the tab scrolls in itself. Its top stays 32px down, so the tabs don't move between tabs. */
+#standin-dialog { margin-block: 32px auto; }
+#standin-dialog .tab-panel { flex: 0 1 auto; }
 .standin-form .check, .standin-mcp-server .field span { font-weight: 400; }
+/* Topics: the skills search sits above the skills, under the group's legend. */
+.standin-skill-find { margin-bottom: 8px; }
+#standin-skill-search { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
+.standin-skill-status { margin: 0 0 6px; }
+.standin-skill-status:empty { display: none; }
+#standin-skill-all { margin-bottom: 6px; }
 .standin-mcp { display: flex; flex-direction: column; gap: 8px; }
 .standin-mcp-server { margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .standin-mcp-server legend { padding: 0 4px; font-weight: 600; }
@@ -2257,6 +2267,12 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-entry a { color: var(--accent); }
 .standin-entry .btn.small { align-self: flex-start; }
 .standin-entry-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Where it listens: each listed place's mode and when side by side, and a found team's
+   channels under it. */
+.standin-listen { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.standin-listen .field { margin: 0; }
+.standin-found-channels { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 0; padding: 0; list-style: none; }
+.standin-found-channels li { display: flex; align-items: center; gap: 8px; }
 /* The answer dialog quotes the question as the asker wrote it, and the log shows each answer
    the owner wrote under the question. */
 .standin-quote {

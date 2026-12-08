@@ -407,11 +407,12 @@ impl ContinuedPull {
         })
     }
 
-    /// The open pull request `pull` of pull request step `step`, which `from` followed until
-    /// its owner moved the step (#1309), to take over where it goes as a resumed run's
-    /// takeover does: from the signed work `from` opened it with (or that of `before`, the
-    /// pull request it had taken over already), in `repo` (host and slug), the repository
-    /// `from` links the step's folder to. None if the pull request or that work isn't known.
+    /// The open pull request `pull` that pull request step `step` follows on `from`, to take
+    /// over where its owner moves the step (#1309), as a resumed run's takeover does: with
+    /// the signed work its task there carries (`asked`: the work it opened the pull request
+    /// from, or that of the pull request it had taken over, #1519), in `repo` (host and slug),
+    /// the repository `from` links the step's folder to, else the one `before` (a takeover of
+    /// it known already) was in. Why it can't be taken over elsewhere, if it can't.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn moved(
         plan: &Plan,
@@ -420,35 +421,55 @@ impl ContinuedPull {
         from: &str,
         pull: retry::PullRef,
         repo: Option<(String, String)>,
+        asked: &PullRequestAsk,
         before: Option<&Self>,
         why: String,
-    ) -> Option<Self> {
+    ) -> std::result::Result<Self, String> {
+        let number = pull.number;
         if !step.pr {
-            return None;
+            return Err(format!("step {} isn't a pull request step", step.id));
         }
-        pull.repository()?;
-        let repo = repo.map(|(host, slug)| PullRepo { host, slug });
-        let (signed, repo) = match before {
-            Some(before) => (
-                before.request.signed.clone(),
-                repo.or_else(|| before.repo.clone()),
-            ),
-            None => {
-                let ask = plan::pr_ask(plan, step, states, from).ok()?;
-                (
-                    signed_work(plan, step, states, &ask.branch, &ask.commit)?,
-                    repo,
-                )
-            }
+        if pull.repository().is_none() {
+            return Err(format!(
+                "pull request #{number} has no GitHub address the boss can check"
+            ));
+        }
+        // Not the work `from` committed: a step that took its pull request over has none.
+        let signed = match &asked.takeover {
+            Some(takeover) => Some(takeover.signed.clone()),
+            None => signed_work(plan, step, states, &asked.branch, &asked.commit),
         };
-        Some(Self {
+        let Some(signed) = signed else {
+            return Err(format!(
+                "no step before it has a verified signed record of the work pull request \
+                 #{number} carries, which another peer needs to take it over"
+            ));
+        };
+        let folder = step.share.as_deref().unwrap_or_default();
+        let Some(repo) = repo
+            .map(|(host, slug)| PullRepo { host, slug })
+            .or_else(|| before.and_then(|before| before.repo.clone()))
+        else {
+            return Err(format!(
+                "{from} doesn't say which repository its folder '{folder}' is linked to, so \
+                 pull request #{number} can't be shown to be in it"
+            ));
+        };
+        if !pull.in_repo(&repo.host, &repo.slug) {
+            return Err(format!(
+                "pull request #{number} isn't in {}/{}, the repository folder '{folder}' on \
+                 {from} is linked to",
+                repo.host, repo.slug
+            ));
+        }
+        Ok(Self {
             request: PullTakeover {
                 pull,
                 signed,
                 from: from.to_owned(),
                 why,
             },
-            repo,
+            repo: Some(repo),
             on_boss: false,
         })
     }
@@ -1772,6 +1793,105 @@ mod tests {
         assert_eq!(
             pull.place_for(&on_squad, &peers, &squads),
             PullPlace::Peer("@worker:app".into())
+        );
+    }
+
+    /// Issue #1519: a moved pull request step hands on the signed work its task carries, to
+    /// take its open pull request over where it goes: the work it opened the pull request
+    /// from, or, when its task had taken that pull request over, the work of the takeover,
+    /// though the peer it moves from committed none of it. It isn't handed on without the
+    /// repository the step's folder there is linked to (or one known before), nor outside it,
+    /// nor with work no step before it signed.
+    #[test]
+    fn a_moved_pull_request_step_hands_on_the_work_its_task_carries() {
+        let plan = Plan::parse("make @worker:app Make it\nship after make pr @worker:app").unwrap();
+        let ship = &plan.steps[1];
+        let key = iroh::SecretKey::generate().public();
+        let mut record = crate::evidence::Evidence::new(EvidenceKind::Task, "worker", key, key, 1);
+        record.git = Some(GitCommit {
+            branch: "p2p/boss/1".into(),
+            base: "a".repeat(40),
+            commit: Some("b".repeat(40)),
+            files: vec!["README.md".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let states = BTreeMap::from([
+            (
+                "make".to_owned(),
+                StepState::Done {
+                    peer: "worker".into(),
+                    output: "Made it".into(),
+                    evidence: Some(record.clone()),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                },
+            ),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let pull = retry::PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let linked = || Some(("github.com".to_owned(), "acme/app".to_owned()));
+        let moved = |from: &str,
+                     repo: Option<(String, String)>,
+                     asked: &PullRequestAsk,
+                     before: Option<&ContinuedPull>| {
+            ContinuedPull::moved(
+                &plan,
+                ship,
+                &states,
+                from,
+                pull.clone(),
+                repo,
+                asked,
+                before,
+                "moved by you".into(),
+            )
+        };
+
+        // It opened the pull request on worker: the work it opened it from goes with it.
+        let opened = plan::pr_ask(&plan, ship, &states, "worker").unwrap();
+        let first = moved("worker", linked(), &opened, None).unwrap();
+        assert_eq!(first.request.signed, record);
+        assert_eq!(first.request.from, "worker");
+        // Its task on w2 took that pull request over, and w2 committed none of its work: the
+        // takeover's work goes on with it.
+        assert!(plan::pr_ask(&plan, ship, &states, "w2").is_err());
+        let mut taken = opened.clone();
+        taken.takeover = Some(Box::new(first.request.clone()));
+        let second = moved("w2", linked(), &taken, None).unwrap();
+        assert_eq!(second.request.signed, record);
+        assert_eq!(second.request.from, "w2");
+        assert!(second.repository().is_ok());
+        // Without the repository w2 links the step's folder to, the one known before holds.
+        let known = moved("w2", None, &taken, Some(&first)).unwrap();
+        assert!(known.repository().is_ok());
+        assert_eq!(
+            moved("w2", None, &taken, None).err().as_deref(),
+            Some(
+                "w2 doesn't say which repository its folder 'app' is linked to, so pull request \
+                 #7 can't be shown to be in it"
+            )
+        );
+        let elsewhere = Some(("github.com".to_owned(), "acme/other".to_owned()));
+        assert_eq!(
+            moved("w2", elsewhere, &taken, None).err().as_deref(),
+            Some(
+                "pull request #7 isn't in github.com/acme/other, the repository folder 'app' on \
+                 w2 is linked to"
+            )
+        );
+        let mut unsigned = opened;
+        unsigned.commit = "c".repeat(40);
+        let refused = moved("worker", linked(), &unsigned, None).unwrap_err();
+        assert!(
+            refused.starts_with("no step before it has a verified signed record"),
+            "{refused}"
         );
     }
 

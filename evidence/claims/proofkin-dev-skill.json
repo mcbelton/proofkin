@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SKILLS-PROOFKIN-DEV-1",
+      "area": "plans",
+      "claim": "This repository keeps its own skill, proofkin-dev (conventions and checks for changing Proofkin, its Rust agent runtime and its web UI), in `.proofkin/skills/proofkin-dev.md` with front matter like the built-in skills'. It loads from the repository and goes with a step in this folder, in place of a profile skill of the same name; every repository path it names and every file it links to exists, it no longer says models can't build or run tests in their sandbox, and the release gates it names exist (`changed_tests::SINCE`, `pulls::COPILOT_ASK_SINCE`, `telemetry::RESOURCES_SINCE`).",
+      "tests": [
+        "agents::the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists"
+      ]
+    }
+  ]
+}

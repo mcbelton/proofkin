@@ -796,9 +796,11 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let client = channels::connect(&profile)?;
             let found = channels::resolve(&client, &team, &channel).await?;
-            let shown = found.describe(&profile.name);
-            let replaced = StandIn::update_channels(&profile.standin_path(), |standin| {
-                Ok(standin.add_channel(found))
+            let (replaced, shown) = StandIn::update_channels(&profile.standin_path(), |standin| {
+                let replaced = standin.add_channel(found.clone());
+                let saved = standin.channels.iter().find(|saved| saved.same(&found));
+                let shown = saved.unwrap_or(&found).describe(&profile.name);
+                Ok((replaced, shown))
             })?;
             let done = if replaced {
                 "still watches"

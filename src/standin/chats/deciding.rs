@@ -95,9 +95,23 @@ impl Decider {
             let posted = log::replies(profile)?;
             let running = self.running.as_deref();
             let bridge = self.bridge.clone();
-            standin
-                .decide_when(profile, owner, &question, &posted, absence, running, bridge)
-                .await
+            // Where the owner set it to answer always, it answers while they aren't away too,
+            // by the same rules, with replies that don't say they are out.
+            let present = !absence.away && listening_of(&standin, asked).always();
+            let answering = Absence {
+                away: absence.away || present,
+                ..absence.clone()
+            };
+            let judged = standin
+                .decide_when(
+                    profile, owner, &question, &posted, &answering, running, bridge,
+                )
+                .await;
+            if present {
+                standin.present(owner, judged)
+            } else {
+                judged
+            }
         };
         // The settings as they are now, after the model: the owner may have changed them.
         let standin = StandIn::load(&profile.standin_path())?;
@@ -113,7 +127,7 @@ impl Decider {
             profile,
             &standin,
             owner,
-            &question.asker,
+            asked,
             poster.external_allowed_at,
             now,
         ) {
@@ -164,23 +178,42 @@ impl Decider {
     }
 }
 
-/// Why the stand-in holds a reply to `asker` instead of posting it at `now`, if it does.
+/// How the stand-in listens where `asked` was asked, as `standin` says now: in its chat, or
+/// in its channel of its thread's team.
+fn listening_of(standin: &StandIn, asked: &Asked) -> Listen {
+    match &asked.thread {
+        Some(thread) => standin.listening_in_channel(&thread.team, &asked.chat),
+        None => standin.listening_in_chat(&asked.chat, asked.kind),
+    }
+}
+
+/// Why the stand-in holds a reply to the question `asked` instead of posting it at `now`, if
+/// it does: it was turned off, or turned off where the question was asked, the owner is back
+/// and it answers there only while they are away, or a rule for posting holds it.
 fn held(
     profile: &Profile,
     standin: &StandIn,
     owner: &Owner,
-    asker: &Asker,
+    asked: &Asked,
     external_allowed_at: Option<i64>,
     now: i64,
 ) -> Option<String> {
     if !standin.enabled {
         return Some("the stand-in was turned off before the reply was posted".to_owned());
     }
+    let listen = listening_of(standin, asked);
+    if listen.mode == Mode::Off {
+        return Some(
+            "you turned the stand-in off where the question was asked before the reply was \
+             posted"
+                .to_owned(),
+        );
+    }
     let state = match standin.away {
         Away::Auto => away::State::load(&away::path(profile)).unwrap_or_default(),
         _ => away::State::default(),
     };
-    if !Absence::at(standin.away, &state, now, &chrono::Utc).away {
+    if !Absence::at(standin.away, &state, now, &chrono::Utc).away && !listen.always() {
         return Some("you were back before the reply was posted".to_owned());
     }
     if let Err(e) = standin.teams_release(profile) {
@@ -191,6 +224,7 @@ fn held(
     };
     let external_allowed =
         external_allowed_at.is_some_and(|read| (0..away::READ_EVERY_SECS).contains(&(now - read)));
+    let asker = asked.question().asker;
     (!asker.in_organization(tenant) && !external_allowed).then(|| {
         "your Outlook automatic replies aren't confirmed to allow replies to everyone outside \
          your organization"

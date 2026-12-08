@@ -2502,7 +2502,13 @@ move**:
   and edit access) and is linked to the pull request's repository. Its peer stops: a
   round in progress (a conflict, review or CI round) stops, and what it changed and hadn't
   committed is dropped. The peer it goes to takes the pull request over, as after a
-  [resume](#run-resume), and goes on with the next round.
+  [resume](#run-resume), and goes on with the next round. This holds however the step came
+  to follow it: it opened it, or took it over from another peer, through any number of
+  moves, after the boss restarts, and while the boss waits for a peer that dropped to come
+  back. When it can't be taken over where you move it, **Move to…** refuses, saying why,
+  before anything stops the step, which runs on where it was: the place can't take it over
+  (*folder 'app' on w2 isn't linked to the repository of pull request #7*), or the boss
+  can't hand it on (*step ship can't move: …*).
 - Its card says who moved it, from where and why (*moved by you from w1: w1 is
   overloaded*) while it runs there and once it is done, and so does the run's record
   (`note` of the step's state in its `run.json`).
@@ -2676,11 +2682,14 @@ do under them, and the pull requests held one by one.
   step's card in Tasks.
 
 With automatic merges on, the boss
-uses its own profile's GitHub account, not the folder agent's, and only merges after every
-sign-off in the plan is approved. It checks GitHub again and pins the merge to the ready
-head commit. If it can't merge, the step says why and waits for you. The boss tries each
-ready head once; a later commit can be tried when it is ready. It comments on automatic
-merges and records them in the feed and audit log.
+uses its own profile's GitHub account, not the folder agent's, and only merges once the
+plan's sign-offs are approved, but for those that run after the pull request step, directly
+or through other steps: they start only once it is merged, so they don't hold it (#1510).
+While a sign-off holds a ready pull request, its step names it in place of who merges it,
+for example **ready to merge once sign-off `ok` is approved**. The boss checks GitHub again
+and pins the merge to the ready head commit. If it can't merge, the step says why and waits
+for you. The boss tries each ready head once; a later commit can be tried when it is ready.
+It comments on automatic merges and records them in the feed and audit log.
 
 **When GitHub refuses a merge** (#1132):
 
@@ -2718,7 +2727,7 @@ to date with main and merges only after its CI passes again: slower, but two pul
 can't break main together. Off, each merges as soon as its CI passes: faster, but pull
 requests that pass at the same time can conflict or break main.
 
-- A ready pull request (its plan's sign-offs approved, its CI passed) joins its
+- A ready pull request (the sign-offs that hold it approved, its CI passed) joins its
   repository's queue, in the order the pull requests became ready. The others wait while
   the first one merges, or while a batch is tested.
 - **Batches.** When two or more pull requests of a repository are ready, the boss tests up
@@ -2941,6 +2950,14 @@ When your goal or issue describes features in one folder that build on each othe
 model can draft them as one plan. It gives each feature its own pull request step and
 makes the next feature wait for that pull request to merge.
 
+A repository can keep **plan conventions** in `.proofkin/plan-conventions.md`, beside its
+skills: its default squad, where checks run (`ci` or `local`), each step's `verify=` checks,
+whether plans wait for overlapping work, and how many steps a change gets. The drafter reads
+them from your linked repositories' clones and applies them to every plan for their folders,
+so a goal needs no conventions note. The plan check warns, without refusing it, where a plan
+you write by hand departs from them, naming the convention
+([docs/plan-conventions.md](docs/plan-conventions.md)).
+
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
   - Say *What should the plan do?*, name an issue if you like (`#42` in the main
@@ -3019,6 +3036,8 @@ makes the next feature wait for that pull request to merge.
   - whether Work IQ is signed in and changes are on;
   - the main tracker and, if linked, the tasks tracker's repository and visibility;
   - the playbooks, including `brief` as an example of work outside a code repository.
+- **Plan conventions** of the linked repositories that keep them, which the drafter also
+  applies to the plan the model writes ([docs/plan-conventions.md](docs/plan-conventions.md)).
 - **Lessons from earlier runs:** up to 20 planning lessons, pinned ones first, then the most
   confirmed, then the newest, leaving out those marked not useful and those contradicted more
   often than confirmed (unless marked useful), as external content.
@@ -4246,7 +4265,10 @@ ship after ok pr @alice:shop
 - If no peer can take over, the boss watches with its own GitHub account, without pushing
   to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
   confirms the pull request is clean, the head is green (at least one check other than
-  `proofkin` ran and the checks passed) and there are no open review threads. Until a check
+  `proofkin` ran and the checks passed) and there are no open review threads. As for a pull
+  request its peer follows, the merge waits only for the plan's sign-offs that don't run
+  after the step, which the step names (**ready to merge once sign-off `ok` is approved**);
+  the boss checks the pull request again as soon as one is approved (#1517). Until a check
   starts on a clean head, the step says it is waiting for GitHub checks to start, or that CI
   didn't start, which it reads as the step does but can't start again without a peer. If there
   are conflicts, failed checks or open threads, the step says what needs
@@ -4917,7 +4939,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | --- | --- |
 | `bootstrap-project` | Setting up a fresh project: toolchain, README, tests, CI, claims |
 | `reverse-engineer`, `build-run-discovery`, `risk-review` | Learning an existing codebase: architecture and data flows, how to build/test/run, security/privacy/reliability hotspots |
-| `design-doc`, `implement-change`, `code-review` | Designing, implementing and independently reviewing a change |
+| `design-doc`, `implement-change`, `code-review` | Designing, implementing and independently reviewing a change. `code-review` opens inline threads only for real findings, never duplicates what a running round (a CI fix, say) is doing, and judges each comment against the code and the tests before it fixes or resolves it |
 | `security-review`, `privacy-review`, `compliance-check` | SDLC gates: vulnerability classes, personal data handling, licenses and secrets |
 | `ops-insights`, `tsg-writing`, `incident-debugging` | Learning from operations, writing troubleshooting guides, the debugging agent |
 | `write-spec`, `api-contract`, `prototype-ux`, `spec-to-claims` | Spec-driven development: a testable spec, a REST API contract, a self-contained UX prototype, and claims from acceptance criteria |
@@ -4926,7 +4948,13 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `production-readiness` | The readiness package: requirements traced and measurable, the readiness checklist, and a report of each item met with the evidence found, or its gap with an issue or a Done when |
 | `perf` | Performance tests from a service's SLOs (k6 for an HTTP service, the language's benchmark harness for a library) and an analysis of what the `perf` check measured: what is slow, the likely causes in the code and fixes |
 | `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
-| `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass ([docs/troubleshooting.md](docs/troubleshooting.md)) |
+| `release-batch` | Releasing a batch once all of it has merged and CI is green: version gates, the bump, the tag, the assets checked against `SHA256SUMS`, the boss deployed first, then the workers upgraded (never mid-step, never paused ones) and the batch's live checks run |
+| `split-move` | Splitting a large file as a plain move, verified by a script: the same tests by name, path-only edits outside the split, and parts that concatenate byte-identical to the original |
+| `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass. It gives each common stall its signal and its safe fix: CI that never started, a step waiting on its own `proofkin` status, a ship step waiting on paused peers, and a plan waiting on an issue that stayed open after its work was done ([docs/troubleshooting.md](docs/troubleshooting.md)) |
+
+`diagnose`, `code-review`, `split-move`, `release-batch` and the lead's instructions each say
+when they apply and what they check. The plan drafter offers every built-in skill by name and
+description, and a lead names the ones that fit each step.
 
 Add your team's own, or replace a built-in one with the same name:
 
@@ -4943,6 +4971,12 @@ in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together). A linked
 repository's folder can have a skill of its own, drafted from its docs and build files and
 reviewed by you, that its tasks follow unless their step names skills: see
 [Learn this repository](#learn-this-repository).
+
+**Repository skills.** A repository can keep skills with its code, in `.proofkin/skills/`
+(tracked by git): they go with every step in its folder, whichever peer runs it, and take
+the place of a skill of the same name the step follows, yours included, unless your
+profile skill's front matter says `overrides: repository`. Where skills live (built in,
+profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
 
 #### Agents
 
@@ -5550,12 +5584,24 @@ review:
   **Open PR**. A draft waits in the profile (`repo-skills/<folder>.draft.json`) until you
   save or discard it; the activity and the audit record each draft (its prompt's hash, not
   its text).
+- **Or the repository's own skill, by pull request.** **Where the skill goes › In the
+  repository** makes it one of the skills the repository keeps in `.proofkin/skills/`
+  ([docs/skills.md](docs/skills.md)), which every model task in its folders follows, whoever
+  runs it, once merged. The dialog names the skills the repository has; **Draft** drafts the
+  one you name from its file, keeping its front matter (a new one starts from the skill saved
+  with the folder), and the diff compares with that file. **Open the pull request** commits
+  it on a new `proofkin/skill-<name>-…` branch from the repository's default branch as
+  GitHub has it now, over the skill's file or as `.proofkin/skills/<name>.md` with front
+  matter naming it, and opens the pull request with the profile's GitHub account. What is
+  wrong with it (front matter naming another skill, nothing to change) is said before
+  anything is pushed; the skill saved with the folder stays as it is.
 - **Used by default.** Once saved, every model task in the folder, plan steps included,
   gets the skill first among its instructions
   (`### Skill: the repository's conventions (folder shop)`), and the worker's signed
   output names it by its hash (``**Skill** for folder `shop`, saved by its owner: SHA-256
   `1a2b3c4d5e6f…` ``). A step that names skills of its own (`skill=`, or its `agent=`'s)
-  follows those instead; chat questions and lead turns don't get it.
+  follows those instead; chat questions and lead turns don't get it. Skills the repository
+  keeps in `.proofkin/skills/` go with its tasks either way ([docs/skills.md](docs/skills.md)).
 - **Draft again** drafts from the saved skill and the files as they are now. While you
   review and edit, the dialog shows the changes from the saved skill as a diff, and the
   saved skill stays in use until you save. **Discard the draft** drops a draft; **Stop
@@ -5928,6 +5974,36 @@ a run's sub-issues on it by itself, so adding them again says "Content already e
 this project". So an add that fails is looked up on the board before it counts as a
 problem, and what is still missing is added again, five to a request. Queries (never
 changes) that GitHub answers with a 502, 503 or 504 are asked again, twice at most.
+A secondary rate limit (*was submitted too quickly*, or a 403 or 429 about one) is no
+server error, so a query GitHub refuses for one isn't asked again. The issues GitHub
+refused for one, and those of a batch it left unanswered beside the refusal, aren't sent
+again at once: a run's step issues are made once GitHub allows it (see below), and an issue
+filed for a lead session says so and how long GitHub asked to wait (*GitHub made no issue:
+was submitted too quickly (a secondary rate limit; GitHub asked to wait 1 minute)*).
+
+What tracking creates on GitHub is spaced across plans: issues, sub-issue and *blocked by*
+links, comments (the plan record among them) and labels. GitHub refuses content an account
+creates faster than about 80 a minute or 500 an hour, so the plans an agent runs with one
+GitHub account share one pacer. Each request that creates content waits its turn: 750 ms
+after the request before it for each issue, link or comment that one created, and no more
+than 80 in a minute or 500 in an hour, so plans submitted together make their issues over a
+minute or two rather than at once. When GitHub answers with a secondary rate limit, nothing
+more is created until the time it asked to wait, or for a minute when it didn't say (twice
+as long each time in a row, up to 15 minutes). Reads, and changes such as statuses, board
+items and assignees, aren't paced.
+
+A run's steps don't wait for their issues. When a run starts, the step issues the pacer
+would hold back, or GitHub refuses for a secondary rate limit, and whatever else the pacer
+would hold back (its plan record, links) are left for later, and the run's tracking problems
+say so once: *GitHub's limit for creating issues was reached; 3 step issues will be created
+when it allows*. Once GitHub allows it, the tracker makes them in the background under the
+run's issue, using an open sub-issue that has the step's marker instead of making another
+when one turned up meanwhile, so none is made twice, and a batch GitHub refuses again waits
+again rather than going without its assignees. Each issue made late is linked like the
+others and follows its step from where it is, even when the step has ended. When the run
+ends, what still waits gets a minute more at most; then the problems name the steps that
+have no issue (*steps api and ui have no issue: GitHub's limit for creating issues didn't
+allow them before the run ended*).
 
 Without the `project` scope tracking keeps to the issues (the `repo` scope is enough) and
 says how to grant it. Tracking never fails or holds up a plan: it runs beside it, and what
@@ -8193,8 +8269,33 @@ kept plans change.
   When the conversation is too long, the oldest messages are left out first, and a note
   says how many.
 - **Its tools**: the lead tools, from an MCP server of the turn's own on `127.0.0.1`:
-  - `state`: peers online and their free slots; plans and tasks with their live progress;
-    the automatic resumes coming; the plans kept with `run_plan_after`.
+  - `state`: what the peers and the plans are doing now, in about a line per peer and per
+    plan, so its answer stays short. A plan's line has its id, title, issue and state, with
+    what holds it and how many of its steps are done, running, waiting, failed, skipped or
+    cancelled. A paused plan, running or waiting, says it is paused, by whom and since
+    when, and names its paused steps. Under its line, a plan lists its steps that wait for
+    their peer (paused, offline, upgrading or with its queue full), a free folder or
+    someone's approval, a short line each with what it waits for. It lists no other steps:
+    `get_plan` gives them. Its answer has, in this order:
+    - **Peers** online, a line each: its providers, how many of its slots are free, its
+      running and queued tasks, and why it is paused, if it is.
+    - **Plans running**: every plan one of whose steps has started (or waits for someone's
+      approval), until it ends, each with its steps running, a short line each: the step
+      and its task, where it runs and its progress.
+    - **Plans waiting**: every plan none of whose steps has started, and every plan whose
+      run stopped and resumes on its own, each with what holds it: the issues and plans its
+      `wait:` lines wait for, and whether each is still open
+      (`waiting for #15 (open) and plan 4 (not finished)`) or needs you, and why, or that
+      GitHub couldn't be asked about it, and why; a pause; its steps waiting for their peer
+      or a free folder; or when its automatic resume is due, which try it is, its run and
+      why it stopped. The plans kept with `run_plan_after`, and live checks kept with
+      `upgrade_peers`, come last among them, each once: what it waits for (live checks:
+      until when, at the latest), and the session that kept it and when.
+    - **Plans ended**: the latest 10.
+    - **Tasks** in no plan: the latest 20, with their status and live progress.
+  - `get_plan`: one plan's steps in full, by its id (`{"id": 12}`): the line `state` gives
+    the plan, then each of its steps with its task, status, where it runs, its live
+    progress and its run. For an id no plan has, it says the plan isn't found.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue with its sub-issues and needs.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log
@@ -8345,14 +8446,14 @@ theme's colors in both themes.
   start one plan after another's work lands. One already closed as completed or merged
   starts the plan at once; one closed otherwise refuses it. The plans are kept in the
   profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
-  **Waiting to start**, with **Cancel**. Every 2 minutes, and sooner when the tracker sees
-  issues close, the agent asks GitHub how each one's issue or pull request is. When the
-  issue closes as completed or the pull request merges, the plan runs, and the session
-  follows it. When the issue closes as not planned or the pull request closes without
-  merging, the plan doesn't start. Either way the session wakes with a **Waiting plan
-  started** or **Waiting plan not started** event, and the feed says so. A plan that
-  can't start, or that you cancel, wakes the session too. Why GitHub couldn't be asked
-  shows on the plan, and the agent asks again later.
+  **Waiting to start**, with **Cancel**, and the lead's `state` among the plans waiting.
+  Every 2 minutes, and sooner when the tracker sees issues close, the agent asks GitHub
+  how each one's issue or pull request is. When the issue closes as completed or the pull
+  request merges, the plan runs, and the session follows it. When the issue closes as not
+  planned or the pull request closes without merging, the plan doesn't start. Either way
+  the session wakes with a **Waiting plan started** or **Waiting plan not started** event,
+  and the feed says so. A plan that can't start, or that you cancel, wakes the session
+  too. Why GitHub couldn't be asked shows on the plan, and the agent asks again later.
 
 [skills/lead.md](skills/lead.md) tells the lead how to use them:
 
@@ -8374,6 +8475,13 @@ theme's colors in both themes.
     another peer and cancel the retry.
   - A peer that went offline: resume on another peer that shares the folder.
   - Parallel pull requests that conflict: say so, and plan the fix.
+- **The owner's rules**: Proofkin drafts the plans (`draft_plan`) and the boss merges the
+  pull requests; a person's review thread is never resolved without a fix or evidence;
+  waits are released promptly, so a plan isn't left waiting on an issue whose work is
+  done; no machine gets more steps than its free slots; and paused peers are unavailable.
+  The lead's review opens threads only for real findings, never for what a running round
+  is doing. Each step gets the skill that fits it, such as `diagnose`, `split-move` or
+  `release-batch`.
 
 ### Releasing a batch
 
@@ -8501,15 +8609,28 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 stand-in is on and answering now (or why not), its away mode, whether you count as away and
 until when (with when your automatic replies were last read, and why reading them fails),
 the label replies carry and the topics; **Turn on** and **Turn off** switch it. **Set up…**
-opens a dialog that changes everything the commands above change, in four tabs:
+opens a dialog that changes everything the commands above change, in five tabs:
 
 - **General**: on or off, away mode, the label (with a preview of the label replies carry),
-  the model, the stand-in agent (empty for the built-in instructions; it says which release
-  answers), the retention and whether the digest also goes each morning while you are away.
+  the model, picked from those your provider offers or the profile's default (named), the
+  stand-in agent, picked from your factory's released stand-in agents or none for the
+  built-in instructions (it says which release answers), the retention and whether the
+  digest also goes each morning while you are away. A model or agent already set that the
+  lists don't offer stays shown and chosen, so saving keeps it.
 - **Topics**: each topic with what it covers, its knowledge base topics, skills and MCP
   tools, picked from what your profile has (Work IQ left out; a server whose tools are all
   allowed takes tool names, comma-separated), and whether it answers or only takes
-  messages. **Change** fills the form with a topic; removing one asks first.
+  messages. The skills shown first are those for answering questions (knowledge and review
+  skills); a search over every skill's name and what it does, or **Show all skills**, finds
+  the rest, and the skills a topic has always show. **Change** fills the form with a topic;
+  removing one asks first.
+- **Where it listens**: the default for chats you haven't listed, the mention names added to
+  your display name, and your listed group chats, meeting chats, teams and channels (those
+  `standin channel add` watches too), each with its mode (Off, When I'm mentioned, or Any
+  question to the group, labeled AI) and when it answers (while you're away, or always,
+  labeled AI). A search finds your chats, teams and a team's channels through Work IQ to add;
+  **Save changes** saves them all. Last poll says which chats and channels it read and when
+  (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
   (everyone, only some people, or everyone but some), the sensitivity labels, the escalation
   contact (empty both fields to remove it) and the limits.
@@ -8588,7 +8709,12 @@ each with `at_ms`. `GET /api/standin/digest` gives the digest as `standin digest
 (`{"period", "digest", "last", "daily", "notices", "shown"}`: `period` is `away`, `last`,
 `since` or null, `notices` the sign-off notices setting or null, times in milliseconds), with
 `?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
-the daily digest. These serve only your page: nothing of the log goes to peers.
+the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
+listens (the watched channels among it, as `standin channel` changes them), and `GET
+/api/standin/chats`, `/api/standin/teams` and `/api/standin/teams/{teamId}/channels`, with
+`?search=`, list your group and meeting chats, teams and channels through Work IQ to pick
+from (see [Where it listens](docs/stand-in.md#where-it-listens)). These serve only your page:
+nothing of the log goes to peers.
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -8624,7 +8750,7 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   skipped ("stand-in: skipped polling your Teams chats: ...; the next poll is at ...") and
   the next one waits longer, up to an hour, and at least as long as Work IQ asks. The
   checkpoints, in the profile's owner-only `standin-chats.json`, keep only chat IDs and
-  times, and the watched channels' delta links: no message, sender or name. They are deleted when you are back and by
+  times, and the watched channels' delta links: no message, sender or name. They are deleted when you are back (unless the stand-in answers somewhere always) and by
   `proofkin standin off`.
   Each question goes through the same rules and model answer as any other (see "A question
   arrives" in docs/stand-in.md), and its decision goes into the stand-in's log
@@ -8639,6 +8765,15 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
   is decided once, across polls and agent restarts: if the agent stops part-way, the next
   poll reads the messages again and decides only those the log doesn't have yet.
+- **Where it listens.** The watcher follows the listening settings (see
+  [Where it listens](docs/stand-in.md#where-it-listens)): a chat or channel set to off is
+  never read; one set to when you're mentioned also counts a message that names one of your
+  mention names or your Teams display name, once you added mention names; one set to any
+  question to the group also answers a question that @mentions no one else, labeled as an AI
+  as every reply; and one set to always is read and answered while you aren't away too, by
+  the same rules, with replies that don't say you are out. A chat you didn't list follows
+  the unlisted chats' setting, and a listed team's channels its own. `show` lists, under
+  `polls`, the chats and channels the polls read and when.
 - **Teams replies.** `proofkin standin teams replies on` (off by default) makes the stand-in
   post its replies in your Teams chats. It needs the stand-in to answer by a stand-in agent
   release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.
@@ -9742,21 +9877,44 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   link followed). A folder that is, holds or lies in a credential folder or file above
   isn't granted, so those stay denied. On Linux and macOS, whose sandboxes read system
   folders anyway, nothing is added.
+- **A developer prompt's MSVC environment** (Copilot on Windows, issue #1524): in the
+  sandbox, rustc and the `cc` crate in build scripts can't search for Visual Studio (its
+  setup API, `vswhere` and the registry fail there), so a model's builds still stopped at
+  `linker 'link.exe' not found`, then at `failed to find tool "cl.exe"`. Proofkin also
+  finds the C compiler `cl.exe` with the linker, and starts the Copilot CLI, whose
+  environment the model's shell gets, with the variables a Visual Studio developer prompt
+  sets: `PATH` with the toolset's `bin\HostX64\x64` (or the host's) and the Windows SDK's
+  `bin` first, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`. With `VCINSTALLDIR` set,
+  rustc and the `cc` crate take `link.exe` and `cl.exe` from `PATH`, as in a developer
+  prompt. The values are the ones the `cc` crate's discovery gives the linker and the
+  compiler, which keep the agent's own after the toolset's; `LIBPATH` (the toolset's
+  library folders) and `VCINSTALLDIR` (Visual C++'s folder), which it doesn't give, come
+  from the toolset found. The sandbox reads and runs, never writes, each folder these
+  variables name in Visual Studio or Windows Kits, `cl.exe`'s and the `include` folders
+  among them, and no folder they name elsewhere. The variables are set only in the CLI's
+  environment, never in front of a command, where a `$env:PATH = …` would make the
+  command name every `PATH` folder, which is refused (issue #1507). The CLI gets them when
+  the agent starts: after updating Visual Studio, restart the agent.
 - **A temp folder of the model's own**: each shell command runs with `TMP` and `TEMP`
   (and in bash `TMPDIR`) set to `.proofkin-tmp` in the task's workspace, made if missing,
   since the sandbox's own temp folder can be out of reach (the linker writes there). It
   needs no new grant, as the model may write in its workspace anyway; a task's commit
   always leaves it out, like a build cache, and it is removed when the model's run ends
-  unless it was there before.
+  unless it was there before. Each command is checked as the model sent it, so what this
+  setting names (the system temp folder the Copilot CLI takes `TMP` and `TEMP` for) doesn't
+  count against it, while a command that names that folder itself, or any other path
+  outside the workspace, is still refused (issue #1507).
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
-  `OK   model linking (Rust) a model step can link and run tests: its sandbox reads
-  C:\...\link.exe and 7 folders of Visual Studio and Windows Kits; Node.js in C:\Program
-  Files\nodejs`, or `MISS` with why not: no MSVC linker found (install Visual Studio Build
-  Tools with the C++ workload and a Windows SDK), a linker outside Visual Studio and
-  Windows Kits or in a credential folder, or no Windows SDK. It doesn't count against
-  **Ready.**: only Rust steps need it. Crates whose build scripts compile C code (with
-  `cl.exe`, in the linker's folder) also need the SDK's and Visual C++'s `include`
-  folders, which aren't granted.
+  `OK   model linking (Rust) a model step can link and run tests: its shell gets a
+  developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR from the Copilot CLI, and
+  its sandbox reads C:\...\link.exe, C:\...\cl.exe and 14 folders of Visual Studio and
+  Windows Kits; Node.js in C:\Program Files\nodejs`, or `MISS` with why not: no MSVC linker
+  found (install Visual Studio Build Tools with the C++ workload and a Windows SDK), a
+  linker or C compiler outside Visual Studio and Windows Kits or in a credential folder, no
+  Windows SDK, no C compiler (`cl.exe`), a variable of the developer prompt's environment
+  the Copilot CLI would start without, or a folder one names in Visual Studio or Windows
+  Kits that the sandbox can't read (issue #1524). It doesn't count against **Ready.**: only
+  Rust steps need it.
 
 On top of the sandbox, commands that name a URL, a path outside the workspace (other than
 the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
@@ -10010,8 +10168,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/watchdog.rs](src/watchdog.rs): the runtime-stall watchdog: a task on the agent's runtime beats every second, and a thread of its own says on stderr when the beats stop for 30 s of awake time and when they go on again
 - [src/trust.rs](src/trust.rs): allowlist (`peers.json`) and `p2pa1...` tickets
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
-- [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`), with per-access tool allowlists and the path-checking permission handler
-- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker, the Windows SDK and Node.js, and the model's temp folder
+- [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`, and the developer prompt's MSVC environment its model's shell gets on Windows), with per-access tool allowlists and the path-checking permission handler
+- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
 - [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach
@@ -10052,10 +10210,10 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/preview.rs](src/preview.rs): sandboxed previews of UX prototypes and review packs (from a step's patch, a shared folder or an approval request)
 - [src/docs.rs](src/docs.rs), [ui/docs.js](ui/docs.js), [ui/docs-reader.js](ui/docs-reader.js) and [ui/docs-reader.css](ui/docs-reader.css): [the Documents view](#the-documents-view): a run's, a shared folder's or a linked repository's Markdown documents and Mermaid diagrams, drawn in the sandbox
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
-- [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps)
+- [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps); [src/repository_skills.rs](src/repository_skills.rs): a repository's own skills (`.proofkin/skills/`), read by the peer that runs a step (see [docs/skills.md](docs/skills.md))
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
 - [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
-- [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks
+- [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
@@ -10066,11 +10224,13 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [Dockerfile](Dockerfile), [deploy/](deploy): the container image, and the compose file with Caddy for TLS that runs it on a VPS ([docs/vps.md](docs/vps.md))
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
-- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill, saving) and its offer after linking
+- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
+- [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows
+- [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))

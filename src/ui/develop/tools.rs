@@ -147,11 +147,42 @@ pub(super) fn tools_list() -> Vec<Value> {
     vec![
         json!({
             "name": "state",
-            "description": "The agents online with their free slots, the latest plans and \
-                            tasks with their status and live progress, the automatic resumes \
-                            coming (each stopped run's, with when it is due) and the plans \
-                            kept with run_plan_after.",
+            "description": "The agents online, each in a line with its providers and free \
+                            slots; the plans, each in a line with its id, title, issue and \
+                            state: every plan running (one of its steps has started), with its \
+                            steps running, where they run and their progress; then every plan \
+                            waiting, with what holds it: each issue and plan its wait: lines \
+                            wait for, with whether it is still open (an issue open, a plan not \
+                            finished), that GitHub couldn't be asked and why, or that it needs \
+                            the owner and why, its owner's pause of it or of its steps, or, for \
+                            a run that stopped, when its automatic resume is due, which try it \
+                            is, the run and why it stopped; then the plans kept with \
+                            run_plan_after (and live checks), with what each waits for and when \
+                            it was kept; then the latest that ended. A plan also lists its steps \
+                            that wait for their peer (paused, offline, upgrading or with its \
+                            queue full), a free folder or a person, with what each waits for. \
+                            Then the latest tasks on their own with their status and live \
+                            progress. It lists no plan's other steps: get_plan gives them.",
             "inputSchema": none,
+        }),
+        json!({
+            "name": "get_plan",
+            "description": "One plan by its id: the line state gives it (its id, title, issue \
+                            and state, with what holds it and how many of its steps are done, \
+                            running, waiting, failed, skipped or cancelled), then each of its \
+                            steps in full: its id, status, where it runs, its live progress \
+                            and its run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The plan's id, as state shows it.",
+                    },
+                },
+                "required": ["id"],
+            },
         }),
         json!({
             "name": "capacity",
@@ -517,6 +548,7 @@ fn doing(name: &str, arguments: &Value) -> String {
     let number = arguments.get("number").and_then(Value::as_u64);
     match (name, number) {
         ("state", _) => "Reading what the agents are doing".to_owned(),
+        ("get_plan", _) => "Reading a plan".to_owned(),
         ("capacity", _) => "Reading the agents' capacity".to_owned(),
         ("board_items", _) => "Reading the board".to_owned(),
         ("read_issue", Some(n)) => format!("Reading issue #{n}"),
@@ -543,6 +575,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
     let profile = s.profile_now();
     match name {
         "state" => Ok(state(s)),
+        "get_plan" => get_plan(s, args),
         "capacity" => super::connect::capacity_tool(s, args).map_err(anyhow::Error::msg),
         "board_items" => s.develop.github().board_items(&profile).await,
         "read_issue" => {

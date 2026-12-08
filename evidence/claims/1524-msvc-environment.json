@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-SHELL-MSVC-ENVIRONMENT-1524",
+      "area": "sandbox",
+      "claim": "On a Windows worker, the Copilot CLI starts with, and so a model's shell gets, the MSVC environment a Visual Studio developer prompt has for the toolset the cc crate's discovery finds with link.exe and cl.exe: PATH with the toolset's bin and the Windows SDK's bin first, LIB and INCLUDE as discovery gives them, LIBPATH with the toolset's library folders and VCINSTALLDIR naming Visual C++'s folder, which discovery doesn't give and come from the toolset found. With VCINSTALLDIR set, rustc and the cc crate take link.exe and cl.exe from PATH instead of searching for Visual Studio, which fails in the sandbox. The variables are set in the CLI's environment, never in a prefix of the model's commands (issue #1524).",
+      "tests": [
+        "lib::llm::copilot::the_copilot_cli_starts_with_a_developer_prompts_msvc_environment_from_the_toolset"
+      ]
+    },
+    {
+      "id": "MODEL-SANDBOX-MSVC-FOLDERS-1524",
+      "area": "sandbox",
+      "claim": "A Copilot model's sandboxed shell on a Windows worker may read and run, never write, each folder in Visual Studio or Windows Kits that the developer prompt's MSVC environment the Copilot CLI starts with names: the toolset's bin with link.exe and cl.exe, its library and include folders, the Windows SDK's bin, libraries and headers, and Visual C++'s folder that VCINSTALLDIR names. The folders those variables name outside Visual Studio and Windows Kits, and those of a toolset installed outside a folder named Microsoft Visual Studio, get no access (issue #1524).",
+      "tests": [
+        "lib::llm::copilot::the_sandbox_grants_read_only_the_msvc_environments_folders_in_visual_studio_and_kits",
+        "lib::llm::copilot::folders_the_msvc_environment_names_outside_visual_studio_and_windows_kits_get_no_access",
+        "lib::llm::copilot::the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder"
+      ]
+    },
+    {
+      "id": "DOCTOR-MSVC-ENVIRONMENT-1524",
+      "area": "setup",
+      "claim": "proofkin doctor's model linking (Rust) line on a Windows worker says OK only when the Copilot CLI starts with a developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR and the sandbox reads the folders they name in Visual Studio and Windows Kits, cl.exe's too. Otherwise it says what is missing: no C compiler (cl.exe), the variables the CLI would start without, a folder one names that the sandbox can't read, or a variable that names no folder in Visual Studio or Windows Kits (issue #1524).",
+      "tests": [
+        "lib::setup::doctor_says_what_a_models_shell_misses_of_a_developer_prompts_msvc_environment",
+        "lib::setup::doctor_says_a_model_cant_link_when_no_linker_is_found"
+      ]
+    }
+  ]
+}

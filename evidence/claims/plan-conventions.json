@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CONVENTIONS-1",
+      "area": "plans",
+      "claim": "A repository keeps its plan conventions with its code in .proofkin/plan-conventions.md, Markdown with front matter (squad:, checks: local|ci|auto, verify: a, b, wait: overlapping|off, steps: N|M-N) and the rest in its own words; an unknown key or an unusable value is refused, and links aren't followed. The plan drafter reads them from the profile's linked repositories' clones, tells the model them, and applies them to every plan it drafts for their folders, with no conventions in the goal: a step there runs on the conventions' squad unless the owner's words name its peer or squad, each model step gets their verify= checks, the plan gets their checks: line, and, with wait: overlapping, a wait: line for each running plan and open pull request that changes the same files. A comment names the conventions that changed the plan, and       the plan is checked as Run plan checks it after they are applied. This repository keeps its own (.proofkin/plan-conventions.md): steps on #devboxes, checks in CI, verify=fmt,clippy on each step, waits on overlapping work, and only the tests a step adds or changes.",
+      "tests": [
+        "lib::plan::conventions::plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use",
+              "lib::plan::conventions::this_repositorys_plan_conventions_read_as_its_owner_plans",
+        "lib::plan_draft::a_plan_drafted_for_an_issue_follows_its_folders_plan_conventions"
+      ]
+    }
+  ]
+}

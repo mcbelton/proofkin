@@ -930,6 +930,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             &squads_now,
                         ));
                     }
+                    problems.extend(
+                        proofkin::plan::conventions::Linked::of(&profile).departures(
+                            &plan,
+                            &peers,
+                            &squads_now,
+                            profile.config.plan_checks,
+                        ),
+                    );
                     for p in &problems {
                         println!(
                             "  {} {}{}",

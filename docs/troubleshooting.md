@@ -89,7 +89,7 @@ name or number that changes.
 | `pull request #12 is open: waiting for it to be merged (<url>)`, `waiting for it to be merged` | The pull request is open, green or waiting for its CI, and nothing needs a person. | Merge it, or turn on automatic merges. |
 | `2 review threads need you` | Open review threads from people. | Answer them on GitHub. |
 | `ready for you to merge` | Green, and automatic merges are off. | Merge it, or `proofkin plans merge auto --profile boss`. |
-| `ready to merge; the boss is waiting for the plan's sign-offs` | Green, but a sign-off in the plan is still open. | Answer the sign-off (`/approvals`). |
+| ``ready to merge once sign-off `ok` is approved`` | Green, and the boss merges it once that sign-off is approved, whether the folder's agent follows the pull request or the boss watches it without its peer (#1517). A sign-off that runs after the pull request step, directly or through other steps, doesn't hold its merge (#1510). | Answer the sign-off (`/approvals`). |
 | `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or move the step to a less busy peer. See [Slow work](#slow-work-and-overload). |
 | `waiting for folder app: another task works there (next in line)` | The folder allows fewer editing tasks at once (`share tasks app 1`) and one is running. | Wait, or raise the folder's limit. |
 | `timed out after 1800s` (a check's output) | The check ran for 30 minutes. A squad avoids a member whose last run of that check timed out. | See [A worker that can't build](#a-worker-that-cant-build). |
@@ -247,6 +247,14 @@ Doctor's `node web`, `pnpm web` or `python svc` lines give each tool's version a
 the repository asks for (`engines`, `.nvmrc`, `requires-python`, `.python-version`,
 `go.mod`, `global.json`) and the fix. The agent looks tools up on the `PATH` it started
 with: after installing one or changing `PATH`, restart the agent.
+
+**A model's own builds (Windows).** When a model builds or tests Rust code in its shell on a
+Windows worker and stops at `linker 'link.exe' not found` or `failed to find tool "cl.exe"`,
+run `proofkin doctor` on the worker. Its `model linking (Rust)` line says `OK` only when the
+Copilot CLI starts with the `PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR` of a
+Visual Studio developer prompt and the model's sandbox reads the folders they name in Visual
+Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
+starts: after installing or updating Visual Studio, restart the agent.
 
 ## Faster builds on a Windows worker
 

@@ -672,7 +672,7 @@ pub(super) fn number_arg(args: &Value) -> Result<u64> {
 }
 
 /// A number given as a number or as text ("12", "#12").
-fn number_value(n: &Value) -> Option<u64> {
+pub(super) fn number_value(n: &Value) -> Option<u64> {
     n.as_u64()
         .or_else(|| n.as_str()?.trim().trim_start_matches('#').parse().ok())
         .filter(|n| *n > 0)

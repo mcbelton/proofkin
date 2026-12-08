@@ -5,6 +5,10 @@
 //! (`skills/*.md`); a profile's own skills (`<profile>/skills/<name>.md`) are added
 //! to them and replace built-ins of the same name. Enabled plugins add theirs
 //! (`SKILL.md`): by name when no other skill has it, always as `<plugin>.<skill>`.
+//! A repository's own skills (`.proofkin/skills/<name>.md`, versioned with its code) go
+//! with every model task in its folder, on the worker that runs it, and replace the
+//! requester's skill of the same name unless that is a profile skill whose front matter
+//! says `overrides: repository` (see [`crate::repository_skills`] and `docs/skills.md`).
 //!
 //! A skill is Markdown with front matter:
 //!
@@ -40,12 +44,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::profile::validate_name;
 
 /// The longest skill read from a file (it goes into prompts).
-const MAX_SKILL_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_SKILL_BYTES: u64 = 64 * 1024;
 
 const BUILT_IN: &[(&str, &str)] = &[
     (
@@ -137,7 +141,9 @@ const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../skills/feedback-synthesis.md"),
     ),
     ("release-notes", include_str!("../skills/release-notes.md")),
+    ("release-batch", include_str!("../skills/release-batch.md")),
     ("diagnose", include_str!("../skills/diagnose.md")),
+    ("split-move", include_str!("../skills/split-move.md")),
     ("e2e", include_str!("../skills/e2e.md")),
     ("perf", include_str!("../skills/perf.md")),
     (
@@ -155,6 +161,30 @@ pub struct SkillInfo {
     /// The plugin it comes from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+}
+
+/// A skill as a step's prompt carries it (`### Skill: <name>` and its text), so the worker
+/// finds it there: a skill of the same name in the folder's repository takes its place,
+/// unless its owner says it overrides the repository's (see [`crate::repository_skills`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSection {
+    pub name: String,
+    /// Its text's length in bytes, after its `### Skill: <name>` line.
+    pub len: usize,
+    /// Its text's SHA-256.
+    pub sha256: String,
+    /// It is a profile skill whose front matter says `overrides: repository`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overrides_repository: bool,
+}
+
+/// Whether a skill's front matter says it overrides a repository's skill of its name
+/// (`overrides: repository`).
+fn overrides_repository(text: &str) -> bool {
+    front_matter(text)
+        .0
+        .get("overrides")
+        .is_some_and(|v| v.iter().any(|v| v.eq_ignore_ascii_case("repository")))
 }
 
 /// A skill of an enabled plugin.
@@ -217,7 +247,7 @@ pub fn front_matter_name(text: &str) -> Option<String> {
 }
 
 /// Splits front matter from the body; returns (description, body).
-fn parse(text: &str) -> (String, &str) {
+pub(crate) fn parse(text: &str) -> (String, &str) {
     let Some(rest) = text.strip_prefix("---") else {
         return (String::new(), text);
     };
@@ -586,12 +616,30 @@ impl Skills {
 
     /// The instructions for a prompt: each skill's body under a heading.
     pub fn instructions(&self, names: &[String]) -> Result<String> {
+        Ok(self.sections(names)?.0)
+    }
+
+    /// [`Skills::instructions`], with where each skill is in them for the worker.
+    pub fn sections(&self, names: &[String]) -> Result<(String, Vec<SkillSection>)> {
         let mut text = String::new();
+        let mut sections = Vec::new();
         for name in names {
-            let full = self.text(name)?;
-            text += &format!("\n### Skill: {name}\n{}\n", parse(&full).1.trim());
+            // Only the owner's own skills may override a repository's.
+            let own = self.own(name);
+            let full = match &own {
+                Some(own) => own.clone(),
+                None => self.text(name)?,
+            };
+            let body = parse(&full).1.trim();
+            text += &format!("\n### Skill: {name}\n{body}\n");
+            sections.push(SkillSection {
+                name: name.clone(),
+                len: body.len(),
+                sha256: crate::evidence::sha256_hex(body.as_bytes()),
+                overrides_repository: own.as_deref().is_some_and(overrides_repository),
+            });
         }
-        Ok(text)
+        Ok((text, sections))
     }
 
     /// A file that goes into prompts, at most 64 KB.
@@ -900,6 +948,237 @@ mod tests {
             "## 5. Never weaken a test",
         ] {
             assert!(text.contains(rule), "{rule}");
+        }
+    }
+
+    /// Where a skill's Markdown links go, outside code: fenced blocks and inline code are
+    /// examples, not links.
+    fn link_targets(text: &str) -> Vec<String> {
+        let mut fenced = false;
+        let mut targets = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced {
+                continue;
+            }
+            for prose in line.split('`').step_by(2) {
+                let mut rest = prose;
+                while let Some(at) = rest.find("](") {
+                    let after = &rest[at + 2..];
+                    let end = after.find(')').unwrap_or(after.len());
+                    targets.push(after[..end].trim().to_owned());
+                    rest = &after[end..];
+                }
+            }
+        }
+        targets
+    }
+
+    /// The skills a skill names as `name` skill, outside fenced blocks.
+    fn skills_named(text: &str) -> Vec<String> {
+        let mut fenced = false;
+        let mut named = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            let pieces: Vec<&str> = line.split('`').collect();
+            for (code, after) in pieces.iter().zip(&pieces[1..]).skip(1).step_by(2) {
+                if !fenced && after.starts_with(" skill") && !after.starts_with(" skills") {
+                    named.push((*code).to_owned());
+                }
+            }
+        }
+        named
+    }
+
+    #[test]
+    fn every_skill_file_has_its_name_and_description_and_links_only_to_what_exists() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("skills");
+        let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "md"))
+            .map(|path| {
+                let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+                (name, std::fs::read_to_string(&path).unwrap())
+            })
+            .collect();
+        files.sort();
+        // Each file is a built-in skill, but the lead's instructions (see crate::develop).
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        let mut built_in: Vec<&str> = BUILT_IN.iter().map(|(name, _)| *name).collect();
+        built_in.push("lead");
+        built_in.sort_unstable();
+        assert_eq!(names, built_in);
+
+        let repo = "https://github.com/mcbelton/proofkin/";
+        let mut links = 0;
+        for (name, text) in &files {
+            if let Some((_, built)) = BUILT_IN.iter().find(|(n, _)| n == name) {
+                assert_eq!(built, text, "{name}: built in from its file");
+            }
+            let (fields, body) = front_matter(text);
+            assert_eq!(fields["name"], [name.as_str()], "{name}: its name");
+            let description = &fields["description"];
+            assert!(
+                description.len() == 1 && !description[0].is_empty(),
+                "{name}: its description"
+            );
+            assert_eq!(parse(text).0, description[0], "{name}: listed as written");
+            let keys: Vec<&String> = fields.keys().collect();
+            assert_eq!(keys, ["description", "name"], "{name}: its front matter");
+            assert!(
+                body.starts_with("# "),
+                "{name}: a title after its front matter"
+            );
+
+            for target in link_targets(body) {
+                links += 1;
+                let file = target.split('#').next().unwrap_or_default();
+                if file.is_empty() {
+                    assert!(target.len() > 1, "{name}: an empty link");
+                    continue;
+                }
+                let path = if let Some(file) = file.strip_prefix(repo) {
+                    if file.starts_with("issues/") || file.starts_with("pull/") {
+                        continue;
+                    }
+                    let Some(file) = file.strip_prefix("blob/main/") else {
+                        panic!("{name} links to {target}: not a file on main");
+                    };
+                    root.join(file)
+                } else {
+                    assert!(!file.starts_with("http://"), "{name} links to {target}");
+                    if file.starts_with("https://") {
+                        continue;
+                    }
+                    dir.join(file)
+                };
+                assert!(path.exists(), "{name} links to {target}: not found");
+            }
+            for skill in skills_named(body) {
+                assert!(
+                    BUILT_IN.iter().any(|(n, _)| *n == skill),
+                    "{name} names the skill {skill}: not built in"
+                );
+            }
+        }
+        assert!(links >= 3, "{links} links");
+    }
+
+    /// The skills updated from practice (diagnose, code-review, the lead's) and the new ones
+    /// (split-move, release-batch) load, each saying when it applies and what it checks, and
+    /// are offered where they apply: in the skills a plan is drafted with, as the peer
+    /// review's skill, and in the lead's instructions.
+    #[test]
+    fn the_skills_from_practice_load_and_are_offered_where_they_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let listed = skills.list();
+        let offered = crate::team::skills_text(&listed);
+        let applies = ["**When it applies**", "**What it checks**"];
+        let cases: [(&str, &str, &[&str]); 4] = [
+            (
+                "diagnose",
+                "# Diagnose",
+                &[
+                    "### Stalls: each signal and its safe fix",
+                    "| CI that never started (",
+                    "**Run CI again** on the card (`POST /api/pr/run-ci`)",
+                    "| A step waiting on its own `proofkin` status (",
+                    "**Retry** (`POST /api/pr/retry`) works the status out again",
+                    "| A ship step waiting on paused peers |",
+                    "Treat a paused peer as unavailable",
+                    "| A plan waiting on an issue that stayed open after its work was done |",
+                    "Never close an issue whose work isn't done just to start a plan.",
+                ],
+            ),
+            (
+                "code-review",
+                "# Review a change",
+                &[
+                    "Open an inline thread only for a real finding",
+                    "Never duplicate what a running round is doing.",
+                    "Judge each comment against the code and the tests before you fix",
+                    "Never resolve a person's thread without a fix or evidence.",
+                ],
+            ),
+            (
+                "split-move",
+                "# Split a large file as a plain move",
+                &[
+                    "## Verify it by script",
+                    "- **The same tests, by name.**",
+                    "- **Path-only edits outside the split.**",
+                    "- **Parts that concatenate byte-identical to the original.**",
+                ],
+            ),
+            (
+                "release-batch",
+                "# Release a batch",
+                &[
+                    "The `release-notes` skill writes its notes",
+                    "2. **Version gates.**",
+                    "3. **Bump.**",
+                    "4. **Tag.**",
+                    "5. **Verify the assets.**",
+                    "6. **Deploy the boss.**",
+                    "7. **Upgrade the workers.**",
+                ],
+            ),
+        ];
+        for (name, title, says) in cases {
+            let skill = listed.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(skill.source, "built-in", "{name}");
+            let line = format!("- {name}: {}\n", skill.description);
+            assert!(offered.contains(&line), "{name} is offered: {offered}");
+            let text = skills.instructions(&[name.to_owned()]).unwrap();
+            assert!(
+                text.starts_with(&format!("\n### Skill: {name}\n{title}")),
+                "{text}"
+            );
+            for said in applies.iter().chain(says) {
+                assert!(text.contains(said), "{name}: {said}");
+            }
+        }
+        assert_eq!(crate::pulls::peer_review::DEFAULT_SKILL, "code-review");
+
+        let lead = crate::develop::instructions();
+        for said in applies.into_iter().chain([
+            "- **Proofkin drafts the plans and merges the pull requests.**",
+            "- **A person's review thread is never resolved without a fix or evidence.**",
+            "- **Release waits promptly.**",
+            "- **Don't overload a machine.**",
+            "- **Paused peers are unavailable.**",
+            "Open threads only",
+            "The `release-batch` skill says what each step checks.",
+        ]) {
+            assert!(lead.contains(said), "the lead: {said}");
+        }
+        // The skills the lead gives steps are built in.
+        for name in [
+            "implement-change",
+            "code-review",
+            "diagnose",
+            "split-move",
+            "release-batch",
+            "release-notes",
+        ] {
+            assert!(
+                lead.contains(&format!("`{name}`")),
+                "the lead offers {name}"
+            );
+            assert!(
+                listed
+                    .iter()
+                    .any(|s| s.name == name && s.source == "built-in")
+            );
         }
     }
 

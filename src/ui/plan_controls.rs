@@ -541,7 +541,8 @@ const MAX_MOVE_WHY: usize = 300;
 /// an unknown step, a 409 for a step that ended, can't move or already goes there, and a 400
 /// for a place that can't run it or a reason too long. A step that started stops on its
 /// peer first (#1309): its model and checks, and a pull request round's uncommitted work;
-/// a pull request step then takes its pull request over where it goes.
+/// a pull request step then takes its pull request over where it goes. One whose run says
+/// that pull request can't be taken over elsewhere doesn't move (a 409, #1519).
 fn move_plan_step(
     shared: &Shared,
     plan: u64,
@@ -636,6 +637,14 @@ fn move_step_of(
         && peer == name
     {
         return Err(conflict(format!("step {step} already runs on {peer}")));
+    }
+    // Its run says the open pull request it follows can't be taken over elsewhere (#1519):
+    // it keeps running where it is, and nothing stops it.
+    if defined.pr
+        && pull.is_some()
+        && let Some(why) = control.moves.pull_refusal(step)
+    {
+        return Err(conflict(format!("step {step} can't move: {why}")));
     }
     let squads = shared.squads.lock().unwrap().clone();
     let peers = shared.agent.peers();
@@ -1021,9 +1030,10 @@ mod tests {
 
     /// Issue #1309: through the API, Move to… refuses a pull request step until its pull
     /// request is open, then moves it only to a place that can take it over; it refuses a
-    /// running step's own peer and a reason that is too long. Pause step on a pull request
-    /// step whose round runs says its peer stops that round and drops what it hasn't
-    /// committed.
+    /// running step's own peer and a reason that is too long, and, saying why, a pull request
+    /// step whose run says its open pull request can't be taken over elsewhere (#1519). Pause
+    /// step on a pull request step whose round runs says its peer stops that round and drops
+    /// what it hasn't committed.
     #[tokio::test]
     async fn moving_and_pausing_a_running_pull_request_step_through_the_api() {
         use crate::agent::AgentConfig;
@@ -1132,6 +1142,29 @@ mod tests {
             "a reason too long"
         );
         assert!(moves.now().is_empty(), "nothing moved");
+
+        // Issue #1519: its run says the open pull request it follows can't be taken over
+        // elsewhere. Move to… refuses up front, saying why, before anything stops it: it runs
+        // on where it was.
+        let why = "worker doesn't say which repository its folder 'app' is linked to, so pull \
+                   request #7 can't be shown to be in it";
+        moves.set_pull_refusal("ship", Some(why.to_owned()));
+        assert_eq!(
+            move_to("ship", "@other", Some("worker is overloaded")).await,
+            (409, json!(format!("step ship can't move: {why}")))
+        );
+        assert!(moves.now().is_empty(), "nothing moved");
+        let ship = s.tasks.lock().unwrap().iter().find(|t| t.id == 77).cloned();
+        let ship = ship.unwrap();
+        assert_eq!(
+            (ship.status, ship.target.as_str()),
+            ("running", "worker:app")
+        );
+        moves.set_pull_refusal("ship", None);
+        assert_eq!(
+            move_to("ship", "@other", None).await,
+            (400, json!("other is not connected"))
+        );
 
         // Its peer works on a round: pausing it says that round stops.
         let round = "conflict update with main at `abc1234` · attempt 1 of 2: the model is \

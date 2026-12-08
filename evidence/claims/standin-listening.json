@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "STAND-LISTENING",
+      "area": "stand-in",
+      "claim": "Where the stand-in listens is held in standin.json: each listed group or meeting chat (chats[], with id, name and kind), team (teams[]) and watched channel (channels[]) has a mode (off, mentioned or any-question) and a when (away or always); unlisted_chats says what it does in chats not listed (one-on-one-and-mentions, one-on-one or off); mention_names are names besides the owner's display name that mention them (each one line of 2 to 64 characters, kept once whatever its case, at most 20). A setting left out has its default, so a profile without these settings, and a channel added before them, listens as before: 1:1 chats answered, group and meeting chats and the watched channels on @mentions, all while away, and no unwatched channel; saving such a profile writes none of the new settings. A channel not listed listens as its listed team does, else not at all. Listed chats, teams and channels need IDs Teams could give and are listed once; a refused change changes nothing, and a change keeps the fields this version doesn't know of what was listed already. The web UI's GET and PUT /api/standin/listening read and save them (each setting whole, refusing a wrong entry by its field, like channels[1].channel_id, and changing nothing), and GET /api/standin/teams, /api/standin/teams/{teamId}/channels and /api/standin/chats list the owner's teams, a team's channels (refusing a team they aren't a member of) and group and meeting chats (not 1:1 chats; a chat without a topic named by its other members) through Work IQ with a search, only with the page's access token. The channels saved through the API are the ones proofkin standin channel list shows, with their mode and when, and the channels channel add and channel remove change are the ones the API gives: one added by the CLI listens when mentioned while away, one looked up again keeps its mode and when, and the other listening settings stay.",
+      "tests": [
+        "lib::standin::listening::a_profile_without_the_listening_settings_listens_as_before",
+        "lib::standin::listening::listed_chats_teams_and_channels_listen_as_listed",
+        "lib::standin::listening::listening_settings_refuse_what_cannot_work_and_change_nothing_then",
+        "ui::standin_channels_saved_through_the_api_are_the_ones_channel_list_shows_and_back"
+      ]
+    }
+  ]
+}

@@ -16,14 +16,15 @@ use common::wait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase};
 use proofkin::plan::{
-    MoveAsk, Plan, RunCancellation, RunContext, SquadStore, StepState, Target, run_plan,
-    run_plan_with,
+    MoveAsk, Plan, RunCancellation, RunContext, RunMoves, SentStep, SentWork, SquadStore,
+    StepState, Target, move_refusal, run_plan, run_plan_with,
 };
 use proofkin::profile::{GithubAuth, PlanMerge};
 use proofkin::protocol::{Origin, Phase, WaitCounts, Waiting};
+use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
-    Asked, CommitStatus, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
-    ReviewThreads, Status,
+    Asked, CommitStatus, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests,
+    PullTakeover, Review, ReviewThreads, Status,
 };
 use proofkin::resume::{self, Ask, ReadyResume, automatic::Retrier};
 use proofkin::runs::{RunRecord, unix_now};
@@ -124,6 +125,15 @@ enum Case {
     /// on the worker: that round stops, and the other peer takes the pull request over and
     /// goes on with a new round (#1309).
     MovedRound,
+    /// The boss restarted after the plan's owner moved the step to `replacement`, which took
+    /// the worker's pull request over; the owner then moves it to `replacement2` (#1519).
+    MovedAgain,
+    /// The plan's owner asks to move the step to a peer whose folder is linked to another
+    /// repository, which can't take its pull request over (#1519).
+    Unmovable,
+    /// The worker that opened the pull request drops while it follows it, and the plan's
+    /// owner moves the step to `replacement` while the boss waits for the worker (#1519).
+    MovedDropped,
 }
 
 /// Whether the round a test stops (#1309) started, and was dropped.
@@ -168,6 +178,9 @@ impl Case {
                     | Self::WrongSavedRepo
                     | Self::LegacyReceipt
                     | Self::MovedRound
+                    | Self::MovedAgain
+                    | Self::Unmovable
+                    | Self::MovedDropped
             )
     }
 
@@ -814,7 +827,11 @@ cat answer.json
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact", test, "--nocapture"]);
+    child
+        .args(["--exact", test, "--nocapture"])
+        // The test thread there gets 16 MiB, not 2: its runtime polls the boss's plan runs
+        // on it, whose futures are large in debug builds, as in pull_reviews.rs (#1519).
+        .env("RUST_MIN_STACK", "16777216");
     let out = Command::envs(&mut child, [(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         .output()
         .unwrap();
@@ -1049,6 +1066,41 @@ fn a_pull_request_step_moved_during_a_round_is_taken_over_where_it_goes() {
     with_fake_gh(
         "a_pull_request_step_moved_during_a_round_is_taken_over_where_it_goes",
         &[Case::MovedRound],
+    );
+}
+
+/// Issue #1519: a pull request step that took its pull request over from the worker on a
+/// first peer, moved to a second peer after the boss restarted, takes the same open pull
+/// request over there, though the first peer committed none of its work, and its plan goes
+/// on to the merge.
+#[test]
+fn a_pull_request_step_that_took_its_pull_request_over_moves_on_with_it() {
+    with_fake_gh(
+        "a_pull_request_step_that_took_its_pull_request_over_moves_on_with_it",
+        &[Case::MovedAgain],
+    );
+}
+
+/// Issue #1519: a move the new peer can't take over is refused with the reason, and asked of
+/// the run all the same it stops nothing: the pull request step runs on where it was, and its
+/// plan goes on there.
+#[test]
+fn a_move_the_new_peer_cant_take_over_is_refused_and_the_step_runs_on_where_it_was() {
+    with_fake_gh(
+        "a_move_the_new_peer_cant_take_over_is_refused_and_the_step_runs_on_where_it_was",
+        &[Case::Unmovable],
+    );
+}
+
+/// Issue #1519: a pull request step that opened its own pull request moves with it once its
+/// peer has dropped, while the boss waits for that peer to come back: the new peer takes the
+/// same pull request over and the plan goes on, though the dropped peer no longer says which
+/// repository its folder is linked to.
+#[test]
+fn a_pull_request_step_whose_peer_dropped_moves_on_with_its_pull_request() {
+    with_fake_gh(
+        "a_pull_request_step_whose_peer_dropped_moves_on_with_its_pull_request",
+        &[Case::MovedDropped],
     );
 }
 
@@ -1341,14 +1393,28 @@ impl StoppedPull<'_> {
         slug: &str,
         folder: &str,
     ) -> (Agent, Arc<FastPulls>) {
-        let mut profile =
-            Profile::open_in(self.profile.dir.parent().unwrap(), "replacement").unwrap();
+        self.named_replacement("replacement", key, worker, slug, folder, self.other_clone)
+            .await
+    }
+
+    /// A replacement (see [`StoppedPull::replacement`]) named `name`, its folder the clone
+    /// at `clone`.
+    async fn named_replacement(
+        &self,
+        name: &str,
+        key: SecretKey,
+        worker: &Agent,
+        slug: &str,
+        folder: &str,
+        clone: &Path,
+    ) -> (Agent, Arc<FastPulls>) {
+        let mut profile = Profile::open_in(self.profile.dir.parent().unwrap(), name).unwrap();
         profile.config.github = Some(GithubAuth::Gh {
-            user: "replacement".into(),
+            user: name.into(),
             host: "github.com".into(),
         });
         profile.save().unwrap();
-        let mut config = AgentConfig::new("replacement", key);
+        let mut config = AgentConfig::new(name, key);
         config.network = Network::Local;
         config.repos_path = Some(profile.repos_path());
         config.worktrees_dir = profile.worktrees_dir();
@@ -1356,7 +1422,7 @@ impl StoppedPull<'_> {
             .shares
             .add_with(
                 folder,
-                self.other_clone,
+                clone,
                 Access::Full,
                 [(CHECK.to_owned(), self.check.to_owned())].into(),
                 true,
@@ -1399,8 +1465,7 @@ impl StoppedPull<'_> {
         self.boss.connect(peer.addr()).await.unwrap();
         wait_for(self.case, "the replacement to advertise its folder", || {
             self.boss.peers().iter().any(|peer| {
-                peer.name == "replacement"
-                    && peer.shares.iter().any(|s| s.repo.as_deref() == Some(slug))
+                peer.name == name && peer.shares.iter().any(|s| s.repo.as_deref() == Some(slug))
             })
         })
         .await;
@@ -1669,15 +1734,424 @@ impl StoppedPull<'_> {
         worker.shutdown().await;
     }
 
+    /// Issue #1519: the plan's owner moved the pull request step from the worker, which had
+    /// opened pull request #7, to `replacement`, which took it over, and then the boss
+    /// restarted: its run goes on from what it kept, taking up again the task that asked
+    /// `replacement` to follow the pull request. Moved again, to `replacement2`, the step
+    /// takes the same pull request over there, though `replacement` committed none of its
+    /// work, and once it merges the plan ends with the step done there.
+    async fn move_again(
+        &self,
+        worker: Agent,
+        record: Evidence,
+        patch: Option<String>,
+        keys: (SecretKey, SecretKey),
+    ) {
+        let (_, plan, mut ctx) = self.opening_plan(record.clone(), patch);
+        // GitHub has the worker's pull request open.
+        reply(self.gh, "OPEN", "UNKNOWN", self.initial, self.signed);
+        let (first, second) = keys;
+        let (replacement, _) = self
+            .named_replacement(
+                "replacement",
+                first,
+                &worker,
+                "acme/app",
+                "app",
+                self.other_clone,
+            )
+            .await;
+        // replacement2 has a clone of its own.
+        let own = self.other_clone.with_file_name("seed2");
+        git(
+            self.other_clone.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                self.origin.to_str().unwrap(),
+                own.to_str().unwrap(),
+            ],
+        );
+        git(&own, &["config", "core.autocrlf", "false"]);
+        let (replacement2, _) = self
+            .named_replacement("replacement2", second, &worker, "acme/app", "app", &own)
+            .await;
+        // What the run kept before the restart: where its owner moved the step, and the task
+        // that asked replacement to follow the worker's pull request.
+        let mut task = LlmTask::new(
+            Provider::Copilot,
+            format!("Follow open pull request #7 from {BRANCH}"),
+        )
+        .in_share("app");
+        task.pull_request = Some(Box::new(PullRequestAsk {
+            branch: BRANCH.into(),
+            commit: self.signed.into(),
+            title: "Signed work".into(),
+            signoffs: Vec::new(),
+            reviewers: Vec::new(),
+            update_off: false,
+            comments_off: true,
+            ci_off: false,
+            ci_cancel_off: false,
+            draft: false,
+            retry_profile: None,
+            takeover: Some(Box::new(PullTakeover {
+                pull: PullRef {
+                    number: 7,
+                    url: "https://github.com/acme/app/pull/7".into(),
+                },
+                signed: record,
+                from: "worker".into(),
+                why: "moved by you".into(),
+            })),
+            boss_merges: true,
+            people: Default::default(),
+            requester_github: None,
+            copilot_review: false,
+        }));
+        ctx.moves = RunMoves::new([("ship".to_owned(), Target::Peer("replacement".into()))].into());
+        ctx.resume.sent.insert(
+            "ship".into(),
+            SentStep {
+                peer: "replacement".into(),
+                peer_id: Some(replacement.id().to_string()),
+                task_id: self.boss.new_task_id(),
+                pr_note: None,
+                merge_attempts: Default::default(),
+                reviewed_declines: Default::default(),
+                work: SentWork::Task {
+                    task: Box::new(task),
+                    origin: Some(Origin {
+                        run: Some(RUN.into()),
+                        plan: None,
+                        step: Some("ship".into()),
+                        task: None,
+                    }),
+                    handoff: None,
+                },
+            },
+        );
+        let moves = ctx.moves.clone();
+        let (said, mut cards) = mpsc::unbounded_channel();
+        let (boss, running_plan) = (self.boss.clone(), plan.clone());
+        let run = tokio::spawn(async move {
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &running_plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            peer,
+                            progress: Some(progress),
+                        } = state
+                    {
+                        let _ = said.send((peer.clone(), progress.text.clone()));
+                    }
+                },
+            )
+            .await
+        });
+        // It follows the pull request on replacement again, as before the restart.
+        timeout(wait(), async {
+            loop {
+                let (peer, text) = cards.recv().await.expect("the step ended");
+                if peer == "replacement" && text.contains("took over the pull request from worker")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("replacement didn't follow the pull request again");
+        assert_eq!(moves.pull_refusal("ship"), None);
+
+        let why = "replacement must go away";
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: Some(why.into()),
+        };
+        assert!(moves.move_step_for("ship", Target::Peer("replacement2".into()), ask));
+        let took = format!("took over the pull request from replacement: moved by you: {why}");
+        let followed = timeout(wait(), async {
+            while let Some((peer, text)) = cards.recv().await {
+                if peer == "replacement2" && text.contains(&took) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("the step didn't take the pull request over on replacement2");
+        if !followed {
+            let states = timeout(wait(), run).await.unwrap().unwrap();
+            panic!(
+                "ship didn't go on with pull request #7 on replacement2: {:?}",
+                states["ship"]
+            );
+        }
+
+        reply(self.gh, "MERGED", "MERGEABLE", self.initial, self.signed);
+        let states = timeout(wait(), run).await.unwrap().unwrap();
+        let StepState::Done {
+            peer, output, note, ..
+        } = &states["ship"]
+        else {
+            panic!("ship didn't finish: {:?}", states["ship"]);
+        };
+        assert_eq!(peer, "replacement2");
+        assert!(output.contains("Pull request #7 was merged"), "{output}");
+        assert!(output.contains(&took), "{output}");
+        let moved = format!("moved by you from replacement: {why}");
+        assert!(
+            note.as_deref().unwrap_or_default().contains(&moved),
+            "{note:?}"
+        );
+        assert_eq!(self.open_count(), 0, "no peer opened a pull request again");
+        replacement2.shutdown().await;
+        replacement.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #1519: the plan's owner asks to move the pull request step, which follows pull
+    /// request #7 on the worker, to `replacement`, whose folder is linked to another
+    /// repository and can't take it over. Move to… refuses it with the reason; asked of the
+    /// run all the same, the move stops nothing: the step runs on where it was, and once the
+    /// pull request merges its plan ends with it done on the worker.
+    async fn unmovable(
+        &self,
+        worker: Agent,
+        record: Evidence,
+        patch: Option<String>,
+        key: SecretKey,
+    ) {
+        let (_, plan, ctx) = self.opening_plan(record, patch);
+        let (replacement, pulls) = self.replacement(key, &worker, OTHER_REPO, "app").await;
+        let moves = ctx.moves.clone();
+        let (said, mut cards) = mpsc::unbounded_channel();
+        let (boss, running_plan) = (self.boss.clone(), plan.clone());
+        let run = tokio::spawn(async move {
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &running_plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            peer,
+                            progress: Some(progress),
+                        } = state
+                    {
+                        let pull = progress.pull.as_ref().map(|pull| pull.number);
+                        let _ = said.send((peer.clone(), pull));
+                    }
+                },
+            )
+            .await
+        });
+        timeout(wait(), async {
+            loop {
+                let (peer, pull) = cards.recv().await.expect("the step ended");
+                if peer == "worker" && pull == Some(7) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the worker didn't report the open pull request");
+        let ship = plan.steps.iter().find(|step| step.id == "ship").unwrap();
+        let to = Target::Peer("replacement".into());
+        let pull = PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let peers = self.boss.peers();
+        assert_eq!(
+            move_refusal(
+                &plan,
+                ship,
+                &to,
+                &peers,
+                &SquadStore::default(),
+                Some(&pull)
+            )
+            .as_deref(),
+            Some("folder 'app' on replacement isn't linked to the repository of pull request #7")
+        );
+        assert_eq!(
+            moves.pull_refusal("ship"),
+            None,
+            "a peer could take it over"
+        );
+
+        // Asked of its run all the same, the move stops nothing.
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: None,
+        };
+        assert!(moves.move_step_for("ship", to, ask));
+        wait_for(self.case, "the run to keep the step on the worker", || {
+            moves.now().get("ship") == Some(&Target::Peer("worker".into()))
+        })
+        .await;
+        reply(self.gh, "MERGED", "MERGEABLE", self.initial, self.signed);
+        let states = timeout(wait(), run).await.unwrap().unwrap();
+        let StepState::Done { peer, output, .. } = &states["ship"] else {
+            panic!("ship didn't finish on the worker: {:?}", states["ship"]);
+        };
+        assert_eq!(peer, "worker");
+        assert!(output.contains("Pull request #7 was merged"), "{output}");
+        assert!(!output.contains("took over"), "{output}");
+        assert_eq!(
+            pulls.polled.load(Ordering::SeqCst),
+            0,
+            "the replacement never followed it"
+        );
+        assert_eq!(self.open_count(), 1);
+        replacement.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #1519: the worker, which opened pull request #7 and follows it, drops; the boss
+    /// waits for it to come back, the step still on it, and the plan's owner moves the step to
+    /// `replacement`. The boss worked out the takeover while the worker was connected, so the
+    /// replacement takes the pull request over though the worker no longer says which
+    /// repository its folder is linked to, and once it merges the plan ends with the step done
+    /// there.
+    async fn move_from_dropped(
+        &self,
+        worker: Agent,
+        record: Evidence,
+        patch: Option<String>,
+        key: SecretKey,
+    ) {
+        let (_, plan, ctx) = self.opening_plan(record, patch);
+        let (replacement, _) = self.replacement(key, &worker, "acme/app", "app").await;
+        let moves = ctx.moves.clone();
+        let (said, mut cards) = mpsc::unbounded_channel();
+        let (boss, running_plan) = (self.boss.clone(), plan.clone());
+        let run = tokio::spawn(async move {
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &running_plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            peer,
+                            progress: Some(progress),
+                        } = state
+                    {
+                        let pull = progress.pull.as_ref().map(|pull| pull.number);
+                        let _ = said.send((peer.clone(), progress.text.clone(), pull));
+                    }
+                },
+            )
+            .await
+        });
+        timeout(wait(), async {
+            loop {
+                let (peer, _, pull) = cards.recv().await.expect("the step ended");
+                if peer == "worker" && pull == Some(7) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the worker didn't report the open pull request");
+
+        // The worker drops: the boss waits for it to come back, the step still on it, and no
+        // longer hears which repository its folder is linked to.
+        assert!(self.boss.disconnect(worker.id()));
+        wait_for(self.case, "the worker to drop", || {
+            !self.boss.peers().iter().any(|peer| peer.name == "worker")
+        })
+        .await;
+        timeout(wait(), async {
+            loop {
+                let (peer, text, _) = cards.recv().await.expect("the step ended");
+                if peer == "worker" && text.contains("lost the connection to worker") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the boss didn't wait for the worker to come back");
+        assert_eq!(moves.pull_refusal("ship"), None, "Move to… moves it");
+
+        let why = "worker dropped";
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: Some(why.into()),
+        };
+        assert!(moves.move_step_for("ship", Target::Peer("replacement".into()), ask));
+        let took = format!("took over the pull request from worker: moved by you: {why}");
+        let followed = timeout(wait(), async {
+            while let Some((peer, text, _)) = cards.recv().await {
+                if peer == "replacement" && text.contains(&took) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("the step didn't take the pull request over on the replacement");
+        if !followed {
+            let states = timeout(wait(), run).await.unwrap().unwrap();
+            panic!(
+                "ship didn't go on with pull request #7 on the replacement: {:?}",
+                states["ship"]
+            );
+        }
+
+        reply(self.gh, "MERGED", "MERGEABLE", self.initial, self.signed);
+        let states = timeout(wait(), run).await.unwrap().unwrap();
+        let StepState::Done {
+            peer, output, note, ..
+        } = &states["ship"]
+        else {
+            panic!("ship didn't finish: {:?}", states["ship"]);
+        };
+        assert_eq!(peer, "replacement");
+        assert!(output.contains("Pull request #7 was merged"), "{output}");
+        assert!(output.contains(&took), "{output}");
+        let moved = format!("moved by you from worker: {why}");
+        assert!(
+            note.as_deref().unwrap_or_default().contains(&moved),
+            "{note:?}"
+        );
+        assert_eq!(self.open_count(), 1, "the pull request was opened once");
+        replacement.shutdown().await;
+        worker.shutdown().await;
+    }
+
     async fn run(
         self,
         worker: Agent,
         record: Evidence,
         patch: Option<String>,
         key: Option<SecretKey>,
+        second: Option<SecretKey>,
     ) {
         if self.case == Case::MovedRound {
             self.move_during_round(worker, record, patch, key.unwrap())
+                .await;
+            return;
+        }
+        if self.case == Case::MovedAgain {
+            self.move_again(worker, record, patch, (key.unwrap(), second.unwrap()))
+                .await;
+            return;
+        }
+        if self.case == Case::Unmovable {
+            self.unmovable(worker, record, patch, key.unwrap()).await;
+            return;
+        }
+        if self.case == Case::MovedDropped {
+            self.move_from_dropped(worker, record, patch, key.unwrap())
                 .await;
             return;
         }
@@ -2823,7 +3297,12 @@ async fn run_case(gh: &Path, case: Case) {
     let replacement_key = (case.takeover()
         || matches!(
             case,
-            Case::WrongSavedRepo | Case::LegacyReceipt | Case::MovedRound
+            Case::WrongSavedRepo
+                | Case::LegacyReceipt
+                | Case::MovedRound
+                | Case::MovedAgain
+                | Case::Unmovable
+                | Case::MovedDropped
         ))
     .then(SecretKey::generate);
     if let Some(key) = &replacement_key {
@@ -2832,7 +3311,16 @@ async fn run_case(gh: &Path, case: Case) {
         allowed.name = "replacement".into();
         boss.trust.allow(allowed);
     }
-    if case.stops_after_opening() {
+    // The peer a step that moved to the replacement moves to next (#1519).
+    let second_key = (case == Case::MovedAgain).then(SecretKey::generate);
+    if let Some(key) = &second_key {
+        let mut allowed = boss.trust.get(&worker.secret_key.public()).unwrap().clone();
+        allowed.id = key.public();
+        allowed.name = "replacement2".into();
+        boss.trust.allow(allowed);
+    }
+    // A step whose peer dropped stays on it while the boss waits, for its owner to move (#1519).
+    if case.stops_after_opening() && case != Case::MovedDropped {
         boss.step_task_grace = Duration::from_secs(2);
     }
     fs::write(gh.join("calls.jsonl"), "").unwrap();
@@ -2868,7 +3356,7 @@ async fn run_case(gh: &Path, case: Case) {
             profile: &boss_profile,
             boss: &boss,
         }
-        .run(worker, record, patch, replacement_key)
+        .run(worker, record, patch, replacement_key, second_key)
         .await;
         boss.shutdown().await;
         return;

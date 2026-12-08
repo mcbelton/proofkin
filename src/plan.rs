@@ -45,6 +45,10 @@
 //!
 //! `checks: local|ci|auto` says where steps whose work goes to a pull request step run the
 //! checks their folder's pull request CI also runs (see [`crate::profile::PlanChecks`]).
+//!
+//! A repository keeps its plan conventions with its code (see [`conventions`]): the plan
+//! drafter applies them to the plans it drafts for the repository's folders, and the plan
+//! check warns where a plan departs from them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -68,6 +72,7 @@ use crate::workiq::notice::Notifier;
 
 mod checking;
 mod controls;
+pub mod conventions;
 mod finished_runs;
 mod forecast;
 mod m365;
@@ -307,6 +312,10 @@ pub struct Step {
     /// Skills (instructions) put in the prompt (`skill=a,b`).
     #[serde(default)]
     pub skills: Vec<String>,
+    /// Where each skill is in the prompt once they are put there (see [`Plan::prepare`]), so
+    /// the worker can put its folder's repository skill of the same name in its place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_sections: Vec<crate::skills::SkillSection>,
     /// MCP servers of the peer's folder the model may use (`mcp=a,b`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
@@ -846,9 +855,11 @@ impl Plan {
             let mut instructions = agent
                 .map(|a| format!("\n### Agent: {}\n{}\n", a.name, a.instructions))
                 .unwrap_or_default();
-            instructions += &skills
-                .instructions(&step.skills)
+            let (text, sections) = skills
+                .sections(&step.skills)
                 .with_context(|| format!("step '{}'", step.id))?;
+            instructions += &text;
+            step.skill_sections = sections;
             step.keep_brief();
             step.prompt = format!(
                 "Follow these instructions:\n{instructions}\n---\n{}",

@@ -984,6 +984,7 @@ mod tests {
             Ok(Reply {
                 data: self.0.clone(),
                 errors: self.1.clone(),
+                retry_after: None,
             })
         }
     }

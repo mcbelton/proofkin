@@ -14729,6 +14729,114 @@ async fn a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node(
     );
 }
 
+/// A plan written by hand in folder app, whose repository acme/app keeps plan conventions
+/// (`.proofkin/plan-conventions.md`: steps on #any, checks in CI, `verify=test,lint`, 3 to 4
+/// steps a change), departs from each: the plan check (POST /api/plans/check) warns of each,
+/// ending with the convention it is about, and refuses the plan for none. On the page
+/// (tests/plan_conventions.test.cjs, on the fake page of tests/fake-page.cjs with app.js's
+/// own checkPlan) the warnings show under the plan with their fixes, which add the checks a
+/// step lacks and the `checks:` line and check the plan again.
+#[tokio::test]
+async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions() {
+    use proofkin::github::{Repo, RepoStore};
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let clone = tempfile::tempdir().unwrap();
+    std::fs::create_dir(clone.path().join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.path().join(".proofkin").join("plan-conventions.md"),
+        "---\nsquad: any\nchecks: ci\nverify: test, lint\nsteps: 3-4\n---\n\
+         A change gets a step for each area it changes, then its pull request.\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+
+    let text = "fix @w1:app verify=test Change src/parser.rs\nship after fix pr @w1:app";
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let check = checked.json();
+    let problems = check["problems"].as_array().unwrap();
+    let warnings = problems_coded(problems, "plan_conventions");
+    let warned: Vec<(Option<&str>, &str)> = warnings
+        .iter()
+        .map(|p| {
+            let message = p["message"].as_str().unwrap();
+            (p["step"].as_str(), message.rsplit_once(" (").unwrap().1)
+        })
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            (Some("fix"), "squad: any)"),
+            (Some("fix"), "verify: test, lint)"),
+            (Some("ship"), "squad: any)"),
+            (None, "checks: ci)"),
+            (Some("ship"), "steps: 3-4)"),
+        ],
+        "{problems:#?}"
+    );
+    assert!(
+        warnings.iter().all(|p| p["error"] == false),
+        "{problems:#?}"
+    );
+    assert_eq!(
+        warnings[1]["fixes"],
+        json!([{
+            "label": "Add verify=lint",
+            "edits": [{ "do": "add", "step": "fix", "option": "verify=lint" }],
+        }])
+    );
+    assert_eq!(
+        warnings[3]["fixes"],
+        json!([{
+            "label": "Set checks: ci",
+            "edits": [{ "do": "set_header", "header": "checks", "value": "ci" }],
+        }])
+    );
+
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_conventions.test.cjs");
+    let mut child = std::process::Command::new("node")
+        .arg(&cases)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must be installed to run the plan conventions page tests");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({ "text": text, "check": check })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
 /// ui/plan-tree.js as the page does and gives it board items as GET /api/tracker/items
 /// answers them.
@@ -21808,6 +21916,7 @@ async fn the_factory_api_answers_as_its_contract_says() {
 }
 /// The stand-in's model in the web UI's tests: topic routing picks the topic payments-release,
 /// and the answer comes from its knowledge, with a source. It keeps the prompts it gets.
+/// Copilot offers two models, standin-big and standin-small.
 #[derive(Default)]
 struct StandinModel {
     prompts: Mutex<Vec<String>>,
@@ -21817,6 +21926,18 @@ struct StandinModel {
 impl Executor for StandinModel {
     fn providers(&self) -> Vec<Provider> {
         vec![Provider::Copilot]
+    }
+
+    async fn list_models(&self, provider: Provider) -> anyhow::Result<Vec<Offered>> {
+        let model = |id: &str| Offered {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        };
+        Ok(match provider {
+            Provider::Copilot => vec![model("standin-big"), model("standin-small")],
+            Provider::Claude | Provider::Codex => Vec::new(),
+        })
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
@@ -23054,7 +23175,8 @@ fn standin_away_read(profile: &Profile) {
 /// the warning while the stand-in is on and the owner away but the agent isn't running as a
 /// sign-in service, the label and the topics, and turns it on and
 /// off. Its dialog changes every setting the `proofkin standin` commands change: away mode,
-/// the label (with a preview), the model and retention; topics, with the knowledge, skills and
+/// the label (with a preview) and retention, with a stand-in agent picked that the factory no
+/// longer has refused; topics, with the knowledge, skills and
 /// MCP tools picked from what the profile offers (not Work IQ) and their mode, added, changed
 /// and removed after a confirmation; never-answer subjects added and removed; the audience,
 /// sensitivity labels, escalation and limits. Each refused change shows the endpoint's own
@@ -23152,6 +23274,139 @@ async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in
     standin_logged(&profile);
 
     standin_page("accessibility", port, &token).await;
+    agent.shutdown().await;
+}
+
+/// Gives alice's factory the stand-in agent `name`: drafted from the stand-in template with
+/// its fixtures, its build evaluated (every run passed) and released, signed off by her where
+/// the release waits for her. The stand-in can answer by it.
+fn standin_released_agent(profile: &Profile, name: &str) {
+    use proofkin::factory::blueprint::from_value;
+    use proofkin::factory::release::{self, Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, templates};
+
+    let store = FactoryStore::of(profile);
+    let template = proofkin::standin::TEMPLATE;
+    let mut blueprint = templates::get(template).unwrap();
+    blueprint["name"] = json!(name);
+    blueprint["approvers"] = json!([]);
+    let draft = Draft {
+        blueprint: blueprint.clone(),
+        provenance: Provenance {
+            source: "template".into(),
+            template: Some(template.into()),
+            at: "2026-11-24T09:00:00Z".into(),
+            ..Provenance::default()
+        },
+        tries: 0,
+    };
+    store
+        .create_draft(name, &draft, "alice", "drafted")
+        .unwrap();
+    templates::write_fixtures(template, &store.fixtures_dir(name)).unwrap();
+    let bp = from_value(&blueprint).unwrap();
+    let build = build::build(&bp, &profile.skills()).unwrap();
+    store.save_build(&build).unwrap();
+    let key = SecretKey::generate();
+    let evaluation = factory_fixture::passed(&store, &bp, &build.hash, &key, 1);
+    let asked = Asked {
+        evaluation: evaluation.id,
+        by: "alice".into(),
+        ..Asked::default()
+    };
+    let mut made = release::request(&store, "alice", &key, name, &asked).unwrap();
+    if made.state != ReleaseState::Released {
+        let version = made.manifest.version.clone();
+        let report = release::report_of(&store, name, &version).unwrap();
+        let yes = release::own_answer("alice", &key, &made, &report, true, "ok").unwrap();
+        made = release::answer(&store, name, &version, yes).unwrap();
+    }
+    assert_eq!(made.state, ReleaseState::Released);
+    proofkin::standin::agent_release(profile, name).unwrap();
+}
+
+/// The Stand-in dialog's General tab (tests/standin.test.cjs `general` and `general-kept`)
+/// picks the model and the stand-in agent: it opens without waiting for the lists, then the
+/// Model picker offers the profile's default, named (standin-small), and the models Copilot
+/// offers, and the Stand-in agent picker offers none and the factory's stand-in agent helper;
+/// Save changes saves what is picked, and only what changed. A model and an agent the profile
+/// already has that the lists don't offer stay shown and chosen, before and after the lists
+/// come, and saving another setting keeps them. The dialog fits its tab: no fixed height.
+/// The list needs the access token.
+#[tokio::test]
+async fn the_standin_dialog_picks_the_model_and_the_stand_in_agent_from_what_the_profile_offers() {
+    use proofkin::standin::StandIn;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let anonymous = call_ui(port, None, "GET", "/api/standin/choices", Value::Null).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let default = json!({ "provider": "copilot", "default": "standin-small" });
+    standin_call(port, &token, "PUT", "/api/models", default, 200).await;
+    standin_released_agent(&profile, "helper");
+
+    standin_page("general", port, &token).await;
+
+    let saved = StandIn::load(&profile.standin_path()).unwrap();
+    assert_eq!(saved.model, None);
+    assert_eq!(saved.agent.as_deref(), Some("helper"));
+    StandIn::update(&profile.standin_path(), |standin| {
+        standin.model = Some("retired-model".into());
+        standin.agent = Some("old-helper".into());
+        Ok(())
+    })
+    .unwrap();
+
+    standin_page("general-kept", port, &token).await;
+
+    let kept = StandIn::load(&profile.standin_path()).unwrap();
+    assert_eq!(kept.model.as_deref(), Some("retired-model"));
+    assert_eq!(kept.agent.as_deref(), Some("old-helper"));
+    assert_eq!(kept.retention(), 40);
+    agent.shutdown().await;
+}
+
+/// The Topics tab's skill picker (tests/standin.test.cjs `skills`) shows first only the skills
+/// for answering questions (knowledge and review skills), each with what it does; a search
+/// over every skill's name and what it does finds the rest, and Show all skills shows them
+/// all. Skills a topic has stay shown and chosen, and saving keeps them; a skill ticked from
+/// the search is saved.
+#[tokio::test]
+async fn the_standin_topics_tab_offers_the_answering_skills_first_and_finds_the_rest_by_search() {
+    use proofkin::standin::StandIn;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let topic = json!({
+        "about": "The payments release",
+        "knowledge": ["payments-release"],
+        "skills": ["release-notes", "code-review"],
+    });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+
+    standin_page("skills", port, &token).await;
+
+    let saved = StandIn::load(&profile.standin_path()).unwrap();
+    let skills: Vec<(&str, Vec<&str>)> = saved
+        .topics
+        .iter()
+        .map(|t| {
+            let mut skills: Vec<&str> = t.skills.iter().map(String::as_str).collect();
+            skills.sort_unstable();
+            (t.name.as_str(), skills)
+        })
+        .collect();
+    assert_eq!(
+        skills,
+        [
+            ("payments-release", vec!["code-review", "release-notes"]),
+            ("onboarding", vec!["diagnose", "threat-modeling"]),
+        ]
+    );
     agent.shutdown().await;
 }
 
@@ -23611,10 +23866,16 @@ async fn the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_s
 /// actions it is asked to do (posting in Teams): see [`standin_actions`]. Returns the CLI's
 /// folder and its state's, which must outlive the test.
 fn standin_workiq_actions(profile: &Profile) -> (tempfile::TempDir, tempfile::TempDir) {
+    standin_workiq_in_mode(profile, "actions")
+}
+
+/// Signs alice (as Alice Smith, alice@contoso.com) in to Work IQ through the fake Work IQ CLI
+/// in its mode `mode`. Returns the CLI's folder and its state's, which must outlive the test.
+fn standin_workiq_in_mode(profile: &Profile, mode: &str) -> (tempfile::TempDir, tempfile::TempDir) {
     use proofkin::profile::{WorkIqAccount, WorkIqConnection};
 
     let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let cli = fake_workiq_cli_at(bin.path(), cli_state.path(), "actions");
+    let cli = fake_workiq_cli_at(bin.path(), cli_state.path(), mode);
     let mut signed_in = profile.clone();
     signed_in.config.workiq = Some(WorkIqAccount {
         connection: WorkIqConnection::Cli {
@@ -23640,6 +23901,307 @@ fn standin_actions(cli_state: &std::path::Path) -> Vec<Value> {
             .collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// Where the stand-in listens, through the web UI's API and `proofkin standin channel`, with
+/// Work IQ the fake Work IQ CLI's teams and chats. Only with the access token, the API gives a
+/// profile without these settings as listening before them, lists the teams, a team's
+/// channels and the group and meeting chats (not the 1:1 one; a chat without a topic named by
+/// its other members) with a search, refusing a team alice isn't a member of. The channels
+/// the tab saves with PUT /api/standin/listening, with their mode and when, are the ones
+/// `channel list` shows; a channel the request gets wrong is refused naming its field,
+/// changing nothing. The channels `channel add` (looked up through the same fake Work IQ) and
+/// `channel remove` change are the ones the API then gives: one added by the CLI listens when
+/// alice is mentioned while she is away (and standin.json leaves that out), one looked up
+/// again keeps its mode and when, and the chats and mention names stay.
+#[tokio::test]
+async fn standin_channels_saved_through_the_api_are_the_ones_channel_list_shows_and_back() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const PLATFORM: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+    const PAY_GENERAL: &str = "19:paygeneral@thread.tacv2";
+    const PLATFORM_GENERAL: &str = "19:platgeneral@thread.tacv2";
+
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("profiles");
+    let (profile, agent, port, token) =
+        standin_ui(&profiles, Arc::new(StandinModel::default())).await;
+    let (_bin, _cli_state) = standin_workiq_in_mode(&profile, "teams");
+    let channel_cli = |args: &[&str]| -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", root.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .args(["standin", "channel"])
+            .args(args)
+            .args(["--profile", "alice"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "channel {args:?} failed: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let listening = "/api/standin/listening";
+    let channels_path = format!("/api/standin/teams/{PAYMENTS}/channels");
+    for (method, path, body) in [
+        ("GET", listening, Value::Null),
+        ("PUT", listening, json!({})),
+        ("GET", "/api/standin/chats", Value::Null),
+        ("GET", "/api/standin/teams", Value::Null),
+        ("GET", channels_path.as_str(), Value::Null),
+    ] {
+        let anonymous = call_ui(port, None, method, path, body).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}: {}", anonymous.body);
+    }
+
+    let before = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    let unlisted = &before["unlisted_chats"];
+    assert_eq!(unlisted, "one-on-one-and-mentions", "{before}");
+    assert_eq!(before["mention_names"], json!([]));
+    assert_eq!(before["display_name"], "Alice Smith");
+    for list in ["chats", "teams", "channels"] {
+        assert_eq!(before[list], json!([]), "{list}");
+    }
+    let modes: Vec<&Value> = before["options"]["mode"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| &option["id"])
+        .collect();
+    assert_eq!(modes, ["off", "mentioned", "any-question"]);
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    assert_eq!(state["listening"], before);
+
+    let teams = "/api/standin/teams?search=PAY";
+    let found = standin_call(port, &token, "GET", teams, Value::Null, 200).await;
+    assert_eq!(
+        found["teams"],
+        json!([{ "id": PAYMENTS, "name": "Payments" }])
+    );
+    assert_eq!(found["more"], false);
+    let all = standin_call(port, &token, "GET", &channels_path, Value::Null, 200).await;
+    let general = json!({
+        "team": "Payments", "team_id": PAYMENTS, "channel": "General", "channel_id": PAY_GENERAL
+    });
+    let releases = json!({
+        "team": "Payments", "team_id": PAYMENTS, "channel": "Releases", "channel_id": RELEASES
+    });
+    assert_eq!(all["channels"], json!([general, releases]), "{all}");
+    let searched = format!("{channels_path}?search=rel");
+    let found = standin_call(port, &token, "GET", &searched, Value::Null, 200).await;
+    assert_eq!(found["channels"], json!([releases]));
+    let stranger = "/api/standin/teams/0a0b0c0d-0000-4000-8000-000000000000/channels";
+    let refused = standin_call(port, &token, "GET", stranger, Value::Null, 400).await;
+    let why = refused["error"].as_str().unwrap();
+    assert!(
+        why.contains("among the teams you are a member of"),
+        "{refused}"
+    );
+    let chats = standin_call(port, &token, "GET", "/api/standin/chats", Value::Null, 200).await;
+    assert_eq!(
+        chats["chats"],
+        json!([
+            { "id": "19:design@thread.v2", "name": "Design review", "kind": "group" },
+            { "id": "19:meeting_sync@thread.v2", "name": "Weekly sync", "kind": "meeting" },
+            { "id": "19:lunch@thread.v2", "name": "Megan Bowen, Sam Lee", "kind": "group" }
+        ]),
+        "{chats}"
+    );
+    let megan = "/api/standin/chats?search=megan";
+    let found = standin_call(port, &token, "GET", megan, Value::Null, 200).await;
+    assert_eq!(found["chats"][0]["id"], "19:lunch@thread.v2", "{found}");
+    assert_eq!(found["chats"].as_array().unwrap().len(), 1);
+
+    // The tab sends each setting whole: the picked channels with their mode and when.
+    let with = |channel: &Value, mode: &str, when: &str| {
+        let mut channel = channel.clone();
+        channel["mode"] = json!(mode);
+        channel["when"] = json!(when);
+        channel
+    };
+    let save = json!({
+        "unlisted_chats": "one-on-one-and-mentions",
+        "mention_names": ["Belton", "BA"],
+        "chats": [{
+            "id": "19:design@thread.v2", "name": "Design review", "kind": "group",
+            "mode": "any-question", "when": "always"
+        }],
+        "teams": [],
+        "channels": [
+            with(&releases, "any-question", "always"),
+            with(&general, "mentioned", "away")
+        ]
+    });
+    let saved = standin_call(port, &token, "PUT", listening, save.clone(), 200).await;
+    let watched = |listening: &Value| -> Vec<(String, String, String, String)> {
+        let channels = listening["channels"].as_array().unwrap();
+        let field = |channel: &Value, key: &str| channel[key].as_str().unwrap().to_owned();
+        channels
+            .iter()
+            .map(|c| {
+                let name = format!("{} / {}", field(c, "team"), field(c, "channel"));
+                (
+                    name,
+                    field(c, "channel_id"),
+                    field(c, "mode"),
+                    field(c, "when"),
+                )
+            })
+            .collect()
+    };
+    let pair = |name: &str, id: &str, mode: &str, when: &str| {
+        (
+            name.to_owned(),
+            id.to_owned(),
+            mode.to_owned(),
+            when.to_owned(),
+        )
+    };
+    assert_eq!(
+        watched(&saved),
+        [
+            pair("Payments / Releases", RELEASES, "any-question", "always"),
+            pair("Payments / General", PAY_GENERAL, "mentioned", "away"),
+        ]
+    );
+    assert_eq!(saved["mention_names"], json!(["Belton", "BA"]));
+    let shown = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    assert_eq!(shown, saved);
+    let read_while_away = "the agent reads those looked up while you are away";
+    assert_eq!(
+        channel_cli(&["list"]),
+        format!(
+            "profile 'alice': the stand-in watches 2 Teams channels for @mentions of you; \
+             {read_while_away}\n  Payments / Releases: team {PAYMENTS}, channel {RELEASES}; \
+             any question to the group, always\n  Payments / General: team {PAYMENTS}, \
+             channel {PAY_GENERAL}\n"
+        )
+    );
+
+    let file = profile.standin_path();
+    let kept = std::fs::read(&file).unwrap();
+    let mut wrong = save;
+    wrong["channels"][1]["channel_id"] = json!("../messages");
+    wrong["mention_names"] = json!(["Sam"]);
+    let refused = standin_call(port, &token, "PUT", listening, wrong, 400).await;
+    assert_eq!(refused["field"], "channels[1].channel_id", "{refused}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        kept,
+        "a refused save changed the file"
+    );
+
+    let added = channel_cli(&["add", "platform", "GENERAL"]);
+    assert!(added.contains("now watches"), "{added}");
+    let removed = channel_cli(&["remove", "Payments", "general"]);
+    assert!(
+        removed.contains("no longer watches Payments / General"),
+        "{removed}"
+    );
+    let again = channel_cli(&["add", "Payments", "Releases"]);
+    assert!(again.contains("still watches"), "{again}");
+    assert!(
+        again.contains("any question to the group, always"),
+        "{again}"
+    );
+    let after = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    assert_eq!(
+        watched(&after),
+        [
+            pair("Payments / Releases", RELEASES, "any-question", "always"),
+            pair("Platform / General", PLATFORM_GENERAL, "mentioned", "away"),
+        ]
+    );
+    assert_eq!(after["channels"][1]["team_id"], PLATFORM);
+    assert_eq!(after["channels"][1]["looked_up"], true);
+    assert_eq!(after["mention_names"], json!(["Belton", "BA"]));
+    assert_eq!(after["chats"], saved["chats"]);
+    let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(config["channels"][1].get("mode"), None, "{config}");
+    assert_eq!(config["channels"][0]["mode"], "any-question", "{config}");
+    agent.shutdown().await;
+}
+
+/// The Stand-in dialog's Where it listens tab (tests/standin.test.cjs `listening`, on the
+/// page's own scripts against alice's web UI, with Work IQ the fake Work IQ CLI's teams and
+/// chats): it sits between Topics and Who and limits; shows the channel `proofkin standin
+/// channel add` watches as the CLI set it, and Last poll (on the card too) with each chat and
+/// channel the polls read and when; lists and searches the group and meeting chats, the teams
+/// and a team's channels; adds a chat, a team and a channel, sets each one's mode and when it
+/// answers, removes one, and sets the default for chats not listed and the mention names;
+/// shows a refused mention name next to its field, saving nothing; and saves with the
+/// request the API's channel test sends. `channel list` then shows the channels it saved.
+#[tokio::test]
+async fn the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const PLATFORM: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+    const PLATFORM_GENERAL: &str = "19:platgeneral@thread.tacv2";
+
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("profiles");
+    let (profile, agent, port, token) =
+        standin_ui(&profiles, Arc::new(StandinModel::default())).await;
+    let (_bin, _cli_state) = standin_workiq_in_mode(&profile, "teams");
+    let channel_cli = |args: &[&str]| -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", root.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .args(["standin", "channel"])
+            .args(args)
+            .args(["--profile", "alice"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "channel {args:?} failed: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let added = channel_cli(&["add", "platform", "GENERAL"]);
+    assert!(added.contains("now watches"), "{added}");
+    let now = Utc::now().timestamp();
+    let polls = json!({
+        "last": now - 60,
+        "service": false,
+        "read": [
+            { "id": "19:design@thread.v2", "kind": "group", "at": now - 60 },
+            {
+                "id": PLATFORM_GENERAL, "team": PLATFORM, "kind": "channel", "at": now - 120
+            },
+            { "id": "19:adele_alice@unq.gbl.spaces", "kind": "one-on-one", "at": now - 180 }
+        ]
+    });
+    let polls_path = proofkin::standin::polls::path(&profile);
+    std::fs::write(&polls_path, polls.to_string()).unwrap();
+
+    standin_page("listening", port, &token).await;
+
+    let listening = "/api/standin/listening";
+    let after = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    assert_eq!(after["unlisted_chats"], "one-on-one", "{after}");
+    assert_eq!(after["mention_names"], json!(["Belton", "BA"]));
+    assert_eq!(after["chats"][0]["id"], "19:design@thread.v2", "{after}");
+    assert_eq!(after["teams"][0]["id"], PAYMENTS, "{after}");
+    assert_eq!(after["teams"][0]["mode"], "off", "{after}");
+    let list = channel_cli(&["list"]);
+    assert!(
+        list.starts_with("profile 'alice': the stand-in watches 2 Teams channels"),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "\n  Platform / General: team {PLATFORM}, channel {PLATFORM_GENERAL}\n"
+        )),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "\n  Payments / Releases: team {PAYMENTS}, channel {RELEASES}; any question to the \
+             group, always\n"
+        )),
+        "{list}"
+    );
+    agent.shutdown().await;
 }
 
 /// The Stand-in card answers a question in the queue in a dialog: Answer… opens it with the
@@ -25191,7 +25753,12 @@ async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
     assert_eq!(shown.status, 200, "{}", shown.body);
     assert_eq!(
         shown.json(),
-        json!({ "name": "app", "saved": null, "draft": null })
+        json!({
+            "name": "app",
+            "saved": null,
+            "draft": null,
+            "repository": { "skills": [], "left_out": [] },
+        })
     );
     let unknown = page.call("GET", "/api/repos/nope/skill", None).await;
     assert_eq!(unknown.status, 404, "{}", unknown.body);
@@ -25364,8 +25931,104 @@ async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
     let output = app_task_output(&boss, &owner, &[]).await;
     assert!(output.starts_with("echo: Tell me about it"), "{output}");
     assert!(!output.contains("**Skill**"), "{output}");
+
+    // The repository's own skill: listed as its clone has it, drafted from its file with its
+    // front matter kept, and proposed by pull request, which says first what is wrong with it.
+    let kept = "---\nname: app-dev\ndescription: How to change app\n---\nRun `make old`.\n";
+    std::fs::create_dir_all(repo.path().join(".proofkin/skills")).unwrap();
+    std::fs::write(repo.path().join(".proofkin/skills/app-dev.md"), kept).unwrap();
+    let listed = page.call("GET", "/api/repos/app/skill", None).await.json();
+    assert_eq!(
+        listed["repository"],
+        json!({
+            "skills": [{ "name": "app-dev", "file": ".proofkin/skills/app-dev.md", "text": kept }],
+            "left_out": [],
+        })
+    );
+    let drafted = page
+        .call(
+            "POST",
+            "/api/repos/app/skill/draft",
+            Some(json!({ "repository": "app-dev" })),
+        )
+        .await;
+    assert_eq!(drafted.status, 200, "{}", drafted.body);
+    let drafted = drafted.json();
+    assert_eq!(
+        drafted["draft"]["text"],
+        "---\nname: app-dev\ndescription: How to change app\n---\n\n\
+         ## Building and testing\nRun `make test` (draft 3)."
+    );
+    assert_eq!(drafted["draft"]["repository"], "app-dev");
+    assert_eq!(drafted["draft"]["updates"], ".proofkin/skills/app-dev.md");
+    let drafts = reader.drafts();
+    let (prompt, read_only) = &drafts[2];
+    assert!(*read_only);
+    assert!(
+        prompt.contains("### The skill the repository keeps (.proofkin/skills/app-dev.md)")
+            && prompt.contains("Run `make old`."),
+        "{prompt}"
+    );
+    let unusable = page
+        .call(
+            "POST",
+            "/api/repos/app/skill/draft",
+            Some(json!({ "repository": "../app" })),
+        )
+        .await;
+    assert_eq!(unusable.status, 400, "{}", unusable.body);
+    assert_eq!(
+        reader.drafts().len(),
+        3,
+        "no model drafts for a name that can't be one"
+    );
+    let propose = |text: &str| {
+        let body = json!({ "text": text, "repository": "app-dev" });
+        page.call("POST", "/api/repos/app/skill/pull-request", Some(body))
+    };
+    let other = propose("---\nname: other\n---\nRun it.").await;
+    assert_eq!(other.status, 400, "{}", other.body);
+    assert_eq!(
+        other.json()["error"],
+        "its front matter names the skill 'other', not 'app-dev'"
+    );
+    let unsigned = propose(drafted["draft"]["text"].as_str().unwrap()).await;
+    assert_eq!(unsigned.status, 400, "{}", unsigned.body);
+    assert!(
+        unsigned.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("profile 'owner' is not signed in to GitHub"),
+        "{}",
+        unsigned.body
+    );
+    let kept_draft = page.call("GET", "/api/repos/app/skill", None).await.json();
+    assert_eq!(kept_draft["draft"]["text"], drafted["draft"]["text"]);
+    assert_eq!(kept_draft["saved"], Value::Null, "the folder saves nothing");
     boss.shutdown().await;
     owner.shutdown().await;
+}
+
+/// Learn this repository's dialog drafts and proposes the repository's own skill: "Where the
+/// skill goes" picks the folder (as before) or the repository, whose skill name says whether
+/// the pull request updates the file the repository keeps it in or adds
+/// `.proofkin/skills/<name>.md`; the box gets what that place has, unless its owner typed in
+/// it, and the diff compares with it; Draft drafts the skill named, and a draft for it picks
+/// the repository when the dialog opens; Open the pull request sends the text and the name,
+/// says "Opening…" meanwhile, shows a refusal inline in the server's words keeping the text,
+/// and closes once it opened; a name that can't be one is refused before anything is sent
+/// (tests/repo_skill.test.cjs, run in node).
+#[test]
+fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_skill.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Learn this repository tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 /// Issue #1152: a shared folder's Checks… dialog proposes the checks its files suggest, each

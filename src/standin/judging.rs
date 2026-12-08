@@ -365,16 +365,60 @@ impl StandIn {
         answer: &str,
         sources: &[Source],
     ) -> Reply {
+        let confirm = format!("{owner} can confirm when they're back.");
+        self.answer_reply_ending(owner, topic, answer, sources, &confirm)
+    }
+
+    /// [`StandIn::answer_reply`], ending with `confirm` rather than "*owner* can confirm when
+    /// they're back.".
+    fn answer_reply_ending(
+        &self,
+        owner: &str,
+        topic: &str,
+        answer: &str,
+        sources: &[Source],
+        confirm: &str,
+    ) -> Reply {
         let sources: Vec<String> = sources
             .iter()
             .map(|source| source.describe(topic))
             .collect();
         let body = format!(
-            "{}\n\nSources: {}\n\n{owner} can confirm when they're back.",
+            "{}\n\nSources: {}\n\n{confirm}",
             answer.trim(),
             sources.join("; ")
         );
         self.reply(owner, &body)
+    }
+
+    /// `judgment`, for an owner `owner`, with the replies said while they aren't away, where
+    /// they set the stand-in to answer always: the answer ends "*owner* can confirm.", and the
+    /// take-a-message reply is "*label*: *owner* hasn't seen your question yet. I've saved it
+    /// for them.[ For urgent issues, contact *escalation*.]". [`StandIn::reply`] makes them,
+    /// so they carry the label; any other judgment stays as it is.
+    pub fn present(&self, owner: &Owner, mut judgment: Judgment) -> Judgment {
+        let name = &owner.name;
+        match judgment.decision {
+            Decision::TakeMessage => {
+                let mut body =
+                    format!("{name} hasn't seen your question yet. I've saved it for them.");
+                let contact = self.escalation.as_ref().map(|contact| contact.name.trim());
+                if let Some(contact) = contact.filter(|contact| !contact.is_empty()) {
+                    body.push_str(&format!(" For urgent issues, contact {contact}."));
+                }
+                judgment.reply = Some(self.reply(name, &body));
+            }
+            Decision::Answer => {
+                if let (Some(topic), Some(answer)) = (&judgment.topic, &judgment.answer) {
+                    let confirm = format!("{name} can confirm.");
+                    let sources = &judgment.sources;
+                    let reply = self.answer_reply_ending(name, topic, answer, sources, &confirm);
+                    judgment.reply = Some(reply);
+                }
+            }
+            _ => {}
+        }
+        judgment
     }
 
     /// Runs the fixed answer rules (see docs/stand-in.md) on `question`, to `owner`, in order,

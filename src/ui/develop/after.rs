@@ -290,21 +290,54 @@ fn changed(s: &Shared) {
     s.send(json!({ "type": "develop", "waiting": true }));
 }
 
-/// The waiting plans, as the lead's `state` tool shows them.
-pub(super) fn summaries(s: &Shared) -> Value {
-    let plans = load(s).unwrap_or_default();
-    json!(
-        plans
-            .iter()
-            .map(|p| json!({
-                "id": p.id,
-                "plan": plan_summary(&p.plan),
-                "waits_for": p.after.describe(),
-                "kept_by_session": p.origin.title,
-                "problem": p.problem,
-            }))
-            .collect::<Vec<_>>()
-    )
+/// The waiting plans as the lead's `state` tool lists them, among the plans waiting: a line
+/// each, the latest kept first (see [`WaitingPlan::line`]).
+pub(super) fn lines(s: &Shared) -> Vec<String> {
+    match load(s) {
+        Ok(plans) => plans.iter().rev().map(WaitingPlan::line).collect(),
+        Err(e) => vec![format!(
+            "The plans kept to start later can't be read: {e:#}"
+        )],
+    }
+}
+
+impl WaitingPlan {
+    /// What it is about and what it waits for, the session that kept it and when (live
+    /// checks: until when they wait), and what the last look at what it waits for found
+    /// wrong, if it did.
+    fn line(&self) -> String {
+        let title = match crate::plan::Plan::parse(&self.plan) {
+            Ok(plan) => crate::plan::waits::plan_title(&plan),
+            Err(_) => crate::llm::title_of(&self.plan),
+        };
+        let kept = format!(
+            "kept by session \"{}\" at {} UTC",
+            self.origin.title,
+            crate::runs::utc(self.created_ms / 1000)
+        );
+        // Live checks note whom they still wait for; a plan, why GitHub couldn't be asked.
+        let (mut line, before) = match &self.after {
+            Waits::Item(trigger) => (
+                format!(
+                    "Kept plan \"{title}\": waiting until {}, {kept}",
+                    trigger.describe()
+                ),
+                "GitHub couldn't be asked: ",
+            ),
+            Waits::Upgrade(upgrade) => (
+                format!(
+                    "Live checks \"{title}\": waiting until {} (at the latest {} UTC), {kept}",
+                    upgrade.describe(),
+                    crate::runs::utc(upgrade.until_ms / 1000)
+                ),
+                "",
+            ),
+        };
+        if let Some(problem) = &self.problem {
+            line += &format!("; {before}{problem}");
+        }
+        line
+    }
 }
 
 /// The `run_plan_after` change, for session `origin`: keeps plan `text` until `trigger`'s

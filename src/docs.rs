@@ -566,6 +566,7 @@ mod tests {
             Ok(Reply {
                 data,
                 errors: vec![],
+                retry_after: None,
             })
         }
     }

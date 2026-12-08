@@ -1,8 +1,9 @@
 // Learn this repository (#1157): the profile's own model drafts a skill for a linked
 // repository from its docs, build and CI files and its folder layout, read-only, and its owner
 // reviews, edits and saves it here. Nothing uses a draft: only the saved skill goes with the
-// model tasks in the folder, unless their step names skills of its own. Plain JS; text only
-// through textContent.
+// model tasks in the folder, unless their step names skills of its own. Or the owner proposes
+// it to the repository by pull request, as one of the skills it keeps in .proofkin/skills/
+// (new, or updating the one there). Plain JS; text only through textContent.
 "use strict";
 
 const repoSkill = {
@@ -12,6 +13,8 @@ const repoSkill = {
   /// The skill saved for it and the draft that waits for review (GET /api/repos/{name}/skill).
   saved: null,
   draft: null,
+  /// The skills the repository keeps itself ({ name, file, text }), and the files left out.
+  repository: { skills: [], left_out: [] },
   /// The text the box was filled with, to tell what its owner typed since.
   base: "",
   /// The folders whose drafts run now; whether the dialog loads, or a save or removal runs.
@@ -46,13 +49,17 @@ function repoSkillShows(r) {
  * once (the offer after linking). */
 async function openRepoSkill(r, opener, { draft = false } = {}) {
   const seq = ++repoSkill.seq;
-  Object.assign(repoSkill, { repo: r, opener, saved: null, draft: null, base: "", loading: true });
+  Object.assign(repoSkill, {
+    repo: r, opener, saved: null, draft: null, repository: { skills: [], left_out: [] }, base: "", loading: true,
+  });
   $("#repo-skill-h").textContent = `Learn ${r.slug}`;
   $("#repo-skill-error").textContent = "";
   $("#repo-skill-progress").textContent = repoSkill.drafting.has(r.name) ? "Your model is drafting the skill…" : "";
   $("#repo-skill-agents-md").checked = false;
   $("#repo-skill-text").value = "";
   $("#repo-skill-text").removeAttribute("aria-invalid");
+  $("#repo-skill-name").removeAttribute("aria-invalid");
+  setRepoSkillTo(false);
   $("#repo-skill-state").textContent = "Loading the skill…";
   $("#repo-skill-files").hidden = true;
   $("#repo-skill-changes").hidden = true;
@@ -79,21 +86,104 @@ async function openRepoSkill(r, opener, { draft = false } = {}) {
   else $("#repo-skill-draft").focus();
 }
 
-/** Shows `shown` (what the API answers for a folder's skill: `saved` and `draft`); the box gets
- * the draft, else the saved skill, unless `keep` keeps what it has. */
+/** Shows `shown` (what the API answers for a folder's skill: `saved`, `draft` and the skills
+ * the `repository` keeps); the box gets the draft, else what the place it goes to has, unless
+ * `keep` keeps what it has. A draft for the repository's skill picks the repository. */
 function renderRepoSkill(shown, { keep = false } = {}) {
   repoSkill.saved = shown.saved ?? null;
   repoSkill.draft = shown.draft ?? null;
+  repoSkill.repository = shown.repository ?? { skills: [], left_out: [] };
   const { saved, draft } = repoSkill;
   const box = $("#repo-skill-text");
   if (!keep) {
-    box.value = draft?.text ?? saved?.text ?? "";
+    const toRepo = draft ? Boolean(draft.repository) : repoSkillToRepository();
+    setRepoSkillTo(toRepo, draft?.repository ?? (toRepo ? repoSkillName() : ""));
+    box.value = draft?.text ?? repoSkillFill();
     repoSkill.base = box.value;
   }
+  syncRepoSkillTarget();
   $("#repo-skill-state").textContent = repoSkillState(saved, draft);
   const files = draft ? repoSkillFiles(draft) : "";
   $("#repo-skill-files").textContent = files;
   $("#repo-skill-files").hidden = !files;
+  syncRepoSkillButtons();
+  showRepoSkillChanges();
+}
+
+/** Whether the skill goes to the repository, by pull request, rather than with the folder. */
+function repoSkillToRepository() {
+  return $("#repo-skill-to-repo").checked;
+}
+
+/** The name of the repository's skill the dialog drafts and proposes. */
+function repoSkillName() {
+  return $("#repo-skill-name").value.trim();
+}
+
+/** The skill the repository keeps under `name` ({ name, file, text }), or null. */
+function repoSkillKept(name) {
+  return repoSkill.repository.skills.find((s) => s.name === name) ?? null;
+}
+
+/** Picks where the skill goes: the repository (`toRepo`), as its skill `name` (else the first
+ * it keeps, else "<folder>-dev"), or the folder. */
+function setRepoSkillTo(toRepo, name) {
+  $("#repo-skill-to-folder").checked = !toRepo;
+  $("#repo-skill-to-repo").checked = toRepo;
+  $("#repo-skill-name").value = name || repoSkill.repository.skills[0]?.name || `${repoSkill.repo?.name ?? "repository"}-dev`;
+  syncRepoSkillTarget();
+}
+
+/** Shows the fields and the primary button for where the skill goes. */
+function syncRepoSkillTarget() {
+  const toRepo = repoSkillToRepository();
+  $("#repo-skill-name-field").hidden = !toRepo;
+  $("#repo-skill-agents-md-field").hidden = toRepo;
+  $("#repo-skill-agents-md-hint").hidden = toRepo;
+  $("#repo-skill-name-hint").textContent = repoSkillNameHint();
+  if (!repoSkill.busy) $("#repo-skill-save").textContent = toRepo ? "Open the pull request" : "Save the skill";
+}
+
+/** What the skill name's hint says: the file the pull request adds or updates, and the skills
+ * the repository keeps. */
+function repoSkillNameHint() {
+  const name = repoSkillName();
+  const kept = repoSkillKept(name);
+  const { skills, left_out: left } = repoSkill.repository;
+  const where = kept
+    ? `The repository has it: the pull request updates ${kept.file}.`
+    : name ? `The pull request adds .proofkin/skills/${name}.md.` : "Name the skill: letters, digits, -, _ or .";
+  const has = skills.length
+    ? ` The repository's skills: ${skills.map((s) => s.name).join(", ")}.`
+    : " The repository has no skills yet.";
+  const out = left?.length ? ` Left out: ${left.join("; ")}.` : "";
+  return where + has + out;
+}
+
+/** What the place the skill goes to has, to compare the box with: the skill saved for the
+ * folder, or the repository's file; null when it has none. */
+function repoSkillBefore() {
+  if (!repoSkillToRepository()) return repoSkill.saved?.text ?? null;
+  return repoSkillKept(repoSkillName())?.text || null;
+}
+
+/** What the box gets with no draft: what the place has; for a skill new to the repository,
+ * the skill saved for the folder, to propose it there. */
+function repoSkillFill() {
+  return repoSkillBefore() ?? repoSkill.saved?.text ?? "";
+}
+
+/** Where the skill goes, or its name, changed: the box gets what that place has, unless its
+ * owner typed in it or a draft waits in it. */
+function retargetRepoSkill() {
+  const box = $("#repo-skill-text");
+  const untouched = box.value.trim() === repoSkill.base.trim();
+  $("#repo-skill-name").removeAttribute("aria-invalid");
+  syncRepoSkillTarget();
+  if (untouched && !repoSkill.draft) {
+    box.value = repoSkillFill();
+    repoSkill.base = box.value;
+  }
   syncRepoSkillButtons();
   showRepoSkillChanges();
 }
@@ -103,8 +193,10 @@ function repoSkillState(saved, draft) {
   const parts = [];
   if (draft) {
     const model = draft.model ? ` (${draft.model})` : "";
-    const from = draft.refresh ? ", from the saved skill" : "";
-    parts.push(`Drafted ${stamp(draft.at_ms)} by ${providerLabel(draft.provider)}'s model${model}${from}: review and edit it, then save it. Nothing uses a draft.`);
+    const what = draft.repository ? ` for the repository's skill ${draft.repository}` : "";
+    const from = draft.updates ? `, from ${draft.updates}` : draft.refresh ? ", from the saved skill" : "";
+    const then = draft.repository ? "open its pull request" : "save it";
+    parts.push(`Drafted ${stamp(draft.at_ms)} by ${providerLabel(draft.provider)}'s model${model}${what}${from}: review and edit it, then ${then}. Nothing uses a draft.`);
   }
   if (saved) {
     const committed = saved.agents_md ? ` It was also committed as AGENTS.md on ${saved.agents_md}.` : "";
@@ -134,27 +226,34 @@ function syncRepoSkillButtons() {
   const drafting = Boolean(r && repoSkill.drafting.has(r.name));
   const idle = !repoSkill.busy && !repoSkill.loading && !drafting;
   const ask = $("#repo-skill-draft");
-  ask.textContent = drafting ? "Drafting…" : repoSkill.saved || repoSkill.draft ? "Draft again" : "Draft a skill";
+  const has = repoSkill.saved || repoSkill.draft || (repoSkillToRepository() && repoSkillKept(repoSkillName()));
+  ask.textContent = drafting ? "Drafting…" : has ? "Draft again" : "Draft a skill";
   ask.disabled = !idle;
   // The draft fills the box when it's done: nothing typed meanwhile is lost.
   $("#repo-skill-text").readOnly = drafting;
   $("#repo-skill-discard").hidden = !repoSkill.draft;
   $("#repo-skill-remove").hidden = !repoSkill.saved;
-  for (const id of ["#repo-skill-discard", "#repo-skill-remove", "#repo-skill-save", "#repo-skill-agents-md"]) {
+  for (const id of [
+    "#repo-skill-discard", "#repo-skill-remove", "#repo-skill-save", "#repo-skill-agents-md",
+    "#repo-skill-to-folder", "#repo-skill-to-repo", "#repo-skill-name",
+  ]) {
     $(id).disabled = !idle;
   }
 }
 
-/** Shows what the box changes in the saved skill, as its owner edits it. */
+/** Shows what the box changes in what the place the skill goes to has (the saved skill, or
+ * the repository's file), as its owner edits it. */
 function showRepoSkillChanges() {
   clearTimeout(repoSkill.diffTimer);
-  const saved = repoSkill.saved?.text;
-  $("#repo-skill-changes").hidden = !saved;
-  if (!saved) return;
-  const lines = repoSkillDiff(saved, $("#repo-skill-text").value.trim());
+  const before = repoSkillBefore();
+  $("#repo-skill-changes").hidden = !before;
+  if (!before) return;
+  const what = repoSkillToRepository() ? repoSkillKept(repoSkillName()).file : "the saved skill";
+  $("#repo-skill-changes-h").textContent = `Changes from ${what}`;
+  const lines = repoSkillDiff(before.trim(), $("#repo-skill-text").value.trim());
   $("#repo-skill-diff").replaceChildren(...(lines.length
-    ? diffFileNodes([{ path: "the saved skill", lines }])
-    : [el("p", { class: "muted small", text: "None: the box has the saved skill." })]));
+    ? diffFileNodes([{ path: what, lines }])
+    : [el("p", { class: "muted small", text: `None: the box has ${what}.` })]));
 }
 
 /** The unified diff of `after` against `before`, line by line, with `context` lines around
@@ -238,14 +337,20 @@ function repoSkillDiff(before, after, context = 3) {
 }
 
 /** Has the profile's model draft the skill for the repository the dialog shows, again if it
- * has one: the draft fills the box for its owner to review, and nothing uses it until saved. */
+ * has one: the folder's own, or the repository's skill named, from its file if it keeps it.
+ * The draft fills the box for its owner to review, and nothing uses it until saved. */
 async function draftRepoSkill() {
   const r = repoSkill.repo;
   if (!r || repoSkill.drafting.has(r.name) || repoSkill.busy || repoSkill.loading) return;
+  const toRepo = repoSkillToRepository();
+  const name = repoSkillName();
+  if (toRepo && !repoSkillNameOk(name)) return;
   const box = $("#repo-skill-text");
   if (box.value.trim() !== repoSkill.base.trim() && !(await confirmDialog({
     title: `Draft the skill for ${r.name} again?`,
-    body: "The new draft replaces the text in the box, and your edits to it. The saved skill stays as it is until you save.",
+    body: toRepo
+      ? "The new draft replaces the text in the box, and your edits to it. The repository's skill stays as it is until its pull request merges."
+      : "The new draft replaces the text in the box, and your edits to it. The saved skill stays as it is until you save.",
     confirm: "Draft again",
   }))) return;
   repoSkill.drafting.add(r.name);
@@ -253,7 +358,8 @@ async function draftRepoSkill() {
   $("#repo-skill-progress").textContent = "Your model is reading the repository's docs and build files…";
   syncRepoSkillButtons();
   try {
-    const shown = await api(repoSkillPath(r.name, "/draft"), { method: "POST", body: "{}" });
+    const ask = toRepo ? { repository: name } : {};
+    const shown = await api(repoSkillPath(r.name, "/draft"), { method: "POST", body: JSON.stringify(ask) });
     if (repoSkillShows(r)) {
       // A load that started before the draft was kept would show the folder without it.
       repoSkill.seq += 1;
@@ -303,12 +409,27 @@ async function sendRepoSkill(button, busy, request, { keep = false } = {}) {
   } finally {
     repoSkill.busy = false;
     button.textContent = label;
+    syncRepoSkillTarget();
     syncRepoSkillButtons();
   }
 }
 
+/** Whether `name` can name the repository's skill; if not, the name field says why. */
+function repoSkillNameOk(name) {
+  const field = $("#repo-skill-name");
+  field.removeAttribute("aria-invalid");
+  if (/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(name)) return true;
+  field.setAttribute("aria-invalid", "true");
+  $("#repo-skill-error").textContent = name
+    ? "The skill's name can have letters, digits, -, _ and ., at most 64, not starting with a dot."
+    : "Name the skill: the repository keeps it as .proofkin/skills/<name>.md.";
+  field.focus();
+  return false;
+}
+
 /** Saves the skill as its owner edited it: the model tasks in the folder follow it from now
- * on. With the box ticked, it is first committed as AGENTS.md on a new branch. */
+ * on. With the box ticked, it is first committed as AGENTS.md on a new branch. For the
+ * repository, it opens the pull request that adds or updates the repository's skill instead. */
 async function saveRepoSkill(e) {
   e.preventDefault();
   const r = repoSkill.repo;
@@ -323,6 +444,10 @@ async function saveRepoSkill(e) {
     box.focus();
     return;
   }
+  if (repoSkillToRepository()) {
+    await proposeRepoSkill(r, text);
+    return;
+  }
   const agentsMd = $("#repo-skill-agents-md").checked;
   const saved = await sendRepoSkill(button, "Saving…", () => api(repoSkillPath(r.name), {
     method: "PUT",
@@ -333,6 +458,20 @@ async function saveRepoSkill(e) {
     ? `, and committed it as AGENTS.md on ${saved.branch}`
     : saved.unchanged ? " (its AGENTS.md says that already)" : "";
   toast(`Saved the skill for ${r.name}${committed}`);
+  if (repoSkillShows(r)) $("#repo-skill-dialog").close();
+}
+
+/** Opens the pull request that puts `text` in linked repository `r` as the skill named in the
+ * dialog: the skill saved for the folder stays as it is. */
+async function proposeRepoSkill(r, text) {
+  const name = repoSkillName();
+  if (!repoSkillNameOk(name)) return;
+  const opened = await sendRepoSkill($("#repo-skill-save"), "Opening…", () => api(repoSkillPath(r.name, "/pull-request"), {
+    method: "POST",
+    body: JSON.stringify({ text, repository: name }),
+  }), { keep: true });
+  if (!opened) return;
+  toast(`Opened pull request ${opened.url}: it ${opened.updated ? "updates" : "adds"} ${opened.file}`);
   if (repoSkillShows(r)) $("#repo-skill-dialog").close();
 }
 
@@ -389,6 +528,8 @@ function initRepoSkill() {
   $("#repo-skill-discard").addEventListener("click", discardRepoSkillDraft);
   $("#repo-skill-remove").addEventListener("click", stopRepoSkill);
   $("#repo-skill-cancel").addEventListener("click", () => $("#repo-skill-dialog").close());
+  $("#repo-skill-to").addEventListener("change", retargetRepoSkill);
+  $("#repo-skill-name").addEventListener("input", retargetRepoSkill);
   $("#repo-skill-text").addEventListener("input", () => {
     clearTimeout(repoSkill.diffTimer);
     repoSkill.diffTimer = setTimeout(showRepoSkillChanges, 300);

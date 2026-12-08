@@ -8,12 +8,21 @@ use super::*;
 pub trait Api: Send + Sync {
     /// The response's `data` and `errors` (GraphQL answers what it can: both may come).
     async fn graphql(&self, query: &str, variables: Value) -> Result<Reply>;
+
+    /// What spaces the requests that create content with the account it calls GitHub with,
+    /// shared by every tracker with that account (see [`Pacer`]); none: they aren't spaced.
+    fn pacer(&self) -> Option<Arc<Pacer>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Reply {
     pub data: Value,
     pub errors: Vec<GqlError>,
+    /// How long GitHub asked to wait before the next request (its `Retry-After`), when it
+    /// said.
+    pub retry_after: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -24,6 +33,43 @@ pub struct GqlError {
     pub kind: Option<String>,
     #[serde(default)]
     pub path: Vec<Value>,
+}
+
+/// GitHub refused a request, or a field of one, for one of its secondary rate limits: what
+/// it said, and how long it asked to wait before the next request (its `Retry-After`) when
+/// it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimited {
+    pub said: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let said = self.said.trim().trim_end_matches('.');
+        write!(f, "{said} (a secondary rate limit")?;
+        if let Some(wait) = self.retry_after {
+            let wait = crate::pulls::duration_words(wait);
+            write!(f, "; GitHub asked to wait {wait}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// Whether GitHub's `said` is about one of its secondary rate limits: something "was
+/// submitted too quickly", "a secondary rate limit", or in its older words "an abuse
+/// detection mechanism".
+fn secondary_rate_limit(said: &str) -> bool {
+    let said = said.to_lowercase();
+    [
+        "submitted too quickly",
+        "secondary rate limit",
+        "abuse detection",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
 }
 
 impl Reply {
@@ -51,6 +97,7 @@ impl Reply {
         Reply {
             data: v.get("data").cloned().unwrap_or(Value::Null),
             errors,
+            retry_after: None,
         }
     }
 
@@ -61,20 +108,54 @@ impl Reply {
         }
     }
 
-    /// The first error of the field with alias `alias`, else the first error.
+    /// Why GitHub answered no data for the field with alias `alias`: the secondary rate
+    /// limit it refused the field for (see [`Reply::rate_limited`]), else the first error of
+    /// the field, else the first error.
     pub(super) fn error_for(&self, alias: &str) -> String {
+        if let Some(limited) = self.rate_limited(alias) {
+            return limited.to_string();
+        }
         self.errors
             .iter()
-            .find(|e| e.path.iter().any(|p| p.as_str() == Some(alias)))
+            .find(|e| e.names(alias))
             .or(self.errors.first())
             .map(|e| e.message.clone())
             .unwrap_or_else(|| "GitHub didn't say why".to_owned())
+    }
+
+    /// The secondary rate limit GitHub refused the field with alias `alias` for, and how
+    /// long it asked to wait: the field's error says so, or it has no error and no data
+    /// while another error (another field's, or the request's) says so. In a batch GitHub
+    /// may leave the fields after one it refused as "submitted too quickly" without either.
+    /// None when GitHub answered the field, or refused it for something else.
+    pub(super) fn rate_limited(&self, alias: &str) -> Option<RateLimited> {
+        let error = match self.errors.iter().find(|e| e.names(alias)) {
+            Some(own) => own,
+            None if self.data.get(alias).is_some_and(|data| !data.is_null()) => return None,
+            None => self.errors.iter().find(|e| e.rate_limit())?,
+        };
+        error.rate_limit().then(|| RateLimited {
+            said: error.message.clone(),
+            retry_after: self.retry_after,
+        })
     }
 
     pub(super) fn lacks_scope(&self) -> bool {
         self.errors.iter().any(|e| {
             e.kind.as_deref() == Some("INSUFFICIENT_SCOPES") || e.message.contains("scope")
         })
+    }
+}
+
+impl GqlError {
+    /// Whether it is an error of the field with alias `alias` (its path names it).
+    fn names(&self, alias: &str) -> bool {
+        self.path.iter().any(|p| p.as_str() == Some(alias))
+    }
+
+    /// Whether it says GitHub refused for one of its secondary rate limits.
+    fn rate_limit(&self) -> bool {
+        secondary_rate_limit(&self.message)
     }
 }
 
@@ -106,18 +187,73 @@ impl Api for GhApi {
             }
         }
     }
+
+    fn pacer(&self) -> Option<Arc<Pacer>> {
+        Some(pace::for_account(&self.creds.host, &self.creds.user))
+    }
 }
 
 /// How long to wait before asking GitHub `query` again after attempt `attempt` (0 for
 /// the first) failed with `error`, or none to give up: a query is asked up to twice
 /// more when GitHub answers with a server error (502, 503 or 504). A mutation never is,
-/// as GitHub may have carried it out.
+/// as GitHub may have carried it out. A secondary rate limit is no server error: it fails
+/// at once with [`RateLimited`], saying how long GitHub asked to wait.
 fn retry_pause(query: &str, error: &str, attempt: u32) -> Option<Duration> {
     let transient = ["HTTP 502", "HTTP 503", "HTTP 504"]
         .iter()
         .any(|code| error.contains(code));
     (transient && attempt < 2 && !query.trim_start().starts_with("mutation"))
         .then(|| Duration::from_secs(u64::from(attempt) + 1))
+}
+
+/// How long GitHub asked to wait before the next request: the `Retry-After` header (in
+/// seconds) of the answer `gh api --include` printed in `out`, if it has one.
+fn retry_after_header(out: &[u8]) -> Option<Duration> {
+    let text = String::from_utf8_lossy(out);
+    let mut lines = text.lines();
+    if !lines.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    lines
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_once(':'))
+        // gh may color the header's name.
+        .find(|(name, _)| name.to_ascii_lowercase().contains("retry-after"))
+        .and_then(|(_, seconds)| seconds.trim().parse().ok())
+        .map(Duration::from_secs)
+}
+
+/// GitHub's answer to a GraphQL request: the `body` the GitHub CLI printed, what it said on
+/// `stderr`, and how long GitHub asked to wait before the next request (`retry_after`). A
+/// request GitHub refused for a secondary rate limit, carrying out none of it (a 403 or 429
+/// about one, or errors saying so and no data), fails with [`RateLimited`]. A reply with
+/// data keeps the wait for the fields GitHub refused for one (see [`Reply::rate_limited`]).
+fn graphql_reply(body: &[u8], stderr: &[u8], retry_after: Option<Duration>) -> Result<Reply> {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    let limited = |said: &str| RateLimited {
+        said: said.to_owned(),
+        retry_after,
+    };
+    let Ok(answer) = serde_json::from_slice::<Value>(body) else {
+        if secondary_rate_limit(stderr) {
+            return Err(limited(stderr.trim_start_matches("gh: ")).into());
+        }
+        bail!(
+            "the GitHub CLI failed: {}",
+            crate::github_policy::in_words(stderr)
+        );
+    };
+    let reply = Reply {
+        retry_after,
+        ..Reply::from_value(answer)
+    };
+    if reply.data.is_null()
+        && let Some(error) = reply.errors.iter().find(|e| e.rate_limit())
+    {
+        return Err(limited(&error.message).into());
+    }
+    Ok(reply)
 }
 
 impl GhApi {
@@ -219,20 +355,23 @@ impl GhApi {
 
     async fn call(&self, query: &str, variables: &Value) -> Result<Reply> {
         let body = serde_json::to_vec(&json!({ "query": query, "variables": variables }))?;
-        let out = self.call_with_body(&["graphql"], &body).await?;
-        let reply: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-            anyhow!(
-                "the GitHub CLI failed: {}",
-                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
-            )
-        })?;
-        Ok(Reply::from_value(reply))
+        let out = self.run_with_body(&["graphql"], &body).await?;
+        let retry_after = retry_after_header(&out.stdout);
+        let out = self.without_headers(out);
+        graphql_reply(&out.stdout, &out.stderr, retry_after)
     }
 
     /// Calls `gh api` with `body` as its input. GitHub's answer comes with its headers, so
     /// the token's rate limit is noted (see [`crate::github::rate_limit`]); the output keeps
     /// only the answer's body.
     async fn call_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
+        let out = self.run_with_body(args, body).await?;
+        Ok(self.without_headers(out))
+    }
+
+    /// Calls `gh api` with `body` as its input; the output starts with the status line and
+    /// headers of GitHub's answer (`--include`).
+    async fn run_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
         let mut cmd = self.creds.gh_command();
         cmd.arg("api")
             .args(args)
@@ -247,11 +386,10 @@ impl GhApi {
                 .await
                 .context("sending the request to the GitHub CLI")?;
         }
-        let out = tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
+        tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
             .await
             .map_err(|_| anyhow!("GitHub didn't answer within {}s", CALL_TIMEOUT.as_secs()))?
-            .context("running the GitHub CLI (gh)")?;
-        Ok(self.without_headers(out))
+            .context("running the GitHub CLI (gh)")
     }
 
     /// Notes the token's rate limit from the headers `gh api --include` printed (see
@@ -287,5 +425,169 @@ mod tests {
             "GitHub may have carried it out"
         );
         assert_eq!(retry_pause(query, "gh: HTTP 401", 0), None);
+    }
+
+    /// An error of the field with alias `alias`, as GitHub refuses a mutation.
+    fn refused(alias: &str, said: &str) -> GqlError {
+        GqlError {
+            message: said.to_owned(),
+            kind: Some("UNPROCESSABLE".to_owned()),
+            path: vec![json!(alias)],
+        }
+    }
+
+    /// GitHub refuses a field (one createIssue of a batch) for a secondary rate limit, in
+    /// any of its words: the field is rate-limited, with how long GitHub asked to wait when
+    /// it said, and its error says so. A field refused for something else is as it was.
+    #[test]
+    fn a_field_github_refused_for_a_secondary_rate_limit_is_rate_limited_with_its_wait() {
+        let minute = Some(Duration::from_secs(60));
+        for said in [
+            "was submitted too quickly",
+            "You have exceeded a secondary rate limit",
+            "You have triggered an abuse detection mechanism",
+        ] {
+            let reply = Reply {
+                data: json!({ "m0": { "issue": { "id": "I1" } }, "m1": null }),
+                errors: vec![refused("m1", said)],
+                retry_after: minute,
+            };
+            let limited = RateLimited {
+                said: said.to_owned(),
+                retry_after: minute,
+            };
+            assert_eq!(reply.rate_limited("m1"), Some(limited));
+            assert_eq!(
+                reply.error_for("m1"),
+                format!("{said} (a secondary rate limit; GitHub asked to wait 1 minute)")
+            );
+            assert_eq!(reply.rate_limited("m0"), None, "GitHub made it");
+        }
+        let quickly = Reply {
+            data: json!({ "m0": null }),
+            errors: vec![refused("m0", "was submitted too quickly")],
+            retry_after: None,
+        };
+        assert_eq!(
+            quickly.error_for("m0"),
+            "was submitted too quickly (a secondary rate limit)"
+        );
+        let full = "Parent cannot have more than 100 sub-issues";
+        let other = Reply {
+            data: json!({ "m0": null }),
+            errors: vec![refused("m0", full)],
+            retry_after: minute,
+        };
+        assert_eq!(other.rate_limited("m0"), None);
+        assert_eq!(other.error_for("m0"), full);
+    }
+
+    /// In a batch GitHub may answer the fields after one it refused as submitted too quickly
+    /// with no data and no error: they are rate-limited too, as are the fields beside the
+    /// request's own rate limit. A field without data and no rate limit beside it still says
+    /// GitHub didn't say why.
+    #[test]
+    fn null_fields_beside_a_rate_limit_are_rate_limited_and_alone_say_github_didnt_say_why() {
+        let batch = Reply {
+            data: json!({ "m0": { "issue": { "id": "I1" } }, "m1": null, "m2": null, "m3": null }),
+            errors: vec![refused("m1", "was submitted too quickly")],
+            retry_after: Some(Duration::from_secs(30)),
+        };
+        let said = "was submitted too quickly (a secondary rate limit; GitHub asked to wait \
+                    30 seconds)";
+        for alias in ["m1", "m2", "m3"] {
+            assert_eq!(batch.error_for(alias), said, "{alias}");
+        }
+        assert_eq!(batch.rate_limited("m0"), None, "GitHub made it");
+        let request = Reply {
+            data: json!({ "m0": null, "m1": null }),
+            errors: vec![GqlError {
+                message: "You have exceeded a secondary rate limit.".into(),
+                ..GqlError::default()
+            }],
+            retry_after: None,
+        };
+        let limited = RateLimited {
+            said: "You have exceeded a secondary rate limit.".into(),
+            retry_after: None,
+        };
+        for alias in ["m0", "m1"] {
+            assert_eq!(request.rate_limited(alias), Some(limited.clone()));
+        }
+        let alone = Reply {
+            data: json!({ "m0": { "issue": { "id": "I1" } }, "m1": null }),
+            ..Reply::default()
+        };
+        assert_eq!(alone.rate_limited("m1"), None);
+        assert_eq!(alone.error_for("m1"), "GitHub didn't say why");
+    }
+
+    /// What the GitHub CLI prints of GitHub's answers: a request GitHub refused as a whole
+    /// for a secondary rate limit (a 403 or 429 about one) fails as one, keeping the
+    /// Retry-After GitHub gave, and isn't asked again, query or mutation. A batch GitHub
+    /// carried out in part keeps its data, and the wait for the fields it refused. Other
+    /// answers are as they were.
+    #[test]
+    fn a_request_github_refused_for_a_secondary_rate_limit_fails_as_one_with_its_wait() {
+        let said = "You have exceeded a secondary rate limit.";
+        let head = b"HTTP/2.0 403 Forbidden\r\n\
+            Content-Type: application/json; charset=utf-8\r\n\
+            \x1b[1;34mRetry-After\x1b[m: 60\r\n\
+            \r\n";
+        let body = json!({ "message": said, "documentation_url": "https://docs.github.com" });
+        let mut out = head.to_vec();
+        out.extend(serde_json::to_vec(&body).unwrap());
+        let wait = retry_after_header(&out);
+        assert_eq!(wait, Some(Duration::from_secs(60)));
+        let (_, body) = crate::github::rate_limit::split(&out);
+        let stderr = format!("gh: {said} (HTTP 403)\n");
+        let error = graphql_reply(body, stderr.as_bytes(), wait).unwrap_err();
+        let limited = RateLimited {
+            said: said.to_owned(),
+            retry_after: wait,
+        };
+        assert_eq!(error.downcast_ref::<RateLimited>(), Some(&limited));
+        let words = format!("{error:#}");
+        assert_eq!(
+            words,
+            "You have exceeded a secondary rate limit (a secondary rate limit; GitHub asked to \
+             wait 1 minute)"
+        );
+        for request in [
+            "query Viewer { viewer { id } }",
+            "mutation M($m0: X!) { m0: x }",
+        ] {
+            assert_eq!(retry_pause(request, &words, 0), None, "{request}");
+        }
+        // A 429 in GitHub's older words, without a Retry-After.
+        let body = json!({ "message": "You have triggered an abuse detection mechanism." });
+        let body = serde_json::to_vec(&body).unwrap();
+        let error = graphql_reply(&body, b"gh: (HTTP 429)", None).unwrap_err();
+        let limited = error.downcast_ref::<RateLimited>().expect("rate-limited");
+        assert_eq!(limited.retry_after, None);
+        // A batch GitHub carried out in part keeps what it made.
+        let body = json!({
+            "data": { "m0": { "issue": { "id": "I1" } }, "m1": null },
+            "errors": [{
+                "type": "UNPROCESSABLE",
+                "path": ["m1"],
+                "message": "was submitted too quickly",
+            }],
+        });
+        let body = serde_json::to_vec(&body).unwrap();
+        let wait = Some(Duration::from_secs(30));
+        let reply = graphql_reply(&body, b"gh: was submitted too quickly", wait).unwrap();
+        assert_eq!(reply.data["m0"]["issue"]["id"], "I1");
+        assert_eq!(reply.rate_limited("m1").and_then(|l| l.retry_after), wait);
+        // Other refusals, and server errors, are as they were.
+        let refusal = "Resource not accessible by integration";
+        let body = serde_json::to_vec(&json!({ "message": refusal })).unwrap();
+        let stderr = format!("gh: {refusal} (HTTP 403)");
+        let reply = graphql_reply(&body, stderr.as_bytes(), None).unwrap();
+        assert_eq!(reply.error_for("m0"), refusal);
+        let error = graphql_reply(b"<html>Bad gateway</html>", b"gh: HTTP 502\n", None);
+        let error = error.unwrap_err();
+        assert_eq!(format!("{error:#}"), "the GitHub CLI failed: gh: HTTP 502");
+        assert!(error.downcast_ref::<RateLimited>().is_none());
     }
 }

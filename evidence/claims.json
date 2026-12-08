@@ -508,6 +508,16 @@
       ]
     },
     {
+      "id": "SEC-1507",
+      "area": "security",
+      "claim": "A Copilot model's shell command that Proofkin gave the model's temp folder (TMP and TEMP, in bash TMPDIR too, set to .proofkin-tmp in its workspace, issue #1319) is judged as the model sent it: what the Copilot CLI lists for that prefix alone (the system temp folder, which it takes TMP and TEMP for, and the prefix's own words) doesn't count against it, so a command such as git log -1 --oneline . runs again at full access on a Windows worker, where v0.56.0 refused every one. Only a command that starts with exactly the prefix for the session's own temp folder gets this. A command that names a path outside the workspace is still refused, the system temp folder included, whether by its path or through a variable the prefix doesn't set (issue #1507).",
+      "tests": [
+        "lib::llm::copilot::permissions::a_powershell_command_given_its_temp_folder_is_judged_as_the_model_sent_it",
+        "lib::llm::copilot::permissions::a_bash_command_given_its_temp_folder_is_judged_as_the_model_sent_it",
+        "lib::llm::copilot::the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder"
+      ]
+    },
+    {
       "id": "UI-1",
       "area": "web ui",
       "claim": "The web UI is reachable only from this machine with the current link token or a live session (DNS rebinding refused), sets a strict CSP, and runs tasks. The agent keeps its current link in its profile's private ui-link file, not in redirected startup output, and removes it on normal shutdown. proofkin open --profile P opens the link (--print prints it) only after the token works on the running UI's state endpoint; a missing or stale link is reported with the command to start the agent.",
@@ -1143,7 +1153,7 @@
     {
       "id": "PR-3",
       "area": "plans",
-      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off is approved. It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log, which marks it as a merge rather than a task: the web UI's audit log and proofkin audit show it as one, as they do entries recorded before the mark. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
+      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off that doesn't run after the pull request step is approved (see PR-SIGNOFFS-1510). It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log, which marks it as a merge rather than a task: the web UI's audit log and proofkin audit show it as one, as they do entries recorded before the mark. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
       "tests": [
         "lib::protocol::pull_request_readiness_is_optional_on_the_wire",
         "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
@@ -1158,6 +1168,17 @@
         "ui::the_plan_editor_keeps_plans_valid",
         "lib::audit::automatic_merges_are_known_by_their_flag_or_older_records_text",
         "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
+      ]
+    },
+    {
+      "id": "PR-SIGNOFFS-1510",
+      "area": "plans",
+      "claim": "The boss merges a pull request its folder's agent reports ready once the plan's sign-offs that don't run after its step are approved. A sign-off that runs after the step, directly or through other steps, starts only once the pull request is merged, so it doesn't hold the merge: the boss merges the pull request once it's ready, and the sign-off then starts. A sign-off before the step (which starts only once it is approved) or alongside it still holds the merge until it is approved. While sign-offs hold a ready pull request, the step's note names them in place of who merges it, e.g. \"ready to merge once sign-off `ok` is approved\" (\"once sign-offs `a` and `b` are approved\" for several), and says again that the boss merges it once they are (issue #1510).",
+      "tests": [
+        "pull_reviews::the_boss_merges_a_ready_pull_request_before_the_signoffs_that_run_after_its_step",
+        "pull_reviews::signoffs_before_or_alongside_a_pull_request_step_hold_its_merge_and_its_note_names_them",
+        "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
+        "lib::plan::merges::a_merge_waits_for_each_signoff_not_after_its_step_and_names_them"
       ]
     },
     {
@@ -3399,6 +3420,36 @@
         "lib::tracker::board::adds_github_answers_with_an_error_are_found_on_the_board_or_made_again",
         "lib::tracker::board::a_board_that_puts_sub_issues_on_itself_still_gets_the_steps_fields",
         "lib::tracker::api::queries_are_asked_again_after_a_server_error_but_mutations_never"
+      ]
+    },
+    {
+      "id": "TRK-16",
+      "area": "tracking",
+      "claim": "The tracker treats GitHub's secondary rate limits as rate limits. A field of an answer (one createIssue of a batch, say) GitHub refused as \"was submitted too quickly\", for \"a secondary rate limit\" or, in its older words, by \"an abuse detection mechanism\" is rate-limited, and so is a field it left without data and without an error of its own beside such a refusal (another field's, or the request's), while a field it answered is not; a field without data and no rate limit beside it still says GitHub didn't say why, and one refused for something else says that as GitHub said it. A request GitHub refused for one as a whole (a 403 or 429 about it, or errors saying so and no data) fails with a rate-limit error, while an answer it carried out in part keeps its data. Both keep how long GitHub asked to wait (its Retry-After, read from the answer's headers) when it said, and say so (was submitted too quickly (a secondary rate limit; GitHub asked to wait 1 minute)); the GitHub CLI isn't asked a request refused so again, query or mutation.",
+      "tests": [
+        "lib::tracker::api::a_field_github_refused_for_a_secondary_rate_limit_is_rate_limited_with_its_wait",
+        "lib::tracker::api::null_fields_beside_a_rate_limit_are_rate_limited_and_alone_say_github_didnt_say_why",
+        "lib::tracker::api::a_request_github_refused_for_a_secondary_rate_limit_fails_as_one_with_its_wait"
+      ]
+    },
+    {
+      "id": "TRK-17",
+      "area": "tracking",
+      "claim": "The tracker spaces what it creates on GitHub across plans: issues (the batched createIssue mutations), sub-issue and blocked-by links, comments such as the plan record, and labels. Every tracker of a GitHub account (each plan's has a connection of its own) shares one pacer, whatever the case of the login: a request that creates content waits its turn, in the order they came, until it is 750 ms after the request before it for each issue, link or comment that one created, and until no more than 80 went in the last minute and 500 in the last hour. Plans submitted at once so start their steps within seconds and make all their issues in the background, spaced, whichever plan each request is for (TRK-18). When GitHub refuses a change for a secondary rate limit, as a whole request or part of a batch, no tracker of the account creates content until GitHub's retry-after, or for a backoff when it gives none: a minute, twice as long for each rate limit in a row before it, a minute again once GitHub took content. Changes that create nothing (an assignee, say) go on meanwhile; reads aren't paced.",
+      "tests": [
+        "lib::tracker::pace::plans_submitted_at_once_make_their_issues_spaced_within_githubs_limits",
+        "lib::tracker::pace::a_rate_limit_holds_all_content_creation_until_githubs_retry_after_or_a_backoff",
+        "lib::tracker::pace::an_accounts_trackers_share_one_pacer_that_lets_500_pieces_go_an_hour"
+      ]
+    },
+    {
+      "id": "TRK-18",
+      "area": "tracking",
+      "claim": "A tracked run's steps never wait for their issues. When the run starts, the step issues the account's pacer would hold back (behind other plans' content, spaced, or while a rate limit GitHub answered holds it), and those GitHub refuses as \"was submitted too quickly\" or answers with no data and no error beside such a refusal, aren't waited for or made again at once; nor is what else the pacer would hold back (the plan record, links, the comment on a taken-over sub-issue). The steps start without them, and the run's tracking problems (the feed) say so once, naming GitHub's limit instead of a line per step saying GitHub didn't say why: \"GitHub's limit for creating issues was reached; N step issues will be created when it allows\". In the background the tracker waits for the pacer (GitHub's retry-after, else its backoff), posts the plan record (before a step's comment, which links it) and the rest, then makes the step issues under the run's issue: an open sub-issue of it with a step's marker that no run at the same time works on is used instead of a new one (taken over if another run made it), so no step gets two. A batch GitHub refuses again for its rate limit waits for the pacer again, and is never sent again without its assignees, labels or type. Each issue made late is blocked by the issues of the steps it runs after (and blocks those of the steps after it), goes on the board, and follows its step from where it is, even if the step has ended; the problem then says how many were created. When the run ends, what still waits gets at most a minute more; then the tracker gives up on it, and the run's problems name the steps that still have no issue and what else wasn't done.",
+      "tests": [
+        "lib::tracker::run::step_issues_github_refused_for_its_rate_limit_are_made_once_later_as_steps_run",
+        "lib::tracker::run::step_issues_the_pacer_holds_back_are_made_once_it_allows_or_named_at_the_end",
+        "lib::tracker::pace::plans_submitted_at_once_make_their_issues_spaced_within_githubs_limits"
       ]
     },
     {

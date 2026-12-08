@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "LEARN-REPO-1157-4",
+      "area": "github",
+      "claim": "Learn this repository can draft the repository's own skill and propose it by pull request. It lists the skills the repository keeps in .proofkin/skills/ (links not followed, unusable files named with why); asked for one by name, the model drafts it read-only from the repository's docs and build files, starting from the file the repository keeps it in when it has one (else from the folder's saved skill), and the draft keeps that file's front matter, or gets new front matter naming the skill. The owner reviews it in the web UI (Where the skill goes › In the repository, the skill's name saying whether the pull request adds or updates its file, a diff against that file), and Open the pull request commits it on a new proofkin/skill-<name>-… branch from the default branch as GitHub has it now, over the skill's file or as .proofkin/skills/<name>.md, and opens the pull request through gh with the profile's account. Front matter naming another skill, a name that can't be one, a file of that name that isn't the skill, a .proofkin that is a link, and a skill the repository has already are refused before anything is pushed, in the server's words; a profile not signed in to GitHub is refused and keeps the draft; the folder's saved skill stays as it is (issue #1157).",
+      "tests": [
+        "lib::repo_skill::a_draft_for_the_repositorys_skill_starts_from_its_file_and_keeps_its_front_matter",
+        "lib::repo_skill::a_repository_skill_file_names_its_skill_and_goes_where_the_repository_keeps_it",
+        "repo_skill_pr::the_repositorys_skill_is_proposed_by_pull_request_from_its_default_branch",
+        "ui::a_drafted_repository_skill_is_used_only_once_its_owner_saves_it",
+        "ui::learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request"
+      ]
+    }
+  ]
+}

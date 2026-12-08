@@ -1263,11 +1263,13 @@ mod tests {
                     Reply {
                         data: data[page].clone(),
                         errors: Vec::new(),
+                        retry_after: None,
                     }
                 }
                 Some(data) => Reply {
                     data,
                     errors: Vec::new(),
+                    retry_after: None,
                 },
                 None => Reply {
                     data: Value::Null,
@@ -1275,6 +1277,7 @@ mod tests {
                         message: format!("no {op} here"),
                         ..GqlError::default()
                     }],
+                    retry_after: None,
                 },
             })
         }

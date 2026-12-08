@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-GET-PLAN-1477",
+      "area": "lead sessions",
+      "claim": "The lead's get_plan read tool gives one plan by its id, however many plans there are (issue #1477): the line state gives the plan, with its id, its title (as it runs here, else as its saved run's plan has it), its issue (the one a step works on, else the one its record is kept in) and its state with how many of its steps are done, running and waiting, then each of its steps in full (id, step, status, where it runs, its live progress and its run), and none of another plan's steps. An id no plan has is answered that the plan isn't found.",
+      "tests": [
+        "lib::ui::develop::reads::get_plan_gives_one_plans_line_and_steps_only_while_state_stays_short"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+# Plan conventions
+
+A repository can say how plans for it are written: the squad its steps run on, where their
+checks run, the checks each step runs, whether a plan waits for overlapping work, and how
+many steps a change gets. These are its **plan conventions**. They live with its code in
+`.proofkin/plan-conventions.md`, beside its [skills](skills.md) (`.proofkin/skills/`), so
+they are versioned and reviewed like the code.
+
+When the profile's model [drafts a plan](../README.md#drafting-a-plan-with-a-model), the
+drafter applies them to every plan for the repository's folders. Your goal needs no
+conventions note, and drafting from an issue works the same way.
+
+## The file
+
+The file is Markdown with front matter, like a skill:
+
+```markdown
+---
+squad: devboxes
+checks: ci
+verify: fmt, clippy
+wait: overlapping
+steps: 3-5
+---
+- Each step runs only the tests it adds or changes.
+- A change gets steps that each change one area, then an independent review against its
+  issue's **Done when**, then its pull request.
+```
+
+| Key | What it does | Plan text it gives |
+|---|---|---|
+| `squad: name` | Steps in the folder run on this squad (`#name` also works) | `#name:folder` as who runs the step |
+| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format) | A `checks:` line |
+| `verify: a, b` | The checks each model step in the folder runs | `verify=a,b` on each model step |
+| `wait: overlapping` (or `off`) | The plan waits for running plans and open pull requests that change the same files | A `wait: plan N` or `wait: #N` line for each one |
+| `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
+
+The text after the front matter covers everything else, in the repository's own words. The
+model follows it. Proofkin doesn't enforce it.
+
+A key the drafter doesn't know, or a value it can't use, leaves the whole file out. The
+draft's problems then show a warning that says why. The file is at most 16 KB, and a link
+(for `.proofkin` or for the file) isn't followed.
+
+## Where the drafter finds them
+
+The drafter reads the file from the clone of each repository linked to the profile
+(`repo link`). It reads them in the web UI, in `plan draft` and in the `draft_plan` MCP
+tool. A step follows the conventions of the repository its folder is linked to. That is the
+repository its peer (or each connected member of its squad) reports for the folder, or else
+the linked repository with the folder's name.
+
+## How the drafter applies them
+
+1. **It tells the model.** The prompt gets a **Plan conventions** section with each linked
+   repository's conventions and its text.
+2. **It applies them to the plan the model writes**, before the plan check, so the check
+   sees the plan you'll run:
+   - A step in the folder runs on the conventions' squad (`#squad:folder`), unless your
+     goal, or the plan you asked to change, names the peer or squad it runs on.
+     Sign-offs, team steps, `@workiq` steps and steps with a fallback squad keep who runs
+     them. If the profile has no squad of that name, the steps stay where they are, with a
+     warning.
+   - Each model step in the folder gets the conventions' `verify=` checks it doesn't
+     already have.
+   - The plan gets the conventions' `checks:` line, unless it already has one or two
+     folders' conventions disagree.
+   - With `wait: overlapping`, the plan gets a `wait:` line for each plan running on this
+     agent and each open pull request of the repository that changes the same files as its
+     steps. It can wait for a pull request only in the plans' tracker repository. These are
+     the same overlaps the plan check warns about, with their **Run after it** fix already
+     applied. `plan draft` on the command line sees no running plans, only open pull
+     requests.
+   - A comment says which conventions changed the plan:
+     `// Plan conventions of proofkin (mcbelton/proofkin, .proofkin/plan-conventions.md) applied`.
+
+The plan is still yours to change before **Run plan**. Conventions only shape the draft.
+
+## How the plan check warns
+
+A plan you write by hand, or change after drafting, is checked against the conventions of
+its steps' folders too. The plan check warns where it departs from them, and never refuses
+to run it. Each warning ends with the convention it is about, as the file writes it, and
+offers a fix where there is one. Warnings show where the plan check's other warnings do:
+under the plan in the web UI (the composer and the plan editor), and in the console's
+`/plan`.
+
+| Departure | Warning ends with | Fix |
+|---|---|---|
+| A step in the folder runs on another peer or squad (not a sign-off, team or availability step, or one that falls back to the squad). Only when the profile has the squad. | `(squad: devboxes)` | None |
+| A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
+| The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
+| A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
+| With `wait: overlapping`, a running plan or open pull request changes the same files and the plan could wait for it | `(wait: overlapping)`, on the overlap warning | **Run after it** |
+
+## This repository's conventions
+
+Proofkin's own plans follow these rules (`.proofkin/plan-conventions.md`):
+
+```markdown
+---
+squad: devboxes
+checks: ci
+verify: fmt, clippy
+wait: overlapping
+---
+- Steps run on `#devboxes:proofkin`.
+- Checks run in CI: each step runs `verify=fmt,clippy`; the pull request's CI runs the
+  whole suite and the claims gate (`python scripts/evidence.py`).
+- A plan waits (`wait:`) for the running plans and open pull requests that change the same
+  files.
+- Each step runs only the tests it adds or changes, by name, never the whole suite.
+- A change gets steps that each change one area (the Rust code in `src/`, the web UI in
+  `ui/`, the docs), then an independent review against its issue's **Done when**, on
+  another peer than the one that did the work, then its pull request.
+```
+
+Like skills, plan conventions are trusted like code. A peer never approves a pull request
+that touches `.proofkin/**` on its own, and a model's file tools can't change them. People
+change them and commit them.

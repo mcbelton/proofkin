@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CONVENTIONS-CHECK-1",
+      "area": "plans",
+      "claim": "The plan check warns, without refusing the plan, where a plan written by hand departs from its folder's plan conventions (.proofkin/plan-conventions.md of the linked repository): a step on another peer or squad than the conventions' squad, a model step without their verify= checks, checks running elsewhere than their checks: says (with no checks: line, as the profile says), a change (a pull request step with the steps before it) of more or fewer steps than their steps: (N for at most N, M-N), and, with wait: overlapping, a running plan or open pull request that changes the same files. Each warning ends with the convention it is about, as the conventions write it, with a fix where the check has one (Add verify=..., Set checks: ..., Run after it). The web UI shows them under the plan with the plan check's other warnings, and their fixes change the plan and check it again; the console's /plan prints them too.",
+      "tests": [
+        "lib::plan::conventions::plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use",
+        "lib::plan::conventions::the_plan_check_warns_where_a_hand_written_plan_departs_from_its_folders_conventions",
+        "ui::the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions"
+      ]
+    }
+  ]
+}

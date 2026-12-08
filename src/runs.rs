@@ -708,6 +708,7 @@ impl RunRecord {
             context: Vec::new(),
             save: None,
             skills: Vec::new(),
+            skill_sections: Vec::new(),
             mcp: task.mcp.clone(),
             agent: None,
             team: None,

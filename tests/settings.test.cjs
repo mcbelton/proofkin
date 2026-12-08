@@ -158,6 +158,10 @@ const standinInfo = {
   audience: { everyone: true, allow: [], deny: [] }, labels: { labels: [] },
   escalation: null, limits: { per_asker_per_day: 5, chat_cooldown: "10m" },
   offer: { knowledge: [], skills: [], mcp: [] },
+  listening: {
+    unlisted_chats: "one-on-one-and-mentions", mention_names: [], display_name: "boss",
+    chats: [], teams: [], channels: [],
+  },
 };
 const workiqInfo = {
   own: true, signed_in: true, holder: "boss", profile: "boss", hint: "proofkin auth login workiq --profile boss",

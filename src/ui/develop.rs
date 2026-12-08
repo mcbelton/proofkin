@@ -80,11 +80,11 @@ use crate::tracker::{Filed, IssueToFile};
 use crate::worktree::Worktree;
 
 use changes::{
-    Change, Done, Review, carry_out, change_or_ask, number_arg, plan_summary, record, repo_arg,
-    text_arg,
+    Change, Done, Review, carry_out, change_or_ask, number_arg, number_value, plan_summary, record,
+    repo_arg, text_arg,
 };
 use github::{LeadGithub, LiveGithub};
-use reads::{get_run, lessons, state};
+use reads::{get_plan, get_run, lessons, state};
 pub(super) use routes::{
     Answer, approve, cancel, create, decide, delete, get, list, send, set_mode, set_settings,
     settings,
@@ -97,8 +97,9 @@ use turns::{begin, set_status};
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change, then the
 /// release tools.
-const TOOLS: [&str; 20] = [
+const TOOLS: [&str; 21] = [
     "state",
+    "get_plan",
     "capacity",
     "board_items",
     "read_issue",

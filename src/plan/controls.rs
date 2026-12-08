@@ -474,6 +474,9 @@ pub struct RunMoves {
     keep: Arc<Mutex<Option<KeepMoves>>>,
     /// Who asked for the moves not applied yet, by step (#1309).
     asks: Arc<Mutex<HashMap<String, MoveAsk>>>,
+    /// Why each running pull request step can't move with the open pull request it follows,
+    /// by step, as its runner says (#1519): Move to… refuses it up front.
+    pull_refusals: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl std::fmt::Debug for RunMoves {
@@ -495,6 +498,7 @@ impl RunMoves {
             changing: Arc::default(),
             keep: Arc::default(),
             asks: Arc::default(),
+            pull_refusals: Arc::default(),
         }
     }
 
@@ -517,6 +521,23 @@ impl RunMoves {
     /// Who asked for step `id`'s latest move, once: the runner takes it as it applies it.
     pub(super) fn take_ask(&self, id: &str) -> Option<MoveAsk> {
         self.asks.lock().unwrap().remove(id)
+    }
+
+    /// Why running pull request step `id` can't move with the open pull request it follows,
+    /// if its runner says so (#1519): the pull request can't be taken over elsewhere, so the
+    /// step keeps running where it is.
+    pub fn pull_refusal(&self, id: &str) -> Option<String> {
+        self.pull_refusals.lock().unwrap().get(id).cloned()
+    }
+
+    /// Says why running pull request step `id` can't move with the open pull request it
+    /// follows (#1519), or, with none, that nothing keeps it from moving with it.
+    pub(crate) fn set_pull_refusal(&self, id: &str, why: Option<String>) {
+        let mut refusals = self.pull_refusals.lock().unwrap();
+        match why {
+            Some(why) => refusals.insert(id.to_owned(), why),
+            None => refusals.remove(id),
+        };
     }
 
     /// Where each moved step goes now.
@@ -745,28 +766,46 @@ pub(super) async fn unless_stopped(
     }
 }
 
-/// The open pull request `pull` that pull request step `step` followed on `from` before its
-/// owner moved it (#1309), to take over where it goes, as a resumed run's takeover does:
-/// with the signed work it opened it from, and the repository `from` links the step's
-/// folder to. `before`: the pull request it had taken over already, if it had.
+/// What moving running pull request step `step` from `from` hands on (#1309): the open pull
+/// request it follows there (`pull`, as `from` last said, else the one its task takes over),
+/// to take over where it goes as a resumed run's takeover does, with the signed work that
+/// task carries (`asked`, #1519) and the repository `from` links the step's folder to.
+/// `before` is a takeover of it known already, if any: the pull request it had taken over,
+/// or this one as worked out while `from` was connected (see [`keep_handover`]), whose
+/// repository holds when `from` no longer says. `why` says who moved it, from where and why.
+/// Why it can't, if it can't (#1519): `from` hasn't said yet which pull request it follows,
+/// the boss can't hand that on, or `to`, when given, can't take it over (see
+/// [`move_refusal`]); then the step keeps running on `from`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moved_takeover(
     agent: &Agent,
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
+    squads: &SquadStore,
     from: &str,
-    pull: &crate::pulls::retry::PullRef,
+    to: Option<&Target>,
+    pull: Option<&crate::pulls::retry::PullRef>,
+    asked: Option<&crate::pulls::PullRequestAsk>,
     before: Option<&crate::resume::ContinuedPull>,
     why: &str,
-) -> Option<crate::resume::ContinuedPull> {
-    let repo = agent
-        .peers()
-        .into_iter()
+) -> std::result::Result<crate::resume::ContinuedPull, String> {
+    let Some(asked) = asked else {
+        return Err("the boss doesn't know which work its pull request carries".to_owned());
+    };
+    let taken_over = asked.takeover.as_ref().map(|takeover| &takeover.pull);
+    let Some(pull) = pull.or(taken_over) else {
+        return Err(format!(
+            "{from} hasn't said yet which pull request it follows"
+        ));
+    };
+    let peers = agent.peers();
+    let repo = peers
+        .iter()
         .find(|peer| peer.name == from)
         .and_then(|peer| {
             peer.shares
-                .into_iter()
+                .iter()
                 .find(|share| Some(&share.name) == step.share.as_ref())
         })
         .and_then(|share| {
@@ -776,16 +815,42 @@ pub(super) fn moved_takeover(
         });
     // "took over the pull request from w1: moved by you: …", naming w1 once.
     let why = why.replacen(&format!(" from {from}"), "", 1);
-    crate::resume::ContinuedPull::moved(
+    let takeover = crate::resume::ContinuedPull::moved(
         plan,
         step,
         states,
         from,
         pull.clone(),
         repo,
+        asked,
         before,
         format!("moved {why}"),
-    )
+    )?;
+    to.and_then(|to| move_refusal(plan, step, to, &peers, squads, Some(pull)))
+        .map_or(Ok(takeover), Err)
+}
+
+/// Keeps what moving running pull request step `id` hands on, as [`moved_takeover`] just
+/// worked it out (#1519): the takeover in `handovers`, for a move once the step's peer has
+/// dropped and no longer says which repository its folder is linked to, or why there is
+/// none, which Move to… refuses with (see [`RunMoves::pull_refusal`]).
+pub(super) fn keep_handover(
+    moves: &RunMoves,
+    handovers: &mut HashMap<String, crate::resume::ContinuedPull>,
+    id: &str,
+    handover: std::result::Result<crate::resume::ContinuedPull, String>,
+) {
+    let refused = match handover {
+        Ok(takeover) => {
+            handovers.insert(id.to_owned(), takeover);
+            None
+        }
+        Err(why) => {
+            handovers.remove(id);
+            Some(why)
+        }
+    };
+    moves.set_pull_refusal(id, refused);
 }
 
 #[cfg(test)]
