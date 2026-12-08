@@ -1,0 +1,271 @@
+//! A repository's own skills: Markdown files with front matter in `.proofkin/skills/` at the
+//! top of a folder, tracked by git and versioned with the code. The worker that runs a model
+//! task in the folder reads them from the task's workspace, as the commit it works on has
+//! them, so they go with every step there whichever peer runs it.
+//!
+//! The requester has already put the skills its step names in the prompt (built in, profile
+//! or plugin; see [`crate::skills::Skills::sections`]). A repository skill of the same name
+//! takes the place of the requester's, unless the requester's is a profile skill whose front
+//! matter says `overrides: repository`: then the repository's is left out. The other
+//! repository skills go first among the task's instructions. The worker's signed output names
+//! each one by its hash, and says which it left out and why.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::boundary::{DIRECTIVE, guard};
+use crate::evidence::sha256_hex;
+use crate::llm::LlmTask;
+use crate::profile::validate_name;
+use crate::repo_skill::INSTRUCTIONS;
+use crate::skills::{MAX_SKILL_BYTES, SkillSection, front_matter_name, parse};
+
+/// Where a repository keeps its skills, from its top.
+pub const DIR: &str = ".proofkin/skills";
+/// The most of all of a repository's skills that goes into a prompt, in bytes.
+const MAX_TOTAL_BYTES: usize = 128 * 1024;
+/// Why a skill that would go over [`MAX_TOTAL_BYTES`] is left out.
+const TOO_MUCH: &str = "the repository's skills would be over 128 KB in all";
+/// What the signed output says of a repository skill the requester's skill overrides,
+const OVERRIDDEN: &str = ", not used: the requester's skill of that name overrides it";
+/// of one that took the place of the requester's skill,
+const REPLACED: &str = ", instead of the requester's skill of that name";
+/// and of one that goes next to the requester's skill of its name (not found to replace).
+const NEXT_TO: &str = ", next to the requester's skill of that name";
+
+/// A skill of the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSkill {
+    pub name: String,
+    /// Its file, from the repository's top (`.proofkin/skills/<file>.md`).
+    pub file: String,
+    /// Its instructions, without the front matter.
+    pub body: String,
+}
+
+/// A repository's skills, and the files left out with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub skills: Vec<RepoSkill>,
+    pub left_out: Vec<String>,
+}
+
+/// The repository's skills put in a task's prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub prompt: String,
+    /// What the worker's signed output says of them: a line each.
+    pub summary: String,
+}
+
+/// Whether a repository's skills go with `task`: a model task, not a chat question or a lead
+/// turn (as the folder's saved skill, see [`crate::repo_skill::for_task`]).
+pub fn goes_with(task: &LlmTask) -> bool {
+    task.runs_model() && !task.question_only && task.lead.is_none()
+}
+
+/// The skills of the repository checked out at `root`, sorted by file. Links aren't followed
+/// (one could point anywhere on this machine); a file that isn't a usable skill is left out,
+/// and so is what goes over [`MAX_TOTAL_BYTES`] in all.
+pub fn load(root: &Path) -> Loaded {
+    let mut skills: Vec<RepoSkill> = Vec::new();
+    let mut left_out = Vec::new();
+    let files = match skill_files(root) {
+        Ok(files) => files,
+        Err(why) => {
+            left_out.push(why);
+            return Loaded { skills, left_out };
+        }
+    };
+    let mut total = 0;
+    for path in files {
+        let base = path.file_name().unwrap_or_default().to_string_lossy();
+        let file = format!("{DIR}/{base}");
+        let (name, body) = match read(&path) {
+            Ok(read) => read,
+            Err(e) => {
+                left_out.push(format!("{file}: {e:#}"));
+                continue;
+            }
+        };
+        if skills.iter().any(|s| s.name == name) {
+            left_out.push(format!("{file}: another file is skill '{name}' already"));
+        } else if total + body.len() > MAX_TOTAL_BYTES {
+            left_out.push(format!("{file}: {TOO_MUCH}"));
+        } else {
+            total += body.len();
+            skills.push(RepoSkill { name, file, body });
+        }
+    }
+    Loaded { skills, left_out }
+}
+
+/// The skill files of the repository at `root`, sorted; none if it has no skills folder.
+fn skill_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    for folder in [".proofkin", DIR] {
+        match std::fs::symlink_metadata(root.join(folder)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("{folder} isn't a folder (links aren't followed)")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{folder}: {e}")),
+        }
+    }
+    let why = |e: std::io::Error| format!("{DIR}: {e}");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root.join(DIR)).map_err(why)? {
+        let path = entry.map_err(why)?.path();
+        if path.extension().is_some_and(|e| e == "md") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// A skill file's name (its front matter's, else its file's) and instructions.
+fn read(path: &Path) -> Result<(String, String)> {
+    let meta = std::fs::symlink_metadata(path).context("reading it")?;
+    if !meta.is_file() {
+        bail!("it isn't a file (links aren't followed)");
+    }
+    if meta.len() > MAX_SKILL_BYTES {
+        bail!("it is over 64 KB; skills go into prompts, keep them short");
+    }
+    let text = std::fs::read_to_string(path).context("reading it")?;
+    let text = text.trim_start_matches('\u{feff}');
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let name = front_matter_name(text).unwrap_or(stem);
+    validate_name(&name).with_context(|| format!("its name {name:?} isn't usable"))?;
+    let body = parse(text).1.trim();
+    if body.is_empty() {
+        bail!("it has no instructions after its front matter");
+    }
+    Ok((name, body.to_owned()))
+}
+
+impl Loaded {
+    /// `prompt` with the repository's skills: each takes the place of the requester's skill
+    /// of its name (found by `sent`), unless the requester's overrides it; the others go
+    /// first among the instructions. `named` are the skills the task's step follows, as its
+    /// requester resolved them.
+    pub fn apply(&self, prompt: &str, named: &[String], sent: &[SkillSection]) -> Applied {
+        let mut text = prompt.to_owned();
+        let mut first = String::new();
+        let mut summary = String::new();
+        for skill in &self.skills {
+            let (name, file, body) = (&skill.name, &skill.file, &skill.body);
+            let hash = sha256_hex(body.as_bytes());
+            let short = &hash[..12];
+            let line = format!("**Repository skill** `{name}` (`{file}`): SHA-256 `{short}…`");
+            let section = format!("\n### Skill: {name} (from the repository, {file})\n{body}\n");
+            let theirs = sent.iter().find(|s| &s.name == name);
+            let note = if theirs.is_some_and(|s| s.overrides_repository) {
+                OVERRIDDEN
+            } else if theirs.is_some_and(|s| replace(&mut text, s, &section)) {
+                REPLACED
+            } else if named.contains(name) {
+                first += &section;
+                NEXT_TO
+            } else {
+                first += &section;
+                ""
+            };
+            summary += &format!("{line}{note}\n");
+        }
+        for why in &self.left_out {
+            summary += &format!("**Repository skill** left out: {why}\n");
+        }
+        if !first.is_empty() {
+            let rest = text.strip_prefix(DIRECTIVE).unwrap_or(&text);
+            text = guard(&match rest.strip_prefix(INSTRUCTIONS) {
+                Some(after) => format!("{INSTRUCTIONS}{first}{after}"),
+                None => format!("{INSTRUCTIONS}{first}\n---\n{rest}"),
+            });
+        }
+        Applied {
+            prompt: text,
+            summary,
+        }
+    }
+}
+
+/// Replaces the section `sent` describes in `prompt` with `with`; false if it isn't there as
+/// sent.
+fn replace(prompt: &mut String, sent: &SkillSection, with: &str) -> bool {
+    let header = format!("\n### Skill: {}\n", sent.name);
+    let same = |body: &str| sha256_hex(body.as_bytes()) == sent.sha256;
+    let mut from = 0;
+    while let Some(at) = prompt[from..].find(&header).map(|i| from + i) {
+        let start = at + header.len();
+        let end = start + sent.len;
+        if prompt.get(start..end).is_some_and(same) && prompt[end..].starts_with('\n') {
+            prompt.replace_range(at..=end, with);
+            return true;
+        }
+        // The header starts with a newline: the next character starts on a boundary.
+        from = at + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(root: &Path, file: &str, text: &str) {
+        let path = root.join(DIR).join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn unusable_repository_skill_files_are_left_out_and_said_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a-style.md", "---\nname: style\n---\nUse tabs.");
+        put(root, "b-style.md", "---\nname: style\n---\nUse spaces.");
+        put(root, "big.md", &"x".repeat(MAX_SKILL_BYTES as usize + 1));
+        put(root, "empty.md", "---\nname: empty\n---\n");
+        put(root, "notes.txt", "Not a skill.");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("secret"), root.join(DIR).join("link.md")).unwrap();
+
+        let loaded = load(root);
+        assert_eq!(
+            loaded.skills,
+            [RepoSkill {
+                name: "style".into(),
+                file: ".proofkin/skills/a-style.md".into(),
+                body: "Use tabs.".into(),
+            }]
+        );
+        let said = loaded.left_out.join("\n");
+        for why in [
+            ".proofkin/skills/b-style.md: another file is skill 'style' already",
+            ".proofkin/skills/big.md: it is over 64 KB",
+            ".proofkin/skills/empty.md: it has no instructions",
+        ] {
+            assert!(said.contains(why), "{said}");
+        }
+        #[cfg(unix)]
+        assert!(
+            said.contains(".proofkin/skills/link.md: it isn't a file (links aren't followed)"),
+            "{said}"
+        );
+        assert!(!said.contains("notes.txt"), "{said}");
+        let applied = loaded.apply("Do it", &[], &[]);
+        assert!(
+            applied
+                .summary
+                .contains("**Repository skill** left out: .proofkin/skills/big.md"),
+            "{}",
+            applied.summary
+        );
+        assert!(load(&root.join("nowhere")).skills.is_empty());
+    }
+}

@@ -869,7 +869,7 @@ fn add(list: &mut Vec<String>, value: &str) {
 /// The lines after the step line `lines[at]` that are indented more than it, with their
 /// common indentation removed and blank lines between them kept, and the index of the
 /// first line after them. A blank line followed by a line not indented more ends the step.
-fn continuation_after(lines: &[&str], at: usize) -> (String, usize) {
+pub(super) fn continuation_after(lines: &[&str], at: usize) -> (String, usize) {
     let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
     let base = indent(lines[at]);
     let mut end = at + 1;
@@ -1442,6 +1442,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         context,
         save,
         skills,
+        skill_sections: Vec::new(),
         mcp,
         agent,
         team: team.then(|| levels.unwrap_or(1)),

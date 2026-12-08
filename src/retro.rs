@@ -1732,6 +1732,7 @@ mod tests {
             tracker: None,
             tasks_tracker: None,
             projects: Default::default(),
+            conventions: Default::default(),
             profile: None,
         };
         let prompt = prompt(

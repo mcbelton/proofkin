@@ -14729,6 +14729,114 @@ async fn a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node(
     );
 }
 
+/// A plan written by hand in folder app, whose repository acme/app keeps plan conventions
+/// (`.proofkin/plan-conventions.md`: steps on #any, checks in CI, `verify=test,lint`, 3 to 4
+/// steps a change), departs from each: the plan check (POST /api/plans/check) warns of each,
+/// ending with the convention it is about, and refuses the plan for none. On the page
+/// (tests/plan_conventions.test.cjs, on the fake page of tests/fake-page.cjs with app.js's
+/// own checkPlan) the warnings show under the plan with their fixes, which add the checks a
+/// step lacks and the `checks:` line and check the plan again.
+#[tokio::test]
+async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions() {
+    use proofkin::github::{Repo, RepoStore};
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let clone = tempfile::tempdir().unwrap();
+    std::fs::create_dir(clone.path().join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.path().join(".proofkin").join("plan-conventions.md"),
+        "---\nsquad: any\nchecks: ci\nverify: test, lint\nsteps: 3-4\n---\n\
+         A change gets a step for each area it changes, then its pull request.\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+
+    let text = "fix @w1:app verify=test Change src/parser.rs\nship after fix pr @w1:app";
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let check = checked.json();
+    let problems = check["problems"].as_array().unwrap();
+    let warnings = problems_coded(problems, "plan_conventions");
+    let warned: Vec<(Option<&str>, &str)> = warnings
+        .iter()
+        .map(|p| {
+            let message = p["message"].as_str().unwrap();
+            (p["step"].as_str(), message.rsplit_once(" (").unwrap().1)
+        })
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            (Some("fix"), "squad: any)"),
+            (Some("fix"), "verify: test, lint)"),
+            (Some("ship"), "squad: any)"),
+            (None, "checks: ci)"),
+            (Some("ship"), "steps: 3-4)"),
+        ],
+        "{problems:#?}"
+    );
+    assert!(
+        warnings.iter().all(|p| p["error"] == false),
+        "{problems:#?}"
+    );
+    assert_eq!(
+        warnings[1]["fixes"],
+        json!([{
+            "label": "Add verify=lint",
+            "edits": [{ "do": "add", "step": "fix", "option": "verify=lint" }],
+        }])
+    );
+    assert_eq!(
+        warnings[3]["fixes"],
+        json!([{
+            "label": "Set checks: ci",
+            "edits": [{ "do": "set_header", "header": "checks", "value": "ci" }],
+        }])
+    );
+
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_conventions.test.cjs");
+    let mut child = std::process::Command::new("node")
+        .arg(&cases)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must be installed to run the plan conventions page tests");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({ "text": text, "check": check })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
 /// ui/plan-tree.js as the page does and gives it board items as GET /api/tracker/items
 /// answers them.
@@ -25191,7 +25299,12 @@ async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
     assert_eq!(shown.status, 200, "{}", shown.body);
     assert_eq!(
         shown.json(),
-        json!({ "name": "app", "saved": null, "draft": null })
+        json!({
+            "name": "app",
+            "saved": null,
+            "draft": null,
+            "repository": { "skills": [], "left_out": [] },
+        })
     );
     let unknown = page.call("GET", "/api/repos/nope/skill", None).await;
     assert_eq!(unknown.status, 404, "{}", unknown.body);
@@ -25364,8 +25477,104 @@ async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
     let output = app_task_output(&boss, &owner, &[]).await;
     assert!(output.starts_with("echo: Tell me about it"), "{output}");
     assert!(!output.contains("**Skill**"), "{output}");
+
+    // The repository's own skill: listed as its clone has it, drafted from its file with its
+    // front matter kept, and proposed by pull request, which says first what is wrong with it.
+    let kept = "---\nname: app-dev\ndescription: How to change app\n---\nRun `make old`.\n";
+    std::fs::create_dir_all(repo.path().join(".proofkin/skills")).unwrap();
+    std::fs::write(repo.path().join(".proofkin/skills/app-dev.md"), kept).unwrap();
+    let listed = page.call("GET", "/api/repos/app/skill", None).await.json();
+    assert_eq!(
+        listed["repository"],
+        json!({
+            "skills": [{ "name": "app-dev", "file": ".proofkin/skills/app-dev.md", "text": kept }],
+            "left_out": [],
+        })
+    );
+    let drafted = page
+        .call(
+            "POST",
+            "/api/repos/app/skill/draft",
+            Some(json!({ "repository": "app-dev" })),
+        )
+        .await;
+    assert_eq!(drafted.status, 200, "{}", drafted.body);
+    let drafted = drafted.json();
+    assert_eq!(
+        drafted["draft"]["text"],
+        "---\nname: app-dev\ndescription: How to change app\n---\n\n\
+         ## Building and testing\nRun `make test` (draft 3)."
+    );
+    assert_eq!(drafted["draft"]["repository"], "app-dev");
+    assert_eq!(drafted["draft"]["updates"], ".proofkin/skills/app-dev.md");
+    let drafts = reader.drafts();
+    let (prompt, read_only) = &drafts[2];
+    assert!(*read_only);
+    assert!(
+        prompt.contains("### The skill the repository keeps (.proofkin/skills/app-dev.md)")
+            && prompt.contains("Run `make old`."),
+        "{prompt}"
+    );
+    let unusable = page
+        .call(
+            "POST",
+            "/api/repos/app/skill/draft",
+            Some(json!({ "repository": "../app" })),
+        )
+        .await;
+    assert_eq!(unusable.status, 400, "{}", unusable.body);
+    assert_eq!(
+        reader.drafts().len(),
+        3,
+        "no model drafts for a name that can't be one"
+    );
+    let propose = |text: &str| {
+        let body = json!({ "text": text, "repository": "app-dev" });
+        page.call("POST", "/api/repos/app/skill/pull-request", Some(body))
+    };
+    let other = propose("---\nname: other\n---\nRun it.").await;
+    assert_eq!(other.status, 400, "{}", other.body);
+    assert_eq!(
+        other.json()["error"],
+        "its front matter names the skill 'other', not 'app-dev'"
+    );
+    let unsigned = propose(drafted["draft"]["text"].as_str().unwrap()).await;
+    assert_eq!(unsigned.status, 400, "{}", unsigned.body);
+    assert!(
+        unsigned.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("profile 'owner' is not signed in to GitHub"),
+        "{}",
+        unsigned.body
+    );
+    let kept_draft = page.call("GET", "/api/repos/app/skill", None).await.json();
+    assert_eq!(kept_draft["draft"]["text"], drafted["draft"]["text"]);
+    assert_eq!(kept_draft["saved"], Value::Null, "the folder saves nothing");
     boss.shutdown().await;
     owner.shutdown().await;
+}
+
+/// Learn this repository's dialog drafts and proposes the repository's own skill: "Where the
+/// skill goes" picks the folder (as before) or the repository, whose skill name says whether
+/// the pull request updates the file the repository keeps it in or adds
+/// `.proofkin/skills/<name>.md`; the box gets what that place has, unless its owner typed in
+/// it, and the diff compares with it; Draft drafts the skill named, and a draft for it picks
+/// the repository when the dialog opens; Open the pull request sends the text and the name,
+/// says "Opening…" meanwhile, shows a refusal inline in the server's words keeping the text,
+/// and closes once it opened; a name that can't be one is refused before anything is sent
+/// (tests/repo_skill.test.cjs, run in node).
+#[test]
+fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_skill.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Learn this repository tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 /// Issue #1152: a shared folder's Checks… dialog proposes the checks its files suggest, each

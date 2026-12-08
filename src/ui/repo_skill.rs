@@ -1,6 +1,8 @@
 //! The web UI's API for Learn this repository (#1157): the profile's own model drafts a skill
 //! for a linked repository from its docs and build files (see [`crate::repo_skill`]), and
 //! its owner reviews, edits and saves it, or discards it. Only a saved skill goes with tasks.
+//! A draft can also be for the repository's own skill (`.proofkin/skills/<name>.md`), which
+//! its owner proposes to the repository by pull request instead.
 
 use std::time::SystemTime;
 
@@ -15,7 +17,7 @@ use crate::factory::draft::DraftModel;
 use crate::github::{Repo, RepoStore};
 use crate::llm::Provider;
 use crate::profile::Profile;
-use crate::repo_skill::{self, FolderSkill};
+use crate::repo_skill::{self, FolderSkill, RepositorySkill};
 
 /// The repository `name` linked to `profile`.
 fn linked(profile: &Profile, name: &str) -> Result<Repo, ApiError> {
@@ -40,11 +42,19 @@ fn saved(profile: &Profile, name: &str) -> Result<Option<FolderSkill>, ApiError>
         .and_then(|share| share.skill.clone()))
 }
 
-/// What the page shows of folder `name`'s skill: the one saved, and the draft kept for its
-/// owner to review.
-fn shown(profile: &Profile, name: &str) -> Result<Value, ApiError> {
+/// What the page shows of linked repository `repo`'s skill: the one saved for its folder, the
+/// draft kept for its owner to review, and the skills the repository keeps itself, as its
+/// clone has them (with the files left out, and why).
+fn shown(profile: &Profile, repo: &Repo) -> Result<Value, ApiError> {
+    let name = &repo.name;
     let draft = repo_skill::load_draft(&profile.dir, name).map_err(internal)?;
-    Ok(json!({ "name": name, "saved": saved(profile, name)?, "draft": draft }))
+    let (skills, left_out) = repo_skill::repository_skills(&repo.path);
+    Ok(json!({
+        "name": name,
+        "saved": saved(profile, name)?,
+        "draft": draft,
+        "repository": { "skills": skills, "left_out": left_out },
+    }))
 }
 
 pub(super) async fn get_skill(
@@ -52,11 +62,12 @@ pub(super) async fn get_skill(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    linked(&profile, &name)?;
-    shown(&profile, &name).map(Json)
+    let repo = linked(&profile, &name)?;
+    shown(&profile, &repo).map(Json)
 }
 
-/// The model that drafts: the provider's default unless the request names one.
+/// The model that drafts: the provider's default unless the request names one. With
+/// `repository`, it drafts that skill of the repository's instead of the folder's own.
 #[derive(Debug, Default, Deserialize)]
 struct DraftAsk {
     #[serde(default)]
@@ -65,6 +76,8 @@ struct DraftAsk {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
 }
 
 pub(super) async fn draft_skill(
@@ -74,8 +87,8 @@ pub(super) async fn draft_skill(
 ) -> Result<Json<Value>, ApiError> {
     let ask = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     let by = factory::owner(&s);
-    draft(&s, &name, ask, &by).await?;
-    shown(&s.profile_now(), &name).map(Json)
+    let repo = draft(&s, &name, ask, &by).await?;
+    shown(&s.profile_now(), &repo).map(Json)
 }
 
 /// The provider whose model drafts: `asked`, if the profile is signed in to it, else the
@@ -99,18 +112,20 @@ fn provider(profile: &Profile, asked: Option<Provider>) -> Result<Provider, ApiE
 }
 
 /// Has the profile's own model draft a skill for linked repository `name`, which `by` asked
-/// for, from its docs and build files, starting from the skill saved for it if there is one.
-/// The draft is kept for its owner to review, and recorded in the activity and the audit; it
-/// is never used. Its progress goes out as `repo-skill` events.
-async fn draft(
-    s: &Shared,
-    name: &str,
-    ask: DraftAsk,
-    by: &str,
-) -> Result<repo_skill::Draft, ApiError> {
+/// for, from its docs and build files, starting from the skill saved for it if there is one;
+/// or, when `ask` names one, that skill of the repository's, starting from its file. The draft
+/// is kept for its owner to review, and recorded in the activity and the audit; it is never
+/// used. Its progress goes out as `repo-skill` events. The linked repository.
+async fn draft(s: &Shared, name: &str, ask: DraftAsk, by: &str) -> Result<Repo, ApiError> {
     let started = SystemTime::now();
     let profile = s.profile_now();
     let repo = linked(&profile, name)?;
+    let repository: Option<RepositorySkill> = ask
+        .repository
+        .as_deref()
+        .map(|skill| repo_skill::repository_skill(&repo.path, skill))
+        .transpose()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
     let provider = provider(&profile, ask.provider)?;
     let model = DraftModel::pick(
         &profile.models(),
@@ -129,6 +144,7 @@ async fn draft(
         &repo.path,
         name,
         before.as_ref().map(|skill| skill.text.as_str()),
+        repository.as_ref(),
         &progress,
     )
     .await;
@@ -146,7 +162,7 @@ async fn draft(
         started,
     );
     s.system("info", repo_skill::activity(&drafted, name, by));
-    Ok(drafted)
+    Ok(repo)
 }
 
 pub(super) async fn discard_draft(
@@ -154,9 +170,9 @@ pub(super) async fn discard_draft(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    linked(&profile, &name)?;
+    let repo = linked(&profile, &name)?;
     repo_skill::remove_draft(&profile.dir, &name).map_err(internal)?;
-    shown(&profile, &name).map(Json)
+    shown(&profile, &repo).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -214,9 +230,64 @@ pub(super) async fn save_skill(
              their steps name skills of their own"
         ),
     );
-    let mut answer = shown(&profile, &name)?;
+    let mut answer = shown(&profile, &repo)?;
     answer["branch"] = json!(skill.agents_md);
     answer["unchanged"] = json!(unchanged);
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+struct ProposeBody {
+    /// The skill, as its owner edited it.
+    text: String,
+    /// The repository's skill it is: `.proofkin/skills/<name>.md`, or the file the repository
+    /// keeps it in.
+    repository: String,
+}
+
+/// Opens the pull request that puts the skill its owner reviewed in linked repository `name`
+/// as its skill `repository` (see [`repo_skill::open_pull_request`]), with the profile's
+/// GitHub account. The skill saved for the folder stays as it is; the draft goes.
+pub(super) async fn propose_skill(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body: ProposeBody =
+        serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    let profile = s.profile_now();
+    let repo = linked(&profile, &name)?;
+    // What is wrong with the skill is said before anything is fetched or pushed.
+    repo_skill::skill_file(&body.repository, &body.text)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let creds = profile
+        .github()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let drafted = repo_skill::load_draft(&profile.dir, &name).map_err(internal)?;
+    let proposal = repo_skill::open_pull_request(
+        &creds,
+        &repo,
+        &profile.worktrees_dir().join(&name),
+        &body.repository,
+        &body.text,
+        drafted.as_ref(),
+    )
+    .await
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    repo_skill::remove_draft(&profile.dir, &name).map_err(internal)?;
+    let what = if proposal.updated { "updates" } else { "adds" };
+    s.system(
+        "info",
+        format!(
+            "Opened pull request {}: it {what} the skill {} of {} ({})",
+            proposal.url, body.repository, repo.slug, proposal.file
+        ),
+    );
+    let mut answer = shown(&profile, &repo)?;
+    answer["url"] = json!(proposal.url);
+    answer["file"] = json!(proposal.file);
+    answer["branch"] = json!(proposal.branch);
+    answer["updated"] = json!(proposal.updated);
     Ok(Json(answer))
 }
 
@@ -226,7 +297,7 @@ pub(super) async fn remove_skill(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    linked(&profile, &name)?;
+    let repo = linked(&profile, &name)?;
     let (_, shares) = profile
         .update_shares(|shares| shares.set_skill(&name, None))
         .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -235,5 +306,5 @@ pub(super) async fn remove_skill(
         "info",
         format!("Stopped using the skill saved for folder {name}"),
     );
-    shown(&profile, &name).map(Json)
+    shown(&profile, &repo).map(Json)
 }

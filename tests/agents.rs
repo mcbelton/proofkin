@@ -14963,6 +14963,252 @@ async fn a_saved_folder_skill_goes_with_plan_steps_in_its_folder_and_skill_overr
     assert!(!elsewhere.contains("**Skill**"), "{elsewhere}");
 }
 
+/// A repository's own skills (`.proofkin/skills/`, read by the worker from the folder) go
+/// with every plan step in its folder, first among its instructions, and the step's signed
+/// output names each by its hash. A profile skill of the same name gives way to the
+/// repository's, unless the profile's owner says it overrides it (`overrides: repository` in
+/// its front matter). A step in another folder follows the profile's skill.
+#[tokio::test]
+async fn a_repository_skill_goes_with_steps_in_its_folder_over_a_profile_skill_unless_told() {
+    let (app, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let in_repo = app.path().join(".proofkin/skills");
+    std::fs::create_dir_all(&in_repo).unwrap();
+    for (file, text) in [
+        (
+            "house-style.md",
+            "---\nname: house-style\n---\nRun `make lint` first.",
+        ),
+        (
+            "release-notes.md",
+            "---\nname: release-notes\n---\nList every commit.",
+        ),
+    ] {
+        std::fs::write(in_repo.join(file), text).unwrap();
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    skills
+        .add(
+            "house-style",
+            "---\nname: house-style\n---\nUse my own style.",
+        )
+        .unwrap();
+    skills
+        .add(
+            "release-notes",
+            "---\nname: release-notes\noverrides: repository\n---\nWrite my release notes.",
+        )
+        .unwrap();
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add("app", app.path(), Access::ReadOnly)
+        .unwrap();
+    worker
+        .shares
+        .add("other", other.path(), Access::ReadOnly)
+        .unwrap();
+    worker.grant("boss", Access::ReadOnly, &["data", "app", "other"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let text = "plain @worker:app Tell me about it\n\
+         styled @worker:app skill=house-style Style it\n\
+         noted @worker:app skill=release-notes Note it\n\
+         elsewhere @worker:other skill=house-style Tell me about that";
+    let plan = Plan::parse(text).unwrap().prepare(&kb, &skills).unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    let section = |name: &str, body: &str| {
+        format!("### Skill: {name} (from the repository, .proofkin/skills/{name}.md)\n{body}\n")
+    };
+    let line = |name: &str, body: &str| {
+        let hash = proofkin::evidence::sha256_hex(body.as_bytes());
+        let short = &hash[..12];
+        format!("**Repository skill** `{name}` (`.proofkin/skills/{name}.md`): SHA-256 `{short}…`")
+    };
+    let style = section("house-style", "Run `make lint` first.");
+    let notes = section("release-notes", "List every commit.");
+
+    let plain = done_output(&states, "plain");
+    assert!(
+        plain.contains(&format!(
+            "copilot did: Follow these instructions:\n\n{style}\n{notes}\n---\nTell me about it"
+        )),
+        "{plain}"
+    );
+    let named = format!("{}\n", line("house-style", "Run `make lint` first."));
+    assert!(plain.contains(&named), "{plain}");
+
+    // The repository's house-style takes the place of the profile's.
+    let styled = done_output(&states, "styled");
+    assert!(
+        styled.contains(&format!(
+            "copilot did: Follow these instructions:\n\n{notes}\n{style}\n---\nStyle it"
+        )),
+        "{styled}"
+    );
+    assert!(!styled.contains("Use my own style."), "{styled}");
+    let instead = ", instead of the requester's skill of that name\n";
+    let instead = format!("{}{instead}", line("house-style", "Run `make lint` first."));
+    assert!(styled.contains(&instead), "{styled}");
+
+    // The profile's release-notes says it overrides the repository's: the repository's stays
+    // out, and the other repository skill still goes with the step.
+    let noted = done_output(&states, "noted");
+    assert!(
+        noted.contains(&format!(
+            "copilot did: Follow these instructions:\n\n{style}\n\
+             ### Skill: release-notes\nWrite my release notes.\n\n---\nNote it"
+        )),
+        "{noted}"
+    );
+    assert!(!noted.contains("List every commit."), "{noted}");
+    let not_used = ", not used: the requester's skill of that name overrides it\n";
+    let not_used = format!("{}{not_used}", line("release-notes", "List every commit."));
+    assert!(noted.contains(&not_used), "{noted}");
+
+    let elsewhere = done_output(&states, "elsewhere");
+    assert!(
+        elsewhere.contains(
+            "copilot did: Follow these instructions:\n\n\
+             ### Skill: house-style\nUse my own style.\n\n---\nTell me about that"
+        ),
+        "{elsewhere}"
+    );
+    assert!(!elsewhere.contains("make lint"), "{elsewhere}");
+    assert!(!elsewhere.contains("**Repository skill**"), "{elsewhere}");
+}
+
+/// This repository's own skill, proofkin-dev (`.proofkin/skills/proofkin-dev.md`), loads from
+/// the repository with its front matter and goes with a step in its folder, in place of the
+/// boss's profile skill of that name, which it came from; every path it names and every file
+/// it links to exists, and it no longer tells models they can't build or run tests.
+#[tokio::test]
+async fn the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = ".proofkin/skills/proofkin-dev.md";
+    let text = std::fs::read_to_string(root.join(file)).expect("the repository has proofkin-dev");
+    let (fields, body) = proofkin::skills::front_matter(&text);
+    let body = body.trim();
+    assert_eq!(fields["name"], ["proofkin-dev"]);
+    let description = "Conventions and checks for changing the Proofkin repository, its Rust \
+                       agent runtime and its web UI";
+    assert_eq!(fields["description"], [description]);
+
+    // Every repository path in its inline code exists (outside its fenced examples).
+    let mut fenced = false;
+    let prose: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            fenced ^= line.trim_start().starts_with("```");
+            !fenced && !line.trim_start().starts_with("```")
+        })
+        .collect();
+    let prose = prose.join("\n");
+    let tops = "src/ ui/ tests/ docs/ scripts/ evidence/ skills/ .github/ .proofkin/";
+    let mut named = 0;
+    for code in prose.split('`').skip(1).step_by(2) {
+        for word in code.split_whitespace() {
+            if tops.split(' ').any(|top| word.starts_with(top)) && !word.contains(['<', '*']) {
+                let path = root.join(word);
+                assert!(path.exists(), "{file} names {word}: not found");
+                named += 1;
+            }
+        }
+    }
+    assert!(named > 10, "{named} paths");
+    // Its Markdown links, outside code, go to files that exist (beside it, or on main).
+    let blob = "https://github.com/mcbelton/proofkin/blob/main/";
+    for prose in prose.split('`').step_by(2) {
+        for (_, after) in prose
+            .match_indices("](")
+            .map(|(at, _)| prose.split_at(at + 2))
+        {
+            let target = after.split(')').next().unwrap_or_default().trim();
+            let linked = target.split('#').next().unwrap_or_default();
+            let path = match linked.strip_prefix(blob) {
+                Some(file) => root.join(file),
+                None if linked.is_empty() || linked.starts_with("https://") => continue,
+                None => root.join(".proofkin/skills").join(linked),
+            };
+            assert!(path.exists(), "{file} links to {target}: not found");
+        }
+    }
+    // It was written when models couldn't build in their sandbox (#1319/#1324 changed that).
+    for stale in [
+        "Don't run cargo or any other build or test in your shell",
+        "doesn't finish in time in your sandbox",
+    ] {
+        assert!(!body.contains(stale), "{file} still says {stale:?}");
+    }
+    // The release gates it names (a rename breaks this test's build).
+    use proofkin::{changed_tests, pulls, telemetry};
+    for (gate, version) in [
+        ("changed_tests::SINCE", changed_tests::SINCE),
+        ("pulls::COPILOT_ASK_SINCE", pulls::COPILOT_ASK_SINCE),
+        ("telemetry::RESOURCES_SINCE", telemetry::RESOURCES_SINCE),
+    ] {
+        assert!(body.contains(gate), "{gate}");
+        let parsed = version.parse::<proofkin::upgrade::Version>();
+        assert!(parsed.is_ok(), "{gate}");
+    }
+
+    // The boss's profile still has the skill it started from: the repository's replaces it.
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    let old = "---\nname: proofkin-dev\n---\nDon't run cargo in your shell.";
+    skills.add("proofkin-dev", old).unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add("proofkin", root, Access::ReadOnly)
+        .unwrap();
+    worker.grant("boss", Access::ReadOnly, &["data", "proofkin"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let steps = "change @worker:proofkin skill=proofkin-dev Change it";
+    let plan = Plan::parse(steps).unwrap().prepare(&kb, &skills).unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    let output = done_output(&states, "change");
+    let section = format!("### Skill: proofkin-dev (from the repository, {file})\n{body}\n");
+    assert!(
+        output.contains("copilot did: Follow these instructions:\n\n")
+            && output.contains(&format!("{section}\n---\nChange it")),
+        "{output}"
+    );
+    let (_, old_body) = old.rsplit_once('\n').unwrap();
+    assert!(!output.contains(old_body), "{output}");
+    let hash = proofkin::evidence::sha256_hex(body.as_bytes());
+    let short = &hash[..12];
+    let line = format!(
+        "**Repository skill** `proofkin-dev` (`{file}`): SHA-256 `{short}…`, instead of the \
+         requester's skill of that name\n"
+    );
+    assert!(output.contains(&line), "{output}");
+}
+
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step
 /// reads them with the code and the spec under the design-doc and code-review skills, and
 /// passes only once review/ai-review.md has the findings' form (review:findings). The review

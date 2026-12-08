@@ -1,0 +1,1047 @@
+//! A repository's plan conventions: how plans for its folders are written, kept with its
+//! code in [`FILE`] (beside its skills, `.proofkin/skills/`) and versioned with it. They are
+//! Markdown with front matter, as skills are:
+//!
+//! ```text
+//! ---
+//! squad: devboxes
+//! checks: ci
+//! verify: fmt, clippy
+//! wait: overlapping
+//! steps: 3-5
+//! ---
+//! - Each step runs only the tests it adds or changes.
+//! - A change gets steps that each change one area, then an independent review, then its
+//!   pull request.
+//! ```
+//!
+//! `squad:` is the squad the folder's steps run on, `checks:` where checks run (as a plan's
+//! `checks:` line), `verify:` the checks each model step there runs (`verify=`), `wait:
+//! overlapping` makes a plan wait for the running plans and open pull requests that change
+//! the same files (`wait:` lines), and `steps:` how many steps a change gets (`N`: at most N,
+//! `M-N`: M to N). The text after the front matter is the rest, in the repository's words.
+//!
+//! The plan drafter ([`crate::plan_draft`]) reads them from the clones of the profile's
+//! linked repositories ([`Linked::load`]), tells the model them, and applies them to every
+//! plan it drafts ([`Linked::apply`]): steps in a folder of a repository with conventions
+//! get its squad (unless the owner's words name the peer or squad they are on), its
+//! `verify=` checks, and the plan its `checks:` and `wait:` lines. The plan check warns
+//! where a plan written by hand departs from them ([`Linked::departures`],
+//! [`Linked::overlap_problems`]), and runs it anyway.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+use super::parsing::continuation_after;
+use super::waits::{self, OpenPull, Overlap, Running, Wait};
+use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target};
+use crate::agent::PeerInfo;
+use crate::github::RepoStore;
+use crate::profile::{PlanChecks, Profile, validate_name};
+
+/// Where a repository keeps its plan conventions, from its top.
+pub const FILE: &str = ".proofkin/plan-conventions.md";
+/// The longest conventions file: they go into the drafting prompt.
+const MAX_BYTES: u64 = 16 * 1024;
+/// How long the drafter waits for a repository's open pull requests.
+const PULLS_WAIT: Duration = Duration::from_secs(20);
+/// The plan check's code for its warnings about plan conventions.
+const CODE: &str = "plan_conventions";
+
+/// How many steps a change gets (`steps:`): `N` for at most N, `M-N` for M to N.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepsPerChange {
+    pub min: usize,
+    pub max: usize,
+}
+
+impl StepsPerChange {
+    /// Reads `N` or `M-N` (each at least 1, M no more than N); none for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        let count = |t: &str| t.trim().parse::<usize>().ok().filter(|n| *n > 0);
+        let (min, max) = match text.split_once('-') {
+            Some((min, max)) => (count(min)?, count(max)?),
+            None => (1, count(text)?),
+        };
+        (min <= max).then_some(Self { min, max })
+    }
+
+    /// Whether a change of `n` steps keeps to it.
+    pub fn allows(self, n: usize) -> bool {
+        (self.min..=self.max).contains(&n)
+    }
+
+    /// In words: "3 to 5 steps", "at most 4 steps", "2 steps".
+    fn words(self) -> String {
+        if self.min == self.max {
+            steps(self.max)
+        } else if self.min == 1 {
+            format!("at most {}", steps(self.max))
+        } else {
+            format!("{} to {}", self.min, steps(self.max))
+        }
+    }
+}
+
+impl std::fmt::Display for StepsPerChange {
+    /// As the conventions write it: `N` or `M-N`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.min == 1 {
+            write!(f, "{}", self.max)
+        } else {
+            write!(f, "{}-{}", self.min, self.max)
+        }
+    }
+}
+
+/// "1 step", "3 steps".
+fn steps(n: usize) -> String {
+    if n == 1 {
+        "1 step".to_owned()
+    } else {
+        format!("{n} steps")
+    }
+}
+
+/// One repository's plan conventions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Conventions {
+    /// The squad its folders' steps run on (`squad:`).
+    pub squad: Option<String>,
+    /// Where checks run (`checks:`).
+    pub checks: Option<PlanChecks>,
+    /// The checks each model step runs (`verify:`).
+    pub verify: Vec<String>,
+    /// Plans wait for overlapping work (`wait: overlapping`).
+    pub wait_on_overlap: bool,
+    /// How many steps a change gets (`steps:`).
+    pub steps: Option<StepsPerChange>,
+    /// The rest, after the front matter.
+    pub text: String,
+}
+
+impl Conventions {
+    /// Reads conventions text (see the module docs). A key it doesn't know, or a value it
+    /// can't use, is refused.
+    pub fn parse(text: &str) -> Result<Self> {
+        let (fields, body) = crate::skills::front_matter(text);
+        let mut conventions = Self {
+            text: body.trim().to_owned(),
+            ..Self::default()
+        };
+        for (key, values) in fields {
+            match key.as_str() {
+                "squad" => {
+                    let name = one(&key, &values)?.trim_start_matches('#');
+                    validate_name(name)
+                        .with_context(|| format!("squad: {name:?} isn't a squad's name"))?;
+                    conventions.squad = Some(name.to_owned());
+                }
+                "checks" => {
+                    let mode = one(&key, &values)?.to_ascii_lowercase();
+                    let Some(checks) = PlanChecks::parse(&mode) else {
+                        bail!("checks: takes local, ci or auto, got {mode:?}");
+                    };
+                    conventions.checks = Some(checks);
+                }
+                "verify" => {
+                    let bad = |check: &&String| {
+                        check.is_empty() || check.contains(|c: char| c.is_whitespace() || c == '=')
+                    };
+                    if let Some(check) = values.iter().find(bad) {
+                        bail!("verify: {check:?} isn't a check's name");
+                    }
+                    conventions.verify = values;
+                }
+                "wait" => {
+                    let value = one(&key, &values)?.to_ascii_lowercase();
+                    conventions.wait_on_overlap = match value.as_str() {
+                        "overlapping" => true,
+                        "off" => false,
+                        other => bail!("wait: takes overlapping or off, got {other:?}"),
+                    };
+                }
+                "steps" => {
+                    let value = one(&key, &values)?;
+                    let Some(steps) = StepsPerChange::parse(value) else {
+                        bail!("steps: takes N or M-N steps a change gets, got {value:?}");
+                    };
+                    conventions.steps = Some(steps);
+                }
+                other => {
+                    bail!("{other}: isn't a plan convention (squad, checks, verify, wait, steps)")
+                }
+            }
+        }
+        Ok(conventions)
+    }
+
+    /// The conventions of the repository checked out at `root`, if it has them. Links
+    /// aren't followed (one could point anywhere on this machine).
+    pub fn read(root: &Path) -> Result<Option<Self>> {
+        let folder = match std::fs::symlink_metadata(root.join(".proofkin")) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading .proofkin"),
+        };
+        if !folder.is_dir() {
+            bail!(".proofkin isn't a folder (links aren't followed)");
+        }
+        let path = root.join(FILE);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading it"),
+        };
+        if !meta.is_file() {
+            bail!("it isn't a file (links aren't followed)");
+        }
+        if meta.len() > MAX_BYTES {
+            bail!("it is over 16 KB; conventions go into prompts, keep them short");
+        }
+        let text = std::fs::read_to_string(&path).context("reading it")?;
+        Self::parse(text.trim_start_matches('\u{feff}')).map(Some)
+    }
+}
+
+/// The one value of front matter key `key`.
+fn one<'a>(key: &str, values: &'a [String]) -> Result<&'a str> {
+    match values {
+        [value] => Ok(value.as_str()),
+        _ => bail!("{key}: takes one value"),
+    }
+}
+
+/// A linked repository's conventions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoConventions {
+    /// The folder linked to it (its name as peers share it).
+    pub folder: String,
+    /// `owner/repo`.
+    pub repo: String,
+    pub host: String,
+    pub conventions: Conventions,
+}
+
+/// The plan conventions of a profile's linked repositories, and what drafting needs to
+/// apply their waits: the plans running here and the open pull requests of the
+/// repositories whose plans wait on overlapping work.
+#[derive(Debug, Clone, Default)]
+pub struct Linked {
+    pub repos: Vec<RepoConventions>,
+    /// The conventions files that couldn't be used, with why.
+    pub left_out: Vec<String>,
+    pub running: Vec<Running>,
+    /// Open pull requests by repository (`owner/repo`, in lower case).
+    pub pulls: BTreeMap<String, Vec<OpenPull>>,
+}
+
+/// What [`Linked::apply`] made of a plan: its text, and what it couldn't apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub text: String,
+    pub notes: Vec<String>,
+}
+
+/// What a step's line gets: who runs it, and the checks it adds.
+#[derive(Debug, Default)]
+struct StepEdit {
+    target: Option<String>,
+    verify: Vec<String>,
+}
+
+impl Linked {
+    /// The conventions of `profile`'s linked repositories (see [`Self::load`]); when its
+    /// list of them can't be read, none, with why.
+    pub fn of(profile: &Profile) -> Self {
+        match RepoStore::load(&profile.repos_path()) {
+            Ok(store) => Self::load(&store),
+            Err(e) => Self {
+                left_out: vec![format!("the linked repositories: {e:#}")],
+                ..Self::default()
+            },
+        }
+    }
+
+    /// The conventions of the repositories linked in `store`, read from their clones.
+    pub fn load(store: &RepoStore) -> Self {
+        let mut linked = Self::default();
+        for repo in &store.repos {
+            match Conventions::read(&repo.path) {
+                Ok(Some(conventions)) => linked.repos.push(RepoConventions {
+                    folder: repo.name.clone(),
+                    repo: repo.slug.clone(),
+                    host: repo.host.clone(),
+                    conventions,
+                }),
+                Ok(None) => {}
+                Err(e) => linked
+                    .left_out
+                    .push(format!("{} ({}): {FILE}: {e:#}", repo.name, repo.slug)),
+            }
+        }
+        linked
+    }
+
+    /// Reads the open pull requests of the repositories whose plans wait on overlapping
+    /// work, where `profile` is signed in to their host; none where GitHub can't be asked.
+    pub async fn read_pulls(&mut self, profile: &Profile) {
+        let Ok(creds) = profile.github() else {
+            return;
+        };
+        let api = crate::tracker::GhApi::new(creds.clone());
+        for repo in &self.repos {
+            if !repo.conventions.wait_on_overlap || !creds.host.eq_ignore_ascii_case(&repo.host) {
+                continue;
+            }
+            let pulls = tokio::time::timeout(PULLS_WAIT, waits::open_pulls(&api, &repo.repo))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            self.pulls.insert(repo.repo.to_ascii_lowercase(), pulls);
+        }
+    }
+
+    /// The conventions `step` follows: those of the repository its folder is linked to, as
+    /// its peers share it, else of the linked repository of its folder's name.
+    fn of_step(
+        &self,
+        step: &Step,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Option<&RepoConventions> {
+        let folder = step.share.as_deref()?;
+        if step.is_workiq() {
+            return None;
+        }
+        match crate::project::step_repo(step, peers, squads) {
+            Some(repo) => self
+                .repos
+                .iter()
+                .find(|r| r.repo.eq_ignore_ascii_case(&repo)),
+            None => self.repos.iter().find(|r| r.folder == folder),
+        }
+    }
+
+    /// What the drafting model is told of them; empty when no linked repository has any.
+    pub fn prompt_text(&self, squads: &SquadStore) -> String {
+        if self.repos.is_empty() && self.left_out.is_empty() {
+            return String::new();
+        }
+        let mut text = format!(
+            "These repositories keep plan conventions ({FILE}), versioned with their code. \
+             They hold for every step in a folder linked to the repository, whatever the goal \
+             says. Proofkin applies their squad, `checks:`, `verify=` and `wait:` to the plan \
+             you write; follow the rest of what they say.\n"
+        );
+        for repo in &self.repos {
+            let c = &repo.conventions;
+            let folder = &repo.folder;
+            text += &format!("\n### Folder {folder} ({})\n\n", repo.repo);
+            if let Some(squad) = &c.squad {
+                let known = if squads.get(squad).is_some() || squads.is_any(squad) {
+                    ""
+                } else {
+                    " (not one of this profile's squads, so the steps stay where you put them)"
+                };
+                text += &format!(
+                    "- Its steps run on `#{squad}:{folder}`{known}, unless the owner names the \
+                     peer or squad a step runs on.\n"
+                );
+            }
+            if let Some(checks) = c.checks {
+                text += &format!("- `checks: {}`\n", checks.as_str());
+            }
+            if !c.verify.is_empty() {
+                text += &format!("- Each model step has `verify={}`.\n", c.verify.join(","));
+            }
+            if c.wait_on_overlap {
+                text += "- The plan waits (`wait:`) for the running plans and open pull \
+                         requests that change the same files.\n";
+            }
+            if let Some(steps) = c.steps {
+                text += &format!("- A change gets {} (`steps: {steps}`).\n", steps.words());
+            }
+            if !c.text.is_empty() {
+                text += &format!("\n{}\n", crate::redact::redact(&c.text).0);
+            }
+        }
+        for why in &self.left_out {
+            text += &format!("\nLeft out: {why}\n");
+        }
+        text
+    }
+
+    /// Plan `text` with the conventions of its steps' folders applied: a step there that
+    /// isn't a sign-off, a team or `@workiq` step and has no fallback runs on the
+    /// conventions' squad, unless `owner_words` name the peer or squad it is on; its model
+    /// steps get the conventions' `verify=` checks; the plan gets their `checks:` line if
+    /// it has none and they agree on one, and a `wait:` line for each running plan
+    /// and open pull request that changes the same files. `tracker` is the plans' tracker
+    /// repository, which a plan can wait for a pull request of. A plan that doesn't parse
+    /// is left as it is.
+    pub fn apply(
+        &self,
+        text: &str,
+        owner_words: &str,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        tracker: Option<&str>,
+    ) -> Applied {
+        let mut applied = Applied {
+            text: text.to_owned(),
+            notes: Vec::new(),
+        };
+        if self.repos.is_empty() {
+            return applied;
+        }
+        let Ok(plan) = Plan::parse(text) else {
+            return applied;
+        };
+        let mut edits: BTreeMap<&str, StepEdit> = BTreeMap::new();
+        let mut used: Vec<&RepoConventions> = Vec::new();
+        let mut changed_by: BTreeSet<&str> = BTreeSet::new();
+        for step in &plan.steps {
+            let Some(repo) = self.of_step(step, peers, squads) else {
+                continue;
+            };
+            if !used.iter().any(|r| r.repo == repo.repo) {
+                used.push(repo);
+            }
+            let c = &repo.conventions;
+            let mut edit = StepEdit::default();
+            if let Some(squad) = &c.squad
+                && !step.approve
+                && step.team.is_none()
+                && step.availability.is_none()
+                && step.fallback.is_none()
+                && step.target != Target::Squad(squad.clone())
+                && !names(owner_words, &step.target)
+            {
+                if squads.get(squad).is_some() || squads.is_any(squad) {
+                    let folder = step.share.as_deref().unwrap_or_default();
+                    edit.target = Some(format!("#{squad}:{folder}"));
+                } else {
+                    let note = format!(
+                        "The plan conventions of {} ({}) name squad #{squad}, which this \
+                         profile doesn't have: the steps there stay where they are",
+                        repo.folder, repo.repo
+                    );
+                    if !applied.notes.contains(&note) {
+                        applied.notes.push(note);
+                    }
+                }
+            }
+            if step.runs_model() {
+                edit.verify = c
+                    .verify
+                    .iter()
+                    .filter(|check| !step.checks.contains(check))
+                    .cloned()
+                    .collect();
+            }
+            if edit.target.is_some() || !edit.verify.is_empty() {
+                changed_by.insert(&repo.repo);
+                edits.insert(&step.id, edit);
+            }
+        }
+        let mut headers = Vec::new();
+        let modes: BTreeSet<&str> = used
+            .iter()
+            .filter_map(|r| r.conventions.checks.map(PlanChecks::as_str))
+            .collect();
+        if plan.checks.is_none()
+            && modes.len() == 1
+            && let Some(mode) = modes.first()
+        {
+            headers.push(format!("checks: {mode}"));
+            for &repo in used.iter().filter(|r| r.conventions.checks.is_some()) {
+                changed_by.insert(&repo.repo);
+            }
+        }
+        let files = waits::plan_files(&plan, &Default::default());
+        let mut added: Vec<Wait> = Vec::new();
+        for &repo in used.iter().filter(|r| r.conventions.wait_on_overlap) {
+            let theirs = |running: &&Running| {
+                running
+                    .repo
+                    .as_ref()
+                    .is_none_or(|named| named.eq_ignore_ascii_case(&repo.repo))
+            };
+            let running: Vec<Running> = self.running.iter().filter(theirs).cloned().collect();
+            let pulls = self
+                .pulls
+                .get(&repo.repo.to_ascii_lowercase())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let waitable = tracker.is_some_and(|t| t.eq_ignore_ascii_case(&repo.repo));
+            let waited = [plan.waits.as_slice(), added.as_slice()].concat();
+            for overlap in waits::overlaps(&files, &waited, &running, pulls, waitable) {
+                if let Some(wait) = overlap.wait
+                    && !added.contains(&wait)
+                {
+                    headers.push(format!("wait: {wait}"));
+                    added.push(wait);
+                    changed_by.insert(&repo.repo);
+                }
+            }
+        }
+        if edits.is_empty() && headers.is_empty() {
+            return applied;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let steps = step_lines(&lines);
+        let first = steps.first().map_or(lines.len(), |(at, _)| *at);
+        let mut out: Vec<String> = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            if n == first {
+                for repo in used.iter().filter(|r| changed_by.contains(r.repo.as_str())) {
+                    let comment = format!(
+                        "// Plan conventions of {} ({}, {FILE}) applied",
+                        repo.folder, repo.repo
+                    );
+                    if !lines.iter().any(|l| l.trim() == comment) {
+                        out.push(comment);
+                    }
+                }
+                out.append(&mut headers);
+            }
+            let edit = steps
+                .iter()
+                .find(|(at, _)| *at == n)
+                .and_then(|(_, id)| edits.get(id.as_str()));
+            out.push(match edit {
+                Some(edit) => edit_line(line, edit),
+                None => (*line).to_owned(),
+            });
+        }
+        applied.text = out.join("\n");
+        applied
+    }
+
+    /// The conventions `plan`'s steps follow, each once, in the order of its steps.
+    fn used(&self, plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> Vec<&RepoConventions> {
+        let mut used: Vec<&RepoConventions> = Vec::new();
+        for step in &plan.steps {
+            if let Some(repo) = self.of_step(step, peers, squads)
+                && !used.iter().any(|r| r.repo == repo.repo)
+            {
+                used.push(repo);
+            }
+        }
+        used
+    }
+
+    /// Where `plan`, written by hand, departs from the plan conventions of its steps'
+    /// folders, as the plan check's warnings (it runs anyway), each ending with the
+    /// convention it is about as the conventions write it (`(squad: devs)`): a step there on
+    /// another peer or squad than the conventions' squad (one the profile has), unless it is
+    /// a sign-off, a team or availability step or falls back to that squad; a model step
+    /// without their `verify=` checks; the plan's checks running elsewhere than their
+    /// `checks:` says (with no `checks:` line, where the profile's `default_checks` runs
+    /// them); and a change (see [`changes`]) of more or fewer steps than their `steps:`.
+    /// Their `wait:` is in [`Self::overlap_problems`].
+    pub fn departures(
+        &self,
+        plan: &Plan,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        default_checks: PlanChecks,
+    ) -> Vec<Problem> {
+        let warn = |step: Option<&str>, message: String, fixes: Vec<Fix>| Problem {
+            step: step.map(str::to_owned),
+            claim: None,
+            code: Some(CODE),
+            error: false,
+            message,
+            fixes,
+        };
+        let mut found = Vec::new();
+        for step in &plan.steps {
+            let Some(repo) = self.of_step(step, peers, squads) else {
+                continue;
+            };
+            let c = &repo.conventions;
+            if let Some(squad) = &c.squad
+                && (squads.get(squad).is_some() || squads.is_any(squad))
+                && !step.approve
+                && step.team.is_none()
+                && step.availability.is_none()
+                && step.target != Target::Squad(squad.clone())
+                && step.fallback.as_ref().is_none_or(|f| f.squad != *squad)
+            {
+                let folder = step.share.as_deref().unwrap_or_default();
+                found.push(warn(
+                    Some(&step.id),
+                    format!(
+                        "runs on {}:{folder}, but {} run the folder's steps on \
+                         #{squad}:{folder} (squad: {squad})",
+                        step.target,
+                        of_all(&[repo])
+                    ),
+                    Vec::new(),
+                ));
+            }
+            let missing: Vec<&str> = c
+                .verify
+                .iter()
+                .filter(|check| !step.checks.contains(check))
+                .map(String::as_str)
+                .collect();
+            if step.runs_model() && !missing.is_empty() {
+                let option = format!("verify={}", missing.join(","));
+                found.push(warn(
+                    Some(&step.id),
+                    format!(
+                        "doesn't run {option}, but {} give each model step verify={} \
+                         (verify: {})",
+                        of_all(&[repo]),
+                        c.verify.join(","),
+                        c.verify.join(", ")
+                    ),
+                    vec![Fix {
+                        label: format!("Add {option}"),
+                        edits: vec![Edit::Add {
+                            step: step.id.clone(),
+                            option,
+                        }],
+                    }],
+                ));
+            }
+        }
+        let used = self.used(plan, peers, squads);
+        let saying: Vec<&RepoConventions> = used
+            .iter()
+            .copied()
+            .filter(|r| r.conventions.checks.is_some())
+            .collect();
+        let modes: BTreeSet<&str> = saying
+            .iter()
+            .filter_map(|r| r.conventions.checks.map(PlanChecks::as_str))
+            .collect();
+        if modes.len() == 1
+            && let Some(mode) = modes.first().copied()
+            && let Some(wanted) = PlanChecks::parse(mode)
+        {
+            let runs = plan.checks.unwrap_or(default_checks);
+            if runs != wanted {
+                let now = match plan.checks {
+                    Some(_) => format!(
+                        "the plan runs checks {} (checks: {})",
+                        where_checks(runs),
+                        runs.as_str()
+                    ),
+                    None => format!(
+                        "the plan has no checks: line, so checks run as the profile says, {}",
+                        where_checks(runs)
+                    ),
+                };
+                found.push(warn(
+                    None,
+                    format!(
+                        "{now}, but {} run them {} (checks: {mode})",
+                        of_all(&saying),
+                        where_checks(wanted)
+                    ),
+                    vec![Fix {
+                        label: format!("Set checks: {mode}"),
+                        edits: vec![Edit::SetHeader {
+                            header: "checks",
+                            value: Some(mode.to_owned()),
+                        }],
+                    }],
+                ));
+            }
+        }
+        for (pr, change) in changes(plan) {
+            let follows: Vec<&RepoConventions> = match pr {
+                Some(pr) => self.of_step(pr, peers, squads).into_iter().collect(),
+                None => used.clone(),
+            };
+            for repo in follows {
+                let Some(wanted) = repo.conventions.steps else {
+                    continue;
+                };
+                if wanted.allows(change.len()) {
+                    continue;
+                }
+                let ids: Vec<&str> = change.iter().map(|s| s.id.as_str()).collect();
+                let has = format!("{} ({})", steps(change.len()), ids.join(", "));
+                found.push(warn(
+                    pr.map(|s| s.id.as_str()),
+                    format!(
+                        "{} {has}, but {} give a change {} (steps: {wanted})",
+                        if pr.is_some() {
+                            "its change has"
+                        } else {
+                            "the plan's change has"
+                        },
+                        of_all(&[repo]),
+                        wanted.words()
+                    ),
+                    Vec::new(),
+                ));
+            }
+        }
+        found
+    }
+
+    /// The plan check's warnings about `overlaps`, the running plans and open pull requests
+    /// that change the files `plan` does ([`Overlap::problem`]). Where the conventions of its
+    /// steps' folders make a plan wait for them, one it can wait for says so
+    /// (`(wait: overlapping)`).
+    pub fn overlap_problems(
+        &self,
+        plan: &Plan,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        overlaps: &[Overlap],
+    ) -> Vec<Problem> {
+        let waiting: Vec<&RepoConventions> = self
+            .used(plan, peers, squads)
+            .into_iter()
+            .filter(|r| r.conventions.wait_on_overlap)
+            .collect();
+        overlaps
+            .iter()
+            .map(|overlap| {
+                let mut problem = overlap.problem();
+                if overlap.wait.is_some() && !waiting.is_empty() {
+                    problem.message = format!(
+                        "{}: {} make a plan wait for the running plans and open pull requests \
+                         that change the same files (wait: overlapping)",
+                        problem.message,
+                        of_all(&waiting)
+                    );
+                }
+                problem
+            })
+            .collect()
+    }
+}
+
+/// "the plan conventions of app (acme/app)", for each of `repos`.
+fn of_all(repos: &[&RepoConventions]) -> String {
+    let named: Vec<String> = repos
+        .iter()
+        .map(|r| format!("{} ({})", r.folder, r.repo))
+        .collect();
+    format!("the plan conventions of {}", named.join(" and "))
+}
+
+/// Where checks run with `checks:` `mode`, in words.
+fn where_checks(mode: PlanChecks) -> &'static str {
+    match mode {
+        PlanChecks::Local => "on the worker",
+        PlanChecks::Ci => "in the pull request's CI",
+        PlanChecks::Auto => "wherever they finished faster lately",
+    }
+}
+
+/// The changes `plan` makes, each with its steps in plan order: a pull request step with
+/// the steps it comes after, directly or through others; a plan without one is one change
+/// of all its steps. Availability steps are in none.
+fn changes(plan: &Plan) -> Vec<(Option<&Step>, Vec<&Step>)> {
+    let counted = |s: &&Step| s.availability.is_none();
+    let prs: Vec<&Step> = plan.steps.iter().filter(|s| s.pr).collect();
+    if prs.is_empty() {
+        return vec![(None, plan.steps.iter().filter(counted).collect())];
+    }
+    prs.into_iter()
+        .map(|pr| {
+            let before = super::ancestors(plan, &pr.id);
+            let change: Vec<&Step> = plan
+                .steps
+                .iter()
+                .filter(|s| s.id == pr.id || before.contains(&s.id))
+                .filter(counted)
+                .collect();
+            (Some(pr), change)
+        })
+        .collect()
+}
+
+/// Whether the owner's words name `target`: `@peer` or `#squad`, as a whole name.
+fn names(words: &str, target: &Target) -> bool {
+    let named = match target {
+        Target::Peer(name) => format!("@{name}"),
+        Target::Squad(name) => format!("#{name}"),
+        Target::Workiq => return true,
+    };
+    words.match_indices(&named).any(|(at, _)| {
+        !words[at + named.len()..]
+            .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
+/// The step lines of plan text `lines`, by index, with each step's id: the lines that
+/// aren't comments, settings (`kind:`, `wait:`...) or the lines indented under a step or
+/// `about:`.
+fn step_lines(lines: &[&str]) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut n = 0;
+    while n < lines.len() {
+        let line = lines[n].trim();
+        let at = n;
+        n += 1;
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let first = line.split_whitespace().next().unwrap_or_default();
+        let about = line.starts_with("about:");
+        if first.contains(':') && !about {
+            continue;
+        }
+        n = continuation_after(lines, at).1;
+        if !about {
+            found.push((at, first.to_owned()));
+        }
+    }
+    found
+}
+
+/// The byte ranges of `line`'s words.
+fn word_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in line.char_indices() {
+        match (c.is_whitespace(), start) {
+            (true, Some(s)) => {
+                spans.push((s, i));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, line.len()));
+    }
+    spans
+}
+
+/// Step line `line` with `edit`: who runs it replaced, and its added checks as a `verify=`
+/// option after who runs it (and its fallback).
+fn edit_line(line: &str, edit: &StepEdit) -> String {
+    let spans = word_spans(line);
+    let word = |i: usize| spans.get(i).map(|&(a, b)| &line[a..b]);
+    let mut at = 1;
+    if word(at) == Some("after") {
+        at += 2;
+    }
+    if matches!(word(at), Some("approve" | "team" | "pr")) {
+        at += 1;
+    }
+    let Some(&(start, end)) = spans.get(at) else {
+        return line.to_owned();
+    };
+    let fallback = word(at + 1) == Some("or") && word(at + 2).is_some_and(|w| w.starts_with('#'));
+    let options_at = if fallback { spans[at + 2].1 } else { end };
+    let mut out = line[..start].to_owned();
+    out += edit.target.as_deref().unwrap_or(&line[start..end]);
+    out += &line[end..options_at];
+    if !edit.verify.is_empty() {
+        out += &format!(" verify={}", edit.verify.join(","));
+    }
+    out += &line[options_at..];
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use() {
+        let read = Conventions::parse(
+            "---\nsquad: '#devboxes'\nchecks: CI\nverify: fmt, clippy\nwait: overlapping\n\
+             steps: 2-5\n---\n- Each step runs only the tests it adds or changes.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            Conventions {
+                squad: Some("devboxes".into()),
+                checks: Some(PlanChecks::Ci),
+                verify: vec!["fmt".into(), "clippy".into()],
+                wait_on_overlap: true,
+                steps: Some(StepsPerChange { min: 2, max: 5 }),
+                text: "- Each step runs only the tests it adds or changes.".into(),
+            }
+        );
+        assert_eq!(
+            StepsPerChange::parse("4"),
+            Some(StepsPerChange { min: 1, max: 4 })
+        );
+        for text in ["0", "5-2", "many", "2-"] {
+            assert_eq!(StepsPerChange::parse(text), None, "{text}");
+        }
+        for (text, said) in [
+            (
+                "---\nsquads: devs\n---\n",
+                "squads: isn't a plan convention",
+            ),
+            (
+                "---\nchecks: sometimes\n---\n",
+                "checks: takes local, ci or auto",
+            ),
+            ("---\nwait: soon\n---\n", "wait: takes overlapping or off"),
+            (
+                "---\nsquad: a b\n---\n",
+                "squad: \"a b\" isn't a squad's name",
+            ),
+            ("---\nsteps: 5-2\n---\n", "steps: takes N or M-N"),
+        ] {
+            let error = format!("{:#}", Conventions::parse(text).unwrap_err());
+            assert!(error.contains(said), "{error}");
+        }
+    }
+
+    /// This repository's own plan conventions (issue #1394): steps on #devboxes, checks in
+    /// CI, `verify=fmt,clippy` on each step, waits on overlapping work, and only the tests a
+    /// step adds or changes.
+    #[test]
+    fn this_repositorys_plan_conventions_read_as_its_owner_plans() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = Conventions::read(root)
+            .unwrap()
+            .expect("the repository has them");
+        assert_eq!(read.squad.as_deref(), Some("devboxes"));
+        assert_eq!(read.checks, Some(PlanChecks::Ci));
+        assert_eq!(read.verify, ["fmt", "clippy"]);
+        assert!(read.wait_on_overlap);
+        assert!(
+            read.text.contains("only the tests it adds or changes"),
+            "{}",
+            read.text
+        );
+    }
+
+    /// Folder app's repository, acme/app, keeps plan conventions: its steps run on #devs with
+    /// `verify=test,lint`, checks run in CI, plans wait for overlapping work and a change
+    /// gets 3 to 4 steps. A plan written by hand that departs from them is warned of each
+    /// departure, never refused, each warning ending with the convention it is about, with a
+    /// fix where the plan check has one; an overlap it could wait for names `wait:`. A plan
+    /// that follows them, or works in a folder without conventions, gets no such warning.
+    #[test]
+    fn the_plan_check_warns_where_a_hand_written_plan_departs_from_its_folders_conventions() {
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse(
+                    "---\nsquad: devs\nchecks: ci\nverify: test, lint\nwait: overlapping\n\
+                     steps: 3-4\n---\n",
+                )
+                .unwrap(),
+            }],
+            ..Linked::default()
+        };
+        let squads = SquadStore {
+            squads: vec![crate::plan::Squad {
+                name: "devs".into(),
+                members: vec!["w1".into()],
+            }],
+        };
+        let departures = |text: &str| {
+            linked.departures(&Plan::parse(text).unwrap(), &[], &squads, PlanChecks::Local)
+        };
+
+        let followed = "checks: ci\n\
+                        fix #devs:app verify=test,lint Change src/parser.rs\n\
+                        review after fix approve @me Check the fix\n\
+                        ship after review pr #devs:app";
+        assert_eq!(departures(followed), Vec::new());
+        assert_eq!(departures("a @w1:web do it"), Vec::new());
+
+        let departed =
+            departures("fix @w1:app verify=test Change src/parser.rs\nship after fix pr @w1:app");
+        let said: Vec<(Option<&str>, &str)> = departed
+            .iter()
+            .map(|p| (p.step.as_deref(), p.message.rsplit_once(" (").unwrap().1))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (Some("fix"), "squad: devs)"),
+                (Some("fix"), "verify: test, lint)"),
+                (Some("ship"), "squad: devs)"),
+                (None, "checks: ci)"),
+                (Some("ship"), "steps: 3-4)"),
+            ],
+            "{departed:#?}"
+        );
+        assert!(
+            departed
+                .iter()
+                .all(|p| !p.error && p.code == Some("plan_conventions")),
+            "{departed:#?}"
+        );
+        assert_eq!(
+            departed[0].message,
+            "runs on @w1:app, but the plan conventions of app (acme/app) run the folder's steps \
+             on #devs:app (squad: devs)"
+        );
+        assert_eq!(
+            departed[1].fixes,
+            [Fix {
+                label: "Add verify=lint".into(),
+                edits: vec![Edit::Add {
+                    step: "fix".into(),
+                    option: "verify=lint".into(),
+                }],
+            }]
+        );
+        assert_eq!(
+            departed[3].message,
+            "the plan has no checks: line, so checks run as the profile says, on the worker, but \
+             the plan conventions of app (acme/app) run them in the pull request's CI \
+             (checks: ci)"
+        );
+        assert_eq!(
+            departed[3].fixes,
+            [Fix {
+                label: "Set checks: ci".into(),
+                edits: vec![Edit::SetHeader {
+                    header: "checks",
+                    value: Some("ci".into()),
+                }],
+            }]
+        );
+        assert_eq!(
+            departed[4].message,
+            "its change has 2 steps (fix, ship), but the plan conventions of app (acme/app) give \
+             a change 3 to 4 steps (steps: 3-4)"
+        );
+
+        let overlap = Overlap {
+            files: vec!["src/parser.rs".into()],
+            sure: Default::default(),
+            plan: Some(7),
+            pull: None,
+            message: "This plan changes src/parser.rs, like plan 7 (Speed up the parser)".into(),
+            wait: Some(Wait::Plan(7)),
+        };
+        let overlaps = std::slice::from_ref(&overlap);
+        let plan = Plan::parse(followed).unwrap();
+        let problems = linked.overlap_problems(&plan, &[], &squads, overlaps);
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert_eq!(
+            problems[0].message,
+            "This plan changes src/parser.rs, like plan 7 (Speed up the parser): the plan \
+             conventions of app (acme/app) make a plan wait for the running plans and open pull \
+             requests that change the same files (wait: overlapping)"
+        );
+        assert_eq!(problems[0].fixes, overlap.problem().fixes);
+        let elsewhere = Plan::parse("a @w1:web do it").unwrap();
+        assert_eq!(
+            linked.overlap_problems(&elsewhere, &[], &squads, overlaps),
+            [overlap.problem()]
+        );
+    }
+}
