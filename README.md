@@ -2502,7 +2502,13 @@ move**:
   and edit access) and is linked to the pull request's repository. Its peer stops: a
   round in progress (a conflict, review or CI round) stops, and what it changed and hadn't
   committed is dropped. The peer it goes to takes the pull request over, as after a
-  [resume](#run-resume), and goes on with the next round.
+  [resume](#run-resume), and goes on with the next round. This holds however the step came
+  to follow it: it opened it, or took it over from another peer, through any number of
+  moves, after the boss restarts, and while the boss waits for a peer that dropped to come
+  back. When it can't be taken over where you move it, **Move to…** refuses, saying why,
+  before anything stops the step, which runs on where it was: the place can't take it over
+  (*folder 'app' on w2 isn't linked to the repository of pull request #7*), or the boss
+  can't hand it on (*step ship can't move: …*).
 - Its card says who moved it, from where and why (*moved by you from w1: w1 is
   overloaded*) while it runs there and once it is done, and so does the run's record
   (`note` of the step's state in its `run.json`).
