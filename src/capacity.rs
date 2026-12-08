@@ -312,9 +312,11 @@ pub struct Observed<'a> {
 
 /// The boss's review of each machine. A machine under pressure (work waited for memory,
 /// disk or processors [`PRESSURE_WAITS`] times in the hour, or [`LONG_CHECKS`] of its
-/// checks run past twice their usual time) gets a lower task budget. With `hourly`, a peer
-/// whose tasks waited in at least half of [`FEWEST_LOOKS`] or more looks while its machine
-/// stayed within its limits gets a slot more.
+/// checks run past twice their usual time) gets a task budget one less than the most tasks
+/// that ran at once under that pressure, when that is lower than the budget it works within,
+/// and never a slot more. With `hourly`, a peer whose tasks waited in at least half of
+/// [`FEWEST_LOOKS`] or more looks while its machine stayed within its limits gets a slot
+/// more.
 pub fn review(observed: &Observed, hourly: bool) -> Vec<LimitProposal> {
     let mut machines: BTreeMap<&str, Vec<&PeerInfo>> = BTreeMap::new();
     for peer in observed.peers {
@@ -332,9 +334,13 @@ pub fn review(observed: &Observed, hourly: bool) -> Vec<LimitProposal> {
             .iter()
             .filter(|check| peers.iter().any(|peer| peer.name == check.peer))
             .collect();
+        // A machine under pressure gets no slot more, even without a lower budget to propose.
         if let Some(proposal) = pressure(&peers, info, samples, &hour, &long, observed.now_ms) {
             proposals.push(proposal);
-        } else if hourly && hour.memory_waits + hour.disk_waits + hour.cpu_waits == 0 {
+        } else if hourly
+            && hour.memory_waits + hour.disk_waits + hour.cpu_waits == 0
+            && long.len() < LONG_CHECKS
+        {
             proposals.extend(
                 peers
                     .iter()
@@ -357,7 +363,11 @@ fn machine_label(peers: &[&PeerInfo]) -> String {
 }
 
 /// A lower task budget for a machine under pressure, proposed to the agent on it the boss
-/// may change the limits of (else its first).
+/// may change the limits of (else its first): one less than the most tasks that ran at once
+/// under that pressure, so that it would have run fewer. None when at most one task ran at
+/// once (a single task's pressure is the task's, not the budget's), or when that budget is
+/// no lower than the one the machine works within: its own, else its agents' slots but a
+/// paused agent's (as in `room`), else the most tasks it ran at once in the hour.
 fn pressure(
     peers: &[&PeerInfo],
     info: &MachineInfo,
@@ -370,24 +380,40 @@ fn pressure(
     if waits.iter().all(|&n| n < PRESSURE_WAITS) && long.len() < LONG_CHECKS {
         return None;
     }
-    let slots: u32 = peers.iter().filter_map(|p| p.load).map(|l| l.slots).sum();
+    // The most tasks at once while it was past a floor or its ceiling, and, when only its
+    // checks running long put it under pressure, now.
+    let since = now_ms.saturating_sub(HISTORY_MS);
+    let past = samples
+        .iter()
+        .filter(|sample| sample.at_ms >= since)
+        .filter(|sample| {
+            let over = crossed(sample, &info.limits);
+            over.memory || over.disk || over.cpu
+        })
+        .map(|sample| sample.tasks)
+        .max()
+        .unwrap_or(0);
+    let now = if waits.iter().all(|&n| n < PRESSURE_WAITS) {
+        info.tasks_running
+    } else {
+        0
+    };
+    let tasks = past.max(now);
+    if tasks <= 1 {
+        return None;
+    }
+    let budget = tasks - 1;
+    let slots: u32 = peers
+        .iter()
+        .filter_map(|peer| peer.load.filter(|_| peer.pause().is_none()))
+        .map(|load| load.slots)
+        .sum();
     let current = info
         .task_budget
         .or((slots > 0).then_some(slots))
         .unwrap_or(hour.tasks_max);
-    if current <= 1 {
+    if budget >= current {
         return None;
-    }
-    let budget = current - 1;
-    // The most work at once while it was past a floor or its ceiling.
-    let since = now_ms.saturating_sub(HISTORY_MS);
-    let (mut tasks, mut checks) = (0, 0);
-    for sample in samples.iter().filter(|s| s.at_ms >= since) {
-        let past = crossed(sample, &info.limits);
-        if past.memory || past.disk || past.cpu {
-            tasks = tasks.max(sample.tasks);
-            checks = checks.max(sample.checks);
-        }
     }
     let mut evidence = Vec::new();
     if hour.memory_waits >= PRESSURE_WAITS {
@@ -430,19 +456,25 @@ fn pressure(
             span(check.usual_ms)
         ));
     }
-    let overlap = if checks >= 2 {
-        format!(" while {checks} checks ran at once")
-    } else if tasks >= 2 {
-        format!(" while {tasks} tasks ran at once")
+    let (ran, when) = if now > past {
+        ("run", "while its checks run long")
     } else {
-        String::new()
+        ("ran", "while it was past a floor or its ceiling")
     };
-    if overlap.is_empty() && hour.memory_waits + hour.disk_waits + hour.cpu_waits > 0 {
-        evidence.push(format!("at most {tasks} tasks ran while it waited"));
-    }
+    evidence.push(format!(
+        "{tasks} tasks {ran} at once {when}: a budget of {budget} is one less"
+    ));
+    let agents = if peers.iter().any(|peer| peer.pause().is_some()) {
+        "its agents that aren't paused"
+    } else {
+        "its agents"
+    };
     evidence.push(match info.task_budget {
-        Some(budget) => format!("its task budget is {budget}"),
-        None => format!("without a task budget, its agents run up to {current} tasks"),
+        Some(_) => format!("its task budget is {current}"),
+        None if slots == 0 => {
+            format!("without a task budget, it ran up to {current} tasks at once in the last hour")
+        }
+        None => format!("without a task budget, {agents} run up to {current} tasks"),
     });
     let target = peers
         .iter()
@@ -455,7 +487,8 @@ fn pressure(
             ..ResourceLimits::default()
         },
         text: format!(
-            "{}: {headline}{overlap}; suggest a machine task budget of {budget}",
+            "{}: {headline} while {tasks} tasks {ran} at once; suggest a machine task budget of \
+             {budget}",
             machine_label(peers)
         ),
         evidence,
@@ -887,13 +920,31 @@ mod tests {
     }
 
     fn pressured() -> BTreeMap<String, Vec<MachineSample>> {
-        // Memory under 2 GiB four times, two checks overlapping each time.
+        // Memory under 2 GiB four times, three tasks and two checks at once each time.
         let mut samples = Vec::new();
         for start in [50, 40, 30, 20] {
             samples.push(sample(start, 6, 2, 1));
             samples.push(sample(start - 2, 1, 3, 2));
         }
         BTreeMap::from([(MACHINE.to_owned(), samples)])
+    }
+
+    /// Two checks running past twice their usual time, on w2 and w1.
+    fn running_long() -> [LongCheck; 2] {
+        [
+            LongCheck {
+                peer: "w2".into(),
+                check: "test".into(),
+                elapsed_ms: 40 * 60_000,
+                usual_ms: 12 * 60_000,
+            },
+            LongCheck {
+                peer: "w1".into(),
+                check: "clippy".into(),
+                elapsed_ms: 30 * 60_000,
+                usual_ms: 10 * 60_000,
+            },
+        ]
     }
 
     #[test]
@@ -912,36 +963,26 @@ mod tests {
         assert_eq!(proposals.len(), 1, "{proposals:?}");
         let proposal = &proposals[0];
         assert_eq!(proposal.peer, "w1");
-        assert_eq!(proposal.limits.machine_tasks, Some(3));
+        // 3 tasks ran at once under that pressure: a budget of 2 would have run fewer.
+        assert_eq!(proposal.limits.machine_tasks, Some(2));
         assert_eq!(
             proposal.text,
-            "the machine of w1 and w2: memory went under 2 GiB 4 times in the last hour while 2 \
-             checks ran at once; suggest a machine task budget of 3"
+            "the machine of w1 and w2: memory went under 2 GiB 4 times in the last hour while 3 \
+             tasks ran at once; suggest a machine task budget of 2"
         );
         assert_eq!(
             proposal.evidence,
             [
                 "memory went under 2 GiB 4 times in the last hour",
+                "3 tasks ran at once while it was past a floor or its ceiling: a budget of 2 is \
+                 one less",
                 "its task budget is 4",
             ]
         );
 
         // Two checks running past twice their usual time are pressure too.
         let calm = BTreeMap::from([(MACHINE.to_owned(), vec![sample(5, 8, 1, 1)])]);
-        let long = [
-            LongCheck {
-                peer: "w2".into(),
-                check: "test".into(),
-                elapsed_ms: 40 * 60_000,
-                usual_ms: 12 * 60_000,
-            },
-            LongCheck {
-                peer: "w1".into(),
-                check: "clippy".into(),
-                elapsed_ms: 30 * 60_000,
-                usual_ms: 10 * 60_000,
-            },
-        ];
+        let long = running_long();
         let slow = review(
             &Observed {
                 history: &calm,
@@ -951,11 +992,11 @@ mod tests {
             false,
         );
         assert_eq!(slow.len(), 1, "{slow:?}");
-        assert!(
-            slow[0]
-                .text
-                .contains("2 checks run past twice their usual time"),
-            "{slow:?}"
+        // The 2 tasks running them run at once now.
+        assert_eq!(
+            slow[0].text,
+            "the machine of w1 and w2: 2 checks run past twice their usual time while 2 tasks \
+             run at once; suggest a machine task budget of 1"
         );
         assert!(
             slow[0]
@@ -963,6 +1004,21 @@ mod tests {
                 .contains(&"check test on w2 has run 40 min, usually 12 min".to_owned()),
             "{slow:?}"
         );
+        // Past its floor too, the budget is one less than the 3 tasks that ran then, though 4
+        // run now while its checks run long.
+        let mut busier = peers.clone();
+        busier[0].machine.as_mut().unwrap().tasks_running = 4;
+        let both = review(
+            &Observed {
+                peers: &busier,
+                long_checks: &long,
+                ..observed
+            },
+            false,
+        );
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert_eq!(both[0].limits.machine_tasks, Some(2));
+        assert_eq!(both[0].text, proposal.text);
         // One long check alone isn't pressure, nor is a calm hour.
         let one = review(
             &Observed {
@@ -973,6 +1029,130 @@ mod tests {
             false,
         );
         assert!(one.is_empty(), "{one:?}");
+    }
+
+    /// Issue #1571: a paused peer's slots run nothing, so they don't count in the budget its
+    /// machine works within, and the budget proposed is one less than the most tasks that ran
+    /// at once under pressure: 1 while 2 ran, not 3.
+    #[test]
+    fn a_paused_peers_slots_dont_count_and_the_budget_is_one_less_than_ran_under_pressure() {
+        let mut peers = [
+            peer("w1", 2, 2, 0),
+            PeerInfo {
+                paused: true,
+                ..peer("w2", 2, 0, 0)
+            },
+        ];
+        for machine in peers.iter_mut().filter_map(|p| p.machine.as_mut()) {
+            machine.task_budget = None;
+        }
+        // Processor use over 90% four times, `tasks` at once each time.
+        let busy = |tasks| {
+            let mut samples = Vec::new();
+            for start in [50, 40, 30, 20] {
+                samples.push(sample(start, 6, 1, 0));
+                samples.push(MachineSample {
+                    cpu_percent: Some(97),
+                    ..sample(start - 2, 6, tasks, 1)
+                });
+            }
+            BTreeMap::from([(MACHINE.to_owned(), samples)])
+        };
+        let history = busy(2);
+        let looks = BTreeMap::new();
+        let observed = Observed {
+            peers: &peers,
+            history: &history,
+            looks: &looks,
+            long_checks: &[],
+            now_ms: NOW,
+        };
+        let proposals = review(&observed, false);
+        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        assert_eq!(proposals[0].limits.machine_tasks, Some(1));
+        assert_eq!(
+            proposals[0].text,
+            "the machine of w1 and w2: processor use went over 90% 4 times in the last hour \
+             while 2 tasks ran at once; suggest a machine task budget of 1"
+        );
+        assert_eq!(
+            proposals[0].evidence,
+            [
+                "processor use went over 90% 4 times in the last hour",
+                "2 tasks ran at once while it was past a floor or its ceiling: a budget of 1 is \
+                 one less",
+                "without a task budget, its agents that aren't paused run up to 2 tasks",
+            ]
+        );
+
+        // 3 ran at once before w2 paused: w1's 2 slots already run fewer than that.
+        let before = busy(3);
+        let none = review(
+            &Observed {
+                history: &before,
+                ..observed
+            },
+            false,
+        );
+        assert!(none.is_empty(), "{none:?}");
+
+        // While w2 finishes its tasks, the machine runs 4 and two checks run long: w1's 2
+        // slots run fewer already, and w1, whose tasks wait, gets no slot more meanwhile.
+        let mut finishing = peers.clone();
+        finishing[0].machine.as_mut().unwrap().tasks_running = 4;
+        let calm = BTreeMap::from([(MACHINE.to_owned(), vec![sample(5, 8, 4, 2)])]);
+        let long = running_long();
+        let waiting = BTreeMap::from([(
+            "w1".to_owned(),
+            Looks {
+                looks: 60,
+                queued: 40,
+            },
+        )]);
+        let meanwhile = Observed {
+            peers: &finishing,
+            history: &calm,
+            looks: &waiting,
+            long_checks: &long,
+            now_ms: NOW,
+        };
+        let quiet = review(&meanwhile, true);
+        assert!(quiet.is_empty(), "{quiet:?}");
+        // One check running long isn't pressure: then w1 gets its slot more.
+        let more = review(
+            &Observed {
+                long_checks: &long[..1],
+                ..meanwhile
+            },
+            true,
+        );
+        assert_eq!(more.len(), 1, "{more:?}");
+        assert_eq!(more[0].limits.tasks, Some(3));
+    }
+
+    /// Issue #1571: a single task's pressure is the task's, not the budget's.
+    #[test]
+    fn a_machine_under_pressure_that_ran_one_task_at_a_time_gets_no_budget_proposal() {
+        let peers = [peer("w1", 2, 1, 0), peer("w2", 2, 0, 0)];
+        // Memory under 2 GiB four times, one task at a time.
+        let mut samples = Vec::new();
+        for start in [50, 40, 30, 20] {
+            samples.push(sample(start, 6, 1, 0));
+            samples.push(sample(start - 2, 1, 1, 1));
+        }
+        let history = BTreeMap::from([(MACHINE.to_owned(), samples)]);
+        let looks = BTreeMap::new();
+        let proposals = review(
+            &Observed {
+                peers: &peers,
+                history: &history,
+                looks: &looks,
+                long_checks: &[],
+                now_ms: NOW,
+            },
+            false,
+        );
+        assert!(proposals.is_empty(), "{proposals:?}");
     }
 
     #[test]

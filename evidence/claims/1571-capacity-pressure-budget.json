@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-PRESSURE-BUDGET-1571",
+      "area": "machines",
+      "claim": "A machine under pressure gets a proposed task budget below what ran under that pressure (issue #1571): one less than the most tasks that ran at once while it was past a floor or its ceiling (or, when only 2 of its checks running long put it under pressure, now). A paused agent's slots don't count in the budget the machine works within, as they don't for its room; its own machine task budget still wins. Nothing is proposed when that budget is no lower than the one the machine works within, or when at most 1 task ran at once, and a machine under pressure gets no slot more either. The proposal's text and evidence say how many tasks ran at once and that the budget is one less: with w1 running on 2 slots and w2 paused on 2, processor use over 90% while 2 tasks ran at once gets a budget of 1, not 3.",
+      "tests": [
+        "lib::capacity::a_paused_peers_slots_dont_count_and_the_budget_is_one_less_than_ran_under_pressure",
+        "lib::capacity::a_machine_under_pressure_that_ran_one_task_at_a_time_gets_no_budget_proposal",
+        "lib::capacity::a_machine_under_pressure_gets_a_lower_budget_with_its_evidence"
+      ]
+    }
+  ]
+}

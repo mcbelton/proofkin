@@ -22,7 +22,7 @@
     {
       "id": "CAPACITY-REVIEW-1114-PROPOSALS",
       "area": "machines",
-      "claim": "The boss reviews its peers' machines every minute, proposing at most once an hour per peer (issue #1114). A machine under pressure (work waited for memory, disk or processors 3 times in the last hour, or 2 checks run past twice their usual time) gets a proposal of a machine task budget one lower; at the hourly review, a peer whose tasks kept waiting while its machine stayed within its limits gets a slot more. Each proposal carries its evidence (\"memory went under 2 GiB 4 times in the last hour while 2 checks ran at once\"), and the feed says what the boss saw, what became of it and the evidence.",
+      "claim": "The boss reviews its peers' machines every minute, proposing at most once an hour per peer (issue #1114). A machine under pressure (work waited for memory, disk or processors 3 times in the last hour, or 2 checks run past twice their usual time) gets a proposal of a machine task budget one less than the most tasks that ran at once under that pressure, when that is lower than the budget it works within (issue #1571); at the hourly review, a peer whose tasks kept waiting while its machine stayed within its limits gets a slot more. Each proposal carries its evidence (\"memory went under 2 GiB 4 times in the last hour while 3 tasks ran at once\"), and the feed says what the boss saw, what became of it and the evidence.",
       "tests": [
         "lib::capacity::a_machine_under_pressure_gets_a_lower_budget_with_its_evidence",
         "lib::capacity::tasks_waiting_on_a_calm_machine_get_a_slot_more_at_the_hourly_review",
