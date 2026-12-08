@@ -2428,11 +2428,13 @@ fn the_boss_asks_its_model_again_after_a_malformed_decline_verdict() {
             );
             declines_status_cleared(&f);
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            // One record of the review, for both of its model's answers, then the merge's.
             let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
-            assert_eq!(audit.len(), 1);
+            assert_eq!(audit.len(), 2, "{audit:?}");
             assert_eq!(audit[0].outcome, proofkin::audit::Outcome::Done);
             let note = audit[0].approval_note.as_deref().unwrap();
             assert!(note.contains(&format!("uphold: uphold: {UPHOLD_REASON}")));
+            assert!(audit[1].is_automatic_merge(), "{audit:?}");
             f.shutdown().await;
         },
     );
