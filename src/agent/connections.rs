@@ -797,7 +797,7 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
 
 /// A connection to peer `id` in its handshake, counted in [`Inner::handshaking`] until
 /// this is dropped (registered, refused or failed).
-struct Handshake<'a> {
+pub(super) struct Handshake<'a> {
     inner: &'a Inner,
     id: EndpointId,
 }
@@ -826,7 +826,7 @@ impl Drop for Handshake<'_> {
 /// to the peer meanwhile (e.g. `keep_connected` right after an explicit connect, or gossip)
 /// is skipped: two connections from one side, in their handshakes at once, could be kept
 /// differently by the two sides, each closing the one the other kept.
-struct Dialing {
+pub(super) struct Dialing {
     inner: Arc<Inner>,
     id: EndpointId,
 }

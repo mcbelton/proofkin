@@ -1975,8 +1975,17 @@ impl Fixture {
     }
 
     /// Binds the boss again, as when it restarts, keeping the pull request steps it follows
-    /// in its profile, as `proofkin agent` does: its web UI's buttons then reach them.
+    /// in its profile, as `proofkin agent` does: its web UI's buttons then reach them. The
+    /// old boss stops first, and the worker sees it gone: while it is connected, the worker
+    /// keeps one connection per key and refuses the new boss's whenever the boss's key is
+    /// the higher of the two.
     async fn rebind_boss_keeping_steps(&mut self) {
+        let id = self.boss.id();
+        self.boss.shutdown().await;
+        wait_for("the worker sees the old boss gone", || {
+            self.worker.peers().iter().all(|peer| peer.id != id)
+        })
+        .await;
         let profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
         let mut config = boss_config(self.boss_key.clone(), self.worker.id(), None);
         config.pull_retries = Some(profile);
