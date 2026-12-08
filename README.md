@@ -4147,6 +4147,13 @@ ship after ok pr @alice:shop
   checks with `proofkin share pull-requests shop --merge-without-ci`** (see
   [Repositories without CI](#repositories-without-ci)). With that opt-in, the step doesn't
   wait out the 30 minutes: it runs the folder's checks and the boss merges on them.
+  When CI didn't start at all (a workflow's run ended in `startup_failure`, or no run
+  appeared 10 minutes after the push), the card and the feed say so, naming the workflow,
+  the commit and the run. Once GitHub's status page reports Actions operational, the step
+  pushes an empty commit with the same tree to start CI again, at most twice in a row, then
+  waits for you; **Run CI again** on its card (or `POST /api/pr/run-ci`) does so at once.
+  It isn't a CI failure: no CI fix round runs. See
+  [When a pull request's CI doesn't start](docs/ci-start.md).
   Use `draft=on` to open a draft. When it is mergeable, its checks
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
@@ -4197,7 +4204,8 @@ ship after ok pr @alice:shop
   to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
   confirms the pull request is clean, the head is green (at least one check other than
   `proofkin` ran and the checks passed) and there are no open review threads. Until a check
-  starts on a clean head, the step says it is waiting for GitHub checks to start. If there
+  starts on a clean head, the step says it is waiting for GitHub checks to start, or that CI
+  didn't start, which it reads as the step does but can't start again without a peer. If there
   are conflicts, failed checks or open threads, the step says what needs
   attention and waits for a peer or a person. To move it to a peer that comes online later,
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the

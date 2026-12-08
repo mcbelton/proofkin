@@ -8,11 +8,13 @@ const old = { id: "old" };
 const state = { runs: [old], tasks: [] };
 let send;
 const requests = [];
+const toasts = [];
 const scope = Object.assign(loadApp({}), {
   state, stepRetryRequests: new Set(), stepRetryErrors: new Map(),
   el: (tag, attrs, ...children) => ({ tag, attrs, children }),
   renderTasks() {},
   loadRuns: async () => {},
+  toast: (text) => toasts.push(text),
   api: (url, opts) => {
     requests.push([url, opts.method, JSON.parse(opts.body)]);
     return new Promise((resolve) => { send = resolve; });
@@ -72,6 +74,25 @@ async function cases() {
     assert.equal(line.children[1].children[0], "run new");
     assert.equal(line.children[2], " · pull request #646 merged");
   }
+
+  // CI that didn't start on the head (#1367): Run CI again asks the step, through
+  // POST /api/pr/run-ci, to push an empty commit; it comes before another round.
+  const unstarted = { phase: "pull_request", waiting: "person", run_ci: true, retry: true, pull };
+  assert.deepEqual(choice(live, unstarted, []), {
+    kind: "ci", url: "/api/pr/run-ci", body: { pr: pull.url },
+  });
+  assert.equal(choice({ ...live, pull_request: false }, unstarted, []), null);
+  const ci = stepRetryChoice(live, unstarted, []);
+  const runCi = stepRetryNode(live, ci).children[0];
+  assert.equal(runCi.children[0], "Run CI again");
+  assert.match(runCi.attrs.title, /empty commit/);
+  requests.length = 0;
+  const ran = retryStep(live, ci);
+  assert.deepEqual(requests, [["/api/pr/run-ci", "POST", { pr: pull.url }]]);
+  assert.equal(stepRetryNode(live, ci).children[0].children[0], "Asking…");
+  send({ message: "Asked the pull request step for #646 to run CI again." });
+  await ran;
+  assert.deepEqual(toasts, ["Asked the pull request step for #646 to run CI again."]);
   console.log("ok: step retry choices, loading and resumed links follow the run's state");
 }
 cases().catch((err) => {

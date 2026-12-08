@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
 use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent};
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
-use proofkin::github::{GithubCredentials, Repo, RepoStore};
+use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
     Journal, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState, merge_queue,
@@ -327,14 +327,41 @@ struct StatusPause {
 
 /// The profile's pull requests with fast polls. The fourth field is how long, in
 /// milliseconds, a step waits for GitHub checks to start on a head; the fifth, the approval
-/// policy and reviews GitHub reports (none followed unless a test sets a policy).
+/// policy and reviews GitHub reports (none followed unless a test sets a policy); the sixth,
+/// GitHub Actions as a fake status page reports it (#1367).
 struct FastPulls(
     ProfilePulls,
     Mode,
     Mutex<Option<Arc<StatusPause>>>,
     Arc<AtomicU64>,
     Arc<FakeApprovals>,
+    Arc<FakeActions>,
 );
+
+/// GitHub Actions as a fake status page reports it (operational unless a test says
+/// otherwise; none: the page doesn't answer), and how long, in milliseconds, a step waits
+/// for a check suite on a head without checks before it says CI didn't start there (#1367).
+struct FakeActions {
+    status: Mutex<Option<ActionsStatus>>,
+    start_wait_ms: AtomicU64,
+}
+
+impl Default for FakeActions {
+    fn default() -> Self {
+        Self {
+            status: Mutex::new(Some(actions_reported(None))),
+            start_wait_ms: AtomicU64::new(10 * 60 * 1000),
+        }
+    }
+}
+
+/// GitHub Actions operational, or with an open `incident`.
+fn actions_reported(incident: Option<&str>) -> ActionsStatus {
+    ActionsStatus {
+        state: "operational".into(),
+        incident: incident.map(str::to_owned),
+    }
+}
 
 /// A pull request's approval policy and reviews as a fake GitHub reports them, and whose
 /// reviews the step asked for.
@@ -404,6 +431,23 @@ impl PullRequests for FastPulls {
 
     async fn has_workflows(&self, share: &str) -> Result<bool> {
         self.0.has_workflows(share).await
+    }
+
+    async fn ci_not_started(
+        &self,
+        share: &str,
+        head: &str,
+        waited: Duration,
+        wait: Duration,
+    ) -> Result<Option<CiNotStarted>> {
+        self.0.ci_not_started(share, head, waited, wait).await
+    }
+
+    async fn actions_status(&self, _share: &str) -> Result<Option<ActionsStatus>> {
+        match self.5.status.lock().unwrap().clone() {
+            Some(status) => Ok(Some(status)),
+            None => bail!("the fake status page didn't answer"),
+        }
     }
 
     async fn copilot_review(
@@ -494,6 +538,10 @@ impl PullRequests for FastPulls {
 
     fn checks_start_wait(&self) -> Duration {
         Duration::from_millis(self.3.load(Ordering::SeqCst))
+    }
+
+    fn ci_start_wait(&self) -> Duration {
+        Duration::from_millis(self.5.start_wait_ms.load(Ordering::SeqCst))
     }
 
     fn maintenance_retry_delays(&self) -> [Duration; 2] {
@@ -668,6 +716,8 @@ struct Fixture {
     merge_checks: ChecksWait,
     /// The approval policy and reviews the fake GitHub reports.
     approvals: Arc<FakeApprovals>,
+    /// GitHub Actions as the fake status page reports it, and the wait for a check suite.
+    actions: Arc<FakeActions>,
     /// The GitHub accounts the step asks to review (its plan's `reviewers=`).
     reviewers: Vec<String>,
 }
@@ -840,12 +890,14 @@ impl Fixture {
         worker.worktrees_dir = root.join("maintenance");
         let checks_start_wait = Arc::new(AtomicU64::new(30 * 60 * 1000));
         let approvals = Arc::new(FakeApprovals::default());
+        let actions = Arc::new(FakeActions::default());
         worker.pulls = Some(Arc::new(FastPulls(
             ProfilePulls::new(profile.clone()),
             mode,
             Mutex::new(status_pause),
             checks_start_wait.clone(),
             approvals.clone(),
+            actions.clone(),
         )));
         worker.repos_path = Some(profile.repos_path());
         if mode != Mode::NoModel {
@@ -931,6 +983,7 @@ impl Fixture {
             checks_start_wait,
             merge_checks: ChecksWait::default(),
             approvals,
+            actions,
             reviewers: Vec::new(),
         };
         fixture.save();
@@ -1918,6 +1971,28 @@ impl Fixture {
 
     async fn rebind_boss_with(&mut self, model: Option<Arc<dyn Executor>>) {
         let config = boss_config(self.boss_key.clone(), self.worker.id(), model);
+        self.rebind_boss_config(config).await;
+    }
+
+    /// Binds the boss again, as when it restarts, keeping the pull request steps it follows
+    /// in its profile, as `proofkin agent` does: its web UI's buttons then reach them. The
+    /// old boss stops first, and the worker sees it gone: while it is connected, the worker
+    /// keeps one connection per key and refuses the new boss's whenever the boss's key is
+    /// the higher of the two.
+    async fn rebind_boss_keeping_steps(&mut self) {
+        let id = self.boss.id();
+        self.boss.shutdown().await;
+        wait_for("the worker sees the old boss gone", || {
+            self.worker.peers().iter().all(|peer| peer.id != id)
+        })
+        .await;
+        let profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
+        let mut config = boss_config(self.boss_key.clone(), self.worker.id(), None);
+        config.pull_retries = Some(profile);
+        self.rebind_boss_config(config).await;
+    }
+
+    async fn rebind_boss_config(&mut self, config: AgentConfig) {
         let (boss, events) = Agent::bind(config).await.unwrap();
         boss.connect(self.worker.addr()).await.unwrap();
         self.boss = boss;
@@ -2534,6 +2609,287 @@ fn a_step_without_ci_checks_waits_for_its_owner_without_the_opt_in_or_with_a_wor
                 f.waits_for_owner(run, &stalled).await;
                 f.shutdown().await;
             }
+        },
+    );
+}
+
+/// The fake GitHub's run of the `ci` workflow that ended in startup_failure (#1367).
+fn startup_failure_run() -> String {
+    [
+        "https:",
+        "",
+        "github.com",
+        "acme",
+        "app",
+        "actions",
+        "runs",
+        "47899859233",
+    ]
+    .join("/")
+}
+
+/// Whether `commit` in the fixture's origin is an empty commit on `parent`, with its tree.
+fn empty_commit_on(f: &Fixture, commit: &str, parent: &str) -> bool {
+    let origin = &f.reviewer.origin;
+    let tree = |commit: &str| bare_git(origin, &["rev-parse", &format!("{commit}^{{tree}}")]);
+    bare_git(origin, &["show", "-s", "--format=%P", commit]) == parent
+        && tree(commit) == tree(parent)
+}
+
+/// What the boss's feed was told of its pull request steps so far.
+fn pull_notices(f: &mut Fixture) -> Vec<String> {
+    std::iter::from_fn(|| f.boss_events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::PullRequestNotice { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #1367: GitHub's `ci` run on a pull request's head ended in startup_failure during an
+/// Actions incident, and its step only said it waited for checks to start. Now the step's
+/// card and the boss's feed name the workflow, the commit, the run and the incident; once
+/// GitHub's status page reports Actions operational, the step pushes one empty commit with
+/// the head's tree, which says why, and waits for the new head's checks. It isn't a CI
+/// failure: no CI fix round runs.
+#[test]
+fn ci_that_failed_to_start_is_named_on_the_card_and_in_the_feed_and_started_again_with_an_empty_commit()
+ {
+    with_fake_gh(
+        "ci_that_failed_to_start_is_named_on_the_card_and_in_the_feed_and_started_again_with_an_empty_commit",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["ci"] = Value::Null;
+            f.state["startupFailures"] = json!([f.signed]);
+            f.state["workflows"] = json!({"ci.yml": "on: pull_request\n"});
+            let incident = "Disruption with GitHub Actions";
+            *f.actions.status.lock().unwrap() = Some(actions_reported(Some(incident)));
+            let (_, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+            let short = f.signed[..7].to_owned();
+            let unstarted = format!(
+                "CI didn't start on `{short}`: the `ci` workflow's run ended in startup_failure \
+                 ({}); GitHub's status page reports an open Actions incident: {incident}",
+                startup_failure_run()
+            );
+            run.says(&format!(
+                "{unstarted}; it starts CI again once GitHub's status page reports Actions \
+                 operational with no open incident, or when you run CI again"
+            ))
+            .await;
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed, "it pushed during the incident");
+            {
+                let updates = run.updates.lock().unwrap();
+                let card = updates
+                    .iter()
+                    .rfind(|p| p.text.contains(&unstarted))
+                    .unwrap();
+                assert!(card.run_ci, "the card offers Run CI again: {card:?}");
+                assert_eq!(card.waiting, Some(Waiting::Github));
+            }
+
+            // Actions recovers: one empty commit with the head's tree starts CI again.
+            *f.actions.status.lock().unwrap() = Some(actions_reported(None));
+            wait_for("an empty commit", || f.head() != f.signed).await;
+            let pushed = f.head();
+            assert!(empty_commit_on(&f, &pushed, &f.signed));
+            let message = bare_git(&f.reviewer.origin, &["show", "-s", "--format=%B", &pushed]);
+            assert!(
+                message.starts_with("Start CI again")
+                    && message.contains(&startup_failure_run())
+                    && message.contains("GitHub reports Actions operational"),
+                "{message}"
+            );
+            let new = pushed[..7].to_owned();
+            run.says(&format!(
+                "waiting for GitHub checks to start on `{new}` (Start CI again)"
+            ))
+            .await;
+            f.wait_polls(3).await;
+            assert_eq!(f.head(), pushed, "it pushed more than one empty commit");
+            let feed = pull_notices(&mut f);
+            assert!(
+                feed.iter()
+                    .any(|text| text.starts_with("worker: pull request #7: ")
+                        && text.contains(&unstarted)),
+                "{feed:?}"
+            );
+            assert!(
+                feed.iter().any(|text| text.contains(&format!(
+                    "pushed `{new}`, an empty commit with the tree of `{short}`, to start CI again"
+                ))),
+                "{feed:?}"
+            );
+            // Not a CI failure: no CI fix round ran.
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+
+            // CI starts on the new head and passes.
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1367: with no GitHub Actions check suite on a head the wait after it appeared, in a
+/// repository with workflows, the step's card says CI didn't start, and the step pushes an
+/// empty commit to start it again; on that one too, then it waits for its owner and says so.
+#[test]
+fn ci_without_a_check_suite_is_started_again_twice_then_waits_for_the_owner() {
+    with_fake_gh(
+        "ci_without_a_check_suite_is_started_again_twice_then_waits_for_the_owner",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["ci"] = Value::Null;
+            f.state["workflows"] = json!({"ci.yml": "on: pull_request\n"});
+            f.actions.start_wait_ms.store(1, Ordering::SeqCst);
+            let (_, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+            let short = f.signed[..7].to_owned();
+            let unstarted = |short: &str| {
+                format!(
+                    "CI didn't start on `{short}`: no GitHub Actions workflow run appeared on it \
+                     in 1 second"
+                )
+            };
+            run.says(&unstarted(&short)).await;
+            let owner = "it pushed 2 empty commits to start CI again: waiting for you to run CI \
+                         again or push a commit";
+            run.says(owner).await;
+            let second = f.head();
+            let first = bare_git(&f.reviewer.origin, &["rev-parse", &format!("{second}^")]);
+            assert!(empty_commit_on(&f, &first, &f.signed));
+            assert!(empty_commit_on(&f, &second, &first));
+            {
+                let updates = run.updates.lock().unwrap();
+                assert!(
+                    updates
+                        .iter()
+                        .any(|p| p.text.contains(&unstarted(&first[..7]))),
+                    "{updates:?}"
+                );
+                let card = updates.iter().rfind(|p| p.text.contains(owner)).unwrap();
+                assert!(
+                    card.text
+                        .contains(&format!("{}; {owner}", unstarted(&second[..7]))),
+                    "{}",
+                    card.text
+                );
+                assert_eq!(card.waiting, Some(Waiting::Person));
+                assert!(card.run_ci);
+            }
+            f.wait_polls(3).await;
+            assert_eq!(f.head(), second, "it pushed a third empty commit");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            f.waits_for_owner(run, owner).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1367: Run CI again on the step's card asks through `POST /api/pr/run-ci`, and the
+/// step pushes the empty commit at once, while GitHub's status page still reports an
+/// Actions incident. A pull request no live step follows is refused.
+#[test]
+fn run_ci_again_pushes_the_empty_commit_from_the_card_and_through_the_api() {
+    with_fake_gh(
+        "run_ci_again_pushes_the_empty_commit_from_the_card_and_through_the_api",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["ci"] = Value::Null;
+            f.state["startupFailures"] = json!([f.signed]);
+            f.state["workflows"] = json!({"ci.yml": "on: pull_request\n"});
+            *f.actions.status.lock().unwrap() =
+                Some(actions_reported(Some("Disruption with GitHub Actions")));
+            let (profile, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+            run.says("or when you run CI again").await;
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed);
+
+            let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
+            let page = ui::start(
+                f.boss.clone(),
+                events,
+                UiInfo {
+                    profile: profile.clone(),
+                    network: Network::Local,
+                    serving: false,
+                    access: Access::ReadOnly,
+                    workspace: profile.dir.clone(),
+                    providers: Vec::new(),
+                    accounts: Vec::new(),
+                    workers: None,
+                },
+                None,
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            let (url, token) = page.url.split_once("/#t=").unwrap();
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+            let http = reqwest::Client::builder()
+                .tls_backend_preconfigured(tls)
+                .no_proxy()
+                .build()
+                .unwrap();
+            let ask = async |pr: &str| {
+                let response = http
+                    .post(format!("{url}/api/pr/run-ci"))
+                    .bearer_auth(token)
+                    .header("content-type", "application/json")
+                    .body(json!({ "pr": pr }).to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+                (status, body)
+            };
+            let (status, body) = ask("8").await;
+            assert_eq!(status, 400, "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("no pull request step for 8")),
+                "{body}"
+            );
+            let (status, body) = ask("7").await;
+            assert!(status.is_success(), "{status}: {body}");
+            assert_eq!(
+                body["message"],
+                "Asked the pull request step for #7 to run CI again."
+            );
+
+            wait_for("the empty commit", || f.head() != f.signed).await;
+            let pushed = f.head();
+            assert!(empty_commit_on(&f, &pushed, &f.signed));
+            let message = bare_git(&f.reviewer.origin, &["show", "-s", "--format=%B", &pushed]);
+            assert!(
+                message.contains("its owner asked to run CI again"),
+                "{message}"
+            );
+            run.says(&format!(
+                "waiting for GitHub checks to start on `{}` (Start CI again)",
+                &pushed[..7]
+            ))
+            .await;
+            f.wait_polls(3).await;
+            assert_eq!(f.head(), pushed);
+
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            f.waits_for_owner(run, "ready for you to merge").await;
+            drop(page);
+            f.shutdown().await;
         },
     );
 }

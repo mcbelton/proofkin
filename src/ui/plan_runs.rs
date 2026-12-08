@@ -40,6 +40,25 @@ pub(super) async fn retry_pull_request(
     Ok(Json(started))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RunPullRequestCi {
+    pr: String,
+}
+
+/// Run CI again on a pull request step's card (#1367): asks the live step following pull
+/// request `pr` to start its CI again now, with an empty commit of its head's tree.
+pub(super) async fn run_pull_request_ci(
+    State(s): State<AppState>,
+    Json(ask): Json<RunPullRequestCi>,
+) -> Result<Json<Value>, ApiError> {
+    let pull = crate::pulls::retry::request_ci(&s.profile_now(), &ask.pr)
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "message": format!(
+        "Asked the pull request step for #{} to run CI again.", pull.number
+    ) })))
+}
+
 /// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
 /// that reuses the steps that finished there and runs the others, each failed step as the
 /// body asks. Its steps show up as tasks; it answers as `POST /api/plans` does.

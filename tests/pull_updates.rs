@@ -90,6 +90,9 @@ enum Case {
     TakeoverRewritten,
     BossMerge,
     BossNoChecks,
+    /// The head's only GitHub Actions run ended in startup_failure (#1367), and GitHub doesn't
+    /// let the boss read which workflow's run it was.
+    BossCiNotStarted,
     BossConflicts,
     BossFailedChecks,
     BossOpenThread,
@@ -156,6 +159,7 @@ impl Case {
                 Self::BossMerge
                     | Self::BossPaused
                     | Self::BossNoChecks
+                    | Self::BossCiNotStarted
                     | Self::BossConflicts
                     | Self::BossFailedChecks
                     | Self::BossOpenThread
@@ -700,6 +704,14 @@ if "%~1"=="pr" if "%~2"=="merge" (
   copy /y "%~dp0merged.json" "%~dp0answer.json" > nul || exit /b 1
   exit /b 0
 )
+if "%~2"=="--method" if "%~3"=="GET" if not "%ENDPOINT:/check-suites=%"=="%ENDPOINT%" (
+  if exist "%~dp0startup-failure" (
+    echo {"total_count":1,"check_suites":[{"id":900,"status":"completed","conclusion":"startup_failure","app":{"slug":"github-actions"}}]}
+  ) else (
+    echo {"total_count":0,"check_suites":[]}
+  )
+  exit /b 0
+)
 if "%~2"=="--method" (
   if not "%~3"=="POST" exit /b 1
   if not "%~5"=="--hostname" exit /b 1
@@ -757,6 +769,17 @@ if [ "$1" = pr ] && [ "$2" = merge ]; then
   echo "$8" >> merge-calls.txt
   cp merged.json answer.json
   exit $?
+fi
+if [ "$2" = --method ] && [ "$3" = GET ]; then
+  case "$4" in
+    repos/acme/app/commits/*/check-suites*)
+      if [ -f startup-failure ]; then
+        echo '{"total_count":1,"check_suites":[{"id":900,"status":"completed","conclusion":"startup_failure","app":{"slug":"github-actions"}}]}'
+      else
+        echo '{"total_count":0,"check_suites":[]}'
+      fi
+      exit 0 ;;
+  esac
 fi
 if [ "$2" = --method ]; then
   [ "$3" = POST ] && [ "$5" = --hostname ] && [ "$6" = github.com ] || exit 1
@@ -1034,6 +1057,18 @@ fn the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_t
     with_fake_gh(
         "the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over",
         &[Case::BossNoChecks],
+    );
+}
+
+/// Issue #1367: the boss watching a pull request without a peer reads the head's check
+/// suites as the step does, and says CI didn't start on a head whose GitHub Actions run ended
+/// in startup_failure, even when GitHub doesn't say which workflow's run it was, and that no
+/// peer holds the branch to start it again; it merges once CI ran.
+#[test]
+fn the_boss_says_ci_did_not_start_on_a_pull_request_no_peer_holds() {
+    with_fake_gh(
+        "the_boss_says_ci_did_not_start_on_a_pull_request_no_peer_holds",
+        &[Case::BossCiNotStarted],
     );
 }
 
@@ -1720,12 +1755,15 @@ impl StoppedPull<'_> {
                 reply_with_checks(self.gh, &base, &head, "PENDING");
                 None
             }
-            Case::BossNoChecks => {
+            Case::BossNoChecks | Case::BossCiNotStarted => {
                 // Without branch protection GitHub calls a head without checks clean.
                 let mut answer = self.green(&base, &head);
                 answer["data"]["repository"]["pullRequest"]["commits"] =
                     json!({"nodes": [{"commit": {"oid": head, "statusCheckRollup": null}}]});
                 fs::write(self.gh.join("answer.json"), answer.to_string()).unwrap();
+                if self.case == Case::BossCiNotStarted {
+                    fs::write(self.gh.join("startup-failure"), "").unwrap();
+                }
                 None
             }
             Case::BossOpenThread => {
@@ -1840,17 +1878,24 @@ impl StoppedPull<'_> {
             assert!(!resumed.is_finished());
             assert!(pauses.resume_plan());
         }
-        if matches!(self.case, Case::BossMerge | Case::BossNoChecks) {
-            let waiting = if self.case == Case::BossMerge {
-                "waiting for GitHub checks to finish"
-            } else {
-                "waiting for GitHub checks to start"
+        if matches!(
+            self.case,
+            Case::BossMerge | Case::BossNoChecks | Case::BossCiNotStarted
+        ) {
+            let waiting = match self.case {
+                Case::BossMerge => "waiting for GitHub checks to finish".to_owned(),
+                Case::BossNoChecks => "waiting for GitHub checks to start".to_owned(),
+                _ => format!(
+                    "CI didn't start on `{}`: a workflow run ended in startup_failure; no peer \
+                     holds the branch to start it again: push a commit to it",
+                    &head[..7]
+                ),
             };
             let message = timeout(wait(), async {
                 loop {
                     let (peer, text) = updates.recv().await.unwrap();
                     assert_eq!(peer, "you");
-                    if text.contains(waiting) {
+                    if text.contains(&waiting) {
                         break text;
                     }
                 }
@@ -1859,6 +1904,7 @@ impl StoppedPull<'_> {
             .unwrap();
             assert!(!message.contains("or a person"), "{message}");
             assert!(self.merge_calls().is_empty());
+            let _ = fs::remove_file(self.gh.join("startup-failure"));
             fs::write(
                 self.gh.join("answer.json"),
                 self.green(&base, &head).to_string(),
@@ -1914,6 +1960,7 @@ impl StoppedPull<'_> {
             | Case::AutomaticTakeover
             | Case::BossMerge
             | Case::BossNoChecks
+            | Case::BossCiNotStarted
             | Case::BossPaused => {
                 let StepState::Done {
                     peer,

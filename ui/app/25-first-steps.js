@@ -292,6 +292,8 @@ function stepRetryChoice(task, progress, runs) {
     if (!task.pull_request || !pr) return null;
     // The boss left the merge to its owner, who may ask it to try again (#1132).
     if (progress?.merge_left === true) return { kind: "merge", url: "/api/pr/merge", body: { pr } };
+    // Its CI didn't start on the head: its owner may start it again now (#1367).
+    if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
   }
   if (task.status !== "failed" && task.status !== "cancelled") return null;
@@ -336,10 +338,13 @@ function stepRetryNode(t, choice) {
   if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
   const round = choice.kind === "round";
   const merge = choice.kind === "merge";
+  const ci = choice.kind === "ci";
   const busy = stepRetryRequests.has(stepRetryKey(t, choice));
   const label = merge ? (busy ? "Merging…" : "Try the merge again")
+    : ci ? (busy ? "Asking…" : "Run CI again")
     : round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
   const title = merge ? "Ask the boss to check the pull request and merge it again"
+    : ci ? "Push an empty commit with the head's tree so GitHub starts the pull request's CI again"
     : round ? "Ask this pull request step to try another round" : "Resume the run this step is in";
   return el("div", { class: "task-actions" },
     el("button", {

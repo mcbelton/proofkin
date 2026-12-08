@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -8,12 +8,13 @@ use iroh::EndpointId;
 use tokio::sync::{Notify, watch};
 
 use super::approvals::ApprovalAsk;
+use super::ci_start::{CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, ReviewPoll, merge_wait_on, merged_base_note,
     pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
 };
 use super::slots::WaitKind;
-use super::{Event, Inner, Served, TaskRun, workspace};
+use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
 use crate::authorship;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::llm::{Access, LlmTask};
@@ -482,15 +483,12 @@ impl Inner {
             return (opened.state.clone(), None);
         }
         let retry_signal = Arc::new(Notify::new());
-        // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict.
-        let update_asked = Arc::new(AtomicBool::new(false));
+        // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict;
+        // and by Run CI again (#1367).
+        let asks = Arc::new(PullAsks::default());
         self.served.lock().unwrap().pulls.insert(
             (*id, task_id),
-            (
-                opened.into(),
-                Arc::clone(&retry_signal),
-                Arc::clone(&update_asked),
-            ),
+            (opened.into(), Arc::clone(&retry_signal), Arc::clone(&asks)),
         );
         self.send_progress(
             id,
@@ -581,6 +579,8 @@ impl Inner {
         // on them.
         let mut has_ci: Option<(String, bool)> = None;
         let mut no_ci: Option<(String, std::result::Result<Evidence, String>)> = None;
+        // The empty commits it pushed to start CI that didn't start on a head again (#1367).
+        let mut ci_restarts = CiRestarts::default();
         // Its requester pauses it (#1035): no round and no merge until it resumes. A round in
         // progress stops, and its card says which (#1309).
         let mut paused = self
@@ -777,7 +777,7 @@ impl Inner {
             let mut can_retry = false;
             // The boss's merge queue asks for the base merged in, though nothing conflicts.
             let requested =
-                (!ask.update_off && now.conflict.is_none() && update_asked.load(Ordering::SeqCst))
+                (!ask.update_off && now.conflict.is_none() && asks.update.load(Ordering::SeqCst))
                     .then(|| {
                         now.base.as_ref().map(|base| Conflict {
                             id: tip.id.clone(),
@@ -895,7 +895,7 @@ impl Inner {
                             }
                         }
                         if requested.is_some() {
-                            update_asked.store(false, Ordering::SeqCst);
+                            asks.update.store(false, Ordering::SeqCst);
                         }
                         can_retry = retry.needs_person;
                     }
@@ -1101,6 +1101,63 @@ impl Inner {
                 continue; // Never report readiness from the snapshot before a push.
             }
 
+            // CI that didn't start on the head (#1367): GitHub reports no CI check on it, and
+            // its check suites say a workflow's run failed to start, or none appeared. It isn't
+            // a CI failure: no CI fix round runs for it.
+            let run_ci = asks.run_ci.swap(false, Ordering::SeqCst);
+            let mut ci_wait: Option<(String, Waiting)> = None;
+            if !now.ci_started && conflicting.is_none() {
+                let waited = head_seen
+                    .as_ref()
+                    .map_or(Duration::ZERO, |(_, seen)| seen.elapsed());
+                let wait = pulls.ci_start_wait();
+                match pulls
+                    .ci_not_started(&share.name, &tip.commit, waited, wait)
+                    .await
+                {
+                    Ok(Some(found)) => {
+                        let started = self.start_ci_again(
+                            pulls,
+                            id,
+                            task_id,
+                            share,
+                            opened,
+                            ask,
+                            tip,
+                            &found,
+                            run_ci,
+                            &mut ci_restarts,
+                        );
+                        match started.await {
+                            CiStart::Pushed(commit) => {
+                                pushed_round = Some((commit.clone(), "Start CI again".to_owned()));
+                                approvals_watch.pushed(&commit);
+                                head = commit;
+                                last_wait.clear();
+                                continue;
+                            }
+                            CiStart::Waiting(note, kind) => ci_wait = Some((note, kind)),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => waiting.push((
+                        crate::redact::redact(&format!(
+                            "GitHub to report the head's check suites ({error:#})"
+                        ))
+                        .0,
+                        Waiting::Github,
+                    )),
+                }
+            }
+            if run_ci && ci_wait.is_none() {
+                let short: String = tip.commit.chars().take(7).collect();
+                progress(&format!(
+                    "Run CI again pushed nothing: GitHub doesn't report CI that didn't start on \
+                     `{short}`"
+                ));
+                last_wait.clear();
+            }
+
             match snapshot.as_ref().map(|snapshot| snapshot.unresolved) {
                 Some(0) => (),
                 Some(1) => waiting.push(("1 unresolved review thread".to_owned(), Waiting::Person)),
@@ -1246,8 +1303,10 @@ impl Inner {
                     None => {}
                 }
             }
-            let announce =
-                merge_wait.is_none() && waiting.is_empty() && !rounds.ready.contains(&tip.commit);
+            let announce = merge_wait.is_none()
+                && waiting.is_empty()
+                && ci_wait.is_none()
+                && !rounds.ready.contains(&tip.commit);
             // Don't act on a different head or merge state that arrived while polling reviews.
             if (promote || announce)
                 && !pulls
@@ -1284,7 +1343,9 @@ impl Inner {
             // repository has CI. It is never reported ready meanwhile.
             let mut stalled = None;
             if let Some(why) = merge_wait {
-                if why == crate::pulls::CHECKS_TO_START && stalling {
+                if why == crate::pulls::CHECKS_TO_START && ci_wait.is_some() {
+                    // What it says of CI that didn't start says what it waits for.
+                } else if why == crate::pulls::CHECKS_TO_START && stalling {
                     let short: String = tip.commit.chars().take(7).collect();
                     let waited = crate::pulls::duration_words(start_wait);
                     let mut note = format!(
@@ -1309,17 +1370,25 @@ impl Inner {
                     waiting.insert(0, (why, kind));
                 }
             }
-            if stalled.is_some() || !waiting.is_empty() {
+            if stalled.is_some() || ci_wait.is_some() || !waiting.is_empty() {
                 // A person, if anything it waits for needs one.
                 let kind = if stalled.is_some()
+                    || ci_wait
+                        .as_ref()
+                        .is_some_and(|(_, kind)| *kind == Waiting::Person)
                     || waiting.iter().any(|(_, kind)| *kind == Waiting::Person)
                 {
                     Waiting::Person
                 } else {
                     Waiting::Github
                 };
+                let run_ci = ci_wait.is_some();
                 let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
-                let mut notes: Vec<String> = stalled.into_iter().collect();
+                let mut notes: Vec<String> = ci_wait
+                    .map(|(note, _)| note)
+                    .into_iter()
+                    .chain(stalled)
+                    .collect();
                 if !reasons.is_empty() {
                     notes.push(format!("waiting for {}", reasons.join("; ")));
                 }
@@ -1337,6 +1406,7 @@ impl Inner {
                 if last_wait != note || approvals != approvals_sent || held != held_sent {
                     let mut progress = pull_request_wait(opened, &note, kind);
                     progress.retry = can_retry;
+                    progress.run_ci = run_ci;
                     progress.approvals = approvals.clone().map(Box::new);
                     approvals_sent.clone_from(&approvals);
                     progress.held_reviews.clone_from(&held);

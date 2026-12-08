@@ -85,6 +85,7 @@ name or number that changes.
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
 | `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
+| `CI didn't start on abc1234: the ci workflow's run ended in startup_failure (<url>)` | GitHub didn't start the head's CI, often during a GitHub Actions incident. The step pushes an empty commit to start it again once GitHub reports Actions operational, twice at most ([more](ci-start.md)). | Wait, or **Run CI again** now. |
 | `pull request #12 is open: waiting for it to be merged (<url>)`, `waiting for it to be merged` | The pull request is open, green or waiting for its CI, and nothing needs a person. | Merge it, or turn on automatic merges. |
 | `2 review threads need you` | Open review threads from people. | Answer them on GitHub. |
 | `ready for you to merge` | Green, and automatic merges are off. | Merge it, or `proofkin plans merge auto --profile boss`. |

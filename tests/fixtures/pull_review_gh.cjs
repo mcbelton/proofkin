@@ -192,6 +192,35 @@ if (statusEndpoint) {
   console.log(JSON.stringify(body));
   process.exit(0);
 }
+// A head's check suites (#1367): a completed GitHub Actions suite on a head with checks, one
+// that ended in startup_failure (of the `ci` workflow's run 47899859233) on the heads
+// `state.startupFailures` lists, and none on other heads.
+const suitesEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]commits[/][0-9a-f]{40}[/]check-suites/.test(arg));
+if (suitesEndpoint) {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const sha = suitesEndpoint.split("/")[4];
+  record({ op: boss ? "BossCheckSuites" : "CheckSuites", variables: { head: sha } });
+  const actions = { slug: "github-actions" };
+  const suites = (state.startupFailures ?? []).includes(sha)
+    ? [{ id: 900, head_sha: sha, status: "completed", conclusion: "startup_failure", app: actions,
+      latest_check_runs_count: 0 }]
+    : checksFor(sha).length ? [{ id: 901, head_sha: sha, status: "completed", conclusion: "success",
+      app: actions, latest_check_runs_count: 1 }] : [];
+  console.log(JSON.stringify({ total_count: suites.length, check_suites: suites }));
+  process.exit(0);
+}
+const suiteRuns = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs?check_suite_id="));
+if (suiteRuns) {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  const id = Number(new URLSearchParams(suiteRuns.split("?")[1]).get("check_suite_id"));
+  assert.equal(id, 900);
+  record({ op: boss ? "BossSuiteRun" : "SuiteRun", variables: { id } });
+  const url = ["https:", "", "github.com", "acme", "app", "actions", "runs", "47899859233"].join("/");
+  console.log(JSON.stringify({ total_count: 1, workflow_runs: [{ id: 47899859233, name: "ci",
+    check_suite_id: id, status: "completed", conclusion: "startup_failure", html_url: url }] }));
+  process.exit(0);
+}
 if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   assert.ok(prior.some((call) => call.op === "OpenPullRequest"));
   assert.equal(args[args.indexOf("--method") + 1], "POST");

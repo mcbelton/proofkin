@@ -139,7 +139,9 @@ impl GithubCredentials {
         Ok(())
     }
 
-    /// Reads an adopted PR without relying on a connected worker's readiness report.
+    /// Reads an adopted PR without relying on a connected worker's readiness report. `seen`
+    /// is the head the caller saw last and since when: CI that never started on a head
+    /// without checks is told apart from CI that hasn't started yet (#1367).
     pub(crate) async fn check_unattended_pull(
         &self,
         host: &str,
@@ -147,6 +149,7 @@ impl GithubCredentials {
         pull: &crate::pulls::retry::PullRef,
         branch: &str,
         signed: &str,
+        seen: &mut Option<(String, std::time::Instant)>,
     ) -> Result<UnattendedPull> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
@@ -175,20 +178,43 @@ impl GithubCredentials {
         let id = self.check_plan_review_threads(slug, pr, false).await?;
         if matches!(checks.as_str(), Some("PENDING" | "EXPECTED")) {
             return Ok(UnattendedPull::Waiting(
-                "waiting for GitHub checks to finish",
+                "waiting for GitHub checks to finish".into(),
             ));
         }
         if pr["mergeable"].as_str() == Some("UNKNOWN") {
             return Ok(UnattendedPull::Waiting(
-                "waiting for GitHub to report mergeability",
+                "waiting for GitHub to report mergeability".into(),
             ));
+        }
+        // No CI check on the head: CI may not have started yet, or never start (#1367). No
+        // peer holds the branch here to start it again.
+        let mut unread = String::new();
+        if !crate::pulls::ci_started(pr) {
+            if seen.as_ref().is_none_or(|(at, _)| at != head) {
+                *seen = Some((head.to_owned(), std::time::Instant::now()));
+            }
+            let waited = seen
+                .as_ref()
+                .map_or(Duration::ZERO, |(_, since)| since.elapsed());
+            match self.ci_not_started(slug, head, waited, CI_START_WAIT).await {
+                Ok(Some(found)) => {
+                    return Ok(UnattendedPull::Waiting(format!(
+                        "{}; no peer holds the branch to start it again: push a commit to it",
+                        found.describe()
+                    )));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    unread = crate::redact::redact(&format!(" ({error:#})")).0;
+                }
+            }
         }
         check_plan_pull_clean(pr)?;
         // Without branch protection GitHub reports a head clean before its CI starts.
         if !crate::pulls::ci_started(pr) {
-            return Ok(UnattendedPull::Waiting(
-                "waiting for GitHub checks to start",
-            ));
+            return Ok(UnattendedPull::Waiting(format!(
+                "waiting for GitHub checks to start{unread}"
+            )));
         }
         ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
         self.require_pull_ancestry(slug, signed, head).await?;
@@ -670,7 +696,7 @@ impl ReviewPull {
 
 pub(crate) enum UnattendedPull {
     Ready { id: String, ready: ReadyPullRequest },
-    Waiting(&'static str),
+    Waiting(String),
     Merged,
     Closed,
 }

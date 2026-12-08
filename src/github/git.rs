@@ -449,6 +449,79 @@ impl GithubCredentials {
         .await
     }
 
+    /// Pushes an empty commit on `head` of task branch `branch`, with `head`'s tree and
+    /// `message`, while the branch is still at `head`: GitHub then sends the pull request a
+    /// new event, which starts its CI again (#1367). It answers the new commit and, if it
+    /// couldn't record that commit in the clone for a later resume of the step (as the
+    /// local branch's head, with `record` as its note under `notes_ref`), why not.
+    pub(crate) async fn push_empty_commit(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        message: &str,
+        notes_ref: &str,
+        record: &str,
+    ) -> Result<(String, Option<String>)> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let fetched = self.fetch_pr_branch(repo, branch).await?;
+        if fetched != head {
+            bail!("the branch moved on from `{}`", &head[..7]);
+        }
+        let dir = Some(repo.path.as_path());
+        let tree = self
+            .git(dir, &["rev-parse", "--verify", &format!("{head}^{{tree}}")])
+            .await?;
+        let name = format!("user.name={}", self.user);
+        let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
+        let commit = self
+            .git(
+                dir,
+                &[
+                    "-c",
+                    &name,
+                    "-c",
+                    &email,
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    head,
+                    "-m",
+                    message,
+                ],
+            )
+            .await?;
+        self.push_pr_commit(repo, branch, head, None, &commit)
+            .await?;
+        let notes = format!("--ref={notes_ref}");
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        let recorded = async {
+            self.git(
+                dir,
+                &[
+                    "-c", &name, "-c", &email, "notes", &notes, "add", "-f", "-m", record, &commit,
+                ],
+            )
+            .await?;
+            self.git(
+                dir,
+                &[
+                    "fetch",
+                    "-q",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    ".",
+                    &refspec,
+                ],
+            )
+            .await
+        }
+        .await;
+        Ok((commit, recorded.err().map(|error| format!("{error:#}"))))
+    }
+
     /// Deletes task branch `branch`: on GitHub first (if it was pushed), then in the
     /// clone, so a failure leaves it listed to try again.
     pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> Result<()> {

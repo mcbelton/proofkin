@@ -22,6 +22,7 @@ use crate::tracker::{Api, GhApi, Reply};
 
 mod batches;
 mod branches;
+mod ci_start;
 mod git;
 mod proof;
 mod pull_requests;
@@ -33,6 +34,7 @@ pub use branches::{
     BranchChanges, BranchCommit, BranchPr, BranchState, ClosingPr, FileChange, MAX_DIFF_BYTES,
     TaskBranch, branch_changes, branch_states, task_branches,
 };
+pub use ci_start::{ActionsStatus, CI_START_WAIT, CiNotStarted, NotStartedWhy, actions_status};
 pub use git::{CloneUpdate, TaskBase};
 pub(crate) use git::{PUSH_PROGRESS, PushRefused, first_line};
 pub use proof::{Proof, ProofContext, branch_proof};

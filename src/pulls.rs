@@ -714,6 +714,25 @@ pub trait PullRequests: Send + Sync {
         Ok(true)
     }
 
+    /// Whether CI didn't start on `head` of folder `share`'s repository, a head without CI
+    /// checks the step first saw `waited` ago (see [`GithubCredentials::ci_not_started`],
+    /// which the boss's watch asks too, after `wait`, #1367).
+    async fn ci_not_started(
+        &self,
+        _share: &str,
+        _head: &str,
+        _waited: Duration,
+        _wait: Duration,
+    ) -> Result<Option<crate::github::CiNotStarted>> {
+        Ok(None)
+    }
+
+    /// GitHub Actions as GitHub's status page reports it for folder `share`'s repository;
+    /// none for a host whose status page Proofkin doesn't read (#1367).
+    async fn actions_status(&self, _share: &str) -> Result<Option<crate::github::ActionsStatus>> {
+        Ok(None)
+    }
+
     /// Restores the Copilot request across attempts. After a step's own push, `head`
     /// also gives permission to ask on that commit, if this profile has opted in or
     /// `boss_asks`: the step's boss, its owner's own peer, has (#1282).
@@ -831,6 +850,13 @@ pub trait PullRequests: Send + Sync {
     #[doc(hidden)]
     fn checks_start_wait(&self) -> Duration {
         CHECKS_START_WAIT
+    }
+
+    /// How long a step waits for a GitHub Actions check suite on a head without CI checks
+    /// before it says CI didn't start there (#1367).
+    #[doc(hidden)]
+    fn ci_start_wait(&self) -> Duration {
+        crate::github::CI_START_WAIT
     }
 
     #[doc(hidden)]
@@ -1242,6 +1268,22 @@ impl PullRequests for ProfilePulls {
     async fn has_workflows(&self, share: &str) -> Result<bool> {
         let (repo, creds) = self.linked(share)?;
         Ok(!creds.workflow_files(&repo.slug).await?.is_empty())
+    }
+
+    async fn ci_not_started(
+        &self,
+        share: &str,
+        head: &str,
+        waited: Duration,
+        wait: Duration,
+    ) -> Result<Option<crate::github::CiNotStarted>> {
+        let (repo, creds) = self.linked(share)?;
+        creds.ci_not_started(&repo.slug, head, waited, wait).await
+    }
+
+    async fn actions_status(&self, share: &str) -> Result<Option<crate::github::ActionsStatus>> {
+        let (repo, _) = self.linked(share)?;
+        crate::github::actions_status(&repo.host).await
     }
 
     async fn copilot_review(

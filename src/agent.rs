@@ -25,6 +25,7 @@ mod approvals;
 mod catalogs;
 mod chat;
 mod check_run;
+mod ci_start;
 mod connections;
 mod delegation;
 mod lead;
@@ -482,6 +483,11 @@ pub enum Event {
     GithubRateLow {
         text: String,
     },
+    /// A pull request step's agent says what its requester's owner should hear (#1367): its
+    /// CI didn't start, or it pushed an empty commit to start it again.
+    PullRequestNotice {
+        text: String,
+    },
     /// What a peer publishes to this agent changed (see [`Agent::catalogs`]).
     Catalog {
         name: String,
@@ -836,10 +842,19 @@ struct ServedTasks {
     running: HashMap<TaskKey, ServedTask>,
     recent: HashMap<TaskKey, RecentResult>,
     // Only the requester of a currently open pull request step can wake it, or ask it to
-    // merge its base in (the flag).
-    pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>, Arc<AtomicBool>)>,
+    // merge its base in or to start its CI again.
+    pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>, Arc<PullAsks>)>,
     // Whether the requester paused a pull request step it runs here (#1035).
     paused_pulls: HashMap<TaskKey, watch::Sender<bool>>,
+}
+
+/// What the requester of an open pull request step asked of it, for its next poll.
+#[derive(Default)]
+struct PullAsks {
+    /// Merge the base branch in, though GitHub reports no conflict.
+    update: AtomicBool,
+    /// Start CI again now with an empty commit, as its CI didn't start (#1367).
+    run_ci: AtomicBool,
 }
 
 struct TaskRun {

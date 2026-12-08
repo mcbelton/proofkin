@@ -1849,9 +1849,10 @@ impl MergeFor<'_> {
                     signed,
                 } => {
                     let since = Instant::now();
+                    let mut seen = None;
                     loop {
                         match creds
-                            .check_unattended_pull(host, slug, pull, branch, signed)
+                            .check_unattended_pull(host, slug, pull, branch, signed, &mut seen)
                             .await?
                         {
                             UnattendedPull::Ready { id, ready: now } if now.head == ready.head => {
@@ -2425,6 +2426,8 @@ pub(super) async fn watch_without_peer(
         }
     };
     let mut pause_changes = ctx.pauses.subscribe();
+    // The head it last saw without CI checks, and since when (#1367).
+    let mut head_seen = None;
     let (merged, by_boss, creds) = loop {
         let started = SystemTime::now();
         // Its owner asked the boss to try a merge it left to them again (#1132).
@@ -2438,7 +2441,7 @@ pub(super) async fn watch_without_peer(
             let current = profile.reload()?;
             let creds = current.github()?;
             let state = creds
-                .check_unattended_pull(host, slug, pr, &git.branch, commit)
+                .check_unattended_pull(host, slug, pr, &git.branch, commit, &mut head_seen)
                 .await?;
             Ok::<_, anyhow::Error>((
                 creds,
@@ -2451,9 +2454,7 @@ pub(super) async fn watch_without_peer(
         match checked {
             Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds),
             Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds),
-            Ok((_, UnattendedPull::Waiting(why), ..)) => {
-                waiting(why.into(), Waiting::Github, false)
-            }
+            Ok((_, UnattendedPull::Waiting(why), ..)) => waiting(why, Waiting::Github, false),
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze)) => {
                 let approved = *approved.borrow();
                 if ctx.pauses.holds(&step.id) {
