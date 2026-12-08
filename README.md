@@ -9862,6 +9862,24 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   link followed). A folder that is, holds or lies in a credential folder or file above
   isn't granted, so those stay denied. On Linux and macOS, whose sandboxes read system
   folders anyway, nothing is added.
+- **A developer prompt's MSVC environment** (Copilot on Windows, issue #1524): in the
+  sandbox, rustc and the `cc` crate in build scripts can't search for Visual Studio (its
+  setup API, `vswhere` and the registry fail there), so a model's builds still stopped at
+  `linker 'link.exe' not found`, then at `failed to find tool "cl.exe"`. Proofkin also
+  finds the C compiler `cl.exe` with the linker, and starts the Copilot CLI, whose
+  environment the model's shell gets, with the variables a Visual Studio developer prompt
+  sets: `PATH` with the toolset's `bin\HostX64\x64` (or the host's) and the Windows SDK's
+  `bin` first, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`. With `VCINSTALLDIR` set,
+  rustc and the `cc` crate take `link.exe` and `cl.exe` from `PATH`, as in a developer
+  prompt. The values are the ones the `cc` crate's discovery gives the linker and the
+  compiler, which keep the agent's own after the toolset's; `LIBPATH` (the toolset's
+  library folders) and `VCINSTALLDIR` (Visual C++'s folder), which it doesn't give, come
+  from the toolset found. The sandbox reads and runs, never writes, each folder these
+  variables name in Visual Studio or Windows Kits, `cl.exe`'s and the `include` folders
+  among them, and no folder they name elsewhere. The variables are set only in the CLI's
+  environment, never in front of a command, where a `$env:PATH = …` would make the
+  command name every `PATH` folder, which is refused (issue #1507). The CLI gets them when
+  the agent starts: after updating Visual Studio, restart the agent.
 - **A temp folder of the model's own**: each shell command runs with `TMP` and `TEMP`
   (and in bash `TMPDIR`) set to `.proofkin-tmp` in the task's workspace, made if missing,
   since the sandbox's own temp folder can be out of reach (the linker writes there). It
@@ -9872,14 +9890,16 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   count against it, while a command that names that folder itself, or any other path
   outside the workspace, is still refused (issue #1507).
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
-  `OK   model linking (Rust) a model step can link and run tests: its sandbox reads
-  C:\...\link.exe and 7 folders of Visual Studio and Windows Kits; Node.js in C:\Program
-  Files\nodejs`, or `MISS` with why not: no MSVC linker found (install Visual Studio Build
-  Tools with the C++ workload and a Windows SDK), a linker outside Visual Studio and
-  Windows Kits or in a credential folder, or no Windows SDK. It doesn't count against
-  **Ready.**: only Rust steps need it. Crates whose build scripts compile C code (with
-  `cl.exe`, in the linker's folder) also need the SDK's and Visual C++'s `include`
-  folders, which aren't granted.
+  `OK   model linking (Rust) a model step can link and run tests: its shell gets a
+  developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR from the Copilot CLI, and
+  its sandbox reads C:\...\link.exe, C:\...\cl.exe and 14 folders of Visual Studio and
+  Windows Kits; Node.js in C:\Program Files\nodejs`, or `MISS` with why not: no MSVC linker
+  found (install Visual Studio Build Tools with the C++ workload and a Windows SDK), a
+  linker or C compiler outside Visual Studio and Windows Kits or in a credential folder, no
+  Windows SDK, no C compiler (`cl.exe`), a variable of the developer prompt's environment
+  the Copilot CLI would start without, or a folder one names in Visual Studio or Windows
+  Kits that the sandbox can't read (issue #1524). It doesn't count against **Ready.**: only
+  Rust steps need it.
 
 On top of the sandbox, commands that name a URL, a path outside the workspace (other than
 the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
@@ -10133,8 +10153,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/watchdog.rs](src/watchdog.rs): the runtime-stall watchdog: a task on the agent's runtime beats every second, and a thread of its own says on stderr when the beats stop for 30 s of awake time and when they go on again
 - [src/trust.rs](src/trust.rs): allowlist (`peers.json`) and `p2pa1...` tickets
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
-- [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`), with per-access tool allowlists and the path-checking permission handler
-- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker, the Windows SDK and Node.js, and the model's temp folder
+- [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`, and the developer prompt's MSVC environment its model's shell gets on Windows), with per-access tool allowlists and the path-checking permission handler
+- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
 - [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach

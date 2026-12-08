@@ -118,7 +118,9 @@ pub(crate) fn report_line(ok: bool, what: &str, detail: &str) -> String {
 
 /// Doctor's line on whether a model step's sandboxed shell can link Rust code, and so build
 /// and run tests, on a Windows worker with these build tools and denied paths (issue #1319),
-/// with whether it can. It doesn't make the machine unready: only Rust steps need it.
+/// with whether it can: OK only when the Copilot CLI starts with a developer prompt's MSVC
+/// environment and the sandbox reads its folders, else what is missing (#1524). It doesn't
+/// make the machine unready: only Rust steps need it.
 pub fn model_linking_line(
     tools: &crate::llm::policy::BuildTools,
     denied: &[PathBuf],
@@ -1379,16 +1381,20 @@ mod tests {
             .path()
             .join("Microsoft Visual Studio")
             .join("BuildTools");
-        let (bin, sdk) = (vs.join("bin"), root.path().join("Windows Kits").join("um"));
+        let vc = vs.join("VC");
+        let (bin, sdk) = (vc.join("bin"), root.path().join("Windows Kits").join("um"));
+        let (vc_lib, include) = (vc.join("lib"), vc.join("include"));
         let elsewhere = root.path().join("linker");
-        for folder in [&bin, &sdk, &elsewhere] {
+        for folder in [&bin, &sdk, &vc_lib, &include, &elsewhere] {
             std::fs::create_dir_all(folder).unwrap();
         }
         let tools = |linker: &Path, lib: &[&Path]| {
             let found = FoundLinker {
                 linker: linker.join("link.exe"),
+                compiler: Some(linker.join("cl.exe")),
                 lib: lib.iter().map(|p| p.to_path_buf()).collect(),
-                path: Vec::new(),
+                include: vec![include.clone()],
+                ..FoundLinker::default()
             };
             BuildTools::locate(Some(found), None)
         };
@@ -1402,7 +1408,8 @@ mod tests {
             !ok && line.contains("isn't in one"),
             "a denied linker: {line}"
         );
-        let (ok, line) = model_linking_line(&tools(&bin, &[sdk.as_path()]), &[]);
+        let libs = [vc_lib.as_path(), sdk.as_path()];
+        let (ok, line) = model_linking_line(&tools(&bin, &libs), &[]);
         assert!(ok, "{line}");
         assert!(line.starts_with("  OK   model linking (Rust)"), "{line}");
         assert!(
@@ -1410,6 +1417,63 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("no Node.js found on PATH"), "{line}");
+    }
+
+    /// Issue #1524: doctor's model linking line says OK only when the Copilot CLI starts with
+    /// the MSVC environment a developer prompt has (PATH, LIB, INCLUDE, LIBPATH and
+    /// VCINSTALLDIR) and the sandbox reads the folders it names in Visual Studio and Windows
+    /// Kits, `cl.exe`'s too; otherwise it says what is missing: the C compiler, a variable the
+    /// CLI wouldn't get, or a folder the sandbox can't read.
+    #[test]
+    fn doctor_says_what_a_models_shell_misses_of_a_developer_prompts_msvc_environment() {
+        use crate::llm::policy::tests::FakeMsvc;
+        use crate::llm::policy::{BuildTools, FoundLinker};
+        let root = tempfile::tempdir().unwrap();
+        let msvc = FakeMsvc::new(root.path());
+        let doctor = |found: FoundLinker, denied: &[PathBuf]| {
+            model_linking_line(&BuildTools::locate(Some(found), None), denied)
+        };
+        let (ok, line) = doctor(msvc.found(), &[]);
+        assert!(ok, "{line}");
+        for want in [
+            "OK   model linking (Rust)",
+            "its shell gets a developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR",
+            "cl.exe",
+        ] {
+            assert!(line.contains(want), "{want:?} in {line}");
+        }
+        let miss = |found: FoundLinker, denied: &[PathBuf], want: &str| {
+            let (ok, line) = doctor(found, denied);
+            assert!(!ok, "{line}");
+            assert!(line.starts_with("  MISS model linking (Rust)"), "{line}");
+            assert!(line.contains(want), "{want:?} in {line}");
+        };
+
+        let mut found = msvc.found();
+        found.compiler = None;
+        miss(found, &[], "no C compiler (cl.exe) was found");
+        let mut found = msvc.found();
+        found.include.clear();
+        miss(found, &[], "the Copilot CLI would start without INCLUDE of");
+        // A linker outside Visual C++'s folder: no VCINSTALLDIR, nor its toolset's libraries.
+        let mut found = msvc.found();
+        found.linker = msvc.sdk_bin.join("link.exe");
+        found.compiler = Some(msvc.sdk_bin.join("cl.exe"));
+        found.libpath.clear();
+        miss(
+            found,
+            &[],
+            "would start without LIBPATH and VCINSTALLDIR of",
+        );
+
+        // A credential store in a folder INCLUDE names, and INCLUDE only outside Visual Studio
+        // and Windows Kits.
+        let um_include = &msvc.sdk_include[1];
+        let unread = format!("can't read {}, which INCLUDE names", um_include.display());
+        miss(msvc.found(), &[um_include.join(".azure")], &unread);
+        let mut found = msvc.found();
+        found.include = vec![msvc.elsewhere[2].clone()];
+        miss(found, &[], "none of the folders INCLUDE names is in one");
     }
 
     #[test]

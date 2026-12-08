@@ -248,6 +248,14 @@ the repository asks for (`engines`, `.nvmrc`, `requires-python`, `.python-versio
 `go.mod`, `global.json`) and the fix. The agent looks tools up on the `PATH` it started
 with: after installing one or changing `PATH`, restart the agent.
 
+**A model's own builds (Windows).** When a model builds or tests Rust code in its shell on a
+Windows worker and stops at `linker 'link.exe' not found` or `failed to find tool "cl.exe"`,
+run `proofkin doctor` on the worker. Its `model linking (Rust)` line says `OK` only when the
+Copilot CLI starts with the `PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR` of a
+Visual Studio developer prompt and the model's sandbox reads the folders they name in Visual
+Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
+starts: after installing or updating Visual Studio, restart the agent.
+
 ## Faster builds on a Windows worker
 
 **Symptoms.** On a Windows worker, a Rust folder's checks take much longer than the same

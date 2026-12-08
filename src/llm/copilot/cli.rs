@@ -315,6 +315,36 @@ fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
     }
 }
 
+/// The variables the Copilot CLI starts with in place of this process's for a model's shell,
+/// which gets the CLI's environment: the MSVC environment a Visual Studio developer prompt has
+/// for the toolset `tools` found (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`,
+/// #1524), and a `PATH` (the developer prompt's, else `path`) with the Node.js its `node`
+/// really runs first (#17). They reach the shell only through the CLI's environment
+/// ([`env_with_overrides`]), never through a prefix of its commands: the CLI would take every
+/// folder a `$env:PATH = …` names for a path the command uses, which the shell check refuses
+/// (#1507).
+pub(super) async fn shell_env(
+    tools: &BuildTools,
+    path: Option<OsString>,
+) -> Vec<(String, OsString)> {
+    let mut env = tools.developer_env();
+    let developer = env.iter().position(|(name, _)| name == "PATH");
+    let path = developer.map(|at| env[at].1.clone()).or(path);
+    if let Some(path) = path
+        && let Some(real) = path_with_real_node(&path).await
+    {
+        match developer {
+            Some(at) => env[at].1 = real,
+            None => env.push(("PATH".to_owned(), real)),
+        }
+    }
+    env
+}
+
+/// The environment the Copilot CLI starts with: `inherited`, this process's, with `overrides`
+/// in place of the variables they name (in this platform's case rules). The overrides hold
+/// what a model's shell needs of it ([`shell_env`]), such as a developer prompt's MSVC
+/// environment.
 fn env_with_overrides(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     overrides: &[(String, OsString)],
