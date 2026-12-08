@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SKILLS-NAMED-1",
+      "area": "plans",
+      "claim": "A plan step in a linked repository's folder may name a skill that only the repository keeps in `.proofkin/skills/` (`skill=proofkin-dev` with no profile skill of that name): the plan check and prepare find it in the repository's clone on the boss, the step sends the name with no text, and the worker that runs it puts the repository's skill in the prompt, its signed output saying that the step names it (#1540).",
+      "tests": [
+        "agents::a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it"
+      ]
+    },
+    {
+      "id": "REPO-SKILLS-NAMED-2",
+      "area": "plans",
+      "claim": "A skill= name that no built-in, profile, plugin or repository skill has still fails the plan check and prepare, with an error that names each source checked: the built-in, profile and plugin skills, and, for a step in a linked repository's folder, the skills its clone keeps in `.proofkin/skills/` (with the files left out there), or, in a folder no repository is linked as, that it has no repository skills to check. A repository's skills are named only in its own folder (#1540).",
+      "tests": [
+        "lib::plan::a_skill_no_source_has_fails_the_check_and_prepare_naming_each_source_checked"
+      ]
+    },
+    {
+      "id": "REPO-SKILLS-NAMED-3",
+      "area": "plans",
+      "claim": "The plan check warns when a peer from before repository skills (v0.56.1) could run a step that names a skill only its folder's repository keeps: that peer would run the step without it. A peer that reads repository skills, or a skill the boss sends, gets no warning (#1540).",
+      "tests": [
+        "lib::plan::checking::the_plan_check_warns_when_a_peer_before_repository_skills_could_run_a_step_naming_one"
+      ]
+    }
+  ]
+}

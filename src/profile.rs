@@ -2128,12 +2128,14 @@ impl Profile {
     }
 
     /// Built-in skills, this profile's own (`skills/`) and those of its enabled plugins, with
-    /// its agents: its own, its agent factory's released ones and its plugins'.
+    /// its agents: its own, its agent factory's released ones and its plugins'. A step in a
+    /// linked repository's folder may also name the skills the repository keeps.
     pub fn skills(&self) -> crate::skills::Skills {
         crate::skills::Skills::new(self.dir.join("skills"))
             .with_plugins(self.plugins().skills())
             .with_plugin_agents(self.plugins().agents())
             .with_factory(crate::factory::FactoryStore::of(self))
+            .with_linked_repos(self.repos_path())
     }
 
     /// Plugins imported into this profile (see [`crate::plugins`]).

@@ -24,11 +24,23 @@ front matter), so every peer and provider works the same way.
 | **Repository** | `.proofkin/skills/<name>.md` at the top of a repository (a peer's shared folder), tracked by git and versioned with its code | The repository's contributors, through its reviews |
 
 A step names built-in, profile and plugin skills with `skill=a,b` (or through its `agent=`),
-and the boss (the requester) puts their text in the prompt. Repository skills aren't named:
-they go with **every model task in their folder**, plan steps included, whichever peer runs
-it. The peer that runs the task reads them from the task's own workspace (its worktree, at
-the commit it works on, with earlier work applied), so a step always follows the skills of
+and the boss (the requester) puts their text in the prompt. Repository skills needn't be
+named: they go with **every model task in their folder**, plan steps included, whichever peer
+runs it. The peer that runs the task reads them from the task's own workspace (its worktree,
+at the commit it works on, with earlier work applied), so a step always follows the skills of
 the code it changes. Chat questions and lead turns don't get them.
+
+A step in a linked repository's folder may still name one of the repository's skills that no
+built-in, profile or plugin skill has (`skill=proofkin-dev`). For the plan check and when the
+plan starts, the boss finds it in `.proofkin/skills/` of its clone of the repository (the
+repository linked as the step's folder); the step sends its name with no text, and the peer
+that runs it puts the repository's skill in the prompt. A repository's skills are named only in
+its own folder. A name that no source has fails the plan check, and the error names each source
+checked:
+
+```text
+there is no skill 'nope': no built-in, profile or plugin skill has that name (see proofkin skill list), and the clone of acme/app, the repository linked as folder 'app', has none in .proofkin/skills/
+```
 
 A linked repository's folder can also have a skill its owner saved with
 [Learn this repository](../README.md#learn-this-repository): that one is kept with the
@@ -45,7 +57,8 @@ maintainers to review and merge like code.
 
 For a step's `skill=` names, on the boss: a **profile** skill replaces a **built-in** one of
 the same name; a **plugin** skill gets the short name only when no built-in or profile skill
-has it.
+has it; a name none of them has is a **repository** skill's, if the step's folder's
+repository keeps one by that name.
 
 On the peer that runs the step, a **repository** skill of the same name as one of the step's
 skills **takes its place**: its text is where the requester's was, and the requester's text
@@ -94,6 +107,7 @@ of it:
 ```text
 **Repository skill** `house-style` (`.proofkin/skills/house-style.md`): SHA-256 `1a2b3c4d5e6f…`
 **Repository skill** `implement-change` (`.proofkin/skills/implement-change.md`): SHA-256 `…`, instead of the requester's skill of that name
+**Repository skill** `proofkin-dev` (`.proofkin/skills/proofkin-dev.md`): SHA-256 `…`, which the step names (the requester has no skill of that name)
 **Repository skill** `release-notes` (`.proofkin/skills/release-notes.md`): SHA-256 `…`, not used: the requester's skill of that name overrides it
 **Repository skill** left out: .proofkin/skills/big.md: it is over 64 KB; skills go into prompts, keep them short
 ```
@@ -158,13 +172,18 @@ goes with every step in a folder of this repository: where the code is (`src/pla
 build and run only the tests a change adds, how web UI tests load the page, how to check that a
 split is a plain move, and the release gates (`changed_tests::SINCE`). It used to live only in
 one owner's profile; a profile skill named `proofkin-dev` now gives way to it, so remove that
-copy (`proofkin skill remove proofkin-dev`). The test
+copy (`proofkin skill remove proofkin-dev`). Plans may keep naming the skill
+(`skill=proofkin-dev`) in this repository's folders: with no profile copy, the boss finds it
+in its clone of the repository. The test
 `the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists` in
 `tests/agents.rs` checks that it loads and goes with a step here, and that every path it names
-exists.
+exists; `a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it`
+checks that a step may name it with no profile copy.
 
 ## Older peers
 
-A peer older than repository skills doesn't read them. A boss older than them doesn't tell
-the peer where its skills are in the prompt: a repository skill of the same name then goes
-first among the instructions, next to the boss's (the signed output says so).
+A peer older than repository skills (v0.56.1) doesn't read them, so a step that names a skill
+only its repository keeps runs there without it: the plan check warns when such a peer could
+run the step. A boss older than them doesn't tell the peer where its skills are in the
+prompt: a repository skill of the same name then goes first among the instructions, next to
+the boss's (the signed output says so).

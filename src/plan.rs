@@ -823,7 +823,9 @@ pub struct Plan {
 
 impl Plan {
     /// The plan as it is sent: each step's `skill=` instructions and `context=`
-    /// knowledge put in front of its prompt. Fails if a skill or topic doesn't exist.
+    /// knowledge put in front of its prompt. Fails if a skill or topic doesn't exist. A skill
+    /// that only the step's folder's linked repository keeps is sent by name, with no text:
+    /// the worker puts the repository's skill in the prompt (see [`Skills::sections_in`]).
     pub fn prepare(&self, kb: &KnowledgeBase, skills: &Skills) -> Result<Plan> {
         let mut plan = self.with_knowledge(kb)?;
         for step in &mut plan.steps {
@@ -856,10 +858,14 @@ impl Plan {
                 .map(|a| format!("\n### Agent: {}\n{}\n", a.name, a.instructions))
                 .unwrap_or_default();
             let (text, sections) = skills
-                .sections(&step.skills)
+                .sections_in(&step.skills, step.share.as_deref())
                 .with_context(|| format!("step '{}'", step.id))?;
             instructions += &text;
             step.skill_sections = sections;
+            // Only skills its folder's repository keeps: the worker puts them in front.
+            if instructions.is_empty() {
+                continue;
+            }
             step.keep_brief();
             step.prompt = format!(
                 "Follow these instructions:\n{instructions}\n---\n{}",
@@ -1963,6 +1969,81 @@ mod tests {
                 .to_string()
                 .contains("step 'a'")
         );
+    }
+
+    /// A skill= name that no built-in, profile, plugin or repository skill has still fails the
+    /// plan check and prepare, and the error names each source checked: in a linked
+    /// repository's folder, the skills its clone keeps in `.proofkin/skills/` (and the files
+    /// left out there); in a folder no repository is linked as, where a repository's skills
+    /// don't go, that it has none to check (#1540).
+    #[test]
+    fn a_skill_no_source_has_fails_the_check_and_prepare_naming_each_source_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let clone = dir.path().join("clones").join("app");
+        let in_repo = clone.join(crate::repository_skills::DIR);
+        std::fs::create_dir_all(&in_repo).unwrap();
+        std::fs::write(
+            in_repo.join("house-style.md"),
+            "---\nname: house-style\n---\nTabs.",
+        )
+        .unwrap();
+        std::fs::write(in_repo.join("empty.md"), "---\nname: empty\n---\n").unwrap();
+        let repos = dir.path().join("repos.json");
+        let linked = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        };
+        let store = crate::github::RepoStore {
+            repos: vec![linked],
+        };
+        store.save(&repos).unwrap();
+        let skills = Skills::new(dir.path().join("skills")).with_linked_repos(&repos);
+        let tried = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            let checked = preflight(
+                &plan,
+                &[],
+                &SquadStore::default(),
+                &kb,
+                &skills,
+                &Recipients::default(),
+            );
+            let found: Vec<String> = checked
+                .into_iter()
+                .filter(|p| p.error && p.message.contains("skill"))
+                .map(|p| p.message)
+                .collect();
+            let prepared = plan.prepare(&kb, &skills).map(|_| ());
+            (found, prepared.map_err(|e| format!("{e:#}")))
+        };
+        let unchecked = "there is no skill 'nope': no built-in, profile or plugin skill has \
+                         that name (see proofkin skill list)";
+
+        let in_app = format!(
+            "{unchecked}, and the clone of acme/app, the repository linked as folder 'app', has \
+             none in .proofkin/skills/ (left out there: .proofkin/skills/empty.md: it has no \
+             instructions after its front matter)"
+        );
+        let (found, prepared) = tried("a @x:app skill=house-style,nope do");
+        assert_eq!(found, [in_app.as_str()]);
+        assert_eq!(prepared, Err(format!("step 'a': {in_app}")));
+
+        // The repository's skills don't go with steps in another folder.
+        let in_web = "there is no skill 'house-style': no built-in, profile or plugin skill has \
+                      that name (see proofkin skill list), and no repository is linked as folder \
+                      'web', so there are no repository skills (.proofkin/skills/) to check";
+        let (found, prepared) = tried("b @x:web skill=house-style do");
+        assert_eq!(found, [in_web]);
+        assert_eq!(prepared, Err(format!("step 'b': {in_web}")));
+
+        let (found, prepared) = tried("c @x skill=nope do");
+        assert_eq!(found, [unchecked]);
+        assert_eq!(prepared, Err(format!("step 'c': {unchecked}")));
+        assert_eq!(format!("{:#}", skills.text("nope").unwrap_err()), unchecked);
     }
 
     #[test]

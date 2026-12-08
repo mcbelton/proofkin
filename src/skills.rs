@@ -9,6 +9,8 @@
 //! with every model task in its folder, on the worker that runs it, and replace the
 //! requester's skill of the same name unless that is a profile skill whose front matter
 //! says `overrides: repository` (see [`crate::repository_skills`] and `docs/skills.md`).
+//! A step in a linked repository's folder may name one that no other skill has: the boss
+//! finds it in the repository's clone and sends the name alone ([`Skills::sections_in`]).
 //!
 //! A skill is Markdown with front matter:
 //!
@@ -436,6 +438,26 @@ pub struct Skills {
     plugin_agents: Vec<PluginAgentRef>,
     /// The profile's agent factory: its agents' releases (see [`crate::factory::release`]).
     factory: Option<crate::factory::FactoryStore>,
+    /// Where the profile's linked repositories are listed (see [`Skills::with_linked_repos`]).
+    linked_repos: Option<PathBuf>,
+}
+
+/// What a step's folder has of its repository's own skills, for [`Skills::sections_in`].
+#[derive(Default)]
+struct FolderSkills {
+    /// The skills the clone of the repository linked as the folder keeps.
+    names: Vec<String>,
+    /// What an error about a name none of the sources has says of them (see [`missing`]).
+    checked: String,
+}
+
+/// The error for skill `name` when no source has it: built-in, profile and plugin skills,
+/// then `repository`, what the step's folder's repository skills were (see [`FolderSkills`]).
+fn missing(name: &str, repository: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "there is no skill '{name}': no built-in, profile or plugin skill has that name \
+         (see proofkin skill list){repository}"
+    )
 }
 
 impl Skills {
@@ -448,7 +470,17 @@ impl Skills {
             plugins: Vec::new(),
             plugin_agents: Vec::new(),
             factory: None,
+            linked_repos: None,
         }
+    }
+
+    /// With the repositories linked to the profile, listed in `repos` (its `repos.json`, see
+    /// [`crate::github::RepoStore`]): a step in one's folder may name a skill that only the
+    /// repository keeps in `.proofkin/skills/`, as its clone here has it (see
+    /// [`Skills::sections_in`]).
+    pub fn with_linked_repos(mut self, repos: impl Into<PathBuf>) -> Self {
+        self.linked_repos = Some(repos.into());
+        self
     }
 
     /// With the released agents of the profile's agent factory, after its own agents and
@@ -506,28 +538,80 @@ impl Skills {
             .or_else(|| self.plugins.iter().find(|s| s.name == name))
     }
 
-    /// The skill's full text (front matter included).
+    /// The skill's full text (front matter included): the profile's own, else the built-in,
+    /// else an enabled plugin's. A name none of them has fails, naming the sources checked.
     pub fn text(&self, name: &str) -> Result<String> {
+        self.found(name)?.ok_or_else(|| missing(name, ""))
+    }
+
+    /// [`Skills::text`], or None when no built-in, profile or plugin skill has `name`.
+    fn found(&self, name: &str) -> Result<Option<String>> {
         if let Some(text) = self.own(name) {
-            return Ok(text);
+            return Ok(Some(text));
         }
         if let Some(text) = Self::built_in(name) {
-            return Ok(text.to_owned());
+            return Ok(Some(text.to_owned()));
         }
-        if let Some(skill) = self.plugin(name) {
-            let meta = std::fs::metadata(&skill.path).with_context(|| {
-                format!(
-                    "skill '{name}' of plugin '{}' is missing; update the plugin",
-                    skill.plugin
-                )
-            })?;
-            if meta.len() > MAX_SKILL_BYTES {
-                bail!("skill '{name}' of plugin '{}' is over 64 KB", skill.plugin);
-            }
-            return std::fs::read_to_string(&skill.path)
-                .with_context(|| format!("reading skill '{name}' of plugin '{}'", skill.plugin));
+        let Some(skill) = self.plugin(name) else {
+            return Ok(None);
+        };
+        let meta = std::fs::metadata(&skill.path).with_context(|| {
+            format!(
+                "skill '{name}' of plugin '{}' is missing; update the plugin",
+                skill.plugin
+            )
+        })?;
+        if meta.len() > MAX_SKILL_BYTES {
+            bail!("skill '{name}' of plugin '{}' is over 64 KB", skill.plugin);
         }
-        bail!("there is no skill '{name}' (see proofkin skill list)")
+        std::fs::read_to_string(&skill.path)
+            .with_context(|| format!("reading skill '{name}' of plugin '{}'", skill.plugin))
+            .map(Some)
+    }
+
+    /// The skills the clone of the repository linked as `folder` keeps in
+    /// `.proofkin/skills/` (see [`crate::repository_skills::load`]), read as the plan
+    /// drafter reads its plan conventions ([`crate::plan::conventions::Linked::load`]).
+    fn folder_skills(&self, folder: Option<&str>) -> FolderSkills {
+        use crate::repository_skills::DIR;
+        let Some(folder) = folder else {
+            return FolderSkills::default();
+        };
+        let none = |checked: String| FolderSkills {
+            names: Vec::new(),
+            checked,
+        };
+        let store = match &self.linked_repos {
+            Some(path) => match crate::github::RepoStore::load(path) {
+                Ok(store) => store,
+                Err(e) => {
+                    return none(format!(
+                        ", and the repository skills ({DIR}/) of folder '{folder}' weren't \
+                         checked: the linked repositories can't be read: {e:#}"
+                    ));
+                }
+            },
+            None => crate::github::RepoStore::default(),
+        };
+        let Some(repo) = store.repos.iter().find(|r| r.name == folder) else {
+            return none(format!(
+                ", and no repository is linked as folder '{folder}', so there are no \
+                 repository skills ({DIR}/) to check"
+            ));
+        };
+        let loaded = crate::repository_skills::load(&repo.path);
+        let mut checked = format!(
+            ", and the clone of {}, the repository linked as folder '{folder}', has none in \
+             {DIR}/",
+            repo.slug
+        );
+        if !loaded.left_out.is_empty() {
+            checked += &format!(" (left out there: {})", loaded.left_out.join("; "));
+        }
+        FolderSkills {
+            names: loaded.skills.into_iter().map(|s| s.name).collect(),
+            checked,
+        }
     }
 
     pub fn list(&self) -> Vec<SkillInfo> {
@@ -616,19 +700,49 @@ impl Skills {
 
     /// The instructions for a prompt: each skill's body under a heading.
     pub fn instructions(&self, names: &[String]) -> Result<String> {
-        Ok(self.sections(names)?.0)
+        self.instructions_in(names, None)
+    }
+
+    /// [`Skills::instructions`] for a step in `folder` (see [`Skills::sections_in`]).
+    pub fn instructions_in(&self, names: &[String], folder: Option<&str>) -> Result<String> {
+        Ok(self.sections_in(names, folder)?.0)
     }
 
     /// [`Skills::instructions`], with where each skill is in them for the worker.
     pub fn sections(&self, names: &[String]) -> Result<(String, Vec<SkillSection>)> {
+        self.sections_in(names, None)
+    }
+
+    /// [`Skills::sections`] for a step in `folder`. A name that no built-in, profile or plugin
+    /// skill has, but the repository linked as `folder` keeps (see
+    /// [`Skills::with_linked_repos`]), gets no text or section: the worker that runs the step
+    /// puts the repository's skill in its prompt (see [`crate::repository_skills`]). A name
+    /// no source has fails, naming each source checked.
+    pub fn sections_in(
+        &self,
+        names: &[String],
+        folder: Option<&str>,
+    ) -> Result<(String, Vec<SkillSection>)> {
         let mut text = String::new();
         let mut sections = Vec::new();
+        // The folder's repository skills, read once a name needs them.
+        let mut in_folder: Option<FolderSkills> = None;
         for name in names {
             // Only the owner's own skills may override a repository's.
             let own = self.own(name);
             let full = match &own {
                 Some(own) => own.clone(),
-                None => self.text(name)?,
+                None => match self.found(name)? {
+                    Some(full) => full,
+                    None => {
+                        let repository =
+                            in_folder.get_or_insert_with(|| self.folder_skills(folder));
+                        if !repository.names.contains(name) {
+                            return Err(missing(name, &repository.checked));
+                        }
+                        continue;
+                    }
+                },
             };
             let body = parse(&full).1.trim();
             text += &format!("\n### Skill: {name}\n{body}\n");
