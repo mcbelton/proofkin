@@ -64,10 +64,37 @@ pub(super) struct Fake {
     pub(super) refuse_foreign_link: bool,
     /// Each edit of a plan record: when, and its text.
     pub(super) edits: Mutex<Vec<(tokio::time::Instant, String)>>,
+    /// The account's pacer (none: what the tracker creates isn't spaced).
+    pub(super) pacer: Option<Arc<Pacer>>,
+    /// Each request that creates content (issues, sub-issue and blocked-by links, comments,
+    /// labels), refused or not: when it came, and how much it creates.
+    pub(super) content: Mutex<Vec<(tokio::time::Instant, usize)>>,
+    /// GitHub refuses the next requests that create content as submitted too quickly: it
+    /// makes their first `.0` mutations and refuses the next (those after it get no data
+    /// and no error), or the whole request when `.0` is 0, asking to wait `.1` (none: it
+    /// doesn't say).
+    pub(super) too_quick: Mutex<std::collections::VecDeque<(usize, Option<Duration>)>>,
+    /// Issues GitHub doesn't make the first time it is asked to, by title: it refuses them as
+    /// submitted too quickly (true), or answers them with no data and no error (false), as it
+    /// may beside such a refusal, asking to wait `quick_wait` (none: it doesn't say).
+    pub(super) quick_titles: Mutex<Vec<(String, bool)>>,
+    pub(super) quick_wait: Option<Duration>,
 }
 
 /// What GitHub answers to a 101st sub-issue.
 const FULL: &str = "Parent cannot have more than 100 sub-issues";
+
+/// The mutations that create content, which GitHub limits.
+const CONTENT: [&str; 5] = [
+    "createIssue",
+    "addSubIssue",
+    "addBlockedBy",
+    "addComment",
+    "createLabel",
+];
+
+/// What GitHub says of content created too fast (a secondary rate limit).
+const TOO_QUICK: &str = "was submitted too quickly";
 
 const STATUSES: &[(&str, &str)] = &[
     ("o-todo", "Todo"),
@@ -371,6 +398,17 @@ impl Fake {
             .collect()
     }
 
+    /// Whether GitHub doesn't make the issue `input` asks for this time (see
+    /// [`Fake::quick_titles`]): it refuses it as submitted too quickly (true), or answers
+    /// it with nothing (false).
+    fn quick(&self, input: &Value) -> Option<bool> {
+        let mut quick = self.quick_titles.lock().unwrap();
+        let at = quick
+            .iter()
+            .position(|(title, _)| input["title"] == *title)?;
+        Some(quick.remove(at).1)
+    }
+
     pub(super) fn status(&self, n: u64) -> Option<String> {
         self.issues.lock().unwrap()[&n].status.clone()
     }
@@ -562,8 +600,23 @@ impl Api for Fake {
                 } else {
                     None
                 };
+                let content: usize = CONTENT
+                    .iter()
+                    .map(|field| query.matches(&format!(": {field}(")).count())
+                    .sum();
+                let mut too_quick = None;
+                if content > 0 {
+                    let now = tokio::time::Instant::now();
+                    self.content.lock().unwrap().push((now, content));
+                    too_quick = self.too_quick.lock().unwrap().pop_front();
+                }
+                if let Some((0, retry_after)) = too_quick {
+                    let said = TOO_QUICK.to_owned();
+                    return Err(api::RateLimited { said, retry_after }.into());
+                }
                 let mut data = serde_json::Map::new();
                 let mut errors = Vec::new();
+                let mut quick = false;
                 for part in query.split(" m").skip(1) {
                     if failure == Some(false) {
                         break;
@@ -577,6 +630,33 @@ impl Api for Fake {
                     let field = rest.split('(').next().unwrap();
                     let input = variables[format!("m{i}")].clone();
                     let alias = format!("m{i}");
+                    if let Some((made, _)) = too_quick
+                        && i >= made
+                    {
+                        if i == made {
+                            errors.push(GqlError {
+                                message: TOO_QUICK.to_owned(),
+                                path: vec![json!(alias)],
+                                ..GqlError::default()
+                            });
+                        }
+                        data.insert(alias, Value::Null);
+                        continue;
+                    }
+                    if field == "createIssue"
+                        && let Some(refused) = self.quick(&input)
+                    {
+                        if refused {
+                            errors.push(GqlError {
+                                message: TOO_QUICK.to_owned(),
+                                path: vec![json!(alias)],
+                                ..GqlError::default()
+                            });
+                        }
+                        quick = true;
+                        data.insert(alias, Value::Null);
+                        continue;
+                    }
                     let result = self.mutate(field, &input);
                     if let Some(message) = result.get("__error").and_then(Value::as_str) {
                         errors.push(GqlError {
@@ -593,9 +673,11 @@ impl Api for Fake {
                 if failure.is_some() {
                     return Err(anyhow!("the GitHub CLI failed: gh: HTTP 502"));
                 }
+                let asked = self.quick_wait.filter(|_| quick);
                 return Ok(Reply {
                     data: Value::Object(data),
                     errors,
+                    retry_after: too_quick.and_then(|(_, wait)| wait).or(asked),
                 });
             }
             other => panic!("unexpected query {other}: {query}"),
@@ -603,7 +685,12 @@ impl Api for Fake {
         Ok(Reply {
             data,
             errors: Vec::new(),
+            retry_after: None,
         })
+    }
+
+    fn pacer(&self) -> Option<Arc<Pacer>> {
+        self.pacer.clone()
     }
 }
 

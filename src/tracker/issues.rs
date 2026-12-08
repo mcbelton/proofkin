@@ -20,6 +20,7 @@ impl Tracker {
             repo_id: text(repo, "id"),
             repo_url: text(repo, "url"),
             visibility: visibility(repo),
+            pacer: api.pacer(),
             api,
             config,
             board: None,
@@ -352,7 +353,18 @@ impl Tracker {
 
     /// Runs `ops` (in order, `BATCH` to a request); each one's result by position.
     pub(super) async fn run_ops(&self, name: &str, ops: Vec<Op>) -> Vec<Result<Value>> {
-        self.run_ops_in(name, ops, BATCH).await
+        self.run_ops_by(name, ops, Wait::Paced).await
+    }
+
+    /// Runs `ops` (in order, `BATCH` to a request), waiting for the account's [`Pacer`] as
+    /// `wait` says; each one's result by position.
+    pub(super) async fn run_ops_by(
+        &self,
+        name: &str,
+        ops: Vec<Op>,
+        wait: Wait,
+    ) -> Vec<Result<Value>> {
+        values(self.answer_ops_in(name, ops, BATCH, wait).await)
     }
 
     /// Runs `ops` (in order, `size` to a request); each one's result by position.
@@ -362,28 +374,27 @@ impl Tracker {
         ops: Vec<Op>,
         size: usize,
     ) -> Vec<Result<Value>> {
-        let answers = self.answer_ops_in(name, ops, size).await;
-        answers
-            .into_iter()
-            .map(|answer| {
-                let answer = answer?;
-                if answer.data.is_null() {
-                    bail!("{}", answer.error);
-                }
-                Ok(answer.data)
-            })
-            .collect()
+        values(self.answer_ops_in(name, ops, size, Wait::Paced).await)
     }
 
-    /// Runs `ops` (in order, `BATCH` to a request); what GitHub answered to each, by
-    /// position, or why their request failed.
-    async fn answer_ops(&self, name: &str, ops: Vec<Op>) -> Vec<Result<Answer>> {
-        self.answer_ops_in(name, ops, BATCH).await
+    /// Runs `ops` (in order, `BATCH` to a request), waiting for the account's [`Pacer`] as
+    /// `wait` says; what GitHub answered to each, by position, or why it has no answer.
+    async fn answer_ops(&self, name: &str, ops: Vec<Op>, wait: Wait) -> Vec<Result<Answer>> {
+        self.answer_ops_in(name, ops, BATCH, wait).await
     }
 
     /// Runs `ops` (in order, `size` to a request); what GitHub answered to each, by
-    /// position, or why their request failed.
-    async fn answer_ops_in(&self, name: &str, ops: Vec<Op>, size: usize) -> Vec<Result<Answer>> {
+    /// position, or why it has no answer: one GitHub refused for a secondary rate limit,
+    /// alone or with its request, fails with [`api::RateLimited`]. A request that creates
+    /// content waits for the account's [`Pacer`] as `wait` says (see [`Tracker::send`]): the
+    /// changes of one it holds back fail with [`HeldBack`].
+    async fn answer_ops_in(
+        &self,
+        name: &str,
+        ops: Vec<Op>,
+        size: usize,
+        wait: Wait,
+    ) -> Vec<Result<Answer>> {
         let mut results = Vec::with_capacity(ops.len());
         for chunk in ops.chunks(size.max(1)) {
             let mut vars = serde_json::Map::new();
@@ -401,30 +412,101 @@ impl Tracker {
                 decl.join(", "),
                 body.join(" ")
             );
-            match self.api.graphql(&query, Value::Object(vars)).await {
+            let content = chunk
+                .iter()
+                .filter(|op| pace::creates_content(op.field))
+                .count();
+            match self
+                .send(&query, Value::Object(vars), chunk.len(), content, wait)
+                .await
+            {
                 Ok(reply) => {
                     for i in 0..chunk.len() {
                         let alias = format!("m{i}");
-                        results.push(Ok(Answer {
-                            data: reply.data.get(&alias).cloned().unwrap_or(Value::Null),
-                            error: reply.error_for(&alias),
-                        }));
+                        results.push(match reply.rate_limited(&alias) {
+                            Some(limited) => Err(limited.into()),
+                            None => Ok(Answer {
+                                data: reply.data.get(&alias).cloned().unwrap_or(Value::Null),
+                                error: reply.error_for(&alias),
+                            }),
+                        });
                     }
                 }
                 Err(e) => {
+                    let limited = e.downcast_ref::<api::RateLimited>().cloned();
+                    let held = e.is::<HeldBack>();
                     let message = format!("{e:#}");
-                    results.extend(chunk.iter().map(|_| Err(anyhow!("{message}"))));
+                    results.extend(chunk.iter().map(|_| match &limited {
+                        Some(limited) => Err(limited.clone().into()),
+                        None if held => Err(HeldBack.into()),
+                        None => Err(anyhow!("{message}")),
+                    }));
                 }
             }
         }
         results
     }
 
-    /// Creates `new` issues, assigned to the account, with their labels and issue types.
-    /// If GitHub refuses those, the issues are made without them, and `.1` says why. An
-    /// issue GitHub refuses (it answers none) fails with [`Refused`], saying why; one it
-    /// refuses because its parent is full isn't tried again (see [`Tracker::place`]).
+    /// Sends mutation `query` of `ops` mutations, `content` of which create content, once
+    /// the account's [`Pacer`] lets it go, waiting for it as `wait` says: one it would hold
+    /// back longer isn't sent, and fails with [`HeldBack`]. A secondary rate limit GitHub
+    /// refuses it, or one of its mutations, for holds all content creation with the account
+    /// until GitHub's retry-after (or for a backoff).
+    async fn send(
+        &self,
+        query: &str,
+        vars: Value,
+        ops: usize,
+        content: usize,
+        wait: Wait,
+    ) -> Result<Reply> {
+        let Some(pacer) = &self.pacer else {
+            return self.api.graphql(query, vars).await;
+        };
+        let by = match wait {
+            Wait::Paced => None,
+            Wait::Never => Some(tokio::time::Instant::now()),
+            Wait::Until(by) => Some(by),
+        };
+        match by {
+            None => pacer.admit(content).await,
+            Some(by) => {
+                if !pacer.admit_by(content, by).await {
+                    return Err(HeldBack.into());
+                }
+            }
+        }
+        let reply = self.api.graphql(query, vars).await;
+        let limited = match &reply {
+            Err(e) => e.downcast_ref::<api::RateLimited>().cloned(),
+            Ok(reply) => (0..ops).find_map(|i| reply.rate_limited(&format!("m{i}"))),
+        };
+        match limited {
+            Some(limited) => pacer.limited(limited.retry_after),
+            None if content > 0 && reply.is_ok() => pacer.took(),
+            None => {}
+        }
+        reply
+    }
+
+    /// Creates `new` issues as [`Tracker::create_by`] does, waiting for the account's
+    /// [`Pacer`] as long as it holds them back.
     pub(super) async fn create(&self, new: &[NewIssue]) -> (Vec<Result<Issue>>, Option<String>) {
+        self.create_by(new, Wait::Paced).await
+    }
+
+    /// Creates `new` issues, assigned to the account, with their labels and issue types,
+    /// waiting for the account's [`Pacer`] as `wait` says. If GitHub refuses those, the
+    /// issues are made without them, and `.1` says why. An issue GitHub refuses (it answers
+    /// none) fails with [`Refused`], saying why; one it refuses because its parent is full
+    /// isn't tried again (see [`Tracker::place`]). Nor is one GitHub refuses for a
+    /// secondary rate limit ([`api::RateLimited`]), or one the pacer holds back
+    /// ([`HeldBack`]): GitHub made none of them, so they can be made later as they are.
+    pub(super) async fn create_by(
+        &self,
+        new: &[NewIssue],
+        wait: Wait,
+    ) -> (Vec<Result<Issue>>, Option<String>) {
         let ops = |assign: bool, marked: bool| {
             new.iter()
                 .map(|issue| {
@@ -491,16 +573,19 @@ impl Tracker {
         tries.extend([(true, false), (false, false)]);
         let (mut results, mut refused) = (Vec::new(), None);
         for (assign, marked) in tries {
-            let answers = self.answer_ops("CreateIssues", ops(assign, marked)).await;
+            let answers = self
+                .answer_ops("CreateIssues", ops(assign, marked), wait)
+                .await;
             results = answers
                 .into_iter()
                 .zip(new)
                 .map(|(answer, new)| made(answer, new))
                 .collect::<Vec<_>>();
-            // Without them, a full parent refuses its sub-issues all the same.
+            // Without them, a full parent refuses its sub-issues all the same, and GitHub's
+            // limit for creating content holds them back all the same.
             let settled = |r: &Result<Issue>| match r {
                 Ok(_) => true,
-                Err(e) => refused_as_full(e),
+                Err(e) => refused_as_full(e) || held_back(e),
             };
             if results.is_empty() || results.iter().any(settled) {
                 break;
@@ -519,20 +604,23 @@ impl Tracker {
     }
 
     /// Makes `new` issues and links the existing issues `link` (by node id) as sub-issues
-    /// of the last issue of `chain`. Those GitHub refuses because that issue has its
-    /// [`MAX_SUB_ISSUES`] go under the issue that continues it instead, which `chain` gets
-    /// (see [`Tracker::continue_chain`]). The issues made, by position, and why GitHub
-    /// refused their labels and types; `problems` say what couldn't be linked.
+    /// of the last issue of `chain`, waiting for the account's [`Pacer`] as `wait` says.
+    /// Those GitHub refuses because that issue has its [`MAX_SUB_ISSUES`] go under the issue
+    /// that continues it instead, which `chain` gets (see [`Tracker::continue_chain`]).
+    /// `problems` say what couldn't be linked, but for the links the pacer held back, which
+    /// [`Placed::held`] has.
     pub(super) async fn place(
         &self,
         chain: &mut Vec<Issue>,
         new: &[NewIssue],
         link: &[(&str, &Issue)],
         problems: &mut Vec<String>,
-    ) -> (Vec<Result<Issue>>, Option<String>) {
+        wait: Wait,
+    ) -> Placed {
         let mut made: Vec<Result<Issue>> =
             new.iter().map(|_| Err(anyhow!("it wasn't made"))).collect();
         let mut unlinked: BTreeMap<usize, String> = BTreeMap::new();
+        let mut held = Vec::new();
         let mut making: Vec<usize> = (0..new.len()).collect();
         let mut linking: Vec<usize> = (0..link.len()).collect();
         let mut refused = None;
@@ -547,7 +635,7 @@ impl Tracker {
                     ..new[*i].clone()
                 })
                 .collect();
-            let (results, why) = self.create(&batch).await;
+            let (results, why) = self.create_by(&batch, wait).await;
             refused = refused.or(why);
             let mut full = Vec::new();
             for (i, result) in making.iter().zip(results) {
@@ -566,10 +654,16 @@ impl Tracker {
                 })
                 .collect();
             let mut full_links = Vec::new();
-            for (i, answer) in linking.iter().zip(self.answer_ops("SubIssues", ops).await) {
+            let answers = self.answer_ops("SubIssues", ops, wait).await;
+            for (i, answer) in linking.iter().zip(answers) {
                 let why = match answer {
                     Ok(a) if a.data.pointer("/subIssue/id").is_some() => {
                         unlinked.remove(i);
+                        continue;
+                    }
+                    Err(e) if e.is::<HeldBack>() => {
+                        unlinked.remove(i);
+                        held.push(*i);
                         continue;
                     }
                     Ok(a) => a.error,
@@ -599,8 +693,26 @@ impl Tracker {
                 problems.push(format!("linking the issues: {why}"));
             }
         }
-        (made, refused)
+        Placed {
+            made,
+            refused,
+            held,
+        }
     }
+}
+
+/// What GitHub answered each change with: its data, or why it has none.
+fn values(answers: Vec<Result<Answer>>) -> Vec<Result<Value>> {
+    answers
+        .into_iter()
+        .map(|answer| {
+            let answer = answer?;
+            if answer.data.is_null() {
+                bail!("{}", answer.error);
+            }
+            Ok(answer.data)
+        })
+        .collect()
 }
 
 /// A tracker's settings and whether its board works.

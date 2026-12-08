@@ -12,12 +12,33 @@ impl Run {
 
     /// Runs `ops`; their failures (except `ignore`d ones) become problems.
     pub(super) async fn apply_ops(&mut self, name: &str, ops: Vec<Op>, what: &str) {
-        let results = self.tracker.run_ops(name, ops).await;
-        for e in results.into_iter().filter_map(Result::err) {
+        self.apply_ops_by(name, ops, what, Wait::Paced).await;
+    }
+
+    /// Runs `ops`, waiting for the account's pacer as `wait` says: those it holds back wait
+    /// for [`Run::catch_up`]. Their failures (except `ignore`d ones) become problems.
+    pub(super) async fn apply_ops_by(&mut self, name: &str, ops: Vec<Op>, what: &str, wait: Wait) {
+        let mut kept: Vec<Option<Op>> = match wait {
+            Wait::Paced => Vec::new(),
+            Wait::Never | Wait::Until(_) => ops.iter().cloned().map(Some).collect(),
+        };
+        let results = self.tracker.run_ops_by(name, ops, wait).await;
+        let mut held = Vec::new();
+        for (i, result) in results.into_iter().enumerate() {
+            let Err(e) = result else {
+                continue;
+            };
+            if e.is::<HeldBack>() {
+                held.extend(kept.get_mut(i).and_then(Option::take));
+                continue;
+            }
             let message = format!("{e:#}");
             if !message.to_lowercase().contains("already") {
                 self.problem(format!("{what}: {message}"));
             }
+        }
+        if !held.is_empty() {
+            self.late.ops.push((name.to_owned(), held, what.to_owned()));
         }
     }
 
@@ -150,6 +171,7 @@ impl Run {
         let mut new = Vec::new();
         let mut link = Vec::new();
         let mut taken = Vec::new();
+        let run_name = run_name_first(plan_id, run_id);
         for step in &plan.steps {
             if let Some(named) = &step.issue {
                 let issue = &existing[issue_repo(named).as_str()][&named.number()];
@@ -172,30 +194,17 @@ impl Run {
                 .flat_map(|i| &i.subs)
                 .find(|s| s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s))
             {
-                let (title, body) = (
-                    step_title(step, hide),
-                    step_body(step, run_id, agent, plan_id, hide),
-                );
-                let said = format!(
-                    "🔁 {} of **{agent}** took this issue over for its step `{}`: the title and text above are that step's now (the earlier run's are in the issue's history).",
-                    run_name_first(plan_id, run_id),
-                    step.id
-                );
-                taken.push(op(
-                    "updateIssue",
-                    "UpdateIssueInput",
-                    json!({ "id": sub.id, "title": title, "body": body }),
-                ));
-                taken.push(op(
-                    "addComment",
-                    "AddCommentInput",
-                    json!({ "subjectId": sub.id, "body": said }),
-                ));
+                let issue = NewIssue {
+                    title: step_title(step, hide),
+                    body: step_body(step, run_id, agent, plan_id, hide),
+                    ..NewIssue::default()
+                };
+                taken.extend(take_over(&sub.id, &step.id, &issue, &run_name, agent));
                 steps.insert(
                     step.id.clone(),
                     Issue {
-                        title,
-                        body,
+                        title: issue.title,
+                        body: issue.body,
                         ..sub.clone()
                     },
                 );
@@ -220,22 +229,47 @@ impl Run {
                 issue.issue_type.clone_from(&marks.step_type);
             }
         }
-        // Under the run's issue, or the one that continues it once it is full.
+        // Under the run's issue, or the one that continues it once it is full. The steps
+        // don't wait for theirs: those the account's pacer would hold back, or GitHub refuses
+        // for a secondary rate limit, are made later (see [`Run::catch_up`]).
         let issues: Vec<NewIssue> = new.iter().map(|(_, n)| n.clone()).collect();
-        let (made, refused) = tracker
-            .place(&mut chain, &issues, &link, &mut problems)
+        let placed = tracker
+            .place(&mut chain, &issues, &link, &mut problems, Wait::Never)
             .await;
-        if let Some(why) = refused {
-            problems.push(unmarked(plan.kind, &why));
+        if let Some(why) = &placed.refused {
+            problems.push(unmarked(plan.kind, why));
         }
-        for ((step, _), result) in new.iter().zip(made) {
+        let mut late = Late {
+            links: placed
+                .held
+                .iter()
+                .map(|i| (link[*i].0.to_owned(), link[*i].1.clone()))
+                .collect(),
+            ..Late::default()
+        };
+        for ((step, mut issue), result) in new.into_iter().zip(placed.made) {
             match result {
                 Ok(issue) => {
                     claim.take(&issue);
-                    steps.insert(step.clone(), issue);
+                    steps.insert(step, issue);
+                }
+                Err(e) if held_back(&e) => {
+                    if tracker.pacer.is_none() {
+                        late.at = late.at.max(Some(retry_at(&e)));
+                    }
+                    if placed.refused.is_some() {
+                        // GitHub refused them for the others: these go without them too.
+                        (issue.labels, issue.issue_type) = (Vec::new(), None);
+                    }
+                    late.issues.push((step, issue));
                 }
                 Err(e) => problems.push(format!("step {step} has no issue: {e:#}")),
             }
+        }
+        if !late.issues.is_empty() {
+            let note = late_note(late.issues.len());
+            problems.push(note.clone());
+            late.note = Some(note);
         }
         let first = chain.first().map(|i| i.number);
         let run_issue = chain.pop().context("the run has no issue")?;
@@ -303,30 +337,35 @@ impl Run {
             problems,
             last: HashMap::new(),
             open_runs,
-            _claim: claim,
+            claim,
             record: Record::new(plan, info, None),
+            late,
         };
         run.issue.open = true;
         run.seed_record().await;
-        run.post_record().await;
-        run.apply_ops("TakeOver", taken, "taking over earlier runs' sub-issues")
+        // Nor for the rest: what the pacer would hold back is done later too.
+        let wait = Wait::Never;
+        run.post_record(wait).await;
+        let what = "taking over earlier runs' sub-issues";
+        run.apply_ops_by("TakeOver", taken, what, wait).await;
+        run.apply_ops_by("LinkIssues", ops, "linking the issues", wait)
             .await;
-        run.apply_ops("LinkIssues", ops, "linking the issues").await;
         if run.tracker.board.is_some() {
-            run.put_on_board(plan).await;
+            run.put_on_board(plan, None).await;
         }
         Ok(run)
     }
 
     /// Puts the run's issues on the board: the run in progress (by its agent), its
-    /// steps to do (by who will do them).
-    async fn put_on_board(&mut self, plan: &Plan) {
+    /// steps to do (by who will do them); with `only`, just the issues of those steps.
+    async fn put_on_board(&mut self, plan: &Plan, only: Option<&[String]>) {
+        let wanted = |step: &str| only.is_none_or(|only| only.iter().any(|s| s == step));
         let mut missing: Vec<(Option<String>, String)> = Vec::new();
-        if self.issue.item.is_none() {
+        if only.is_none() && self.issue.item.is_none() {
             missing.push((None, self.issue.id.clone()));
         }
         for (step, issue) in &self.steps {
-            if issue.item.is_none() {
+            if wanted(step) && issue.item.is_none() {
                 missing.push((Some(step.clone()), issue.id.clone()));
             }
         }
@@ -348,11 +387,13 @@ impl Run {
             }
         }
         let mut ops = Vec::new();
-        if let Some(item) = &self.issue.item {
+        if only.is_none()
+            && let Some(item) = &self.issue.item
+        {
             ops.extend(self.tracker.status_op(item, Status::InProgress));
             ops.extend(self.tracker.agent_op(item, &self.agent));
         }
-        for step in &plan.steps {
+        for step in plan.steps.iter().filter(|s| wanted(&s.id)) {
             let Some(item) = self.steps.get(&step.id).and_then(|s| s.item.clone()) else {
                 continue;
             };
@@ -475,10 +516,26 @@ impl Run {
 
     /// Follows step `step` to `state` in the plan record and on its issue. When what it
     /// ended with may hold Microsoft 365 content (`m365`, see [`holds_m365`]), its comment
-    /// and its line in the record leave that out.
+    /// and its line in the record leave that out. A step whose issue is still to make (see
+    /// [`Late::issues`]) is followed on it from where it is once it is made.
     pub(super) async fn update(&mut self, step: &Step, state: &StepState, m365: bool) {
         self.note_step(step, state, m365).await;
         self.file_gaps(step, state, m365).await;
+        if self.late.issues.iter().any(|(id, _)| *id == step.id) {
+            self.late
+                .states
+                .insert(step.id.clone(), (state.clone(), m365));
+            return;
+        }
+        if self.late.record && self.steps.contains_key(&step.id) {
+            // Its issue's comments link the plan record: it goes first.
+            self.post_record(Wait::Paced).await;
+        }
+        self.follow_step(step, state, m365).await;
+    }
+
+    /// Follows step `step` to `state` on its issue, if it has one (see [`Run::update`]).
+    async fn follow_step(&mut self, step: &Step, state: &StepState, m365: bool) {
         let Some(issue) = self.steps.get(&step.id).cloned() else {
             return;
         };
@@ -743,6 +800,277 @@ impl Run {
             }
         }
     }
+
+    /// When to do what is late (see [`Run::catch_up`]): once the account's pacer would let
+    /// a request go, and not before [`Late::at`]; none if nothing is late.
+    pub(super) fn late_due(&self) -> Option<tokio::time::Instant> {
+        if self.late.is_empty() {
+            return None;
+        }
+        let mut due = self.late.at.unwrap_or_else(tokio::time::Instant::now);
+        if let Some(pacer) = &self.tracker.pacer {
+            due = due.max(pacer.free_at(1));
+        }
+        Some(due)
+    }
+
+    /// Does what is late, waiting for the account's pacer as `wait` says: posts the plan
+    /// record, makes the changes the pacer held back, then the step issues (see
+    /// [`Run::make_late`]). What the pacer holds back again, or GitHub refuses again for a
+    /// secondary rate limit, stays late.
+    pub(super) async fn catch_up(&mut self, plan: &Plan, wait: Wait) {
+        self.late.at = None;
+        if self.late.record {
+            self.post_record(wait).await;
+        }
+        for (name, ops, what) in std::mem::take(&mut self.late.ops) {
+            self.apply_ops_by(&name, ops, &what, wait).await;
+        }
+        if !self.late.issues.is_empty() || !self.late.links.is_empty() {
+            self.make_late(plan, wait).await;
+        }
+    }
+
+    /// Makes the step issues still to make under the run's issue (or the one that continues
+    /// it once it is full), and links the issues steps name that weren't linked yet. GitHub
+    /// made none of them, but an open sub-issue of the run's issue with a step's marker that
+    /// no run at the same time works on is used instead of a new one, as when a later run
+    /// tracks the same steps, so none is made twice. Each issue made then follows its step
+    /// (see [`Run::follow_late`]).
+    async fn make_late(&mut self, plan: &Plan, wait: Wait) {
+        let n = self.issue.number;
+        let read = self.tracker.issues_in(&self.issue.repo, &[n]).await;
+        let run_issue = match read.map(|mut found| found.remove(&n)) {
+            Ok(Some(issue)) => issue,
+            other => {
+                let why = other.err().map(|e| format!(": {e:#}")).unwrap_or_default();
+                self.late.why = Some(format!("the run's issue #{n} couldn't be read{why}"));
+                self.late.at = Some(tokio::time::Instant::now() + LATE_RETRY);
+                return;
+            }
+        };
+        self.late.why = None;
+        let run = run_name_first(self.record.info.plan, &self.run_id);
+        let (mut fresh, mut taken, mut new) = (Vec::new(), Vec::new(), Vec::new());
+        for (step, issue) in std::mem::take(&mut self.late.issues) {
+            let marker = step_marker(&step);
+            let found = run_issue
+                .subs
+                .iter()
+                .find(|s| s.open && s.body.contains(&marker) && self.claim.take(s));
+            let Some(sub) = found else {
+                new.push((step, issue));
+                continue;
+            };
+            if sub.title != issue.title || sub.body != issue.body {
+                taken.extend(take_over(&sub.id, &step, &issue, &run, &self.agent));
+            }
+            self.steps.insert(step.clone(), StepIssue::from(sub));
+            fresh.push(step);
+        }
+        let links = std::mem::take(&mut self.late.links);
+        let link: Vec<(&str, &Issue)> = links.iter().map(|(s, i)| (s.as_str(), i)).collect();
+        let issues: Vec<NewIssue> = new.iter().map(|(_, issue)| issue.clone()).collect();
+        let mut chain = vec![run_issue];
+        let mut problems = Vec::new();
+        let placed = self
+            .tracker
+            .place(&mut chain, &issues, &link, &mut problems, wait)
+            .await;
+        self.late.links = placed.held.iter().map(|i| links[*i].clone()).collect();
+        if let Some(why) = &placed.refused {
+            problems.push(unmarked(plan.kind, why));
+        }
+        let unpaced = self.tracker.pacer.is_none();
+        for ((step, mut issue), result) in new.into_iter().zip(placed.made) {
+            match result {
+                Ok(made) => {
+                    self.claim.take(&made);
+                    self.steps.insert(step.clone(), StepIssue::from(&made));
+                    fresh.push(step);
+                }
+                Err(e) if held_back(&e) => {
+                    if unpaced {
+                        self.late.at = self.late.at.max(Some(retry_at(&e)));
+                    }
+                    if placed.refused.is_some() {
+                        (issue.labels, issue.issue_type) = (Vec::new(), None);
+                    }
+                    self.late.issues.push((step, issue));
+                }
+                Err(e) => {
+                    self.late.states.remove(&step);
+                    problems.push(format!("step {step} has no issue: {e:#}"));
+                }
+            }
+        }
+        for problem in problems {
+            self.problem(problem);
+        }
+        self.late.made += fresh.len();
+        let what = "taking over earlier runs' sub-issues";
+        self.apply_ops_by("TakeOver", taken, what, wait).await;
+        if !fresh.is_empty() {
+            self.follow_late(plan, &fresh, wait).await;
+        }
+        if self.late.issues.is_empty() {
+            self.late.states.clear();
+            let (note, made) = (self.late.note.take(), self.late.made);
+            self.note_made(note.as_deref(), made);
+        }
+    }
+
+    /// Has the issues just made for steps `fresh` follow their steps like the others: each
+    /// is blocked by the issues of the steps it runs after and blocks those of the steps that
+    /// run after it, goes on the board, and follows its step from where it is, even if the
+    /// step has ended.
+    async fn follow_late(&mut self, plan: &Plan, fresh: &[String], wait: Wait) {
+        let is_fresh = |id: &String| fresh.contains(id);
+        let mut ops = Vec::new();
+        for step in &plan.steps {
+            let Some(issue) = self.steps.get(&step.id) else {
+                continue;
+            };
+            for dep in &step.after {
+                if let Some(blocking) = self.steps.get(dep)
+                    && (is_fresh(&step.id) || is_fresh(dep))
+                {
+                    ops.push(op(
+                        "addBlockedBy",
+                        "AddBlockedByInput",
+                        json!({ "issueId": issue.id, "blockingIssueId": blocking.id }),
+                    ));
+                }
+            }
+        }
+        self.apply_ops_by("LinkIssues", ops, "linking the issues", wait)
+            .await;
+        if self.tracker.board.is_some() {
+            self.put_on_board(plan, Some(fresh)).await;
+        }
+        for step in plan.steps.iter().filter(|s| is_fresh(&s.id)) {
+            if let Some((state, m365)) = self.late.states.remove(&step.id) {
+                self.follow_step(step, &state, m365).await;
+            }
+        }
+        self.record.changed = true;
+    }
+
+    /// When the run ends: does what is late if the account's pacer lets it within
+    /// [`LATE_WAIT`], then gives up on what still is. The run's problems name the steps
+    /// that still have no issue, and say what else wasn't done.
+    pub(super) async fn end_late(&mut self, plan: &Plan) {
+        if self.late.is_empty() {
+            return;
+        }
+        let by = tokio::time::Instant::now() + LATE_WAIT;
+        if let Some(due) = self.late_due()
+            && due <= by
+        {
+            tokio::time::sleep_until(due).await;
+            self.catch_up(plan, Wait::Until(by)).await;
+        }
+        let late = std::mem::take(&mut self.late);
+        self.note_made(late.note.as_deref(), late.made);
+        if !late.issues.is_empty() {
+            let steps: Vec<String> = late.issues.into_iter().map(|(step, _)| step).collect();
+            let why = late.why.unwrap_or_else(|| {
+                let them = if steps.len() == 1 { "it" } else { "them" };
+                format!(
+                    "GitHub's limit for creating issues didn't allow {them} before the run ended"
+                )
+            });
+            self.problem(format!("{} no issue: {why}", steps_have(&steps)));
+        }
+        let mut undone = Vec::new();
+        if late.record {
+            undone.push("posting the plan record".to_owned());
+        }
+        for (_, _, what) in late.ops {
+            if !undone.contains(&what) {
+                undone.push(what);
+            }
+        }
+        for (step, issue) in &late.links {
+            undone.push(format!(
+                "linking {}#{} (step {step}) as a sub-issue",
+                issue.repo, issue.number
+            ));
+        }
+        if !undone.is_empty() {
+            self.problem(format!(
+                "GitHub's limit for creating content didn't allow this before the run ended: {}",
+                undone.join("; ")
+            ));
+        }
+    }
+
+    /// Puts how many step issues were made late (`made`) in the run's problems, in place of
+    /// what they said when it started without them (`note`).
+    fn note_made(&mut self, note: Option<&str>, made: usize) {
+        let Some(note) = note.filter(|_| made > 0) else {
+            return;
+        };
+        if let Some(said) = self.problems.iter_mut().find(|p| p.as_str() == note) {
+            *said = made_note(made);
+        }
+    }
+}
+
+/// What a run's problems say when GitHub's limit for creating content held some of its step
+/// issues back (see [`Late`]).
+const LIMIT_REACHED: &str = "GitHub's limit for creating issues was reached";
+
+/// What a run's problems say when it starts without `n` step issues.
+fn late_note(n: usize) -> String {
+    let s = plural(n);
+    format!("{LIMIT_REACHED}; {n} step issue{s} will be created when it allows")
+}
+
+/// What they say instead once `n` of them were made.
+fn made_note(n: usize) -> String {
+    let (s, were) = if n == 1 { ("", "was") } else { ("s", "were") };
+    format!("{LIMIT_REACHED}; {n} step issue{s} {were} created when it allowed")
+}
+
+/// "step a has", or "steps a, b and c have".
+fn steps_have(steps: &[String]) -> String {
+    match steps {
+        [one] => format!("step {one} has"),
+        [first @ .., last] => format!("steps {} and {last} have", first.join(", ")),
+        [] => "no step has".to_owned(),
+    }
+}
+
+/// When to try again what GitHub refused for a secondary rate limit (`e`) with no pacer to
+/// wait for: once the time GitHub asked to wait is over, else after [`LATE_RETRY`].
+fn retry_at(e: &anyhow::Error) -> tokio::time::Instant {
+    let wait = e
+        .downcast_ref::<api::RateLimited>()
+        .and_then(|l| l.retry_after)
+        .filter(|wait| !wait.is_zero());
+    tokio::time::Instant::now() + wait.unwrap_or(LATE_RETRY)
+}
+
+/// The changes that take `sub`, an earlier run's sub-issue, over for step `step` of run `run`
+/// (as [`run_name_first`] says it) of `agent`: the step's title and text (`issue`), and a
+/// comment saying so.
+fn take_over(sub: &str, step: &str, issue: &NewIssue, run: &str, agent: &str) -> [Op; 2] {
+    let said = format!(
+        "🔁 {run} of **{agent}** took this issue over for its step `{step}`: the title and text above are that step's now (the earlier run's are in the issue's history)."
+    );
+    [
+        op(
+            "updateIssue",
+            "UpdateIssueInput",
+            json!({ "id": sub, "title": issue.title, "body": issue.body }),
+        ),
+        op(
+            "addComment",
+            "AddCommentInput",
+            json!({ "subjectId": sub, "body": said }),
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -750,7 +1078,7 @@ mod tests {
     use super::*;
     use crate::tracker::testing::{
         CROSS_REPO_PLAN, Fake, FakeIssue, PLAN, config, cross_repository_fake, done, evidence,
-        running,
+        problems, running,
     };
     use crate::tracker::tracking::start_with;
     use std::sync::Mutex;
@@ -1390,5 +1718,259 @@ mod tests {
         pass_a_run_on_issue_10(&fake, "acme/closed", close).await;
         assert!(!fake.open(10));
         assert_eq!(fake.status(10).as_deref(), Some("Done"));
+    }
+
+    /// Issue #10, "The parser", open: one a person names with `track: #10`.
+    fn the_parser() -> BTreeMap<u64, FakeIssue> {
+        let issue = FakeIssue {
+            number: 10,
+            title: "The parser".into(),
+            open: true,
+            body: "Its bugs.".into(),
+            ..FakeIssue::default()
+        };
+        BTreeMap::from([(10, issue)])
+    }
+
+    /// The issues of a run's steps GitHub refuses as "was submitted too quickly" when the run
+    /// starts, and those it answers beside them with no data and no error, don't hold up the
+    /// steps: the run starts without them, and its problems (the feed) say so once, naming
+    /// GitHub's limit, not that GitHub didn't say why. Once the minute GitHub asked to wait is
+    /// over, the tracker makes them under the run's issue, one a step: it uses the open
+    /// sub-issue with a step's marker that turned up meanwhile instead of making another.
+    /// Each follows its step from where it is, the step that ended too.
+    #[tokio::test(start_paused = true)]
+    async fn step_issues_github_refused_for_its_rate_limit_are_made_once_later_as_steps_run() {
+        let text = "track: #10\n\
+                    api @worker:app Add the API\n\
+                    ui after api @worker:app Show it in the web UI\n\
+                    notes @worker:app Write the notes\n\
+                    docs after ui @worker:app Document it";
+        let plan = Plan::parse(text).unwrap();
+        let title = |i: usize| step_title(&plan.steps[i], false);
+        // GitHub makes the api step's issue, refuses the ui step's as submitted too quickly,
+        // and answers the notes and docs steps' with nothing, not even an error; it asks to
+        // wait a minute.
+        let quick = vec![(title(1), true), (title(2), false), (title(3), false)];
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(the_parser()),
+            review_column: true,
+            pacer: Some(Arc::default()),
+            quick_titles: Mutex::new(quick),
+            quick_wait: Some(Duration::from_secs(60)),
+            ..Fake::default()
+        });
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = TrackerConfig {
+            repo: "acme/late".into(),
+            ..config()
+        };
+        let start = tokio::time::Instant::now();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO, "nothing waited");
+        let steps: Vec<&String> = tracking.tracked.steps.keys().collect();
+        assert_eq!(steps, ["api"]);
+        let waiting = "GitHub's limit for creating issues was reached; 3 step issues will be \
+                       created when it allows";
+        assert_eq!(problems(&tracking), [waiting]);
+        // GitHub made the notes step's issue after all: its marker says so.
+        let notes = FakeIssue {
+            number: 12,
+            title: title(2),
+            open: true,
+            body: step_body(&plan.steps[2], "r1", "boss", None, false),
+            parent: Some(10),
+            ..FakeIssue::default()
+        };
+        fake.issues.lock().unwrap().insert(12, notes);
+        // The steps run meanwhile: ui ends before its issue is made.
+        for (step, state) in [
+            ("api", running("worker")),
+            ("api", done("worker", None)),
+            ("ui", running("worker")),
+            ("ui", done("worker", None)),
+            ("notes", running("worker")),
+        ] {
+            tracking.update(step, &state);
+        }
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        // Nothing more was created before GitHub's minute was over.
+        let content = fake.content.lock().unwrap().clone();
+        assert_eq!(content[0], (start, 4));
+        let minute = Duration::from_secs(60);
+        assert!(
+            content[1..].iter().all(|(at, _)| *at - start >= minute),
+            "{content:?}"
+        );
+        // One issue a step, under the run's: the tracker made the api, ui and docs steps',
+        // assigned to the account, and used the notes step's.
+        let created = fake.calls("createIssue");
+        let titles: Vec<&str> = created
+            .iter()
+            .map(|c| c["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, [title(0), title(1), title(3)]);
+        assert!(created.iter().all(|c| c["assigneeIds"] == json!(["U1"])));
+        for step in ["api", "ui", "notes", "docs"] {
+            let issues = fake.issues.lock().unwrap();
+            let marked: Vec<&FakeIssue> = issues
+                .values()
+                .filter(|i| i.body.contains(&step_marker(step)))
+                .collect();
+            assert_eq!(marked.len(), 1, "{step}");
+            assert_eq!(marked[0].parent, Some(10), "{step}");
+        }
+        let blocked: Vec<(Value, Value)> = fake
+            .calls("addBlockedBy")
+            .iter()
+            .map(|c| (c["issueId"].clone(), c["blockingIssueId"].clone()))
+            .collect();
+        assert_eq!(
+            blocked,
+            [(json!("I13"), json!("I11")), (json!("I14"), json!("I13"))]
+        );
+        // The plan record went first, and the issues follow their steps from where they are.
+        assert_eq!(fake.calls("planRecord").len(), 1);
+        let starts = fake.calls("stepStart");
+        let api = starts[0]["body"].as_str().unwrap();
+        assert!(api.contains("[plan record]("), "{api}");
+        assert!(starts.iter().any(|c| c["subjectId"] == "I12"));
+        let ui = fake.calls("addComment");
+        let ui = ui.iter().find(|c| c["subjectId"] == "I13").unwrap();
+        let said = ui["body"].as_str().unwrap();
+        assert!(said.contains("did step `ui`"), "{said}");
+        assert!(!fake.open(11) && !fake.open(13));
+        assert_eq!(fake.status(13).as_deref(), Some("Done"));
+        assert_eq!(fake.status(12).as_deref(), Some("🏗 In progress"));
+        assert_eq!(fake.status(14).as_deref(), Some("Todo"));
+
+        tracking.update("notes", &done("worker", None));
+        tracking.update("docs", &done("worker", None));
+        let states: BTreeMap<String, StepState> = plan
+            .steps
+            .iter()
+            .map(|s| (s.id.clone(), done("worker", None)))
+            .collect();
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        let numbers: Vec<(&str, u64)> = tracked
+            .steps
+            .iter()
+            .map(|(step, issue)| (step.as_str(), issue.number))
+            .collect();
+        let want = [("api", 11), ("docs", 14), ("notes", 12), ("ui", 13)];
+        assert_eq!(numbers, want);
+        let made = "GitHub's limit for creating issues was reached; 3 step issues were created \
+                    when it allowed";
+        assert_eq!(tracked.problems, [made]);
+    }
+
+    /// A run that starts while the account's pacer holds content back (GitHub asked a
+    /// tracker of the account to wait) waits neither for its step issues nor for its plan
+    /// record: they go once the pacer lets them. A batch GitHub then refuses as a whole as
+    /// submitted too quickly waits the time GitHub asked for and goes again as it was,
+    /// assigned to the account. A run that ends while the pacer would hold them back for
+    /// over another minute gives up on them: its problems name the steps that have no issue,
+    /// and say what else wasn't done.
+    #[tokio::test(start_paused = true)]
+    async fn step_issues_the_pacer_holds_back_are_made_once_it_allows_or_named_at_the_end() {
+        let text = "track: #10\napi @worker:app Add the API\nui after api @worker:app Show it";
+        let plan = Plan::parse(text).unwrap();
+        // Repositories of their own: claims are per process, and tests run at once.
+        let tracker = |repo: &str| TrackerConfig {
+            repo: repo.into(),
+            project: None,
+            ..config()
+        };
+        let states: BTreeMap<String, StepState> = plan
+            .steps
+            .iter()
+            .map(|s| (s.id.clone(), done("worker", None)))
+            .collect();
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        let waiting = "GitHub's limit for creating issues was reached; 2 step issues will be \
+                       created when it allows";
+
+        // GitHub asked a tracker of the account to wait 90 seconds; then it refuses both
+        // step issues as submitted too quickly, asking to wait 30 seconds more.
+        let pacer = Arc::new(Pacer::default());
+        pacer.limited(Some(Duration::from_secs(90)));
+        let quick = plan.steps.iter().map(|s| (step_title(s, false), true));
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(the_parser()),
+            pacer: Some(pacer),
+            quick_titles: Mutex::new(quick.collect()),
+            quick_wait: Some(Duration::from_secs(30)),
+            ..Fake::default()
+        });
+        let start = tokio::time::Instant::now();
+        let repo = tracker("acme/held");
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO, "nothing waited");
+        assert!(tracking.tracked.steps.is_empty());
+        assert_eq!(problems(&tracking), [waiting]);
+        assert!(fake.content.lock().unwrap().is_empty());
+        tracking.update("api", &done("worker", None));
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        // The two issues went once the pacer let them, and again 30 seconds after GitHub
+        // refused them: once each, assigned.
+        let batches: Vec<Duration> = fake
+            .content
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| *n == 2)
+            .map(|(at, _)| *at - start)
+            .collect();
+        let ms = Duration::from_millis;
+        assert_eq!(batches, [ms(90_750), ms(120_750)]);
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 2);
+        assert!(
+            created.iter().all(|c| c["assigneeIds"] == json!(["U1"])),
+            "{created:?}"
+        );
+        assert_eq!(fake.calls("planRecord").len(), 1);
+        assert!(!fake.open(11) && fake.open(12), "the api step is done");
+        tracking.update("ui", &done("worker", None));
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert_eq!(tracked.steps.len(), 2);
+        let made = "GitHub's limit for creating issues was reached; 2 step issues were created \
+                    when it allowed";
+        assert_eq!(tracked.problems, [made]);
+
+        // Another run starts while the pacer would hold content back for 100 seconds, and
+        // ends at once.
+        let pacer = Arc::new(Pacer::default());
+        pacer.limited(Some(Duration::from_secs(100)));
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(the_parser()),
+            pacer: Some(pacer),
+            ..Fake::default()
+        });
+        let repo = tracker("acme/given-up");
+        let tracking = start_with(fake.clone(), repo, &plan, "r2", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(problems(&tracking), [waiting]);
+        for (step, state) in &states {
+            tracking.update(step, state);
+        }
+        record.id = "r2".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.steps.is_empty());
+        let no_issue = "steps api and ui have no issue: GitHub's limit for creating issues \
+                        didn't allow them before the run ended";
+        let no_record = "GitHub's limit for creating content didn't allow this before the run \
+                         ended: posting the plan record";
+        assert_eq!(tracked.problems, [waiting, no_issue, no_record]);
+        assert!(fake.calls("createIssue").is_empty());
+        assert!(fake.calls("planRecord").is_empty());
     }
 }
