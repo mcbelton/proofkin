@@ -14,6 +14,10 @@
 //! | `{"files-changed": ["src/**"]}` | the run changed files, all matching one of the globs |
 //! | `{"check": "test"}` | the folder's check passes in the run's folder |
 //! | `{"judge": "rubric", "min": 4}` | a judge model scores it; never a gate |
+//!
+//! An agent that leads a team is graded on its team's work, as the team's steps signed it
+//! (see [`crate::factory::runner`]): [`team_problem`] refuses each case its team runs can't
+//! grade, which would fail every run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +29,9 @@ use serde_json::Value;
 
 use crate::factory::blueprint::{Blueprint, Problem};
 use crate::llm::Access;
-use crate::profile::name_ok;
+use crate::plan::{Plan, Step};
+use crate::profile::{PlanChecks, name_ok};
+use crate::shares::DATA_SHARE;
 
 /// Runs per case and candidate when the suite says none.
 pub const DEFAULT_REPETITIONS: u32 = 3;
@@ -495,12 +501,17 @@ static CASE_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]*$").expect("valid regex"));
 
 /// Everything wrong with `blueprint`'s suite: each case must name a requirement,
-/// give a task and expect something; each requirement needs a case with a
-/// deterministic expectation.
+/// give a task and expect something its runs can grade; each requirement needs a case with
+/// a deterministic expectation.
 pub fn check(blueprint: &Blueprint) -> Vec<Problem> {
     let mut found = Vec::new();
     let suite = &blueprint.evals;
     let caps = &blueprint.capabilities;
+    // A team plan that isn't one is the blueprint's problem, not its suite's.
+    let team = blueprint
+        .team
+        .as_deref()
+        .and_then(|plan| crate::team::validate_template(plan).ok());
     if suite.cases.is_empty() {
         found.push(
             Problem::error("no_cases", "/evals/cases", "the suite has no case")
@@ -692,7 +703,11 @@ pub fn check(blueprint: &Blueprint) -> Vec<Problem> {
                             )
                             .fix("give it workspace-write access, or expect something else"),
                         ),
-                        _ => {}
+                        _ => {
+                            if let Some(team) = &team {
+                                found.extend(team_problem(team, &case.id, &expect, &path));
+                            }
+                        }
                     }
                 }
             }
@@ -725,6 +740,85 @@ pub fn check(blueprint: &Blueprint) -> Vec<Problem> {
         );
     }
     found
+}
+
+/// Why runs of `team`, the team plan of an agent that leads a team, can't grade `expect`, an
+/// expectation of case `case` (at `path`, its JSON pointer; empty: none), if they can't: every
+/// run would fail. A team run is graded on its team's work, as its steps signed it (see
+/// [`crate::factory::runner`]): a `check` passes only where a step ran it (`verify=`), so
+/// never when no step runs it, nor when each step that does may leave it to a pull request's
+/// CI (`checks: ci` or `auto`), which the evaluation doesn't see; and only steps a model does
+/// in a folder change files (see `changes_files`). A team step hands the work to a team plan
+/// known only when it runs, which may run any check and change any file: then its runs say.
+pub fn team_problem(team: &Plan, case: &str, expect: &Expect, path: &str) -> Option<Problem> {
+    if team.steps.iter().any(|s| s.team.is_some()) {
+        return None;
+    }
+    match expect {
+        Expect::Check(name) => {
+            let running: Vec<&Step> = team
+                .steps
+                .iter()
+                .filter(|s| s.checks.contains(name))
+                .collect();
+            if running.is_empty() {
+                return Some(
+                    Problem::error(
+                        "check_not_in_team_plan",
+                        path,
+                        format!(
+                            "case {case} expects check '{name}', which no step of its team plan runs, so every run would fail"
+                        ),
+                    )
+                    .fix(format!(
+                        "add verify={name} to the team plan's step that does the work, like dev #devs:app verify={name} {{task}}"
+                    )),
+                );
+            }
+            let mode = team.checks.filter(|m| *m != PlanChecks::Local)?;
+            // The steps whose work goes to a pull request, whose CI may run their checks.
+            let sent: BTreeSet<&str> = team
+                .steps
+                .iter()
+                .filter(|s| s.pr)
+                .flat_map(|pr| crate::plan::pr_sources(team, pr))
+                .map(|s| s.id.as_str())
+                .collect();
+            if running.iter().any(|s| !sent.contains(s.id.as_str())) {
+                return None;
+            }
+            Some(
+                Problem::error(
+                    "check_left_to_ci",
+                    path,
+                    format!(
+                        "case {case} expects check '{name}', which its team plan may leave to a pull request's CI (checks: {}), where the evaluation doesn't see it run",
+                        mode.as_str()
+                    ),
+                )
+                .fix(format!(
+                    "write checks: local in the team plan, so the steps whose work goes to a pull request run {name} themselves"
+                )),
+            )
+        }
+        Expect::FilesChanged(_) if !team.steps.iter().any(changes_files) => Some(
+            Problem::error(
+                "team_changes_no_files",
+                path,
+                format!(
+                    "case {case} expects changed files, but its team plan has no step a model does in a folder (only those change files; without one, a step works in its peer's read-only data folder), so every run would fail"
+                ),
+            )
+            .fix("add a step a model does in a folder, like dev #devs:app {task}, or expect something else"),
+        ),
+        _ => None,
+    }
+}
+
+/// Whether team plan step `step` may change files: a model does it, in a folder. Without one
+/// it works in its peer's built-in `data` folder, which is read-only.
+fn changes_files(step: &Step) -> bool {
+    step.runs_model() && step.share.as_deref().unwrap_or(DATA_SHARE) != DATA_SHARE
 }
 
 /// Problems with `suite`'s fixtures in `dir`, the agent's fixtures folder: each must
@@ -1056,6 +1150,96 @@ mod tests {
         let found = check_value(&quiet, &catalog());
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].code, found[0].error), ("no_smoke_case", false));
+    }
+
+    /// The errors in the sample's suite as that of an agent that leads a team with team plan
+    /// `plan` (with full access and check `test`), its first case also expecting `expect`, at
+    /// `/evals/cases/0/expect/2`.
+    fn team_errors(plan: &str, expect: Value) -> Vec<Problem> {
+        let mut value = sample();
+        value["team"] = json!(plan);
+        value["capabilities"]["delegate"] = json!(true);
+        value["capabilities"]["access"] = json!("full");
+        value["capabilities"]["checks"] = json!(["test"]);
+        value["evals"]["cases"][0]["expect"]
+            .as_array_mut()
+            .unwrap()
+            .push(expect);
+        check_value(&value, &catalog())
+            .into_iter()
+            .filter(|p| p.error)
+            .collect()
+    }
+
+    #[test]
+    fn a_team_agents_case_its_team_runs_cant_grade_is_refused_saying_why() {
+        let refused = |plan: &str, expect: Value| {
+            let found = team_errors(plan, expect);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].path.as_deref(), Some("/evals/cases/0/expect/2"));
+            found[0].clone()
+        };
+        // No step of its team plan runs the check, and none hands the work further down.
+        let unchecked = refused("dev @carol:app {task}", json!({ "check": "test" }));
+        assert_eq!(unchecked.code, "check_not_in_team_plan");
+        assert_eq!(
+            unchecked.message,
+            "case E1 expects check 'test', which no step of its team plan runs, so every run would fail"
+        );
+        let fix = unchecked.fix.as_deref().unwrap();
+        assert!(fix.contains("verify=test"), "{fix}");
+        // The only step that runs it sends its work to a pull request, whose CI the team plan
+        // may leave it to.
+        let to_ci = refused(
+            "checks: ci\ndev @carol:app verify=test {task}\nship after dev pr @carol:app Ship it",
+            json!({ "check": "test" }),
+        );
+        assert_eq!(to_ci.code, "check_left_to_ci");
+        assert!(to_ci.message.contains("(checks: ci)"), "{to_ci:?}");
+        // Its team plan has no step a model does: its team changes no file.
+        let unchanged = refused(
+            "ok approve @me {task}",
+            json!({ "files-changed": ["src/**"] }),
+        );
+        assert_eq!(unchanged.code, "team_changes_no_files");
+        // Nor when its steps a model does work in no folder of their own: they work in their
+        // peers' read-only data folder, which changes no file either.
+        let nowhere = refused(
+            "look @carol {task}\nread after look @dave:data Read it",
+            json!({ "files-changed": ["src/**"] }),
+        );
+        assert_eq!(nowhere.code, "team_changes_no_files");
+        assert_eq!(
+            nowhere.message,
+            "case E1 expects changed files, but its team plan has no step a model does in a folder (only those change files; without one, a step works in its peer's read-only data folder), so every run would fail"
+        );
+    }
+
+    #[test]
+    fn a_team_agents_case_its_team_runs_can_grade_is_accepted() {
+        let runs_test = || json!({ "check": "test" });
+        let edits = || json!({ "files-changed": ["src/**"] });
+        let shipped = "dev @carol:app verify=test {task}\nship after dev pr @carol:app Ship it";
+        let local = format!("checks: local\n{shipped}");
+        let reviewed =
+            format!("checks: ci\n{shipped}\nreview after dev @dave:docs verify=test Review it");
+        for (plan, expect) in [
+            // A step of its team plan runs the check: it is graded on that step's signed run.
+            ("dev @carol:app verify=test {task}", runs_test()),
+            // A team step hands the work to a team plan known only when it runs: its runs say.
+            ("hand team @dave:app {task}", runs_test()),
+            // Work that goes to a pull request runs its checks on the worker unless the team
+            // plan leaves them to CI; even then, a step whose work goes to none runs it.
+            (shipped, runs_test()),
+            (local.as_str(), runs_test()),
+            (reviewed.as_str(), runs_test()),
+            // A step a model does changes files; a team step's team may.
+            ("dev @carol:app {task}", edits()),
+            ("hand team @dave:app {task}", edits()),
+        ] {
+            let found = team_errors(plan, expect);
+            assert!(found.is_empty(), "{plan}: {found:?}");
+        }
     }
 
     #[test]

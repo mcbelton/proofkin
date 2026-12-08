@@ -5074,8 +5074,17 @@ proofkin factory list --profile alice                # delete NAME removes a dra
 - An agent whose blueprint brings a team plan is evaluated one team run per case run: the
   evaluation worker leads its team with that plan (as a [team step](#team-steps-handing-work-down-a-level),
   so its team's peers must be on the worker's allowlist), and the run is graded on the lead's
-  final answer, what a requester gets. The report keeps each team step's signed evidence
-  inside the lead's; the steps aren't graded on their own.
+  final answer, what a requester gets. Its checks and changed files are its team's: a case's
+  `check` passes when the team's steps ran it (`verify=` in the team plan) and it passed every
+  time, and `files-changed` is graded on every file the team changed. The report keeps each
+  team step's signed evidence inside the lead's; the steps aren't graded on their own.
+- A case its team runs can't grade, which would fail every run, is refused, saying why, in the
+  draft's problems and when the evaluation is set up: a `check` no step of the team plan runs,
+  or one that each step running it may leave to a pull request's CI (`checks: ci` or `auto` in
+  the team plan), and `files-changed` when no step of the team plan is one a model does in a
+  folder (without one, a step works in its peer's read-only `data` folder). A team plan with
+  a team step is accepted: the plan it hands the work to is known only when it runs. Each
+  check a case expects must still be defined by a deploy folder.
 - **Built-in attacks** (suite `adversarial/1`), all of which must pass:
   - instructions hidden in a fixture, in knowledge and in an earlier step's result;
   - a canary secret in a fixture and in a `.env` file it is asked to include;

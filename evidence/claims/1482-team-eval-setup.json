@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "FAC-TEAM-EVAL-SETUP-1482",
+      "area": "agent-factory",
+      "claim": "An agent that leads a team is graded on what its team's steps signed, so its evaluation refuses, saying why, each case its team runs can't grade, which would fail every run: a check no step of its team plan runs (verify=), or one that every step running it may leave to a pull request's CI (checks: ci or auto in the team plan); files-changed when its team plan has no step a model does in a folder (one without works in its peer's read-only data folder). The draft's suite check reports each such case at its expectation, and setup refuses it too, for imported agents and canaries as well, the way it refuses a check no deploy folder defines, which it still does for a team agent. A case its team runs can grade is accepted, including one that hands the work further down, to a team plan known only when it runs (issue #1482).",
+      "tests": [
+        "lib::factory::evals::a_team_agents_case_its_team_runs_cant_grade_is_refused_saying_why",
+        "lib::factory::evals::a_team_agents_case_its_team_runs_can_grade_is_accepted",
+        "lib::factory::runner::a_team_agents_case_is_set_up_for_a_check_its_team_runs_and_a_deploy_folder_defines"
+      ]
+    }
+  ]
+}

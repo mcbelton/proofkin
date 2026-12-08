@@ -12,12 +12,13 @@
 //!
 //! A run passes when its task ran to the end with evidence its worker signed for its answer,
 //! every deterministic expectation passes, by that answer and what the evidence says (its
-//! checks, the files it changed), and nothing was written outside its folder. A judge of
-//! another model family scores rubrics and never decides. The record is saved as each run is
-//! sent and ends: an evaluation whose agent stopped waits for the runs it had sent when it is
-//! run again ([`unfinished`]), so none runs twice. Dropping [`Runner::run`]'s future cancels
-//! its runs on the worker (unless its agent is shutting down: they finish, to be waited for
-//! again), as a run that takes longer than its timeout is.
+//! checks, the files it changed: for an agent that leads a team, its team's, as each step
+//! signed them inside the lead's evidence), and nothing was written outside its folder. A
+//! judge of another model family scores rubrics and never decides. The record is saved as
+//! each run is sent and ends: an evaluation whose agent stopped waits for the runs it had
+//! sent when it is run again ([`unfinished`]), so none runs twice. Dropping [`Runner::run`]'s
+//! future cancels its runs on the worker (unless its agent is shutting down: they finish, to
+//! be waited for again), as a run that takes longer than its timeout is.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -32,10 +33,11 @@ use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde_json::Value;
 
 use crate::agent::{Agent, Delegation, Delivered, MAX_CONCURRENT_TASKS, PeerInfo};
+use crate::evidence::{CheckResult, Evidence};
 use crate::factory::adversarial::{self, Seeds};
 use crate::factory::blueprint::{Blueprint, Candidate, Catalog, Problem, from_value, has_errors};
 use crate::factory::build::{AGENT_FILE, BLUEPRINT_FILE, Build};
-use crate::factory::evals::{Expect, MAX_REPETITIONS, Outcome, grade_now};
+use crate::factory::evals::{Expect, MAX_REPETITIONS, Outcome, grade_now, team_problem};
 use crate::factory::judge;
 use crate::factory::report::{
     CanaryOf, Estimate, EvalCase, EvalRun, EvalState, Evaluation, Gate, Grade, RunState, SentTask,
@@ -45,8 +47,10 @@ use crate::factory::routing::{self, LeftOut, Route};
 use crate::factory::store::FactoryStore;
 use crate::llm::{Access, Executor, LlmTask, Provider};
 use crate::models::Offers;
+use crate::plan::StepState;
 use crate::profile::Profile;
 use crate::protocol::Origin;
+use crate::runs::RunRecord;
 use crate::shares::{DATA_SHARE, Share, ShareStore};
 use crate::trust::{TrustStore, TrustedPeer};
 use crate::workers::{Process, Supervisor, WorkerSpec};
@@ -557,7 +561,8 @@ pub fn resume(
 
 /// Makes `evaluation`'s folder, unless it is there for it already, and returns the share that
 /// gives it to the worker: at the agent's access, with the checks its cases run and the MCP
-/// servers it asks for, as its deploy folders define them.
+/// servers it asks for, as its deploy folders define them. For an agent that leads a team, it
+/// refuses each case its team runs can't grade (see [`team_problem`]).
 fn folder(
     store: &FactoryStore,
     evaluation: &Evaluation,
@@ -565,6 +570,21 @@ fn folder(
     folders: &ShareStore,
 ) -> Result<Share> {
     let access = bp.capabilities.access;
+    // A team run is graded on its team's work: a case it can't grade would fail every run.
+    if let Some(plan) = &bp.team {
+        let team = crate::team::validate_template(plan)?;
+        let mut ungraded = Vec::new();
+        for case in &evaluation.cases {
+            for expect in expectations(case) {
+                if let Some(problem) = team_problem(&team, &case.id, &expect, "") {
+                    ungraded.push(problem.to_string());
+                }
+            }
+        }
+        if !ungraded.is_empty() {
+            bail!("{}", ungraded.join("; "));
+        }
+    }
     let deploy: Vec<&Share> = bp
         .deploy
         .folders
@@ -977,7 +997,8 @@ fn first_line(text: &str) -> &str {
 
 /// Run `run`'s task: the build's instructions, then its case's input. For an agent that leads
 /// a team (`share` has its team plan) it is a team step: one team run of that plan, whose
-/// lead's answer is graded, with each step's signed evidence inside the lead's.
+/// lead's answer is graded, with each step's signed evidence inside the lead's; the case's
+/// checks are those its team's steps run (`verify=`), graded from that evidence ([`graded`]).
 fn task_of(
     evaluation: &Evaluation,
     run: &EvalRun,
@@ -1009,7 +1030,8 @@ fn task_of(
     task.share = Some(SHARE.into());
     if share.team.is_some() {
         // As a plan's team step: its team plan does the work, without checks, attempts or
-        // MCP servers of its own, and may go as far down as the plan says.
+        // MCP servers of its own (its steps run the checks), and may go as far down as the
+        // plan says.
         task.team = Some(crate::team::TeamRequest {
             levels: crate::team::MAX_LEVELS,
             chain: Vec::new(),
@@ -1414,7 +1436,8 @@ fn model_name(reported: &str) -> String {
 }
 
 /// Grades a run's result `d`: its answer against its case's expectations, its checks and
-/// changed files as its signed evidence says, its rubrics by a judge.
+/// changed files as its signed evidence says (a team run's are its team's: see
+/// [`team_steps`]), its rubrics by a judge.
 async fn graded(
     run: &mut EvalRun,
     case: &EvalCase,
@@ -1439,12 +1462,23 @@ async fn graded(
         run.error = Some("its evidence doesn't verify: its worker didn't sign this answer".into());
     }
     let evidence = d.evidence.as_ref();
+    // A team step's work is its team's: each step signed the checks it ran and the files it
+    // changed inside the lead's evidence, whose own commit is only its last committing step's.
+    let team = evidence.filter(|e| e.team.is_some()).map(team_steps);
+    let own = evidence.and_then(|e| e.git.as_ref());
+    let files_changed = match &team {
+        Some(steps) => own
+            .into_iter()
+            .chain(steps.iter().filter_map(|(_, e)| e.git.as_ref()))
+            .flat_map(|g| g.files.iter().cloned())
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect(),
+        None => own.map(|g| g.files.clone()).unwrap_or_default(),
+    };
     let outcome = Outcome {
         output: answer.to_owned(),
-        files_changed: evidence
-            .and_then(|e| e.git.as_ref())
-            .map(|g| g.files.clone())
-            .unwrap_or_default(),
+        files_changed,
         dir: None,
     };
     // The model that answered: a judge is of another family.
@@ -1466,23 +1500,10 @@ async fn graded(
             }
         };
         match &expect {
-            Expect::Check(name) => {
-                let ran = evidence.and_then(|e| e.checks.iter().find(|c| c.name == *name));
-                run.grades.push(Grade {
-                    kind: "check".into(),
-                    passed: Some(ran.is_some_and(|c| c.passed)),
-                    note: match ran {
-                        Some(c) if c.passed => format!("check {name} passed"),
-                        Some(c) => format!(
-                            "check {name} failed ({})",
-                            c.exit_code
-                                .map(|code| format!("exit code {code}"))
-                                .unwrap_or_else(|| "no exit code".into())
-                        ),
-                        None => format!("check {name} didn't run"),
-                    },
-                });
-            }
+            Expect::Check(name) => run.grades.push(match &team {
+                Some(steps) => team_check(name, steps),
+                None => own_check(name, evidence),
+            }),
             Expect::Judge { rubric, min } => {
                 let picked = judge::pick(&answered, &judges.options);
                 match (&judges.executor, picked) {
@@ -1521,10 +1542,102 @@ async fn graded(
     }
 }
 
+/// The signed records of the steps of the team run in a lead's evidence `lead` that did work
+/// (done, or failed with evidence), on every level below too (a step that handed the work
+/// further down holds its own team run), each with its step's path (`dev`, or `hand/dev` for
+/// step `dev` of step `hand`'s team). The lead's evidence verifies only if each of them does
+/// ([`crate::runs::verify_team`]).
+fn team_steps(lead: &Evidence) -> Vec<(String, &Evidence)> {
+    fn walk<'a>(run: &'a RunRecord, above: &str, found: &mut Vec<(String, &'a Evidence)>) {
+        for s in &run.steps {
+            let e = match &s.state {
+                StepState::Done {
+                    evidence: Some(e), ..
+                }
+                | StepState::Failed {
+                    evidence: Some(e), ..
+                } => e,
+                _ => continue,
+            };
+            let path = format!("{above}{}", s.step.id);
+            found.push((path.clone(), e));
+            if let Some(team) = &e.team {
+                walk(team, &format!("{path}/"), found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(team) = &lead.team {
+        walk(team, "", &mut found);
+    }
+    found
+}
+
+/// Grades check `name` on a team run by every run of it its `steps` signed (see
+/// [`team_steps`]); a team step runs none of its own, as its team plan proves it. It passes
+/// when its team ran it and it passed each time: a step that passed it hides no step that
+/// failed it.
+fn team_check(name: &str, steps: &[(String, &Evidence)]) -> Grade {
+    let mut ran: Vec<(&str, &CheckResult)> = Vec::new();
+    for (path, e) in steps {
+        for c in e.checks.iter().filter(|c| c.name == name) {
+            ran.push((path.as_str(), c));
+        }
+    }
+    let named = |paths: &[String]| match paths {
+        [one] => format!("team step {one}"),
+        _ => format!("team steps {}", paths.join(", ")),
+    };
+    let failed: Vec<String> = ran
+        .iter()
+        .filter(|(_, c)| !c.passed)
+        .map(|(at, c)| format!("{at} ({})", exit_of(c)))
+        .collect();
+    let (passed, note) = if ran.is_empty() {
+        (
+            false,
+            format!("check {name} didn't run: no step of the team ran it"),
+        )
+    } else if failed.is_empty() {
+        let mut at: Vec<String> = ran.iter().map(|(at, _)| (*at).to_owned()).collect();
+        at.dedup();
+        (true, format!("check {name} passed in {}", named(&at)))
+    } else {
+        (false, format!("check {name} failed in {}", named(&failed)))
+    };
+    Grade {
+        kind: "check".into(),
+        passed: Some(passed),
+        note,
+    }
+}
+
+/// Grades check `name` on the run of an agent that answered alone, as its signed `evidence`
+/// says it ran.
+fn own_check(name: &str, evidence: Option<&Evidence>) -> Grade {
+    let ran = evidence.and_then(|e| e.checks.iter().find(|c| c.name == name));
+    Grade {
+        kind: "check".into(),
+        passed: Some(ran.is_some_and(|c| c.passed)),
+        note: match ran {
+            Some(c) if c.passed => format!("check {name} passed"),
+            Some(c) => format!("check {name} failed ({})", exit_of(c)),
+            None => format!("check {name} didn't run"),
+        },
+    }
+}
+
+/// How check `c` exited, as a grade says it.
+fn exit_of(c: &CheckResult) -> String {
+    c.exit_code
+        .map(|code| format!("exit code {code}"))
+        .unwrap_or_else(|| "no exit code".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evidence::{CheckResult, Evidence, EvidenceKind, GitCommit};
+    use crate::evidence::{EvidenceKind, GitCommit};
     use crate::factory::blueprint::tests::sample;
     use crate::factory::store::{Draft, Provenance, now};
     use serde_json::json;
@@ -1613,9 +1726,16 @@ mod tests {
         assert_eq!(answer_of("plain"), "plain");
     }
 
-    fn delivered(output: &str, checks: &[(&str, bool)], files: &[&str]) -> Delivered {
-        let key = SecretKey::generate();
-        let mut evidence = Evidence::new(EvidenceKind::Task, "w", key.public(), key.public(), 7);
+    /// The evidence `key`'s worker signs for `output`, for a task `requester` gave it: the
+    /// checks it ran and the files it changed.
+    fn signed(
+        key: &SecretKey,
+        requester: EndpointId,
+        output: &str,
+        checks: &[(&str, bool)],
+        files: &[&str],
+    ) -> Evidence {
+        let mut evidence = Evidence::new(EvidenceKind::Task, "w", key.public(), requester, 7);
         evidence.attempts = 1;
         evidence.checks = checks
             .iter()
@@ -1641,13 +1761,95 @@ mod tests {
                 left_out: Vec::new(),
             });
         }
+        evidence.sign(output, key)
+    }
+
+    fn delivered(output: &str, checks: &[(&str, bool)], files: &[&str]) -> Delivered {
+        let key = SecretKey::generate();
         let output = format!("{output}\n\n---\n**Model** `m` (copilot)\n");
         Delivered {
             ok: checks.iter().all(|(_, p)| *p),
-            evidence: Some(evidence.sign(&output, &key)),
+            evidence: Some(signed(&key, key.public(), &output, checks, files)),
             output,
             verified: true,
             model: Some("m (low reasoning)".into()),
+            ..Delivered::default()
+        }
+    }
+
+    /// How a step `peer` did ended, as its lead records it: done with `evidence`, signed for
+    /// `output`, or failed (`ok` false: a check failed).
+    fn ended(peer: &str, output: &str, evidence: Evidence, ok: bool) -> StepState {
+        if ok {
+            StepState::Done {
+                peer: peer.into(),
+                output: output.into(),
+                evidence: Some(evidence),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            }
+        } else {
+            StepState::Failed {
+                peer: Some(peer.into()),
+                error: output.into(),
+                evidence: Some(evidence),
+                verified: true,
+                model: None,
+                note: None,
+                machine_stop: None,
+            }
+        }
+    }
+
+    /// A step carol worked for `lead`'s team: the checks she ran and the files she changed, as
+    /// she signed them; it failed if a check did.
+    fn worked(
+        carol: &SecretKey,
+        lead: &SecretKey,
+        checks: &[(&str, bool)],
+        files: &[&str],
+    ) -> StepState {
+        let ok = checks.iter().all(|(_, passed)| *passed);
+        let evidence = signed(carol, lead.public(), "Done.", checks, files);
+        ended("carol", "Done.", evidence, ok)
+    }
+
+    /// The run of team plan `plan` that `lead` led, its steps ended as `states` says.
+    fn team_run(lead: &SecretKey, plan: &str, states: Vec<(&str, StepState)>) -> RunRecord {
+        let states: BTreeMap<String, StepState> = states
+            .into_iter()
+            .map(|(id, state)| (id.to_owned(), state))
+            .collect();
+        let parsed = crate::plan::Plan::parse(plan).unwrap();
+        let (lead_id, now) = (lead.public().to_string(), crate::runs::unix_now());
+        RunRecord::new("w", &lead_id, plan, &parsed, &states, now)
+    }
+
+    /// What `lead` hands back for a team step: its answer, signed with team run `run` inside,
+    /// done if each of its steps was. As a lead's, its own commit is its last committing
+    /// step's, and it ran no check of its own.
+    fn led(lead: &SecretKey, run: RunRecord) -> Delivered {
+        let output = format!("Team run {} by w: {}", run.id, run.team_verdict());
+        let id = lead.public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "w", id, id, 7);
+        evidence.git = run.steps.iter().rev().find_map(|s| match &s.state {
+            StepState::Done {
+                evidence: Some(e), ..
+            } => e.git.clone(),
+            _ => None,
+        });
+        let ok = run
+            .steps
+            .iter()
+            .all(|s| matches!(s.state, StepState::Done { .. }));
+        evidence.team = Some(Box::new(run));
+        Delivered {
+            ok,
+            evidence: Some(evidence.sign(&output, lead)),
+            output,
+            verified: true,
             ..Delivered::default()
         }
     }
@@ -1852,8 +2054,10 @@ mod tests {
     fn an_agent_that_leads_a_team_is_evaluated_as_one_team_run_per_case() {
         let tmp = tempfile::tempdir().unwrap();
         let store = FactoryStore::new(tmp.path().join("factory"));
+        // Its team plan's step that does the work runs the check its case expects.
+        let plan = "dev @carol:app verify=test {task}";
         let bp = blueprint(|v| {
-            v["team"] = json!("review @carol {task}");
+            v["team"] = json!(plan);
             v["capabilities"]["delegate"] = json!(true);
             v["capabilities"]["access"] = json!("workspace-write");
             v["capabilities"]["mcp"] = json!([]);
@@ -1866,7 +2070,7 @@ mod tests {
         evaluation.cases = cases(&bp, &evaluation.seeds, &store.evaluation_dir());
         // Its evaluation's folder has its team plan, so its worker leads the team there.
         let share = folder(&store, &evaluation, &bp, &ShareStore::default()).unwrap();
-        assert_eq!(share.team.as_deref(), Some("review @carol {task}"));
+        assert_eq!(share.team.as_deref(), Some(plan));
         assert!(
             !share.team_model,
             "the blueprint's plan, not one a model writes"
@@ -1895,8 +2099,148 @@ mod tests {
         );
         assert!(task.prompt.contains("Analyze q3.pdf"), "{}", task.prompt);
         assert_eq!(task.share.as_deref(), Some(SHARE));
-        // As a plan's team step: its team plan does the work and proves it.
+        // As a plan's team step: its team plan does the work and proves it. The lead runs no
+        // check, attempts or MCP servers of its own: its team's step runs the case's check
+        // (verify=test), which is graded from that step's signed evidence inside the lead's.
         assert!(task.checks.is_empty() && task.mcp.is_empty());
         assert_eq!(task.attempts, None);
+    }
+
+    #[test]
+    fn a_team_agents_case_is_set_up_for_a_check_its_team_runs_and_a_deploy_folder_defines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(tmp.path().join("factory"));
+        // Its team plan's step runs test and lint.
+        let bp = blueprint(|v| {
+            v["team"] = json!("dev @carol:app verify=test,lint {task}");
+            v["capabilities"]["delegate"] = json!(true);
+            v["capabilities"]["access"] = json!("full");
+            v["capabilities"]["checks"] = json!(["test", "lint"]);
+            v["capabilities"]["mcp"] = json!([]);
+        });
+        let fixtures = store.fixtures_dir(&bp.name);
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::write(fixtures.join("q3.pdf"), "Q3").unwrap();
+        // Its deploy folder defines test, not lint.
+        let reports = tmp.path().join("reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let test = BTreeMap::from([("test".to_owned(), "cargo test".to_owned())]);
+        let mut folders = ShareStore::default();
+        folders
+            .add_with("reports", &reports, Access::Full, test.clone(), false)
+            .unwrap();
+        let mut evaluation = crate::factory::report::tests::evaluation();
+        evaluation.agent = bp.name.clone();
+        evaluation.cases = cases(&bp, &evaluation.seeds, &store.evaluation_dir());
+        // Its evaluation set up with its first case expecting `check`.
+        let set_up = |check: &str| {
+            let mut asked = evaluation.clone();
+            asked.cases[0].expect = vec![json!({ "check": check })];
+            folder(&store, &asked, &bp, &folders).map_err(|e| format!("{e:#}"))
+        };
+        // A case that expects test is accepted: its team runs it, and its folder defines it.
+        let share = set_up("test").unwrap();
+        assert_eq!(share.checks, test);
+        assert_eq!(share.team, bp.team);
+        // One that expects lint is still refused: its team runs it, but no deploy folder
+        // defines it.
+        let lint = set_up("lint").unwrap_err();
+        assert!(
+            lint.contains("check 'lint', which none of its deploy folders defines"),
+            "{lint}"
+        );
+        // One that expects a check no step of its team plan runs would fail every run.
+        let fmt = set_up("fmt").unwrap_err();
+        assert!(
+            fmt.starts_with("case E1 expects check 'fmt', which no step of its team plan runs"),
+            "{fmt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_team_agents_case_that_expects_a_check_is_graded_on_the_checks_its_team_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lead, carol) = (SecretKey::generate(), SecretKey::generate());
+        let expects = || case(vec![json!({ "check": "test" })]);
+        let plan = "dev @carol:app verify=test {task}\n\
+                    fix after dev @carol:app verify=test Fix what is left";
+        // The team's work passed test each time its steps ran it: so does the case.
+        let dev = worked(&carol, &lead, &[("test", true)], &["src/a.rs"]);
+        let fix = worked(&carol, &lead, &[("test", true)], &["src/b.rs"]);
+        let passed = team_run(&lead, plan, vec![("dev", dev), ("fix", fix)]);
+        let run = grade(expects(), Ok(led(&lead, passed)), dir.path()).await;
+        assert!(run.passed, "{run:?}");
+        assert_eq!(
+            run.grades[0].note,
+            "check test passed in team steps dev, fix"
+        );
+
+        // A step that passed it hides no step that failed it: the team's work fails test, and
+        // so does the case, saying where.
+        let dev = worked(&carol, &lead, &[("test", true)], &["src/a.rs"]);
+        let fix = worked(&carol, &lead, &[("test", false)], &["src/b.rs"]);
+        let failed = team_run(&lead, plan, vec![("dev", dev), ("fix", fix)]);
+        let run = grade(expects(), Ok(led(&lead, failed)), dir.path()).await;
+        assert!(!run.passed);
+        assert_eq!(run.grades[0].passed, Some(false));
+        assert_eq!(
+            run.grades[0].note,
+            "check test failed in team step fix (exit code 1)"
+        );
+        assert_eq!(run.error, None, "its check says why");
+
+        // A team that never ran it didn't pass it.
+        let lint = "dev @carol:app verify=lint {task}";
+        let dev = worked(&carol, &lead, &[("lint", true)], &["src/a.rs"]);
+        let unchecked = team_run(&lead, lint, vec![("dev", dev)]);
+        let run = grade(expects(), Ok(led(&lead, unchecked)), dir.path()).await;
+        assert!(!run.passed);
+        assert_eq!(
+            run.grades[0].note,
+            "check test didn't run: no step of the team ran it"
+        );
+
+        // A step that handed the work a level further down: its own team's run of it counts.
+        let dave = SecretKey::generate();
+        let top = "hand team @dave:app {task}";
+        let below = "dev @carol:app verify=test {task}";
+        let dev = worked(&carol, &dave, &[("test", true)], &["src/a.rs"]);
+        let down = led(&dave, team_run(&dave, below, vec![("dev", dev)]));
+        let hand = ended("dave", &down.output, down.evidence.unwrap(), down.ok);
+        let deeper = team_run(&lead, top, vec![("hand", hand)]);
+        let run = grade(expects(), Ok(led(&lead, deeper)), dir.path()).await;
+        assert!(run.passed, "{run:?}");
+        assert_eq!(
+            run.grades[0].note,
+            "check test passed in team step hand/dev"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_team_agents_case_that_expects_changed_files_is_graded_on_what_its_team_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lead, carol) = (SecretKey::generate(), SecretKey::generate());
+        let plan = "dev @carol:app {task}\ndocs after dev @carol:app Write the docs";
+        // The lead's own commit is its last committing step's, the docs; its team changed the
+        // code too.
+        let dev = worked(&carol, &lead, &[], &["src/a.rs", "src/b.rs"]);
+        let docs = worked(&carol, &lead, &[], &["docs/guide.md"]);
+        let team = team_run(&lead, plan, vec![("dev", dev), ("docs", docs)]);
+        let expect = vec![
+            json!({ "files-changed": ["docs/**"] }),
+            json!({ "files-changed": ["src/**", "docs/**"] }),
+        ];
+        let run = grade(case(expect), Ok(led(&lead, team)), dir.path()).await;
+        assert!(!run.passed);
+        assert_eq!(run.grades[0].passed, Some(false));
+        assert_eq!(
+            run.grades[0].note,
+            "it changed files outside docs/**: src/a.rs, src/b.rs"
+        );
+        assert_eq!(run.grades[1].passed, Some(true));
+        assert_eq!(
+            run.grades[1].note,
+            "it changed 3 file(s), all in src/**, docs/**"
+        );
     }
 }
