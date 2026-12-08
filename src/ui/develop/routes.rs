@@ -317,7 +317,7 @@ pub(in crate::ui) async fn get(
 
 /// `DELETE /api/develop/sessions/{id}`: stops its turn, if one runs, and deletes it (at
 /// hand or archived); `POST /api/develop/sessions/{id}/undelete` brings it back within
-/// `undo_ms`.
+/// `undo_ms`, after which it is removed from the disk (see [`kept::watch`]).
 pub(in crate::ui) async fn delete(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -334,6 +334,7 @@ pub(in crate::ui) async fn delete(
         return Err(not_found());
     }
     follow::forget(&s, &id);
+    kept::deleted(&s);
     s.send(json!({ "type": "develop", "session": id, "deleted": true }));
     Ok(Json(json!({
         "deleted": id,

@@ -14,9 +14,10 @@
 //! [`MAX_MESSAGES`] messages each. Starting one past that archives the one least recently
 //! active that isn't pinned (into `develop/archive`, at most [`MAX_ARCHIVED`]), so none is
 //! dropped. A deleted session waits in `develop/deleted` for [`UNDO_MS`], in case the owner
-//! undoes it. The lead names a session after its first answer (see [`take_title`]), unless
-//! the owner named it. The folder also holds the lead's [`Settings`] and how many turns ran
-//! today (see [`Sessions::take_turn`]).
+//! undoes it; then it is removed, whether the page is opened again or not (see
+//! [`Sessions::purge_deleted`]). The lead names a session after its first answer (see
+//! [`take_title`]), unless the owner named it. The folder also holds the lead's [`Settings`]
+//! and how many turns ran today (see [`Sessions::take_turn`]).
 //!
 //! A session follows through on what it made (see [`FollowThrough`]): the plans it ran (and
 //! the runs that resume them), their steps and pull requests, and the issues it filed and
@@ -1350,16 +1351,35 @@ impl Sessions {
         Ok(Some(oldest.id))
     }
 
-    /// Under the lock: forgets the deleted sessions that can't be brought back any more.
-    fn purge(&self, now_ms: u64) -> Result<()> {
+    /// Under the lock: forgets the deleted sessions that can't be brought back any more, and
+    /// returns when the first of those left can't be (none when none is left).
+    fn purge(&self, now_ms: u64) -> Result<Option<u64>> {
+        let mut next: Option<u64> = None;
         for id in self.ids_in(Shelf::Deleted)? {
             let path = self.path_in(Shelf::Deleted, &id)?;
             let deleted = Self::read(&path).ok().flatten().and_then(|s| s.deleted_ms);
-            if deleted.is_none_or(|at| at.saturating_add(UNDO_MS) <= now_ms) {
-                Self::remove(&path)?;
+            match deleted.map(|at| at.saturating_add(UNDO_MS)) {
+                Some(until) if until > now_ms => {
+                    next = Some(next.map_or(until, |next| next.min(until)));
+                }
+                _ => {
+                    Self::remove(&path)?;
+                }
             }
         }
-        Ok(())
+        Ok(next)
+    }
+
+    /// Forgets the deleted sessions that can't be brought back any more as of `now_ms`, as
+    /// starting, deleting and undeleting one do; returns when the first of those left can't
+    /// be (none when none is left). With no session ever deleted, it makes nothing on the
+    /// disk.
+    pub fn purge_deleted(&self, now_ms: u64) -> Result<Option<u64>> {
+        if !self.shelf_dir(Shelf::Deleted).is_dir() {
+            return Ok(None);
+        }
+        let _lock = self.lock()?;
+        self.purge(now_ms)
     }
 
     /// Deletes session `id` (at hand or archived) at `now_ms`: it can be brought back for

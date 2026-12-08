@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-KEPT-6",
+      "area": "lead sessions",
+      "claim": "A deleted lead session's file is removed from develop/deleted once its ten minutes of undo end, whether or not the Develop page is used again (no session listed, started, archived or brought back): each deletion sets when the deleted sessions are next removed, and the agent starting removes at once those whose time ended while it was stopped, then each of the others when its time ends. A session still in its undo time stays, across a restart too.",
+      "tests": [
+        "lib::ui::develop::a_deleted_session_leaves_the_disk_when_its_undo_time_ends_with_no_page_opened"
+      ]
+    }
+  ]
+}

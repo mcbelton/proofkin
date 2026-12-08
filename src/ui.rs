@@ -1515,6 +1515,7 @@ async fn start_inner(
     settle_tracked_runs(&shared);
     develop::follow::resume(&shared);
     develop::after::watch(&shared);
+    develop::kept::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
     releases::start(&shared);

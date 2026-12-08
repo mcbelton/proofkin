@@ -1,6 +1,8 @@
 //! The owner's routes that keep lead sessions in order (see [`crate::develop::Sessions`]):
 //! renaming and pinning a session, archiving and restoring one, undoing a deletion, the
-//! archived sessions, and a search over the sessions' titles and messages.
+//! archived sessions, and a search over the sessions' titles and messages. A deleted session
+//! is removed from the disk when its undo time ends, whether the page is opened again or not
+//! (see [`watch`]).
 
 use axum::extract::Query;
 
@@ -9,6 +11,60 @@ use super::*;
 
 fn refused(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
+}
+
+/// A session was deleted: it is removed when its undo time ends (see [`watch`]).
+pub(super) fn deleted(s: &Shared) {
+    s.develop.deleted.notify_one();
+}
+
+/// Removes the deleted sessions from the disk as their undo time ([`develop::UNDO_MS`]) ends,
+/// whether the page is opened again or not: once when the agent starts (those whose time
+/// ended while it was stopped), then when the first of those left ends, and again after each
+/// deletion (see [`deleted`]), until the agent stops.
+pub(in crate::ui) fn watch(s: &AppState) {
+    let shared = Arc::downgrade(s);
+    let (deleted, agent) = (s.develop.deleted.clone(), s.agent.clone());
+    tokio::spawn(async move {
+        loop {
+            let Some(s) = shared.upgrade() else { return };
+            let next = purge(&s);
+            drop(s);
+            let due = async {
+                match next {
+                    Some(at) => {
+                        tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = agent.wait_stopped() => return,
+                () = due => {}
+                () = deleted.notified() => {}
+            }
+        }
+    });
+}
+
+/// Removes the deleted sessions whose undo time ended; returns when the first of those left
+/// ends. When that fails, the feed says so, and it is tried again after the undo time.
+fn purge(s: &Shared) -> Option<u64> {
+    let at = now();
+    match Sessions::of(&s.info.profile).purge_deleted(at) {
+        Ok(next) => next,
+        Err(e) => {
+            s.system(
+                "warn",
+                format!(
+                    "Deleted lead sessions whose undo time ended couldn't be removed from the \
+                     disk: {e:#}. The agent tries again in {} minutes.",
+                    develop::UNDO_MS / 60_000
+                ),
+            );
+            Some(at.saturating_add(develop::UNDO_MS))
+        }
+    }
 }
 
 #[derive(Deserialize)]

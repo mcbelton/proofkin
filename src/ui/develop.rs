@@ -35,7 +35,7 @@ mod changes;
 mod cost;
 pub(super) mod follow;
 mod github;
-mod kept;
+pub(super) mod kept;
 mod reads;
 mod release;
 mod routes;
@@ -146,6 +146,9 @@ pub(super) struct Leads {
     follow: follow::Follow,
     /// How the plans waiting for an issue or pull request are checked.
     after: after::After,
+    /// Told when a session is deleted, to forget it when its undo time ends (see
+    /// [`kept::watch`]).
+    deleted: Arc<Notify>,
     /// The releases the lead's `release_publish` is publishing.
     release: release::Releases,
 }
@@ -1409,6 +1412,60 @@ mod tests {
         assert_eq!(kinds(&session["messages"][0]), ["pull_opened"], "{session}");
         assert_eq!(session["messages"][1]["text"], "Done.");
         assert_eq!(session["follow"]["plans"], 1);
+        f.agent.shutdown().await;
+    }
+
+    /// A deleted session's file is gone from the disk once its undo time ends, though nothing
+    /// opens the page after it (no list, start, archive, undo or `kept`): a deletion sets when
+    /// the deleted sessions are next removed, and so does the agent starting, which removes at
+    /// once those whose time ended while it was stopped. One still in its undo time stays.
+    #[tokio::test]
+    async fn a_deleted_session_leaves_the_disk_when_its_undo_time_ends_with_no_page_opened() {
+        async fn gone(path: &std::path::Path) {
+            let waited = tokio::time::timeout(Duration::from_secs(30), async {
+                while path.exists() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            assert!(waited.is_ok(), "{} is still on the disk", path.display());
+        }
+        let f = fixture(false).await;
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(f.session().await);
+        }
+        let profile = &f.server.shared.info.profile;
+        let store = Sessions::of(profile);
+        let trash = profile.dir.join("develop").join("deleted");
+        let file = |id: &str| trash.join(format!("{id}.json"));
+        // Deleted almost the undo time ago: its time ends two seconds from now.
+        let ending = || now() + 2_000 - develop::UNDO_MS;
+        assert!(store.delete(&ids[0], ending()).unwrap());
+        // The owner deletes another, and opens nothing after it.
+        let Json(deleted) = delete(State(f.shared()), Path(ids[1].clone()))
+            .await
+            .unwrap();
+        assert!(file(&ids[0]).exists(), "its undo time hasn't ended yet");
+        gone(&file(&ids[0])).await;
+        assert!(file(&ids[1]).exists(), "{deleted}");
+
+        let Fixture {
+            _root: root,
+            agent,
+            server,
+            ..
+        } = f;
+        agent.shutdown().await;
+        drop(server);
+        // While the agent is stopped, one deletion's undo time ends, and another's is about to.
+        let ended = now() - develop::UNDO_MS - 1_000;
+        assert!(store.delete(&ids[2], ended).unwrap());
+        assert!(store.delete(&ids[3], ending()).unwrap());
+        let f = fixture_in(root, false, Vec::new(), |_| {}).await;
+        gone(&file(&ids[2])).await;
+        gone(&file(&ids[3])).await;
+        assert!(file(&ids[1]).exists(), "it can still be brought back");
         f.agent.shutdown().await;
     }
 
