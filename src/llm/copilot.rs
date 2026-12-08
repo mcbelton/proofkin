@@ -91,6 +91,27 @@ const WORKIQ_QUESTION_SYSTEM: &str = concat!(
     "If you can't answer without more information, say briefly what you would need.",
 );
 
+/// What a task's model is told when its shell commands get its temp folder ([`shell_temp`]).
+/// It sees each command with the setup that gives it the folder in front, as if it had written
+/// that setup itself, and so deleted the folder, sometimes while a build still used it (#1533).
+const TEMP_FOLDER_NOTE: &str = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the \
+workspace before each shell command and removes the folder when the run ends; don't delete it, \
+and don't report it as your change.";
+
+/// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
+/// shell commands get the temp folder (`shell_gets_temp`), after the rule for external content,
+/// which always leads.
+fn task_instructions(prompt: &str, shell_gets_temp: bool) -> String {
+    if !shell_gets_temp {
+        return prompt.to_owned();
+    }
+    let rule = crate::boundary::DIRECTIVE;
+    match prompt.strip_prefix(rule) {
+        Some(task) => format!("{rule}{TEMP_FOLDER_NOTE}\n\n{task}"),
+        None => format!("{TEMP_FOLDER_NOTE}\n\n{prompt}"),
+    }
+}
+
 /// A chat question gets its own instructions in place of the CLI's system message.
 fn with_question_rules(
     options: CreateSessionOptions,
@@ -221,6 +242,15 @@ fn task_workspace(
     }
     let sources = rust.dependency_sources(&denied_paths(secrets, rust));
     Ok(workspace.with_readable(&sources))
+}
+
+/// The temp folder that the shell commands of a task in `workspace` at `access` get
+/// ([`TaskHooks`]): the model's own, in its workspace. Only at `full` access does the model
+/// have a shell, and a chat question's never does.
+fn shell_temp(access: Access, question_only: bool, workspace: &Path) -> Option<PathBuf> {
+    (access == Access::Full && !question_only)
+        .then(|| std::path::absolute(temp_folder(workspace)).ok())
+        .flatten()
 }
 
 /// A private GitHub Copilot CLI instance (official `copilot-sdk` crate) for one
@@ -377,9 +407,7 @@ impl CopilotBackend {
             .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
             // The shell's temp folder is the model's own, in its workspace.
-            temp: (access == Access::Full && !task.question_only)
-                .then(|| std::path::absolute(temp_folder(workspace)).ok())
-                .flatten(),
+            temp: shell_temp(access, task.question_only, workspace),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
         // The model's temp folder goes when its run does, unless it was there before.
@@ -508,8 +536,9 @@ impl CopilotBackend {
         }));
         // If this future is dropped (the task was cancelled), stop the model too.
         let mut guard = AbortOnDrop(Some(session.clone()));
-        let wait = session
-            .send_and_wait(MessageOptions::new(task.prompt.clone()).with_wait_timeout(SDK_WAIT));
+        let instructions = task_instructions(&task.prompt, policy.temp.is_some());
+        let wait =
+            session.send_and_wait(MessageOptions::new(instructions).with_wait_timeout(SDK_WAIT));
         let checking = || checks.lock().unwrap().waiting(Instant::now());
         let reply = match crate::awake::timeout_except(TASK_TIMEOUT, checking, wait).await {
             Some(reply) => reply.map_err(anyhow::Error::from),
@@ -1065,6 +1094,51 @@ mod tests {
             text.contains("read-only Work IQ tools") && text.contains("no other tools"),
             "{text}"
         );
+    }
+
+    /// Issue #1533: a full-access task, whose shell commands get the model's temp folder, is
+    /// told first in its instructions, after the rule for external content, that Proofkin makes
+    /// the folder and removes it, so that its model neither deletes it nor reports it as its
+    /// change. A read-only or workspace-write task, whose commands get no temp folder, isn't
+    /// told, nor is a chat question.
+    #[test]
+    fn only_a_task_whose_shell_gets_the_temp_folder_is_told_not_to_delete_it() {
+        let (dir, ws) = workspace();
+        let note = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the workspace before \
+                    each shell command and removes the folder when the run ends; don't delete \
+                    it, and don't report it as your change.";
+        let rule = crate::boundary::DIRECTIVE;
+        let ruled = format!("{rule}Fix the build.");
+        let command = json!({ "command": "cargo build", "description": "Build" });
+        for access in [Access::ReadOnly, Access::WorkspaceWrite, Access::Full] {
+            let temp = shell_temp(access, false, dir.path());
+            let hooks = TaskHooks {
+                access,
+                workspace: ws.clone(),
+                mcp: BTreeMap::new(),
+                temp: temp.clone(),
+            };
+            let prefixed = ["powershell", "bash"].map(|shell| {
+                hooks
+                    .before_tool(shell, &command)
+                    .and_then(|o| o.modified_args)
+            });
+            let plain = task_instructions("Fix the build.", temp.is_some());
+            let after_rule = task_instructions(&ruled, temp.is_some());
+            if access == Access::Full {
+                assert_eq!(temp, Some(temp_folder(dir.path())));
+                assert!(prefixed.iter().all(Option::is_some), "{prefixed:?}");
+                assert_eq!(plain, format!("{note}\n\nFix the build."));
+                assert_eq!(after_rule, format!("{rule}{note}\n\nFix the build."));
+            } else {
+                assert_eq!(temp, None, "{access}");
+                assert_eq!(prefixed, [None, None], "{access}");
+                assert_eq!(plain, "Fix the build.", "{access}");
+                assert_eq!(after_rule, ruled, "{access}");
+            }
+        }
+        let question = shell_temp(Access::Full, true, dir.path());
+        assert_eq!(question, None, "a chat question's model has no shell");
     }
 
     #[test]
