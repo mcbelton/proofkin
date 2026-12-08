@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PR-SIGNOFFS-UNATTENDED-1517",
+      "area": "plans",
+      "claim": "A pull request the boss watches without its peer (no peer can take it over, as when a run is resumed with it open) waits for the same sign-offs as one its folder's agent follows (PR-SIGNOFFS-1510): those that don't run after its step, directly or through other steps. A sign-off after the step doesn't hold the merge: the boss merges the ready pull request, and the sign-off then starts. A sign-off before the step (the boss watches the pull request only once it is approved) or alongside it holds the merge until it is approved, and while it does the step's note names it, e.g. \"ready to merge once sign-off `along` is approved\". The watch hears which sign-offs are approved only when that changes, and then checks the pull request again at once instead of at its next poll, which can be an hour away while the token's rate limit runs low (issue #1517).",
+      "tests": [
+        "pull_reviews::an_unattended_pull_request_merges_before_the_signoffs_that_run_after_its_step",
+        "pull_reviews::an_unattended_pull_request_waits_for_signoffs_before_or_alongside_its_step_and_names_them",
+        "lib::plan::merges::an_unattended_watch_is_woken_only_when_a_signoff_is_approved"
+      ]
+    }
+  ]
+}

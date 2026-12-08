@@ -1,6 +1,6 @@
 //! The boss's side of pull request steps: review declines and merge ready work.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -509,8 +509,9 @@ impl Merges {
         self.queue.refresh(&queued);
         // The sign-offs each pull request's merge waits for (#1510): a ready one's card
         // names them.
+        let approved = approved_signoffs(plan, states);
         for (id, pull) in &mut self.pulls {
-            let signoffs = holding_signoffs(plan, states, id);
+            let signoffs = holding_signoffs(plan, &approved, id);
             if pull.signoffs != signoffs {
                 pull.signoffs = signoffs;
                 if states.get(id).and_then(ready_in).is_some() {
@@ -1348,11 +1349,29 @@ fn ready(progress: &Progress) -> Option<&ReadyPullRequest> {
         .filter(|_| progress.phase == Phase::PullRequest)
 }
 
-pub(super) fn all_approved(plan: &Plan, states: &BTreeMap<String, StepState>) -> bool {
+/// Tells the pull requests the boss watches without their peers which of the plan's
+/// sign-offs are approved now (see [`watch_without_peer`]). It wakes them only when that
+/// changed: a sign-off just approved may let one merge.
+pub(super) fn send_approved(
+    approvals: &watch::Sender<BTreeSet<String>>,
+    plan: &Plan,
+    states: &BTreeMap<String, StepState>,
+) {
+    let now = approved_signoffs(plan, states);
+    approvals.send_if_modified(|approved| {
+        let changed = *approved != now;
+        *approved = now;
+        changed
+    });
+}
+
+/// The plan's sign-offs that ended approved, with their signed approvals.
+fn approved_signoffs(plan: &Plan, states: &BTreeMap<String, StepState>) -> BTreeSet<String> {
     plan.steps
         .iter()
-        .filter(|step| step.approve)
-        .all(|step| is_approved(&states[&step.id]))
+        .filter(|step| step.approve && is_approved(&states[&step.id]))
+        .map(|step| step.id.clone())
+        .collect()
 }
 
 /// Whether sign-off step `state` ended approved, with its signed approval.
@@ -1362,13 +1381,13 @@ fn is_approved(state: &StepState) -> bool {
     } if e.kind == EvidenceKind::Approval && e.approved == Some(true))
 }
 
-/// The plan's sign-offs that pull request step `id`'s merge waits for: those not yet
-/// approved, but for any that runs after it, directly or through other steps, as that one
-/// starts only once the pull request step ended (#1510).
-fn holding_signoffs(plan: &Plan, states: &BTreeMap<String, StepState>, id: &str) -> Vec<String> {
+/// The plan's sign-offs that pull request step `id`'s merge waits for: those not
+/// `approved` yet, but for any that runs after it, directly or through other steps, as that
+/// one starts only once the pull request step ended (#1510).
+fn holding_signoffs(plan: &Plan, approved: &BTreeSet<String>, id: &str) -> Vec<String> {
     plan.steps
         .iter()
-        .filter(|step| step.approve && !is_approved(&states[&step.id]))
+        .filter(|step| step.approve && !approved.contains(&step.id))
         .filter(|step| !super::ancestors(plan, &step.id).contains(id))
         .map(|step| step.id.clone())
         .collect()
@@ -2454,15 +2473,18 @@ pub(super) fn watch_progress(pull: &ContinuedPull, text: &str, waiting: Waiting)
     }
 }
 
-/// No clone or worker credentials: only verify readiness and, if allowed, merge it.
+/// No clone or worker credentials: only verify readiness and, if allowed, merge it. As for a
+/// pull request its folder's agent follows (#1510), the merge waits for the plan's sign-offs
+/// that `approved` doesn't have yet, which the run keeps up to date, but for those after it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn watch_without_peer(
     agent: &Agent,
     ctx: &RunContext,
+    plan: &Plan,
     step: &Step,
     pull: &ContinuedPull,
     mut sent: SentStep,
-    approved: watch::Receiver<bool>,
+    mut approved: watch::Receiver<BTreeSet<String>>,
     record_checks: bool,
     mut report: impl FnMut(Progress),
 ) -> Result<Delivered> {
@@ -2520,6 +2542,8 @@ pub(super) async fn watch_without_peer(
         }
     };
     let mut pause_changes = ctx.pauses.subscribe();
+    // Only a sign-off approved from now on wakes it: it reads which are once it is ready.
+    approved.mark_unchanged();
     // The head it last saw without CI checks, and since when (#1367).
     let mut head_seen = None;
     let (merged, by_boss, creds) = loop {
@@ -2550,7 +2574,9 @@ pub(super) async fn watch_without_peer(
             Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds),
             Ok((_, UnattendedPull::Waiting(why), ..)) => waiting(why, Waiting::Github, false),
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze)) => {
-                let approved = *approved.borrow();
+                // The sign-offs that hold its merge as the run knows them now, not as they
+                // were before GitHub answered; one approved later wakes it below.
+                let holding = holding_signoffs(plan, &approved.borrow_and_update(), &step.id);
                 if ctx.pauses.holds(&step.id) {
                     waiting(
                         "ready to merge; paused by the plan's owner until it is resumed".into(),
@@ -2565,12 +2591,8 @@ pub(super) async fn watch_without_peer(
                     );
                 } else if step.merge_owner || mode == PlanMerge::Owner {
                     waiting("ready for you to merge".into(), Waiting::Merge, false);
-                } else if !approved {
-                    waiting(
-                        "ready to merge; the boss is waiting for the plan's sign-offs".into(),
-                        Waiting::Signoff,
-                        false,
-                    );
+                } else if !holding.is_empty() {
+                    waiting(signoffs_words(&holding), Waiting::Signoff, false);
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(note.clone(), Waiting::Person, true);
                 } else {
@@ -2640,6 +2662,7 @@ pub(super) async fn watch_without_peer(
         tokio::select! {
             () = tokio::time::sleep(every) => {}
             Ok(()) = pause_changes.changed() => {}
+            Ok(()) = approved.changed() => {}
         }
     };
     let mut output = if by_boss {
@@ -2798,7 +2821,9 @@ mod tests {
             .iter()
             .map(|step| (step.id.clone(), StepState::Waiting))
             .collect();
-        let held = |states: &BTreeMap<String, StepState>| holding_signoffs(&plan, states, "ship");
+        let held = |states: &BTreeMap<String, StepState>| {
+            holding_signoffs(&plan, &approved_signoffs(&plan, states), "ship")
+        };
         assert_eq!(held(&states), ["before", "along", "beside"]);
         states.insert("before".into(), approved());
         assert_eq!(
@@ -2812,5 +2837,50 @@ mod tests {
         );
         states.insert("beside".into(), approved());
         assert!(held(&states).is_empty(), "{:?}", held(&states));
+    }
+
+    /// Issue #1517: a pull request the boss watches without its peer is told which sign-offs
+    /// are approved, and woken, only when that changes: a sign-off approved lets it merge at
+    /// once, and the run's other turns don't make it ask GitHub again.
+    #[test]
+    fn an_unattended_watch_is_woken_only_when_a_signoff_is_approved() {
+        let plan = Plan::parse(
+            "work @w:app Do it\n\
+             ship after work pr @w:app\n\
+             along approve @me Alongside it\n\
+             ok after ship approve @me After it",
+        )
+        .unwrap();
+        let mut states: BTreeMap<String, StepState> = plan
+            .steps
+            .iter()
+            .map(|step| (step.id.clone(), StepState::Waiting))
+            .collect();
+        let (approvals, mut approved) = watch::channel(BTreeSet::new());
+        send_approved(&approvals, &plan, &states);
+        assert!(!approved.has_changed().unwrap(), "nothing was approved");
+        let held = holding_signoffs(&plan, &approved.borrow_and_update(), "ship");
+        assert_eq!(held, ["along"]);
+        let key = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Approval, "boss", key, key, 1);
+        evidence.approved = Some(true);
+        let approval = StepState::Done {
+            peer: "you".into(),
+            output: "Approved by boss".into(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        states.insert("along".into(), approval);
+        send_approved(&approvals, &plan, &states);
+        assert!(approved.has_changed().unwrap(), "`along` was approved");
+        assert!(holding_signoffs(&plan, &approved.borrow_and_update(), "ship").is_empty());
+        send_approved(&approvals, &plan, &states);
+        assert!(
+            !approved.has_changed().unwrap(),
+            "nothing more was approved"
+        );
     }
 }

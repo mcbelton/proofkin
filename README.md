@@ -4259,7 +4259,10 @@ ship after ok pr @alice:shop
 - If no peer can take over, the boss watches with its own GitHub account, without pushing
   to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
   confirms the pull request is clean, the head is green (at least one check other than
-  `proofkin` ran and the checks passed) and there are no open review threads. Until a check
+  `proofkin` ran and the checks passed) and there are no open review threads. As for a pull
+  request its peer follows, the merge waits only for the plan's sign-offs that don't run
+  after the step, which the step names (**ready to merge once sign-off `ok` is approved**);
+  the boss checks the pull request again as soon as one is approved (#1517). Until a check
   starts on a clean head, the step says it is waiting for GitHub checks to start, or that CI
   didn't start, which it reads as the step does but can't start again without a peer. If there
   are conflicts, failed checks or open threads, the step says what needs
